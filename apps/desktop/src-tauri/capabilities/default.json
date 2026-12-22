@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The launcher and the workbench in the main window: core APIs, window state and the app's own commands (saved PCs, keychain tokens, the local agent).",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "window-state:default",
+    "allow-hosts-list",
+    "allow-host-save",
+    "allow-host-delete",
+    "allow-host-token",
+    "allow-local-agent"
+  ]
+}

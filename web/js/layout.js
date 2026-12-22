@@ -4,8 +4,10 @@
 // made here with matchMedia and published as the `desk` class on <html> (set before first paint by
 // a tiny inline script in index.html with the same rule), so CSS and JS always agree. The user can
 // override it in the menu (Auto / Desktop / Phone) — handy for a tablet with a keyboard and mouse.
+// TermPocket Desktop (the Tauri app) is always desktop, whatever the window size.
 
 import { store } from './ui.js';
+import { DESKTOP_APP } from './desktop.js';
 
 export const DESKTOP_QUERY = '(min-width: 900px) and (pointer: fine)';
 const WIDE_QUERY = '(min-width: 900px)';
@@ -23,6 +25,7 @@ export function layoutPref() {
 }
 
 function compute() {
+  if (DESKTOP_APP) return true;
   const pref = layoutPref();
   if (pref === 'phone') return false;
   if (pref === 'desktop') return mqWide.matches; // forced, but the window still has to be wide enough

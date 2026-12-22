@@ -175,6 +175,11 @@ export function phoneVia(req) {
 
 const HOST_RE = /^(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9._-]+)(?::\d{1,5})?$/;
 const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1']);
+/**
+ * The TermPocket Desktop app (Tauri webview): Windows serves it from http(s)://tauri.localhost, macOS /
+ * Linux from tauri://localhost. Accepted on `/ws` only, by exact string (no port, path or other case).
+ */
+export const DESKTOP_APP_ORIGINS = new Set(['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost']);
 
 /** Parse a `Host` header value ("name:port", "[v6]:port") → {hostname, port, host} (lower-case), or null. */
 export function parseHostHeader(value) {
@@ -268,11 +273,13 @@ export function createHostPolicy({ config, hostname = os.hostname() } = {}) {
     /**
      * WebSocket upgrades: no Origin (a non-browser client — VS Code extension, relay bridge) is fine;
      * a browser Origin must be same-origin with the request (its Host, or the X-Forwarded-Host a local
-     * proxy set) or one of the configured public names.
+     * proxy set) or one of the configured public names. On `/ws` (only) the desktop app's own origins
+     * are accepted too; it still needs the token, and the Host check has already run.
      */
-    checkOrigin(req) {
+    checkOrigin(req, pathname = '') {
       const origin = req.headers.origin;
       if (origin === undefined) return true;
+      if (pathname === '/ws' && DESKTOP_APP_ORIGINS.has(origin)) return true;
       let u;
       try {
         u = new URL(String(origin));
@@ -868,7 +875,7 @@ export function createAgentServer({
       logger.warn(`ws: refused Host ${JSON.stringify(String(req.headers.host ?? '').slice(0, 100))} from ${remoteIpOf(req)}`);
       return rejectUpgrade(socket, 421, 'Misdirected Request');
     }
-    if (!policy.checkOrigin(req)) {
+    if (!policy.checkOrigin(req, pathname)) {
       logger.warn(`ws: refused cross-origin upgrade from ${JSON.stringify(String(req.headers.origin).slice(0, 100))} (${remoteIpOf(req)})`);
       return rejectUpgrade(socket, 403, 'Forbidden');
     }

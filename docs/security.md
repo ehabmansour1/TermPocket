@@ -67,6 +67,9 @@ Browsers let any web page open a WebSocket to `127.0.0.1`. Every upgrade to `/ws
 a browser `Origin` must be same-origin with the request (or name one of the configured hosts above);
 other sites, `null` origins and other local ports get **`403`** before any token check — so a hostile page
 can't even burn your rate limit. Non-browser clients send no `Origin` and must still authenticate.
+The TermPocket Desktop app's own origins (`tauri://localhost`, `http://tauri.localhost`,
+`https://tauri.localhost`, exact strings only) are accepted on `/ws` and nowhere else; the app still
+needs the token (PROTOCOL §1.1).
 
 ### VS Code extension: challenge-response, never the raw token
 

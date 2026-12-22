@@ -18,7 +18,7 @@
  * Monaco files in the old Monaco cache are moved into the new one first (no second 4.6 MB download).
  */
 
-const VERSION = 'v10'; // renamed to TermPocket (new cache names, old caches adopted / removed)
+const VERSION = 'v11'; // + js/desktop.js (TermPocket Desktop helpers, imported by app.js)
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
@@ -48,6 +48,7 @@ const CORE = [
   'js/screen.js',
   'js/rdp.js',
   'js/layout.js',
+  'js/desktop.js',
   'js/deck.js',
   'js/system.js',
   'js/wb/shell.js',

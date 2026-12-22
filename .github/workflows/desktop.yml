@@ -1,0 +1,116 @@
+name: Desktop
+
+# TermPocket Desktop (apps/desktop, Tauri 2): fmt, clippy and tests for the Rust workspace, then an
+# unsigned Windows installer (NSIS) and a universal macOS disk image (ad-hoc signed) as artifacts.
+
+on:
+  push:
+    branches: [desktop, main]
+  pull_request:
+    paths:
+      - 'apps/**'
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'web/**'
+      - 'agent/src/server.js'
+      - '.github/workflows/desktop.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Desktop (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            rust_targets: ''
+            build_args: ''
+            bundle: |
+              target/release/bundle/nsis/*.exe
+          - name: macOS universal
+            os: macos-14
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            build_args: -- --target universal-apple-darwin
+            bundle: |
+              target/universal-apple-darwin/release/bundle/dmg/*.dmg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: agent/package-lock.json
+
+      - name: npm ci - agent (postinstall vendors xterm.js and Monaco into web/vendor)
+        working-directory: agent
+        run: npm ci --no-audit --no-fund
+
+      # apps/desktop has no package-lock.json yet, so this is `npm install` (only @tauri-apps/cli).
+      - name: npm install - apps/desktop (Tauri CLI)
+        working-directory: apps/desktop
+        run: npm install --no-audit --no-fund
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: ${{ matrix.rust_targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      # tauri-build / generate_context! need the icons and the frontend (dist/) at compile time, so
+      # both exist before clippy, the tests and the build.
+      - name: Generate icons
+        working-directory: apps/desktop
+        run: npm run icons
+
+      - name: Stage the web workbench into apps/desktop/dist
+        working-directory: apps/desktop
+        run: npm run stage
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace
+
+      - name: Build the app and its installer
+        working-directory: apps/desktop
+        run: npm run build ${{ matrix.build_args }}
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: termpocket-desktop-${{ runner.os }}
+          path: ${{ matrix.bundle }}
+          if-no-files-found: error
+          retention-days: 14
+
+      # There is no Cargo.lock in the repo yet: keep the one this build resolved, to commit later.
+      - name: Upload Cargo.lock
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 30

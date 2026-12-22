@@ -18,6 +18,7 @@ import {
 } from './base.js';
 import { createExplorer } from './explorer.js';
 import { createEditorService } from './editor-monaco.js';
+import { DESKTOP_APP } from '../desktop.js';
 
 /* ======================================================================================
  * HOOK POINT (builder C): optional workbench modules, loaded in this order. Each module is
@@ -266,7 +267,8 @@ export function createWorkbench(rootEl, app) {
 
   /* -------------------------------------------------------------- activity bar + sidebar */
   const views = new Map(); // id → {spec, btn, container, handle, actions}
-  let activeView = S('activeView', 'explorer');
+  // TermPocket Desktop opens on Source Control until the user picks another view.
+  let activeView = S('activeView', DESKTOP_APP ? 'scm' : 'explorer');
   let sidebarVisible = S('sidebarVisible', true) !== false;
   root.style.setProperty('--wb-side-w', `${clamp(Number(S('sideW', 300)) || 300, SIDEBAR_MIN, 900)}px`);
 
@@ -760,6 +762,8 @@ export function createWorkbench(rootEl, app) {
       }
     }
     if (!loadedModules.has('statusbar')) installFallbackStatus();
+    // Desktop app: the default (or a stored) view whose module did not load falls back to Explorer.
+    if (DESKTOP_APP && !views.has(activeView)) wb.activity.show('explorer', { keepHidden: !sidebarVisible });
     if (!views.has('problems') && pviews.has('problems')) installProblemsShortcut();
     updatePanelBadges();
   })();

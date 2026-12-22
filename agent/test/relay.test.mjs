@@ -105,6 +105,15 @@ test('phone ⇄ relay ⇄ relay client ⇄ local agent splice', { skip: !relayAv
   assert.ok(seen[0].xff && seen[0].xff !== '', 'X-Forwarded-For must be non-empty');
   assert.equal(seen[0].via, 'relay', 'relayed sockets are marked for the local monitor');
 
+  // The desktop app (Tauri webview) through the relay: its Origin reaches the agent unchanged, so the
+  // agent's exact-match rule for /ws (server.js DESKTOP_APP_ORIGINS) decides; the relay checks nothing.
+  const app = new WebSocket(`ws://127.0.0.1:${relayPort}/ws`, { headers: { Origin: 'tauri://localhost' } });
+  await new Promise((r, j) => { app.on('open', r); app.on('error', j); });
+  await waitFor(() => seen.length >= 2);
+  assert.equal(seen[1].origin, 'tauri://localhost');
+  assert.equal(seen[1].host, `127.0.0.1:${relayPort}`);
+  app.close(1000);
+
   // Closing the phone tears the local socket down too.
   phone.close(1000);
   await waitFor(() => client.status().sessions === 0);

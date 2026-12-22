@@ -1,0 +1,18 @@
+# Rust workspace. Today it holds only the TermPocket Desktop app (Tauri 2); shared crates join later.
+[workspace]
+resolver = "2"
+members = ["apps/desktop/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/ehabmansour1/TermPocket"
+
+# Small, fast desktop binaries (the app is a thin shell around a webview).
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

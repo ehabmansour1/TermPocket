@@ -1,0 +1,45 @@
+[package]
+name = "termpocket-desktop"
+description = "TermPocket Desktop: the TermPocket workbench as a desktop app for any TermPocket agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# The window-free logic (hosts.json, finding the local agent) is a library with the unit tests; the
+# app binary has no tests of its own, so `cargo test` never links (and starts) the webview runtime.
+[lib]
+name = "termpocket_desktop_core"
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "termpocket-desktop"
+path = "src/main.rs"
+test = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-window-state = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"
+
+# Pairing tokens live in the OS keychain. keyring 3 falls back to an in-memory mock store when no
+# platform feature is enabled, so each desktop OS must name its native store.
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }

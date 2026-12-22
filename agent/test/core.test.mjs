@@ -13,7 +13,7 @@ import { WebSocket } from 'ws';
 
 import { loadConfig, getConfigPath, envValue, applyLegacyEnv, getLegacyConfigDir, migrateLegacyConfigDir } from '../src/config.js';
 import crypto from 'node:crypto';
-import { createAgentServer, createPhoneRegistry, VERSION, tokenMatches, remoteIpOf, rateLimitKey, createHostPolicy, parseHostHeader, agentProof, extensionProof } from '../src/server.js';
+import { createAgentServer, createPhoneRegistry, VERSION, tokenMatches, remoteIpOf, rateLimitKey, createHostPolicy, DESKTOP_APP_ORIGINS, parseHostHeader, agentProof, extensionProof } from '../src/server.js';
 import { createPtyManager } from '../src/pty.js';
 import { createVscodeHub } from '../src/vscodeHub.js';
 import { makeConn, parseFrame } from '../src/rpc.js';
@@ -875,6 +875,44 @@ describe('security', () => {
     assert.equal(origin('http://127.0.0.1:9999', '127.0.0.1:8765'), false, 'other local port');
     assert.equal(origin('null', '127.0.0.1:8765'), false);
     assert.equal(origin('file://', '127.0.0.1:8765'), false);
+  });
+
+  test('origin policy: the desktop app (Tauri) origins open /ws only, by exact match', () => {
+    const cfg = { configDir: tmp };
+    fs.writeFileSync(path.join(tmp, 'relay.json'), JSON.stringify({ url: 'wss://pc.example.com', key: 'x' }));
+    try {
+      const pol = createHostPolicy({ config: cfg, hostname: 'MyPC' });
+      const check = (o, pathname, host = '127.0.0.1:8765', extra = {}) =>
+        pol.checkOrigin({ headers: { origin: o, host, ...extra }, socket: { remoteAddress: '127.0.0.1' } }, pathname);
+      for (const o of DESKTOP_APP_ORIGINS) {
+        assert.equal(check(o, '/ws'), true, `${o} on /ws (this PC)`);
+        assert.equal(check(o, '/ws', 'pc.tail1.ts.net'), true, `${o} on /ws (Tailscale)`);
+        // Through the relay bridge: Host = the relay's public name, Origin = the app's (relayClient.js).
+        assert.equal(check(o, '/ws', 'pc.example.com', { 'x-forwarded-for': '203.0.113.9', 'x-termpocket-via': 'relay' }), true, `${o} via relay`);
+        assert.equal(check(o, '/vscode'), false, `${o} must not open /vscode`);
+        assert.equal(check(o, undefined), false, `${o} needs the /ws path`);
+      }
+      // Near misses: other schemes / hosts / ports / case / trailing bits are ordinary foreign origins.
+      for (const o of ['tauri://evil', 'tauri://localhost.evil.com', 'tauri://localhost:1234', 'http://tauri.localhost.evil.com',
+        'http://tauri.localhost:1234', 'https://tauri.localhost:8443', 'http://evil.tauri.localhost', 'HTTP://TAURI.LOCALHOST',
+        'http://tauri.localhost/', 'tauri://localhost/', 'ws://tauri.localhost', 'http://localhost', 'null']) {
+        assert.equal(check(o, '/ws'), false, `${o} should be refused`);
+      }
+      // The Host check is independent: a rebinding Host is still refused whatever the Origin.
+      assert.equal(pol.checkHost({ headers: { host: 'rebind.evil.example:8765', origin: 'tauri://localhost' }, socket: {} }), null);
+    } finally {
+      fs.rmSync(path.join(tmp, 'relay.json'));
+    }
+  });
+
+  test('desktop app origin over a real upgrade: /ws 101 and authenticates, /vscode 403', async () => {
+    assert.equal(await upgradeStatus(wsUrl, { Origin: 'http://tauri.localhost:1234' }), 403);
+    for (const o of DESKTOP_APP_ORIGINS) {
+      assert.equal(await upgradeStatus(vscodeUrl, { Origin: o }), 403, `${o} /vscode`);
+      const app = await Peer.open(wsUrl, { Origin: o });
+      assert.ok(await app.request('auth', { token: config.token }), `${o} /ws auth`);
+      await app.close();
+    }
   });
 
   test('DNS rebinding: foreign Host gets nothing (static, /pair, upgrades)', async () => {

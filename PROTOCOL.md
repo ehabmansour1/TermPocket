@@ -109,6 +109,18 @@ to the `Host`, or to `X-Forwarded-Host` when the peer is a loopback proxy) or na
 hosts above (`publicUrl`, `allowedHosts`, relay). Anything else (other sites, `null`, other local ports)
 → `403` before any auth is attempted, so cross-site pages cannot burn the auth rate limit either.
 
+The TermPocket Desktop app (a Tauri webview) is a browser page with its own fixed origin, so `/ws`
+(only `/ws`, never `/vscode`, `/pair`, `/monitor` or plain HTTP) also accepts exactly these three `Origin`
+values: `tauri://localhost` (macOS / Linux), `http://tauri.localhost` and `https://tauri.localhost`
+(Windows). The match is on the exact string: any port, path, other case or other host
+(`tauri://evil`, `http://tauri.localhost:1234`, `http://tauri.localhost.evil.com`) is an ordinary
+foreign origin → `403`. The `Host` check above still applies first, and the app still has to send the
+token. The relay and the relay bridge do not inspect `Origin`; they pass the browser's value through
+unchanged (`open` control message → `Origin` header on the bridge's local `/ws` socket), so the same rule
+decides for relayed connections. Note that ordinary browsers resolve `*.localhost` to loopback, so a page
+from a local web server on port 80 / 443 could also present `http(s)://tauri.localhost`; that is local
+code on this PC, which could read `config.json` anyway, and it still needs the token.
+
 ## 2. HTTP
 
 * `GET /` and static files from `web/` (correct content types incl. `.webmanifest` →
