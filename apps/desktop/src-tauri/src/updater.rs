@@ -572,7 +572,10 @@ fn install(app: &AppHandle, ready: Ready) {
             app.restart();
         }
         Err(e) => {
-            log(app, &format!("update: {version} could not be installed: {e}"));
+            log(
+                app,
+                &format!("update: {version} could not be installed: {e}"),
+            );
             if state.stopped.load(Ordering::SeqCst) {
                 // The host already stopped for the installer: start this version again.
                 app.restart();

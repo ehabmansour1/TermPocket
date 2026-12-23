@@ -131,7 +131,13 @@ fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
     let mut restart = None;
     if let Some(version) = &model.update.ready {
         let label = format!("{RESTART_UPDATE} ({version})");
-        restart = Some(MenuItem::with_id(app, "update-install", label, true, NO_KEY)?);
+        restart = Some(MenuItem::with_id(
+            app,
+            "update-install",
+            label,
+            true,
+            NO_KEY,
+        )?);
     }
     // While a check, download or install runs: its state, greyed out.
     let check_text = model.update.busy.unwrap_or(CHECK_UPDATES);
