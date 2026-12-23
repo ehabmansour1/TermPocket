@@ -8,8 +8,10 @@
 //   optional: "default": false (this PC must never become the relay's default machine),
 //             "app": true (written by the app's relay.set; the app may remove it again)
 // Relay protocol (control socket /agent[?m=<machineId>[&default=0]], JSON text frames, PROTOCOL.md §10.14):
-//   relay → PC  {t:"hello", relay, multi, machine, isDefault} · {t:"state", isDefault}
+//   relay → PC  {t:"hello", relay, multi, machine, isDefault, sync?} · {t:"state", isDefault}
 //               {t:"open", id, ip, origin, ua} · {t:"cancel", id} · {t:"pong", at}
+//               relay 1.2 (Upload/Get, PROTOCOL.md §10.16): hello.sync {api:1, epoch, head} (null when sync is off),
+//               {t:"sync", seq, tags:[…]|null, dev} after another PC uploaded · {t:"sync", reset:true, epoch}
 //   PC → relay  {t:"ping", at} · {t:"pair", tags:[…]} (≤3, replaces this PC's set) · {t:"make-default"}
 // Data socket: /agent/data?id=<id>[&m=<machineId>], both with header  Authorization: Bearer <key>.
 // A relay older than 1.1 ignores m, default, pair and make-default (one PC per relay).
@@ -25,6 +27,40 @@ export const MACHINE_RE = /^[0-9A-Za-z_-]{8,64}$/;
 /** A pairing tag: the first 32 hex characters of sha256("termpocket-pair\n" + code). */
 const TAG_RE = /^[0-9a-f]{32}$/;
 const MAX_TAGS = 3;
+/** A repository tag of Upload/Get (32 hex) and the relay's sync data epoch (16 hex). */
+const SYNC_TAG_RE = /^[0-9a-f]{32}$/;
+const SYNC_EPOCH_RE = /^[0-9a-f]{16}$/;
+const MAX_SYNC_TAGS = 64;
+
+/**
+ * A relay 1.2 `{t:"sync"}` control message as onSync receives it, or null when it is not valid:
+ * `{reset:true, epoch}` or `{seq, tags: string[]|null, epoch?}` (seq a non-negative safe integer, ≤ 64 tags).
+ */
+export function parseSyncPush(m) {
+  if (!m || typeof m !== 'object') return null;
+  if (m.reset === true) return typeof m.epoch === 'string' && SYNC_EPOCH_RE.test(m.epoch) ? { reset: true, epoch: m.epoch } : null;
+  if (m.reset !== undefined && m.reset !== false) return null;
+  if (!Number.isSafeInteger(m.seq) || m.seq < 0) return null;
+  let tags = null;
+  if (m.tags !== undefined && m.tags !== null) {
+    if (!Array.isArray(m.tags) || m.tags.length > MAX_SYNC_TAGS) return null;
+    if (!m.tags.every((t) => typeof t === 'string' && SYNC_TAG_RE.test(t))) return null;
+    tags = [...new Set(m.tags)];
+  }
+  const out = { seq: m.seq, tags };
+  if (m.epoch !== undefined) {
+    if (typeof m.epoch !== 'string' || !SYNC_EPOCH_RE.test(m.epoch)) return null;
+    out.epoch = m.epoch;
+  }
+  return out;
+}
+
+/** hello.sync of a relay 1.2 (`{api:1, epoch, head}`), or null (older relay, sync off, or not valid). */
+export function parseHelloSync(v) {
+  if (!v || typeof v !== 'object' || v.api !== 1) return null;
+  if (typeof v.epoch !== 'string' || !SYNC_EPOCH_RE.test(v.epoch) || !Number.isSafeInteger(v.head) || v.head < 0) return null;
+  return { epoch: v.epoch, head: v.head };
+}
 
 const HIGH_WATER = 8 * 1024 * 1024;
 const LOW_WATER = 1024 * 1024;
@@ -167,17 +203,20 @@ export async function probeRelay(url, { machineId = null, timeoutMs = 5000 } = {
  * @param {{relay: {url: string, key: string, mayDefault?: boolean}, port: number, log: object, machineId?: string|null,
  *          pingMs?: number, silenceMs?: number, staleMs?: number, backoffMs?: number, replacedRetryMs?: number,
  *          onState?: (state: 'connecting'|'connected'|'error', detail: string|null,
- *                     info: {url: string, version: string|null, multi: boolean|null, isDefault: boolean|null}) => void}} opts
+ *                     info: {url: string, version: string|null, multi: boolean|null, isDefault: boolean|null}) => void,
+ *          onSync?: (msg: {seq?: number, tags?: string[]|null, epoch?: string, reset?: true, hello?: true}) => void}} opts
  *   (the timing options exist for tests). machineId (when it matches MACHINE_RE) registers this PC as `?m=` on
  *   a relay 1.1; relay.mayDefault === false adds `default=0`. onState is called whenever the control socket's
  *   state or the relay's hello/state answers change (consecutive duplicates are dropped; never after
  *   dispose): 'connecting' until the first connection or while retrying without an error, 'connected', or
  *   'error' with the reason (kept while retrying, so a flapping relay does not flicker). info carries the
  *   relay's https origin and, once known, its version, multi (true from relay 1.1) and isDefault. Neither
- *   the detail nor info contains the key.
+ *   the detail nor info contains the key. onSync (relay 1.2, Upload/Get) is called for every valid `{t:"sync"}`
+ *   control message (parseSyncPush) and for a hello that carries `sync` ({seq: head, tags: null, epoch, hello: true}).
  * @returns {{dispose(): void, status(): {configured: true, url: string, connected: boolean, since: number|null,
  *            sessions: number, lastError: string|null, reconnects: number, relayVersion: string|null,
- *            multi: boolean|null, isDefault: boolean|null}, setPairTags(tags: string[]): void, makeDefault(): boolean}}
+ *            multi: boolean|null, isDefault: boolean|null, sync: boolean}, setPairTags(tags: string[]): void,
+ *            makeDefault(): boolean}}
  */
 export function startRelayClient({
   relay,
@@ -190,6 +229,7 @@ export function startRelayClient({
   backoffMs = BACKOFF_MS,
   replacedRetryMs = REPLACED_RETRY_MS,
   onState = null,
+  onSync = null,
 }) {
   const RELAY = relay.url;
   const AUTH = { Authorization: `Bearer ${relay.key}` };
@@ -217,7 +257,18 @@ export function startRelayClient({
   let relayVersion = null;
   let multi = null;
   let isDefault = null;
+  /** The relay's last hello carried a valid `sync` (relay 1.2 with Upload/Get on). */
+  let relaySync = false;
   let pairTags = [];
+
+  function emitSync(msg) {
+    if (disposed || typeof onSync !== 'function') return;
+    try {
+      onSync(msg);
+    } catch (e) {
+      log.warn(`relay sync listener failed: ${e.message}`);
+    }
+  }
 
   /** The control socket's state as onState reports it (same rules as status()). */
   function currentState() {
@@ -278,11 +329,19 @@ export function startRelayClient({
         relayVersion = String(m.relay ?? '').slice(0, 32) || null;
         multi = m.multi === true;
         isDefault = m.isDefault === true;
+        const hs = parseHelloSync(m.sync);
+        relaySync = !!hs;
         if (pairTags.length) sendCtl({ t: 'pair', tags: pairTags });
         report();
+        // Uploads made while this PC was away: the services fetch everything newer than their cursors.
+        if (hs) emitSync({ seq: hs.head, tags: null, epoch: hs.epoch, hello: true });
       } else if (m?.t === 'state') {
         isDefault = m.isDefault === true;
         report();
+      } else if (m?.t === 'sync') {
+        const msg = parseSyncPush(m);
+        if (msg) emitSync(msg);
+        else log.debug?.('relay: ignored an invalid sync message');
       }
     });
     ws.on('pong', () => { lastPong = Date.now(); report(); });
@@ -423,6 +482,7 @@ export function startRelayClient({
         relayVersion,
         multi,
         isDefault,
+        sync: relaySync,
       };
     },
     /** The live pairing tags of this PC (≤3 valid ones are kept); sent now and again after every hello. */

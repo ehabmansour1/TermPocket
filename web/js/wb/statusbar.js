@@ -1,12 +1,14 @@
 // Status bar items (builder C), laid out like VS Code's (the shell sorts each side by `order`,
 // ascending left → right):
-//   left:  [remote "TermPocket"] [branch*] [sync ↓↑] [errors / warnings]
+//   left:  [remote "TermPocket"] [branch*] [sync ↓↑] [Upload/Get ↑↓] [errors / warnings]
 //   right: [Ln, Col (n selected)] [Spaces: n] [UTF-8] [CRLF] [language mode] [bell]
 // Texts use VS Code's "$(icon) text" syntax (rendered by the shell). Data: the shared problems and
 // git models, wb.editors.active() (+ onActiveChange / onCursorChange) and the connection state.
 // Remote strings (branch and folder names) are escaped so they never go through the icon syntax.
+// Upload/Get (M4 §12.5, desktop app only): "$(cloud) ↑2 ↓3" from the sync model (sync.js, loaded
+// through loadSyncLib so the PWA never imports it); hidden without the feature or the sync key.
 
-import { ensureCss, useShell, languageName, registerCommand, once, appOn } from './c-common.js';
+import { ensureCss, useShell, languageName, registerCommand, once, appOn, loadSyncLib } from './c-common.js';
 import { problemsModel } from './problems.js';
 import { gitModel } from './scm.js';
 
@@ -45,6 +47,13 @@ function registerImpl(wb) {
   });
   items.branch = add({ id: 'status.scm.branch', side: 'left', order: 10, text: '', tooltip: '', onClick: () => run('workbench.view.scm') });
   items.sync = add({ id: 'status.scm.sync', side: 'left', order: 11, text: '', tooltip: '', onClick: () => run('workbench.view.scm') });
+  items.tpSync = add({
+    id: 'status.tp.sync', side: 'left', order: 12, text: '', tooltip: '',
+    onClick: () => {
+      run('workbench.view.scm');
+      try { if (wb.commands && typeof wb.commands.has === 'function' && wb.commands.has('termpocket.scm.revealStream')) run('termpocket.scm.revealStream'); } catch { /* ignore */ }
+    },
+  });
   items.problems = add({
     id: 'status.problems', side: 'left', order: 20, text: '$(error) 0  $(warning) 0', tooltip: 'No Problems',
     onClick: () => { try { wb.panel.toggle('problems'); } catch { /* ignore */ } },
@@ -131,6 +140,50 @@ function registerImpl(wb) {
       items.sync.set({ text: '', tooltip: '' }); // publishing is not offered without VS Code
     }
   }
+
+  /* Upload/Get: "$(cloud) ↑2 ↓3", busy "$(sync~spin) Uploading 2…", warning when the server is out of reach. */
+  let syncLib = null;
+  let syncState = null;
+  function renderSync() {
+    const lib = syncLib;
+    const st = syncState && syncState.status;
+    if (!lib || !lib.syncOn(wb) || !st || !st.key || st.key.state !== 'set') {
+      items.tpSync.set({ text: '', tooltip: '', kind: null });
+      return;
+    }
+    const { up, down } = lib.counts(st);
+    const names = [];
+    for (const r of Array.isArray(st.repos) ? st.repos : []) {
+      for (const s of Array.isArray(r.streams) ? r.streams : []) {
+        const name = s && s.machine && typeof s.machine.name === 'string' ? s.machine.name : '';
+        if (name && Number(s.down) > 0 && !names.includes(name)) names.push(name);
+      }
+    }
+    const parts = [];
+    if (up) parts.push(`${up} changed file${up === 1 ? '' : 's'} not uploaded`);
+    if (down) parts.push(`${down} file${down === 1 ? '' : 's'} to Get${names.length ? ` from ${names.join(', ')}` : ''}`);
+    const server = st.server || {};
+    const warn = server.state === 'unreachable' || server.state === 'full';
+    const serverLine = lib.serverText(server);
+    const busy = syncState.busy;
+    const text = busy
+      ? `$(sync~spin) ${plain(busy.label)}`
+      : `$(cloud)${up || down ? ` ↑${up} ↓${down}` : ''}`;
+    const head = parts.length ? `TermPocket Upload/Get — ${parts.join(' · ')}.` : 'TermPocket Upload/Get — Everything is uploaded.';
+    items.tpSync.set({
+      text,
+      tooltip: plain(`${head}${serverLine ? `\n${serverLine}` : ''}${typeof server.warning === 'string' && server.warning ? `\n${server.warning}` : ''}\nClick for Source Control.`),
+      kind: warn ? 'warning' : null,
+    });
+  }
+  loadSyncLib(wb).then((lib) => {
+    if (!lib) return;
+    syncLib = lib;
+    syncState = lib.syncModel(wb);
+    syncState.on(renderSync);
+    appOn(wb, conn, 'features.changed', renderSync);
+    renderSync();
+  }).catch((err) => console.warn('[wb] Upload/Get status item', err));
 
   function renderProblems() {
     const c = problems.counts();

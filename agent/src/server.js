@@ -19,7 +19,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { makeConn, parseFrame } from './rpc.js';
 import { DEMO_IDENTITY, isDemo } from './demo.js';
 import { createSelftestMarkers, monitorAsset, MONITOR_CSP, readMonitorFile, redactSecrets, runSelftest } from './monitor.js';
-import { cleanDevice, codedError, createDeviceStore, DEVICE_TOKEN_RE } from './devices.js';
+import { cleanDevice, codedError, createDeviceStore, DEVICE_ID_RE, DEVICE_TOKEN_RE } from './devices.js';
 import { createPairing, E_PAIR_GONE, escapeHtml, normalizeCode, qrSvg } from './pairing.js';
 
 export { cleanDevice, qrSvg };
@@ -462,6 +462,8 @@ function createAuthLimiter({ max, windowMs }) {
  * @param {() => object[]} [opts.routes]  [{kind, url}] origins this PC can be reached on (auth result)
  * @param {(d: {id, name, kind, via}) => void} [opts.onDeviceConnected]  managed `device.connected` line
  * @param {() => number} [opts.now]       clock of the device.connected de-duplication (tests)
+ * @param {object|null} [opts.syncNet]    the Upload/Get relay transport (syncNet.js): adds the engine-owned
+ *                                        `syncnet.*` methods (PROTOCOL.md §10.15)
  */
 export function createAgentServer({
   config,
@@ -481,6 +483,7 @@ export function createAgentServer({
   routes = () => [],
   onDeviceConnected = null,
   now = Date.now,
+  syncNet = null,
 } = {}) {
   if (!config || typeof config.token !== 'string') throw new Error('createAgentServer: config with token required');
   const logger = log ?? { info() {}, warn() {}, error() {}, debug() {} };
@@ -515,6 +518,7 @@ export function createAgentServer({
   // methods come first: they check local / self themselves (deviceMethods below).
   const methods = Object.create(null);
   for (const [name, fn] of Object.entries(createDeviceMethods())) methods[name] = fn;
+  if (syncNet) for (const [name, fn] of Object.entries(createSyncNetMethods())) methods[name] = fn;
   for (const set of sets) {
     for (const [name, fn] of Object.entries(set.methods ?? {})) {
       if (typeof fn !== 'function') continue;
@@ -1464,6 +1468,83 @@ export function createAgentServer({
         const result = pairing.decide(p.req, p.allow, `this PC (${client.id})`);
         if (!result) throw codedError(E_PAIR_GONE, 'E_PAIR');
         return { result };
+      },
+    };
+  }
+
+  /**
+   * Upload/Get, engine side (PROTOCOL.md §10.15): the relay sync credential of this PC. Everything is for TermPocket
+   * on this PC only, except `syncnet.enroll`, which a paired computer may call to get its own relay sync
+   * credential through this PC (never a phone, a browser or a master-token socket).
+   */
+  function createSyncNetMethods() {
+    const requireLocal = (client) => {
+      if (client?.local !== true) throw codedError('only TermPocket on this PC can do that', 'E_FORBIDDEN');
+    };
+    /** syncnet.status result: never the secret; `id6` = the last 6 characters of this PC's sync device id. */
+    const status = (extra = {}) => {
+      const s = syncNet.state();
+      return {
+        state: s.state,
+        url: s.url ?? null,
+        id6: typeof s.id === 'string' && s.id ? s.id.slice(-6) : null,
+        epoch: s.epoch || null,
+        limits: s.limits,
+        used: s.used ?? null,
+        quota: s.quota ?? null,
+        how: s.how ?? null,
+        // Why the server is not usable (a network error, "not checked yet"): Welcome shows it.
+        ...(s.state !== 'ok' && typeof s.detail === 'string' && s.detail ? { detail: s.detail.slice(0, 300) } : {}),
+        ...extra,
+      };
+    };
+    return {
+      'syncnet.status': async (p, client) => {
+        requireLocal(client);
+        if (p.probeSize !== undefined && typeof p.probeSize !== 'boolean') throw codedError('missing or invalid parameter: probeSize', 'E_BADPARAM');
+        if (p.probeSize !== true) return status();
+        const probe = await syncNet.probeSize();
+        return status({ probe });
+      },
+
+      'syncnet.ensure': async (_p, client) => {
+        requireLocal(client);
+        await syncNet.ensure({ force: true });
+        return status();
+      },
+
+      'syncnet.enroll': async (p, client) => {
+        let deviceId = null;
+        if (client?.local !== true) {
+          const id = client?.deviceId;
+          const d = typeof id === 'string' && DEVICE_ID_RE.test(id) ? devices.get(id) : null;
+          if (!d || d.kind !== 'computer') throw codedError('only this PC or a paired computer can do that', 'E_FORBIDDEN');
+          deviceId = d.id;
+        }
+        return syncNet.enroll({ machineId: p.machineId, name: p.name, deviceId });
+      },
+
+      'syncnet.set': async (p, client) => {
+        requireLocal(client);
+        await syncNet.set({ url: p.url, id: p.id, secret: p.secret });
+        return status();
+      },
+
+      'syncnet.forget': (_p, client) => {
+        requireLocal(client);
+        syncNet.forget();
+        return { forgot: true };
+      },
+
+      'syncnet.devices': async (_p, client) => {
+        requireLocal(client);
+        return { devices: await syncNet.devices() };
+      },
+
+      'syncnet.remove': async (p, client) => {
+        requireLocal(client);
+        await syncNet.remove(p.id);
+        return { removed: true };
       },
     };
   }

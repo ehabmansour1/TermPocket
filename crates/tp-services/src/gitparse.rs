@@ -22,6 +22,8 @@ pub(crate) enum Kind {
 }
 
 /// One status record; `path` and `orig` are relative to the repository top, '/'-separated.
+/// `sub` (`N...` or `S<c><m><u>`), `mode_h`, `mode_w` (octal) and `oid_h` (the HEAD object; for
+/// a rename, of the original path) are "" when the record has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub kind: Kind,
@@ -29,6 +31,10 @@ pub(crate) struct Entry {
     pub y: char,
     pub path: String,
     pub orig: Option<String>,
+    pub sub: String,
+    pub mode_h: String,
+    pub mode_w: String,
+    pub oid_h: String,
 }
 
 /// One row of the Source Control view.
@@ -104,54 +110,66 @@ fn xy(field: &str) -> Option<(char, char)> {
     Some((x, y))
 }
 
-/// `<fields…> <path>`: the path is the last of `count` space-separated fields (it may hold spaces).
-fn split_record(record: &str, count: usize) -> Option<(char, char, String)> {
+/// `<fields…> <path>`: the path is the last of `count` space-separated fields (it may hold
+/// spaces). Returns every field.
+fn split_record(record: &str, count: usize) -> Option<Vec<&str>> {
     let fields: Vec<&str> = record.splitn(count, ' ').collect();
-    let (x, y) = xy(fields.get(1)?)?;
-    let path = fields.get(count - 1)?;
-    if path.is_empty() {
+    if fields.len() != count {
         return None;
     }
-    Some((x, y, path.to_string()))
+    xy(fields.get(1)?)?;
+    if fields.get(count - 1)?.is_empty() {
+        return None;
+    }
+    Some(fields)
 }
 
-// 1 XY sub mH mI mW hH hI <path>
-fn parse_ordinary(record: &str) -> Option<Entry> {
-    let (x, y, path) = split_record(record, 9)?;
-    let kind = Kind::Ordinary;
-    Some(Entry {
-        kind,
-        x,
-        y,
-        path,
-        orig: None,
-    })
-}
-
-// 2 XY sub mH mI mW hH hI Xscore <path>, then <orig> as the next record
-fn parse_renamed(record: &str, orig: Option<String>) -> Option<Entry> {
-    let (x, y, path) = split_record(record, 10)?;
-    let kind = Kind::Renamed;
+/// An entry from split fields: XY at 1, the path last, the other fields by index.
+fn entry_of(
+    fields: &[&str],
+    kind: Kind,
+    idx: [Option<usize>; 4],
+    orig: Option<String>,
+) -> Option<Entry> {
+    let (x, y) = xy(fields.get(1)?)?;
+    let path = fields.last()?.to_string();
+    let field = |i: Option<usize>| {
+        let found = i.and_then(|i| fields.get(i));
+        found.map_or(String::new(), |f| f.to_string())
+    };
+    let [sub, mode_h, mode_w, oid_h] = idx;
     Some(Entry {
         kind,
         x,
         y,
         path,
         orig,
+        sub: field(sub),
+        mode_h: field(mode_h),
+        mode_w: field(mode_w),
+        oid_h: field(oid_h),
     })
+}
+
+// 1 XY sub mH mI mW hH hI <path>
+fn parse_ordinary(record: &str) -> Option<Entry> {
+    let fields = split_record(record, 9)?;
+    let idx = [Some(2), Some(3), Some(5), Some(6)];
+    entry_of(&fields, Kind::Ordinary, idx, None)
+}
+
+// 2 XY sub mH mI mW hH hI Xscore <path>, then <orig> as the next record
+fn parse_renamed(record: &str, orig: Option<String>) -> Option<Entry> {
+    let fields = split_record(record, 10)?;
+    let idx = [Some(2), Some(3), Some(5), Some(6)];
+    entry_of(&fields, Kind::Renamed, idx, orig)
 }
 
 // u XY sub m1 m2 m3 mW h1 h2 h3 <path>
 fn parse_unmerged(record: &str) -> Option<Entry> {
-    let (x, y, path) = split_record(record, 11)?;
-    let kind = Kind::Unmerged;
-    Some(Entry {
-        kind,
-        x,
-        y,
-        path,
-        orig: None,
-    })
+    let fields = split_record(record, 11)?;
+    let idx = [Some(2), None, Some(6), None];
+    entry_of(&fields, Kind::Unmerged, idx, None)
 }
 
 // ? <path> and ! <path>
@@ -166,6 +184,10 @@ fn parse_simple(record: &str, kind: Kind, tag: char) -> Option<Entry> {
         y: tag,
         path: path.to_string(),
         orig: None,
+        sub: String::new(),
+        mode_h: String::new(),
+        mode_w: String::new(),
+        oid_h: String::new(),
     })
 }
 
@@ -324,6 +346,36 @@ mod tests {
         assert_eq!(entries[3].kind, Kind::Untracked);
         assert_eq!(entries[3].path, "new.txt");
         assert_eq!(entries[4].kind, Kind::Ignored);
+    }
+
+    #[test]
+    fn modes_oids_and_submodule_fields() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let index = "89abcdef0123456789abcdef0123456789abcdef";
+        let plain = format!("1 .M N... 100644 100644 100755 {head} {index} run.sh");
+        let renamed = format!("2 R. N... 100644 100644 100644 {head} {index} R87 new.txt");
+        let module = format!("1 .M SC.. 160000 160000 160000 {head} {head} lib/dep");
+        let unmerged = "u UU N... 100644 100644 100644 100644 a b c both.txt";
+        let mut lines = vec![plain.as_str(), renamed.as_str(), "old.txt"];
+        lines.extend([module.as_str(), unmerged, "? new dir/"]);
+        let out = z(&lines);
+        let (_, e) = parse_status_v2(&out);
+        assert_eq!(e.len(), 5);
+        assert_eq!(e[0].sub, "N...");
+        assert_eq!(e[0].mode_h, "100644");
+        assert_eq!(e[0].mode_w, "100755");
+        assert_eq!(e[0].oid_h, head);
+        assert_eq!(e[0].path, "run.sh");
+        assert_eq!(e[1].oid_h, head, "hH of a rename");
+        assert_eq!(e[1].orig.as_deref(), Some("old.txt"));
+        assert_eq!(e[1].path, "new.txt");
+        assert!(e[2].sub.starts_with('S'));
+        assert_eq!(e[2].mode_w, "160000");
+        assert_eq!(e[3].mode_w, "100644");
+        assert_eq!((e[3].mode_h.as_str(), e[3].oid_h.as_str()), ("", ""));
+        assert_eq!(e[4].kind, Kind::Untracked);
+        assert_eq!(e[4].path, "new dir/");
+        assert_eq!((e[4].sub.as_str(), e[4].mode_w.as_str()), ("", ""));
     }
 
     #[test]

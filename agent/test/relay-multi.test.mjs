@@ -55,6 +55,12 @@ async function waitFor(fn, ms = 8000, what = 'condition') {
   }
 }
 const tagOf = (s) => crypto.createHash('sha256').update(`termpocket-pair\n${s}`).digest('hex').slice(0, 32);
+/** A hello without its relay 1.2 `sync` field (null until the sync store has started; relay-sync.test.mjs covers it). */
+const noSync = (hello) => {
+  assert.ok(hello.sync === null || (hello.sync && hello.sync.api === 1), JSON.stringify(hello.sync));
+  const { sync: _sync, ...rest } = hello;
+  return rest;
+};
 
 /** Spawns relay/server.js; {url, http, port, data, web, out(), exited, stop()}. */
 async function startRelay({ data, web, env = {}, expectExit = false } = {}) {
@@ -202,9 +208,9 @@ test('1 /healthz?m= per machine, with CORS; hello tells each PC its id and wheth
   const relay = await startRelay();
   const a = await agent(relay, 'A', { m: ID_A });
   const b = await agent(relay, 'B', { m: ID_B });
-  assert.deepEqual(a.hello, { t: 'hello', relay: RELAY_VERSION, multi: true, machine: ID_A, isDefault: true });
-  assert.deepEqual(b.hello, { t: 'hello', relay: RELAY_VERSION, multi: true, machine: ID_B, isDefault: false });
-  assert.equal(RELAY_VERSION, '1.1.0');
+  assert.deepEqual(noSync(a.hello), { t: 'hello', relay: RELAY_VERSION, multi: true, machine: ID_A, isDefault: true });
+  assert.deepEqual(noSync(b.hello), { t: 'hello', relay: RELAY_VERSION, multi: true, machine: ID_B, isDefault: false });
+  assert.equal(RELAY_VERSION, '1.2.0');
 
   const ha = await health(relay, ID_A);
   assert.equal(ha.status, 200);
@@ -267,7 +273,7 @@ test('2 /ws?m= reaches that PC; /ws reaches the default (first registered, never
 test('3 legacy slot (agent without m): reached only while no default is online', { skip: SKIP }, async () => {
   const relay = await startRelay();
   const legacy = await agent(relay, 'L');
-  assert.deepEqual(legacy.hello, { t: 'hello', relay: RELAY_VERSION, multi: true, machine: null, isDefault: false });
+  assert.deepEqual(noSync(legacy.hello), { t: 'hello', relay: RELAY_VERSION, multi: true, machine: null, isDefault: false });
   assert.equal(await reach(relay, ''), 'L', 'no default yet: the legacy agent');
   assert.equal((await health(relay)).body.pcOnline, true);
 
@@ -399,14 +405,14 @@ test('9 /healthz without m; RELAY_MAX_MACHINES evicts the oldest offline PC, ref
   const relay = await startRelay({ env: { RELAY_MAX_MACHINES: '2' } });
   const h0 = await health(relay);
   assert.equal(h0.cors, '*');
-  assert.deepEqual(h0.body, { ok: true, relay: RELAY_VERSION, multi: true, pcOnline: false });
+  assert.deepEqual(h0.body, { ok: true, relay: RELAY_VERSION, multi: true, pcOnline: false, sync: 1 });
 
   const a = await agent(relay, 'A', { m: ID_A, mayDefault: false });
   await a.close();
   await waitFor(async () => (await health(relay, ID_A)).body.online === false, 5000, 'A offline');
   assert.ok(Number.isFinite((await health(relay, ID_A)).body.lastSeen), 'A is remembered');
   await agent(relay, 'B', { m: ID_B });
-  assert.deepEqual((await health(relay)).body, { ok: true, relay: RELAY_VERSION, multi: true, pcOnline: true });
+  assert.deepEqual((await health(relay)).body, { ok: true, relay: RELAY_VERSION, multi: true, pcOnline: true, sync: 1 });
 
   await agent(relay, 'C', { m: ID_C });
   const ha = await health(relay, ID_A);

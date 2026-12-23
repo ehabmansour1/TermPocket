@@ -6,7 +6,10 @@
 //             computer from that PC's devices when it can be reached), Pair again
 //   Add a PC  by pairing code: the relay's address (or the PC's Tailscale name, or a pasted pairing
 //             link) and the code → pair.exchange → the PC asks its user → token in the keychain;
-//             Advanced: the M2 form (address + token) for PCs without pairing codes
+//             Advanced: the M2 form (address + token) for PCs without pairing codes. A 38-character
+//             computer code (M4 §12.7) also carries the sync key: only its first 10 characters go to
+//             pair.exchange; after the pairing the last 28 set this computer's sync key (asking before
+//             replacing another one) and the PC enrols this computer on its server (syncnet.enroll)
 //   Continue  folders of all PCs that are open on another device or have terminals running;
 //             an offline PC's cached folders greyed under "DESKTOP-PC is offline since 12:40"
 //
@@ -23,6 +26,7 @@ import {
   cacheGet, cachePut, cacheDrop, trimRecent, mergeContinue, offlineText,
 } from '../routes.js';
 import { normalizeCode, formatCode, parsePairLink, pairSocketUrl, exchangeCode } from '../pairing-client.js';
+import { splitCode, codeProblem, pairWithCode, syncCodeKid, kidText } from './sync.js';
 
 const REFRESH_MS = 60000;
 const MIN_REFRESH_GAP_MS = 10000;
@@ -111,6 +115,7 @@ export function createPcs({ wb, bridge, onChange = () => {} } = {}) {
   const states = new Map();  // id → {status, routeKind, lastSeen, detail, recent}
   let ownRecent = null;
   let add = null;            // the open Add form: {prefill, phase, el, ...}
+  let syncNote = null;       // {tone, text}: Upload/Get after the last pairing (shown under Add a PC)
   let offer = null;          // {id, name}: "Use the same relay on this PC"
   let relayBusy = false;
   let disposed = false;
@@ -524,7 +529,9 @@ export function createPcs({ wb, bridge, onChange = () => {} } = {}) {
 
   function renderAdd() {
     if (!add) {
-      setChildren(addSlot, h('div', { class: 'tpw-actions' }, button('Add a PC…', { icon: 'add', onClick: () => startAdd() })));
+      setChildren(addSlot,
+        h('div', { class: 'tpw-actions' }, button('Add a PC…', { icon: 'add', onClick: () => { syncNote = null; startAdd(); } })),
+        syncNote ? h('p', { class: ['tpw-result', `tone-${syncNote.tone}`] }, syncNote.text) : null);
       return;
     }
     const session = add;
@@ -537,7 +544,7 @@ export function createPcs({ wb, bridge, onChange = () => {} } = {}) {
     addr.spellcheck = false; // h() skips `false` props
     const code = h('input', {
       type: 'text', class: ['tpw-input', 'tpw-code'], autocomplete: 'off', spellcheck: false, autocapitalize: 'characters',
-      maxlength: '300', placeholder: 'Pairing code (XXXXX-XXXXX)', 'aria-label': 'Pairing code',
+      maxlength: '300', placeholder: 'Pairing code (XXXXX-XXXXX, or the 38-character computer code)', 'aria-label': 'Pairing code',
     });
     code.spellcheck = false;
     code.value = session.prefill.code ? (formatCode(normalizeCode(session.prefill.code) || '') || '') : '';
@@ -581,26 +588,44 @@ export function createPcs({ wb, bridge, onChange = () => {} } = {}) {
       showError('');
       const link = parsePairLink(addr.value.trim());
       if (!link || !link.origin) { showError('Enter the address of your relay or the PC\'s Tailscale name.', addr); return; }
-      const c = normalizeCode(code.value) || (link.code ? normalizeCode(link.code) : null);
-      if (!c) { showError('Enter the pairing code shown on the PC (XXXXX-XXXXX).', code); return; }
+      // 10 characters (pairing only) or 38 (pairing + sync key, M4): only the first 10 ever leave here.
+      const typed = code.value.trim() ? code.value : (link.code || '');
+      const problem = codeProblem(typed);
+      if (problem) { showError(problem, code); return; }
+      const { pair: c, sync: typedSync } = splitCode(typed);
+      if (typedSync) {
+        // The sync part's 2 check characters catch a typo before the one-time pairing code is used.
+        setPhase('waiting', 'Checking the code…');
+        let parsed;
+        try { parsed = await syncCodeKid(typedSync); } catch { parsed = undefined; /* no WebCrypto: checked again after pairing */ }
+        if (add !== session) return;
+        setPhase('form');
+        if (parsed === null || (parsed && !parsed.ok)) {
+          showError('That code has a typo in its last 28 characters (the sync key): check it against the code on the PC.', code);
+          return;
+        }
+      }
       const origin = link.origin;
       const hint = (link.machineId && MACHINE_RE.test(link.machineId) ? link.machineId : null) || linkMachine || null;
       const own = ownMachineId();
       if (hint && own && hint === own) { showError('That is this PC: make the code on the other PC.'); return; }
       setPhase('waiting', `Connecting to ${hostOf(origin)}…`);
       let r;
+      let syncPart = null;
       try {
         const url = await pairSocketUrl(origin, { machineId: hint, code: c });
         session.abort = typeof AbortController === 'function' ? new AbortController() : null;
-        r = await exchangeCode({
-          url, code: c, name: deviceName(), kind: 'computer', client: 'desktop',
+        const done = await pairWithCode(typed, (pairCode) => exchangeCode({
+          url, code: pairCode, name: deviceName(), kind: 'computer', client: 'desktop',
           signal: session.abort ? session.abort.signal : undefined,
           onWaiting: (w) => {
             if (add !== session) return;
             const pc = w && typeof w.pc === 'string' && w.pc ? cleanName(w.pc) : 'the PC';
             waiting.lastChild.textContent = `Waiting for approval on ${pc}… Press Allow on that PC.`;
           },
-        });
+        }));
+        r = done.result;
+        syncPart = done.sync;
       } catch (err) {
         if (add !== session) return;
         setPhase('form');
@@ -610,13 +635,17 @@ export function createPcs({ wb, bridge, onChange = () => {} } = {}) {
       const mid = r && typeof r.machineId === 'string' && MACHINE_RE.test(r.machineId) ? r.machineId : null;
       if (add !== session || session.cancelled) { selfRevoke(origin, mid, r); return; }
       waiting.lastChild.textContent = 'Saving the pairing…';
+      let paired;
       try {
-        await finishPair(session, origin, r, mid);
+        paired = await finishPair(session, origin, r, mid);
       } catch (err) {
         if (add !== session) return;
         setPhase('form');
         showError(errText(err));
+        return;
       }
+      // Upload/Get from the computer code: never undoes the pairing; problems show under Add a PC.
+      if (syncPart && paired) run(setUpSync(syncPart, paired.id, paired.name));
     }
 
     const form = h('form', { class: 'tpw-form', onSubmit: (e) => { e.preventDefault(); run(pair()); } },
@@ -675,6 +704,57 @@ export function createPcs({ wb, bridge, onChange = () => {} } = {}) {
     if (bridge.machine.local && relayOff() && routes.relay && id) offer = { id, name: pcName };
     await refresh({ force: true });
     if (id) run(bridge.openWindow(id));
+    return { id, name: pcName };
+  }
+
+  /**
+   * The sync part of a computer code (M4 §12.7), after a successful pairing with the PC `savedId`:
+   * set this computer's sync key (asking before replacing a different one), then, when this
+   * computer has no server credentials yet, enrol it through that PC (syncnet.enroll → syncnet.set).
+   */
+  async function setUpSync(sync, savedId, pcName) {
+    const keyApi = wb.app && wb.app.syncKey;
+    const conn = wb.app && wb.app.conn;
+    const say = (tone, text) => { syncNote = { tone, text }; if (!add) renderAdd(); };
+    if (!bridge.machine.local || !keyApi) {
+      say('warn', `${pcName} is paired. For Upload/Get, enter the sync code (the last 28 characters of the code) in Welcome › Upload/Get in a window of this computer.`);
+      return;
+    }
+    try {
+      const parsed = await syncCodeKid(sync);
+      if (!parsed || !parsed.ok) throw new Error('the sync part of the code has a typo (the check does not match): enter it in Welcome › Upload/Get');
+      const st = await keyApi.status();
+      if (st && st.state === 'locked') throw new Error('the sync key is locked: allow TermPocket in the keychain, then enter the sync code in Welcome › Upload/Get');
+      const same = st && st.state === 'set' && typeof st.kid === 'string' && st.kid.toLowerCase() === parsed.kid;
+      let keyText = same ? `same sync key as before (${kidText(parsed.kid)})` : '';
+      if (!same) {
+        if (st && (st.state === 'set' || st.state === 'error')) {
+          const i = await wb.dialog({
+            message: 'Replace this computer\'s sync key?',
+            detail: `The code from ${pcName} carries another sync key. Uploads made with the old key can no longer be read here.`,
+            buttons: ['Replace Key', 'Keep Mine'], type: 'warning', cancelId: 1,
+          });
+          if (i !== 0) {
+            say('warn', `${pcName} is paired. This computer kept its own sync key, so it cannot read ${pcName}'s uploads.`);
+            return;
+          }
+        }
+        const r = await keyApi.set(sync);
+        keyText = `sync key ${kidText((r && r.kid) || parsed.kid)}`;
+      }
+      const features = conn && conn.info && Array.isArray(conn.info.features) ? conn.info.features : [];
+      if (conn && features.includes('sync')) {
+        const s = await conn.request('syncnet.status', {}, { timeout: 15000 });
+        if (s && s.state === 'none' && savedId && typeof bridge.syncEnroll === 'function') {
+          const cred = await bridge.syncEnroll(savedId);
+          await conn.request('syncnet.set', { url: cred.url, id: cred.id, secret: cred.secret }, { timeout: 20000 });
+          keyText += `; uses ${pcName}'s server`;
+        }
+      }
+      say('ok', `Upload/Get is ready on this computer (${keyText}).`);
+    } catch (err) {
+      say('err', `${pcName} is paired, but Upload/Get could not be set up: ${errText(err)}`);
+    }
   }
 
   /** Advanced: the M2 form (address + the PC's pairing token) for PCs without pairing codes. */

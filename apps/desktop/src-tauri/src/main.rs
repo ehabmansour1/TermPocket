@@ -26,6 +26,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use termpocket_desktop_core::engine::{self, EngineSetup, HostMode, HostStatus, Supervisor};
 use termpocket_desktop_core::machines::{self, Machine, LOCAL_ID};
 use termpocket_desktop_core::paths::{self, Paths};
+use termpocket_desktop_core::synckey;
 use termpocket_desktop_core::{append_log, autostart, migrate, migration_info, Mode};
 use tp_services::OpenedFolder;
 
@@ -494,7 +495,13 @@ fn start_services(paths: &Paths, version: String) -> Option<tp_services::Service
         log: Some(services_logger(paths)),
     };
     match tp_services::start(config) {
-        Ok(services) => Some(services),
+        Ok(services) => {
+            // The sync key is read from the keychain only on the first sync action that needs it
+            // (never at start: a keychain prompt must not appear at login).
+            let provider: tp_services::SyncKeyFn = Arc::new(synckey::load);
+            services.set_key_provider(provider);
+            Some(services)
+        }
         Err(e) => {
             eprintln!("TermPocket: file services did not start: {e}");
             host_log(paths, &format!("file services did not start: {e}"));
@@ -526,6 +533,15 @@ fn start_host(app: &AppHandle) {
         }
         first_run_autostart(&host);
         notify(app);
+    }
+    log_git(&host);
+}
+
+/// The host checks for git at start (host.log): its path and version, or why it is missing.
+fn log_git(host: &Host) {
+    match tp_services::git_check() {
+        Ok(found) => host.log(&format!("git: {found}")),
+        Err(e) => host.log(&format!("git: not available: {e}")),
     }
 }
 
@@ -572,6 +588,12 @@ fn run_host(mode: Mode) {
             commands::migration_decline,
             commands::migration_revert,
             commands::app_quit,
+            commands::sync_key_status,
+            commands::sync_key_create,
+            commands::sync_key_code,
+            commands::sync_key_set,
+            commands::sync_key_rotate,
+            commands::sync_key_forget,
         ])
         .setup(move |app| setup(app, &mode))
         .build(tauri::generate_context!())

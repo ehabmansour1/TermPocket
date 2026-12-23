@@ -1,0 +1,1521 @@
+// TermPocket relay 1.2: /sync/v1, the encrypted storage behind Upload / Get (PROTOCOL.md §10.16).
+//
+// Computers upload ciphertext objects (≤ SYNC_MAX_OBJ bytes each) and small records whose readable header
+// holds only repository tags, the device id, a per-device counter (dseq) and object ids. Everything is
+// encrypted on the computers with a key the relay never sees; the relay only stores, indexes, expires and
+// announces. Layout under RELAY_DATA/sync/ (folders 0700, files 0600):
+//
+//   meta.json            {v, epoch, created, used, head}     tmp + rename; epoch changes only on reset
+//   devices.json         {v, devices:[{id, machineId, name, kid, secretHash, createdAt, createdBy, lastSeen,
+//                          last:{dseq, seqs}, acks}]}
+//   log/<YYYYMMDD>.jsonl one record per line, append-only (UTC day); expired by unlinking whole days
+//   idx/<tag>.idx        "<seq> <YYYYMMDD> <offset> <len>\n", append-only; compacted by the sweep
+//   obj/<id[0:2]>/<id>   immutable ciphertext; mtime = last time a record referred to it (the TTL clock)
+//   tmp/                 *.part uploads and *.tmp atomic writes; emptied at start and in each sweep
+//
+// No index is held in memory, no child process, no dependency. server.js calls createSync() (which touches
+// no file), routes /sync/v1/* to handle(), and calls start() once the port is ours.
+//
+// Config (env / relay/.env): SYNC (0 = off), SYNC_QUOTA_MB (512), SYNC_TTL_DAYS (30), SYNC_MIN_FREE_MB (500),
+// SYNC_MAX_OBJ (1048576), SYNC_SWEEP_MS (21600000), SYNC_MAX_DEVICES (32). See docs/relay.md.
+
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import readline from 'node:readline';
+
+const OBJ_RE = /^[0-9a-f]{64}$/;
+const STAG_RE = /^[0-9a-f]{32}$/;
+const DEV_RE = /^s_[0-9a-f]{24}$/;
+const KID_RE = /^[0-9a-f]{16}$/;
+const MACHINE_RE = /^[0-9A-Za-z_-]{8,64}$/;
+const B64URL_RE = /^[A-Za-z0-9_-]+$/;
+const SECRET_RE = /^[A-Za-z0-9_-]{43}$/;
+const EPOCH_RE = /^[0-9a-f]{16}$/;
+const SEG_RE = /^(\d{8})\.jsonl$/;
+const IDX_FILE_RE = /^([0-9a-f]{32})\.idx$/;
+const IDX_LINE_RE = /^(\d{1,16}) (\d{8}) (\d{1,15}) (\d{1,9})$/;
+const SHARD_RE = /^[0-9a-f]{2}$/;
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/g;
+
+const MiB = 1024 * 1024;
+const DAY_MS = 86_400_000;
+const MAX_BODY = 65_536;
+const MAX_RECORDS = 64;
+const MAX_OBJS = 256;
+const MAX_HAVE = 1024;
+const MAX_TAGS_QUERY = 16;
+const MAX_ACKS = 64;
+const MAX_ACK_TAGS = 512;
+const MAX_LAST_SEQS = 64;
+const MAX_LIMIT = 500;
+const RESPONSE_CAP = MiB;
+const UPLOADS_GLOBAL = 6;
+const UPLOADS_PER_DEVICE = 3;
+const GETS_PER_DEVICE = 8;
+const PARALLEL_STAT = 16;
+const FLUSH_MS = 60_000;
+const STATFS_MS = 30_000;
+const PUSH_MS = 1000;
+const TMP_MAX_AGE_MS = 3_600_000;
+const BODY_CAP = { devices: 4096, self: 4096, have: 80 * 1024, log: MiB, ack: 16 * 1024, reset: 4096 };
+
+/** An answer other than 2xx: {ok:false, code, e, ...data}. */
+class HttpError extends Error {
+  constructor(status, code, message, data = {}, headers = {}) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.data = data;
+    this.headers = headers;
+  }
+}
+const badRequest = (what) => new HttpError(400, 'E_BADREQ', `bad request: ${what}`);
+
+/** Serialises async sections: run(fn) waits for every earlier fn. */
+function makeMutex() {
+  let tail = Promise.resolve();
+  return (fn) => {
+    const run = tail.then(() => fn());
+    tail = run.then(() => {}, () => {});
+    return run;
+  };
+}
+
+/** `YYYYMMDD` (UTC) of a time in ms. */
+const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10).replace(/-/g, '');
+
+const hashSecret = (secret) => crypto.createHash('sha256').update(String(secret), 'utf8').digest('base64url');
+
+/** Runs fn over items, at most n at a time. */
+async function mapLimit(items, n, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+  return out;
+}
+
+async function statOrNull(p) {
+  try {
+    return await fsp.stat(p);
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;
+    throw e;
+  }
+}
+
+async function readdirOrEmpty(dir) {
+  try {
+    return await fsp.readdir(dir);
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  }
+}
+
+/** Writes all of buf (append mode: position null). A write that makes no progress is a full disk. */
+async function writeAll(fh, buf) {
+  let off = 0;
+  while (off < buf.length) {
+    const { bytesWritten } = await fh.write(buf, off, buf.length - off, null);
+    if (!(bytesWritten > 0)) throw Object.assign(new Error('short write'), { code: 'ENOSPC' });
+    off += bytesWritten;
+  }
+}
+
+/**
+ * Feeds every chunk of `req` to `onChunk` (awaited, in order, with the stream paused meanwhile). Resolves with
+ * the byte count once the body ended; rejects with what onChunk throws (the rest of the body is left unread, the
+ * request is not destroyed here so an answer can still be sent) or when the client went away.
+ */
+function consume(req, onChunk) {
+  return new Promise((resolve, reject) => {
+    let n = 0;
+    let busy = false;
+    let ended = false;
+    let done = false;
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onGone);
+      req.off('close', onGone);
+    };
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      if (err) {
+        req.pause();
+        reject(err);
+      } else {
+        resolve(n);
+      }
+    };
+    const onData = (c) => {
+      n += c.length;
+      busy = true;
+      req.pause();
+      Promise.resolve()
+        .then(() => onChunk(c, n))
+        .then(() => {
+          busy = false;
+          if (done) return;
+          if (ended) finish(null);
+          else req.resume();
+        }, finish);
+    };
+    const onEnd = () => {
+      ended = true;
+      if (!busy) finish(null);
+    };
+    const onGone = () => {
+      if (!ended) finish(new HttpError(400, 'E_BADREQ', 'the request was interrupted'));
+    };
+    // The client may have gone while the caller awaited something (statfs, open): its 'close' has fired
+    // already and would never come again, leaving this promise (and the caller's upload slots) hanging.
+    if (req.destroyed) {
+      finish(new HttpError(400, 'E_BADREQ', 'the request was interrupted'));
+      return;
+    }
+    req.on('data', onData);
+    req.once('end', onEnd);
+    req.once('error', onGone);
+    req.once('close', onGone);
+  });
+}
+
+/** A whole-number setting from the environment, or `def` (with a WARN) when it is out of range. */
+function intSetting(env, name, def, min, max, log) {
+  const raw = String(env[name] ?? '').trim();
+  if (!raw) return def;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n < min || n > max) {
+    log('WARN', `sync: ${name}=${raw} is not a whole number from ${min} to ${max}; using ${def}`);
+    return def;
+  }
+  return n;
+}
+
+/**
+ * @param {{dataDir: string|null, env: object, keyMatches: (k: string) => boolean, clientIp: (req) => string,
+ *          makeLimiter: (o: {windowMs: number, max: number}) => {blocked(k): boolean, hit(k): void},
+ *          log: (lvl: string, ...a: any[]) => void, notify: (msg: object, exceptMachine: string|null) => void}} o
+ * @returns {{readonly enabled: boolean, handle(req, res): Promise<void>, hello(): object|null, start(): Promise<void>,
+ *            flush(): Promise<void>}}
+ */
+export function createSync({ dataDir, env = process.env, keyMatches, clientIp, makeLimiter, log, notify }) {
+  const switchedOff = String(env.SYNC ?? '').trim() === '0';
+  let enabled = !!dataDir && !switchedOff;
+  if (!enabled) {
+    log('WARN', `sync: off: ${switchedOff ? 'SYNC=0' : 'RELAY_DATA is not usable (see the line above)'}; Upload/Get is turned off on this relay`);
+  }
+
+  const QUOTA = intSetting(env, 'SYNC_QUOTA_MB', 512, 1, 65_536, log) * MiB;
+  const TTL_DAYS = intSetting(env, 'SYNC_TTL_DAYS', 30, 1, 365, log);
+  const TTL_MS = TTL_DAYS * DAY_MS;
+  const FLOOR = intSetting(env, 'SYNC_MIN_FREE_MB', 500, 0, 1_000_000_000_000, log) * MiB;
+  const MAX_OBJ = intSetting(env, 'SYNC_MAX_OBJ', MiB, 65_536, MiB, log);
+  const SWEEP_MS = intSetting(env, 'SYNC_SWEEP_MS', 21_600_000, 100, 7 * DAY_MS, log);
+  const MAX_DEVICES = intSetting(env, 'SYNC_MAX_DEVICES', 32, 1, 256, log);
+  const LIMITS = { obj: MAX_OBJ, log: MAX_BODY, have: MAX_HAVE, records: MAX_RECORDS, objs: MAX_OBJS };
+
+  const root = dataDir ? path.resolve(dataDir) : '';
+  const D = {
+    log: path.join(root, 'log'),
+    idx: path.join(root, 'idx'),
+    obj: path.join(root, 'obj'),
+    tmp: path.join(root, 'tmp'),
+    meta: path.join(root, 'meta.json'),
+    devices: path.join(root, 'devices.json'),
+  };
+
+  let started = false;
+  let starting = false;
+  let meta = { v: 1, epoch: '', created: 0, used: 0, head: 0 };
+  /** Last seq written; `committed` = last seq whose idx lines are written (GET /log never returns newer). */
+  let head = 0;
+  let committed = 0;
+  let used = 0;
+  /** Bytes of PUTs in progress (counted against the quota before they are read). */
+  let reserved = 0;
+  /** id → device (see devices.json). */
+  const devices = new Map();
+  const shards = new Set();
+  let segment = null; // {day, fh, size}
+  let dirty = false;
+  let flushTimer = null;
+  let sweepTimer = null;
+  /** While a sweep counts objects: ids stored meanwhile → size (counted once, skipped by the walk). */
+  let sweepStored = null;
+  let uploadsGlobal = 0;
+  const uploadsPer = new Map();
+  const getsPer = new Map();
+  let freeCache = { at: 0, value: null };
+  const pushes = new Map(); // author dev id → {machine, tags: Set}
+  let pushTimer = null;
+
+  const logLock = makeMutex();     // POST /log, idx compaction, reset
+  const maintLock = makeMutex();   // sweep and reset (never both)
+  const writeLock = makeMutex();   // meta.json / devices.json, one at a time
+  const objLocks = new Map();      // id → tail promise (finalising one object at a time)
+
+  const syncFailLimiter = makeLimiter({ windowMs: 600_000, max: 10 });
+  const deviceLimiter = makeLimiter({ windowMs: 60_000, max: 600 });
+  const DUMMY_HASH = hashSecret(crypto.randomBytes(32).toString('base64url'));
+
+  const objPath = (id) => path.join(D.obj, id.slice(0, 2), id);
+  const segPath = (day) => path.join(D.log, `${day}.jsonl`);
+  const idxPath = (tag) => path.join(D.idx, `${tag}.idx`);
+  const tmpName = (base) => path.join(D.tmp, `${base}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  const short = (id) => `…${String(id).slice(-6)}`;
+
+  function withObjLock(id, fn) {
+    const prev = objLocks.get(id) ?? Promise.resolve();
+    const run = prev.then(() => fn());
+    const tail = run.then(() => {}, () => {});
+    objLocks.set(id, tail);
+    tail.then(() => {
+      if (objLocks.get(id) === tail) objLocks.delete(id);
+    });
+    return run;
+  }
+
+  // ------------------------------------------------------------------------------------------- answers
+
+  function reply(req, res, status, obj, headers = {}) {
+    if (res.headersSent || res.writableEnded || res.destroyed) return;
+    const body = JSON.stringify(obj);
+    const h = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Length': Buffer.byteLength(body),
+      ...headers,
+    };
+    // A request without a body is not `complete` yet while its handler runs synchronously (a GET answered at
+    // once): only a body left unread closes the connection.
+    if (!req.complete && hasBody(req)) {
+      // The body was not (fully) read: never drain it. Answer, then drop the connection.
+      h.Connection = 'close';
+      res.once('finish', () => req.socket?.destroy());
+    }
+    res.writeHead(status, h);
+    res.end(body);
+  }
+
+  const fail = (req, res, err) => reply(req, res, err.status, { ok: false, code: err.code, e: err.message, ...err.data }, err.headers);
+
+  /** ENOSPC / EDQUOT → 507; an HttpError passes; anything else is rethrown as is. */
+  function diskError(e) {
+    if (e instanceof HttpError) return e;
+    if (e && (e.code === 'ENOSPC' || e.code === 'EDQUOT')) return fullError(true);
+    return e;
+  }
+
+  function fullError(disk) {
+    const mb = (n) => Math.round(n / MiB);
+    const e = disk
+      ? "the relay's disk is almost full"
+      : `the relay's sync space is full (${mb(used)} of ${mb(QUOTA)} MB): uploads older than ${TTL_DAYS} days are removed automatically`;
+    return new HttpError(507, 'E_FULL', e, { used, quota: QUOTA, ttlDays: TTL_DAYS, ...(disk ? { disk: true } : {}) });
+  }
+
+  // ------------------------------------------------------------------------------------------- disk space
+
+  async function freeBytes() {
+    if (Date.now() - freeCache.at < STATFS_MS) return freeCache.value;
+    let value = null;
+    try {
+      const s = await fsp.statfs(root);
+      value = Number(s.bavail) * Number(s.bsize);
+      if (!Number.isFinite(value)) value = null;
+    } catch {
+      value = null; // unknown: the floor is not checked (ENOSPC / EDQUOT still map to 507)
+    }
+    freeCache = { at: Date.now(), value };
+    return value;
+  }
+
+  /** 507 unless `len` more bytes fit the quota and the free-disk floor (reserved uploads included). */
+  async function checkSpace(len) {
+    if (used + reserved + len > QUOTA) throw fullError(false);
+    const free = await freeBytes();
+    if (free !== null && free < FLOOR + reserved + len) throw fullError(true);
+  }
+
+  // ------------------------------------------------------------------------------------------- state files
+
+  /** Atomic JSON write (tmp + fsync + rename, 0600); writes never overlap. */
+  function writeJson(file, obj) {
+    return writeLock(async () => {
+      const tmp = tmpName(path.basename(file));
+      let fh = null;
+      try {
+        fh = await fsp.open(tmp, 'wx', 0o600);
+        await fh.writeFile(`${JSON.stringify(obj, null, 1)}\n`, 'utf8');
+        await fh.sync();
+        await fh.close();
+        fh = null;
+        await fsp.rename(tmp, file);
+      } catch (e) {
+        if (fh) await fh.close().catch(() => {});
+        await fsp.rm(tmp, { force: true }).catch(() => {});
+        throw e;
+      }
+    });
+  }
+
+  const devicesDoc = () => ({ v: 1, devices: [...devices.values()] });
+  const metaDoc = () => ({ v: 1, epoch: meta.epoch, created: meta.created, used, head });
+
+  async function saveDevices() {
+    await writeJson(D.devices, devicesDoc());
+  }
+
+  async function saveMeta() {
+    await writeJson(D.meta, metaDoc());
+  }
+
+  /** lastSeen, last and acks are written lazily (60 s), and by flush(). */
+  function markDirty() {
+    dirty = true;
+    if (flushTimer || !started) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushState().catch((e) => log('WARN', `sync: cannot save the sync state (${e.code || e.message})`));
+    }, FLUSH_MS);
+    flushTimer.unref();
+  }
+
+  async function flushState() {
+    if (!started) return;
+    const wasDirty = dirty;
+    dirty = false;
+    if (wasDirty) {
+      try {
+        await saveDevices();
+      } catch (e) {
+        dirty = true; // written by the next flush
+        throw e;
+      }
+    }
+    await saveMeta();
+  }
+
+  function readJsonFile(file) {
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+      if (e.code === 'ENOENT') return null;
+      throw e;
+    }
+    try {
+      return JSON.parse(text.replace(/^\uFEFF/, ''));
+    } catch {
+      return undefined;
+    }
+  }
+
+  function setAside(file, why) {
+    const bad = `${file}.corrupt`;
+    try {
+      fs.renameSync(file, bad);
+    } catch { /* best effort */ }
+    log('WARN', `sync: ${path.basename(file)} ${why}; moved it to ${path.basename(bad)}`);
+  }
+
+  function loadMeta() {
+    const raw = readJsonFile(D.meta);
+    const now = Date.now();
+    const okNum = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
+    if (raw && typeof raw === 'object' && EPOCH_RE.test(raw.epoch)) {
+      meta = { v: 1, epoch: raw.epoch, created: okNum(raw.created) || now, used: okNum(raw.used), head: okNum(raw.head) };
+      return false;
+    }
+    if (raw !== null) setAside(D.meta, 'is not valid (a new epoch makes every computer fetch again)');
+    meta = { v: 1, epoch: crypto.randomBytes(8).toString('hex'), created: now, used: 0, head: 0 };
+    return true;
+  }
+
+  function cleanDevice(d) {
+    if (!d || typeof d !== 'object' || !DEV_RE.test(d.id) || !MACHINE_RE.test(d.machineId)) return null;
+    if (typeof d.secretHash !== 'string' || d.secretHash.length !== 43) return null;
+    const num = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
+    const seqs = Array.isArray(d.last?.seqs)
+      ? d.last.seqs.filter((p) => Array.isArray(p) && p.length === 2 && Number.isSafeInteger(p[0]) && Number.isSafeInteger(p[1])).slice(-MAX_LAST_SEQS)
+      : [];
+    const acks = {};
+    if (d.acks && typeof d.acks === 'object') {
+      for (const [tag, seq] of Object.entries(d.acks)) if (STAG_RE.test(tag) && Number.isSafeInteger(seq) && seq >= 0) acks[tag] = seq;
+    }
+    return {
+      id: d.id,
+      machineId: d.machineId,
+      name: typeof d.name === 'string' ? cleanName(d.name) || d.machineId : d.machineId,
+      kid: typeof d.kid === 'string' && KID_RE.test(d.kid) ? d.kid : null,
+      secretHash: d.secretHash,
+      createdAt: num(d.createdAt),
+      createdBy: d.createdBy === 'key' || DEV_RE.test(d.createdBy) ? d.createdBy : 'key',
+      lastSeen: num(d.lastSeen) || null,
+      last: { dseq: num(d.last?.dseq), seqs },
+      acks,
+    };
+  }
+
+  function loadDevices() {
+    const raw = readJsonFile(D.devices);
+    if (raw === null) return;
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.devices)) {
+      setAside(D.devices, 'is not valid: every computer registers again');
+      return;
+    }
+    for (const d of raw.devices) {
+      const c = cleanDevice(d);
+      if (c && !devices.has(c.id)) devices.set(c.id, c);
+    }
+  }
+
+  /** Cuts a crash-torn last line (no "\n") off `file`; returns the file's size afterwards. */
+  async function repairTail(file) {
+    const fh = await fsp.open(file, 'r+');
+    try {
+      const { size } = await fh.stat();
+      if (size === 0) return 0;
+      const one = Buffer.alloc(1);
+      await fh.read(one, 0, 1, size - 1);
+      if (one[0] === 0x0a) return size;
+      const span = Math.min(size, 256 * 1024);
+      const buf = Buffer.alloc(span);
+      await fh.read(buf, 0, span, size - span);
+      const nl = buf.lastIndexOf(0x0a);
+      if (nl < 0 && span < size) return size; // no line end in 256 KiB: not ours to judge
+      const keep = nl < 0 ? 0 : size - span + nl + 1;
+      await fh.truncate(keep);
+      log('WARN', `sync: cut an unfinished line off ${path.relative(root, file)} (an interrupted write)`);
+      return keep;
+    } finally {
+      await fh.close();
+    }
+  }
+
+  /** The highest seq in the newest log segments (their tails); 0 when there is none. */
+  async function recoverHead() {
+    const days = (await readdirOrEmpty(D.log)).map((n) => SEG_RE.exec(n)?.[1]).filter(Boolean).sort().reverse();
+    for (const day of days.slice(0, 3)) {
+      const file = segPath(day);
+      const size = await repairTail(file);
+      if (size === 0) continue;
+      const span = Math.min(size, 256 * 1024);
+      const fh = await fsp.open(file, 'r');
+      try {
+        const buf = Buffer.alloc(span);
+        await fh.read(buf, 0, span, size - span);
+        const lines = buf.toString('utf8').split('\n');
+        for (let i = lines.length - 1; i >= 0; i--) {
+          const m = /^\{"seq":(\d{1,16}),/.exec(lines[i]);
+          if (m) return Number(m[1]);
+        }
+      } finally {
+        await fh.close();
+      }
+    }
+    return 0;
+  }
+
+  // ------------------------------------------------------------------------------------------- start / flush
+
+  async function start() {
+    if (!enabled || started || starting) return;
+    starting = true;
+    try {
+      for (const d of [root, D.log, D.idx, D.obj, D.tmp]) await fsp.mkdir(d, { recursive: true, mode: 0o700 });
+      await fsp.access(root, fs.constants.W_OK);
+      for (const n of await readdirOrEmpty(D.tmp)) await fsp.rm(path.join(D.tmp, n), { recursive: true, force: true });
+      const fresh = loadMeta();
+      loadDevices();
+      used = meta.used;
+      for (const n of await readdirOrEmpty(D.idx)) if (IDX_FILE_RE.test(n)) await repairTail(path.join(D.idx, n));
+      head = Math.max(meta.head, await recoverHead());
+      committed = head;
+      for (const n of await readdirOrEmpty(D.obj)) if (SHARD_RE.test(n)) shards.add(n);
+      started = true;
+      if (fresh) await saveMeta();
+      scheduleSweep(Math.min(30_000, SWEEP_MS));
+      log('INFO', `sync: ready (epoch ${meta.epoch.slice(0, 6)}…, ${devices.size} device(s), quota ${QUOTA / MiB} MB, uploads kept ${TTL_DAYS} days, objects ≤ ${MAX_OBJ} bytes)`);
+      // A PC that connected while the store was starting got `hello.sync: null`: it fetches now.
+      try {
+        notify({ t: 'sync', seq: committed, tags: null, epoch: meta.epoch }, null);
+      } catch (e) {
+        log('WARN', `sync: push failed (${e.message})`);
+      }
+    } catch (e) {
+      started = false;
+      enabled = false;
+      log('WARN', `sync: off: cannot use ${root} (${e.code || e.message}); Upload/Get is turned off on this relay`);
+    } finally {
+      starting = false;
+    }
+  }
+
+  async function flush() {
+    if (!started) return;
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (pushTimer) {
+      clearTimeout(pushTimer);
+      firePush();
+    }
+    try {
+      await flushState();
+    } catch (e) {
+      log('WARN', `sync: cannot save the sync state (${e.code || e.message})`);
+    }
+    await logLock(async () => {
+      if (segment) {
+        const s = segment;
+        segment = null;
+        await s.fh.close().catch(() => {});
+      }
+    });
+  }
+
+  function hello() {
+    return enabled && started ? { api: 1, epoch: meta.epoch, head: committed } : null;
+  }
+
+  // ------------------------------------------------------------------------------------------- routing
+
+  const hasBody = (req) => req.headers['transfer-encoding'] !== undefined || (req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0');
+
+  /** {name, methods, auth: 'device'|'any', cap, id?} for a path below /sync/v1/, or an HttpError. */
+  function routeOf(rest) {
+    const [a, b] = rest;
+    if (rest.length === 1 && a === 'devices') return { name: 'devices', methods: ['POST', 'GET'] };
+    if (rest.length === 2 && a === 'devices' && b === 'self') return { name: 'self', methods: ['POST'] };
+    if (rest.length === 2 && a === 'devices') {
+      if (!DEV_RE.test(b)) throw new HttpError(404, 'E_NOTFOUND', 'no such device');
+      return { name: 'device', methods: ['DELETE'], id: b };
+    }
+    if (rest.length === 2 && a === 'obj' && b === 'have') return { name: 'have', methods: ['POST'] };
+    if (rest.length === 2 && a === 'obj') {
+      if (!OBJ_RE.test(b)) throw badRequest('object ids are 64 lowercase hex characters');
+      return { name: 'obj', methods: ['PUT', 'GET'], id: b };
+    }
+    if (rest.length === 1 && a === 'log') return { name: 'log', methods: ['POST', 'GET'] };
+    if (rest.length === 1 && a === 'ack') return { name: 'ack', methods: ['POST'] };
+    if (rest.length === 1 && a === 'usage') return { name: 'usage', methods: ['GET'] };
+    if (rest.length === 1 && a === 'reset') return { name: 'reset', methods: ['POST'] };
+    throw new HttpError(404, 'E_NOTFOUND', 'not found');
+  }
+
+  /** Which calls the relay key may make (everything else needs a device credential). */
+  const KEY_ALLOWED = new Set(['devices:POST', 'devices:GET', 'device:DELETE', 'reset:POST']);
+
+  /** From the headers only: {kind:'device', dev} | {kind:'key'}; 401 (counted per address) or 403. */
+  function authenticate(req, ip, keyAllowed) {
+    const h = req.headers.authorization;
+    if (typeof h === 'string' && h.startsWith('TP-Sync ')) {
+      const cred = h.slice(8).trim();
+      const dot = cred.indexOf('.');
+      const id = dot > 0 ? cred.slice(0, dot) : '';
+      const secret = dot > 0 ? cred.slice(dot + 1) : '';
+      const dev = DEV_RE.test(id) ? devices.get(id) : undefined;
+      const given = Buffer.from(hashSecret(secret), 'utf8');
+      const want = Buffer.from(dev ? dev.secretHash : DUMMY_HASH, 'utf8');
+      const same = given.length === want.length && crypto.timingSafeEqual(given, want);
+      if (same && dev && SECRET_RE.test(secret)) return { kind: 'device', dev };
+    } else if (typeof h === 'string' && h.startsWith('Bearer ')) {
+      if (keyMatches(h.slice(7))) {
+        if (keyAllowed) return { kind: 'key', dev: null };
+        throw new HttpError(403, 'E_FORBIDDEN', 'this call needs a device credential (TP-Sync), not the relay key');
+      }
+    }
+    syncFailLimiter.hit(ip);
+    log('WARN', `sync: bad credential from ${ip}`);
+    throw new HttpError(401, 'E_AUTH', 'not authorized: the credential is wrong or this computer was removed from Upload/Get');
+  }
+
+  async function readJson(req, cap) {
+    const cl = req.headers['content-length'];
+    if (cl !== undefined) {
+      if (!/^\d{1,12}$/.test(cl)) throw badRequest('Content-Length');
+      if (Number(cl) > cap) throw new HttpError(413, 'E_TOOBIG', `request too large (limit ${cap} bytes)`);
+    }
+    const chunks = [];
+    await consume(req, (c, total) => {
+      if (total > cap) throw new HttpError(413, 'E_TOOBIG', `request too large (limit ${cap} bytes)`);
+      chunks.push(c);
+    });
+    let v;
+    try {
+      v = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch {
+      throw badRequest('the body is not JSON');
+    }
+    if (!v || typeof v !== 'object' || Array.isArray(v)) throw badRequest('the body must be a JSON object');
+    return v;
+  }
+
+  async function handle(req, res) {
+    try {
+      await dispatch(req, res);
+    } catch (err) {
+      if (res.headersSent) {
+        // A streamed answer (GET /log, GET /obj) failed half-way: no error body can follow, so end it hard
+        // rather than leave the client waiting for the rest.
+        if (!(err instanceof HttpError)) log('WARN', `sync: ${req.method} answer cut off (${(err && (err.code || err.message)) || err})`);
+        res.destroy();
+        return;
+      }
+      if (err instanceof HttpError) {
+        fail(req, res, err);
+        return;
+      }
+      const he = diskError(err);
+      if (he instanceof HttpError) {
+        fail(req, res, he);
+        return;
+      }
+      log('ERROR', `sync: ${req.method} ${String(req.url).replace(/[0-9a-f]{64}/g, (m) => `${m.slice(0, 8)}…`).slice(0, 120)}: ${(err && err.stack) || err}`);
+      fail(req, res, new HttpError(500, 'E_INTERNAL', 'internal error on the relay'));
+    }
+  }
+
+  async function dispatch(req, res) {
+    if (!enabled) throw new HttpError(503, 'E_SYNC_OFF', 'Upload/Get is turned off on this relay');
+    if (!started) throw new HttpError(503, 'E_BUSY', 'the relay is starting: try again in a moment', {}, { 'Retry-After': '2' });
+    const ip = clientIp(req);
+    if (syncFailLimiter.blocked(ip)) throw new HttpError(429, 'E_RATE', 'too many failed attempts from this address: wait 10 minutes');
+    let pathname;
+    try {
+      pathname = new URL(req.url, 'http://x').pathname;
+    } catch {
+      throw badRequest('path');
+    }
+    const parts = pathname.split('/');
+    if (parts[1] !== 'sync' || parts[2] !== 'v1') throw new HttpError(404, 'E_NOTFOUND', 'not found');
+    const r = routeOf(parts.slice(3));
+    if (!r.methods.includes(req.method)) {
+      throw new HttpError(405, 'E_METHOD', `${req.method} is not allowed here`, {}, { Allow: r.methods.join(', ') });
+    }
+    if ((req.method === 'GET' || req.method === 'DELETE') && hasBody(req)) {
+      throw new HttpError(405, 'E_METHOD', `a ${req.method} request has no body`, {}, { Allow: r.methods.join(', ') });
+    }
+    const auth = authenticate(req, ip, KEY_ALLOWED.has(`${r.name}:${req.method}`));
+    if (auth.dev) {
+      if (deviceLimiter.blocked(auth.dev.id)) throw new HttpError(429, 'E_RATE', 'too many requests from this computer: wait a minute');
+      deviceLimiter.hit(auth.dev.id);
+      auth.dev.lastSeen = Date.now();
+      markDirty();
+    }
+    switch (`${r.name}:${req.method}`) {
+      case 'devices:POST': return postDevice(req, res, auth);
+      case 'devices:GET': return listDevices(req, res, auth);
+      case 'self:POST': return postSelf(req, res, auth);
+      case 'device:DELETE': return deleteDevice(req, res, auth, r.id);
+      case 'have:POST': return postHave(req, res);
+      case 'obj:PUT': return putObj(req, res, auth, r.id);
+      case 'obj:GET': return getObj(req, res, auth, r.id);
+      case 'log:POST': return postLog(req, res, auth);
+      case 'log:GET': return getLog(req, res);
+      case 'ack:POST': return postAck(req, res, auth);
+      case 'usage:GET': return getUsage(req, res, auth);
+      case 'reset:POST': return postReset(req, res, auth);
+      default: throw new HttpError(404, 'E_NOTFOUND', 'not found');
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------- devices
+
+  function cleanName(s) {
+    return Array.from(String(s).replace(CONTROL_RE, '').trim()).slice(0, 64).join('');
+  }
+
+  function publicDevice(d) {
+    return { id: d.id, machineId: d.machineId, name: d.name, kid: d.kid, createdAt: d.createdAt, createdBy: d.createdBy, lastSeen: d.lastSeen };
+  }
+
+  function newDeviceId() {
+    for (;;) {
+      const id = `s_${crypto.randomBytes(12).toString('hex')}`;
+      if (!devices.has(id)) return id;
+    }
+  }
+
+  async function postDevice(req, res, auth) {
+    const b = await readJson(req, BODY_CAP.devices);
+    if (typeof b.machineId !== 'string' || !MACHINE_RE.test(b.machineId)) throw badRequest('machineId');
+    if (typeof b.name !== 'string') throw badRequest('name');
+    const name = cleanName(b.name);
+    if (!name) throw badRequest('name');
+    if (b.kid !== undefined && b.kid !== null && !(typeof b.kid === 'string' && KID_RE.test(b.kid))) throw badRequest('kid');
+    const existing = [...devices.values()].find((d) => d.machineId === b.machineId) ?? null;
+    if (auth.kind === 'device' && existing && existing.id !== auth.dev.id && existing.createdBy !== auth.dev.id) {
+      throw new HttpError(403, 'E_FORBIDDEN', 'only the relay key can change that device');
+    }
+    if (!existing && devices.size >= MAX_DEVICES) {
+      throw new HttpError(409, 'E_LIMIT', `this relay already has ${MAX_DEVICES} sync devices (SYNC_MAX_DEVICES): remove one first`);
+    }
+    const secret = crypto.randomBytes(32).toString('base64url');
+    const now = Date.now();
+    let dev = existing;
+    if (dev) {
+      dev.secretHash = hashSecret(secret);
+      dev.name = name;
+      if (b.kid !== undefined) dev.kid = b.kid;
+      dev.lastSeen = now;
+    } else {
+      dev = {
+        id: newDeviceId(),
+        machineId: b.machineId,
+        name,
+        kid: b.kid ?? null,
+        secretHash: hashSecret(secret),
+        createdAt: now,
+        createdBy: auth.kind === 'key' ? 'key' : auth.dev.id,
+        lastSeen: now,
+        last: { dseq: 0, seqs: [] },
+        acks: {},
+      };
+      devices.set(dev.id, dev);
+    }
+    await saveDevices();
+    log('INFO', `sync: device ${short(dev.id)} ${existing ? 'registered again' : 'created'} (by ${auth.kind === 'key' ? 'the relay key' : `device ${short(auth.dev.id)}`})`);
+    reply(req, res, 201, { ok: true, id: dev.id, secret, epoch: meta.epoch, limits: LIMITS });
+  }
+
+  function listDevices(req, res, auth) {
+    const out = { ok: true, devices: [...devices.values()].map(publicDevice) };
+    if (auth.dev) out.you = auth.dev.id;
+    reply(req, res, 200, out);
+  }
+
+  async function postSelf(req, res, auth) {
+    const b = await readJson(req, BODY_CAP.self);
+    if (b.kid !== undefined && b.kid !== null && !(typeof b.kid === 'string' && KID_RE.test(b.kid))) throw badRequest('kid');
+    let name;
+    if (b.name !== undefined) {
+      if (typeof b.name !== 'string' || !(name = cleanName(b.name))) throw badRequest('name');
+    }
+    if (b.kid !== undefined) auth.dev.kid = b.kid;
+    if (name !== undefined) auth.dev.name = name;
+    await saveDevices();
+    reply(req, res, 200, { ok: true });
+  }
+
+  async function deleteDevice(req, res, auth, id) {
+    const target = devices.get(id);
+    if (!target) throw new HttpError(404, 'E_NOTFOUND', 'no such device');
+    if (auth.kind === 'device' && target.id !== auth.dev.id && target.createdBy !== auth.dev.id) {
+      throw new HttpError(403, 'E_FORBIDDEN', 'only the relay key can change that device');
+    }
+    devices.delete(id);
+    await saveDevices();
+    log('INFO', `sync: device ${short(id)} removed (by ${auth.kind === 'key' ? 'the relay key' : `device ${short(auth.dev.id)}`})`);
+    reply(req, res, 200, { ok: true });
+  }
+
+  // ------------------------------------------------------------------------------------------- objects
+
+  async function postHave(req, res) {
+    const b = await readJson(req, BODY_CAP.have);
+    if (!Array.isArray(b.ids) || b.ids.length > MAX_HAVE || !b.ids.every((id) => typeof id === 'string' && OBJ_RE.test(id))) throw badRequest('ids');
+    const found = await mapLimit(b.ids, PARALLEL_STAT, async (id) => (await statOrNull(objPath(id))) !== null);
+    reply(req, res, 200, { ok: true, missing: b.ids.filter((_, i) => !found[i]) });
+  }
+
+  async function ensureShard(shard, again = false) {
+    if (shards.has(shard) && !again) return;
+    await fsp.mkdir(path.join(D.obj, shard), { recursive: true, mode: 0o700 });
+    shards.add(shard);
+  }
+
+  async function putObj(req, res, auth, id) {
+    const cl = req.headers['content-length'];
+    if (cl === undefined || !/^\d{1,12}$/.test(cl)) throw new HttpError(411, 'E_LENGTH', 'Content-Length is required');
+    const len = Number(cl);
+    if (len > MAX_OBJ) throw new HttpError(413, 'E_TOOBIG', `objects are at most ${MAX_OBJ} bytes on this relay (SYNC_MAX_OBJ)`);
+    if (len === 0) throw badRequest('an empty object');
+    const devId = auth.dev.id;
+    if (uploadsGlobal >= UPLOADS_GLOBAL || (uploadsPer.get(devId) || 0) >= UPLOADS_PER_DEVICE) {
+      throw new HttpError(503, 'E_BUSY', 'too many uploads at once: try again in a moment', {}, { 'Retry-After': '2' });
+    }
+    if (used + reserved + len > QUOTA) throw fullError(false);
+    // Reserved before anything is read (synchronously after the check), so parallel uploads cannot
+    // overshoot the quota together.
+    uploadsGlobal++;
+    uploadsPer.set(devId, (uploadsPer.get(devId) || 0) + 1);
+    reserved += len;
+    req.setTimeout(60_000, () => req.destroy());
+    const part = path.join(D.tmp, `${crypto.randomBytes(8).toString('hex')}.part`);
+    let fh = null;
+    let stored = null;
+    try {
+      await checkSpace(0); // the free-disk floor (reserved already includes this upload)
+      fh = await fsp.open(part, 'wx', 0o600);
+      const got = await consume(req, async (c, total) => {
+        if (total > len) throw badRequest('more bytes than Content-Length');
+        await writeAll(fh, c);
+      });
+      if (got !== len) throw badRequest('fewer bytes than Content-Length');
+      await fh.sync();
+      await fh.close();
+      fh = null;
+      stored = await withObjLock(id, async () => {
+        const final = objPath(id);
+        // Never rename over a file a GET may be reading: the first copy wins.
+        if ((await statOrNull(final)) !== null) return false;
+        await ensureShard(id.slice(0, 2));
+        try {
+          await fsp.rename(part, final);
+        } catch (e) {
+          if (e.code !== 'ENOENT') throw e;
+          await ensureShard(id.slice(0, 2), true); // the shard went away (reset): once more
+          await fsp.rename(part, final);
+        }
+        used += len;
+        if (sweepStored) sweepStored.set(id, len);
+        return true;
+      });
+    } catch (e) {
+      throw diskError(e);
+    } finally {
+      if (fh) await fh.close().catch(() => {});
+      if (stored !== true) await fsp.rm(part, { force: true }).catch(() => {});
+      uploadsGlobal--;
+      const n = (uploadsPer.get(devId) || 1) - 1;
+      if (n > 0) uploadsPer.set(devId, n);
+      else uploadsPer.delete(devId);
+      reserved -= len;
+    }
+    reply(req, res, stored ? 201 : 200, { ok: true, stored });
+  }
+
+  async function getObj(req, res, auth, id) {
+    const devId = auth.dev.id;
+    if ((getsPer.get(devId) || 0) >= GETS_PER_DEVICE) {
+      throw new HttpError(503, 'E_BUSY', 'too many downloads at once: try again in a moment', {}, { 'Retry-After': '2' });
+    }
+    // The slot is taken before the first await, so parallel requests cannot all pass the check above.
+    getsPer.set(devId, (getsPer.get(devId) || 0) + 1);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      const n = (getsPer.get(devId) || 1) - 1;
+      if (n > 0) getsPer.set(devId, n);
+      else getsPer.delete(devId);
+    };
+    let fh;
+    try {
+      fh = await fsp.open(objPath(id), 'r');
+    } catch (e) {
+      release();
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') throw new HttpError(404, 'E_NOTFOUND', 'no such object (it may have expired)');
+      throw e;
+    }
+    let size;
+    try {
+      ({ size } = await fh.stat());
+    } catch (e) {
+      release();
+      await fh.close().catch(() => {});
+      throw e;
+    }
+    if (res.destroyed || req.socket?.destroyed) {
+      // The client went away meanwhile: its 'close' has already fired, so nothing below would release.
+      release();
+      await fh.close().catch(() => {});
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': size, 'Cache-Control': 'no-store' });
+    const stream = fh.createReadStream({ start: 0, end: Math.max(0, size - 1), autoClose: true });
+    stream.once('error', () => res.destroy());
+    stream.once('close', release);
+    res.once('close', () => {
+      release();
+      if (!stream.destroyed) stream.destroy();
+    });
+    if (size === 0) {
+      stream.destroy();
+      res.end();
+      return;
+    }
+    stream.pipe(res);
+  }
+
+  // ------------------------------------------------------------------------------------------- log
+
+  function validRecords(b) {
+    if (!Array.isArray(b.records) || b.records.length < 1 || b.records.length > MAX_RECORDS) throw badRequest(`records (1 to ${MAX_RECORDS})`);
+    let prev = 0;
+    return b.records.map((r) => {
+      if (!r || typeof r !== 'object' || Array.isArray(r)) throw badRequest('record');
+      if (!Number.isSafeInteger(r.dseq) || r.dseq <= 0) throw badRequest('dseq');
+      if (r.dseq <= prev) throw badRequest('dseq must increase within a batch');
+      prev = r.dseq;
+      if (!Array.isArray(r.tags) || r.tags.length < 1 || r.tags.length > 2 || !r.tags.every((t) => typeof t === 'string' && STAG_RE.test(t))) throw badRequest('tags');
+      if (r.tags.length === 2 && r.tags[0] === r.tags[1]) throw badRequest('tags');
+      if (!Array.isArray(r.objs) || r.objs.length > MAX_OBJS || !r.objs.every((o) => typeof o === 'string' && OBJ_RE.test(o))) throw badRequest('objs');
+      if (typeof r.body !== 'string' || r.body.length < 1 || r.body.length > MAX_BODY || !B64URL_RE.test(r.body)) throw badRequest('body');
+      return { dseq: r.dseq, tags: [...r.tags], objs: [...r.objs], body: r.body };
+    });
+  }
+
+  async function openSegment(day) {
+    if (segment && segment.day === day) return segment;
+    if (segment) {
+      const old = segment;
+      segment = null;
+      await old.fh.close().catch(() => {});
+    }
+    const fh = await fsp.open(segPath(day), 'a', 0o600);
+    try {
+      const { size } = await fh.stat();
+      segment = { day, fh, size };
+    } catch (e) {
+      await fh.close().catch(() => {});
+      throw e;
+    }
+    return segment;
+  }
+
+  /** Appends `text` to idx/<tag>.idx; returns {file, size before} so the caller can roll it back. */
+  async function appendIdx(tag, text) {
+    const file = idxPath(tag);
+    const fh = await fsp.open(file, 'a', 0o600);
+    let before = 0;
+    try {
+      ({ size: before } = await fh.stat());
+      try {
+        await writeAll(fh, Buffer.from(text, 'utf8'));
+      } catch (e) {
+        await fh.truncate(before).catch(() => {});
+        throw e;
+      }
+    } finally {
+      await fh.close().catch(() => {});
+    }
+    return { file, size: before };
+  }
+
+  async function truncateTo(file, size) {
+    try {
+      const fh = await fsp.open(file, 'r+');
+      try {
+        await fh.truncate(size);
+      } finally {
+        await fh.close();
+      }
+    } catch { /* best effort */ }
+  }
+
+  async function postLog(req, res, auth) {
+    const b = await readJson(req, BODY_CAP.log);
+    const recs = validRecords(b);
+    const dev = auth.dev;
+    const result = await logLock(async () => {
+      // A retry of exactly the last batch (the answer was lost): the stored seqs again.
+      const last = dev.last;
+      if (last.seqs.length === recs.length && last.seqs.every(([d], i) => d === recs[i].dseq)) {
+        return { dup: true, seqs: last.seqs.map(([, s]) => s) };
+      }
+      if (recs[0].dseq <= last.dseq) {
+        throw new HttpError(409, 'E_STALE', `dseq ${recs[0].dseq} is not newer than this device's last (${last.dseq})`, { lastDseq: last.dseq });
+      }
+      // Every object must exist: refresh its TTL clock first, then prove it is there and read its size.
+      const ids = [...new Set(recs.flatMap((r) => r.objs))];
+      const now = new Date();
+      const sizes = new Map();
+      const missing = [];
+      await mapLimit(ids, PARALLEL_STAT, async (id) => {
+        const p = objPath(id);
+        try {
+          await fsp.utimes(p, now, now);
+          sizes.set(id, (await fsp.stat(p)).size);
+        } catch (e) {
+          if (e.code === 'ENOENT' || e.code === 'ENOTDIR') missing.push(id);
+          else throw e;
+        }
+      });
+      if (missing.length) throw new HttpError(409, 'E_MISSING', `${missing.length} object(s) are not on the relay`, { missing });
+
+      const at = now.getTime();
+      const day = dayOf(at);
+      let seq = Math.max(head + 1, at);
+      const lines = recs.map((r) => {
+        const bytes = r.body.length + r.objs.reduce((n, id) => n + (sizes.get(id) || 0), 0);
+        const s = seq++;
+        const text = `${JSON.stringify({ seq: s, at, dev: dev.id, dseq: r.dseq, tags: r.tags, objs: r.objs, bytes, body: r.body })}\n`;
+        return { seq: s, tags: r.tags, text, len: Buffer.byteLength(text, 'utf8') };
+      });
+      const buf = Buffer.from(lines.map((l) => l.text).join(''), 'utf8');
+      await checkSpace(buf.length);
+
+      const seg = await openSegment(day);
+      const offset = seg.size;
+      try {
+        await writeAll(seg.fh, buf);
+        await seg.fh.datasync();
+      } catch (e) {
+        await seg.fh.truncate(offset).catch(() => {});
+        throw diskError(e);
+      }
+      seg.size = offset + buf.length;
+
+      // Index lines, one append per tag; on failure every line of this batch is taken back.
+      const byTag = new Map();
+      let off = offset;
+      for (const l of lines) {
+        for (const t of l.tags) byTag.set(t, `${byTag.get(t) ?? ''}${l.seq} ${day} ${off} ${l.len}\n`);
+        off += l.len;
+      }
+      const done = [];
+      try {
+        for (const [tag, text] of byTag) done.push(await appendIdx(tag, text));
+      } catch (e) {
+        for (const d of done) await truncateTo(d.file, d.size);
+        await seg.fh.truncate(offset).catch(() => {});
+        seg.size = offset;
+        throw diskError(e);
+      }
+      head = lines[lines.length - 1].seq;
+      committed = head;
+      used += buf.length;
+      dev.last = { dseq: recs[recs.length - 1].dseq, seqs: lines.map((l, i) => [recs[i].dseq, l.seq]).slice(-MAX_LAST_SEQS) };
+      markDirty();
+      return { dup: false, seqs: lines.map((l) => l.seq), tags: [...byTag.keys()] };
+    });
+    if (!result.dup) schedulePush(dev, result.tags);
+    reply(req, res, 200, { ok: true, seqs: result.seqs, head: committed, ...(result.dup ? { dup: true } : {}) });
+  }
+
+  /**
+   * The idx entries of `tag` with since < seq ≤ top, at most `cap` (the file is in seq order).
+   * → {list: [{seq, day, off, len}], truncated}
+   */
+  async function scanIdx(tag, since, top, cap) {
+    let fh;
+    try {
+      fh = await fsp.open(idxPath(tag), 'r');
+    } catch (e) {
+      if (e.code === 'ENOENT') return { list: [], truncated: false };
+      throw e;
+    }
+    const input = fh.createReadStream({ encoding: 'utf8', autoClose: true });
+    const rl = readline.createInterface({ input, crlfDelay: Infinity });
+    const list = [];
+    let truncated = false;
+    try {
+      for await (const line of rl) {
+        const m = IDX_LINE_RE.exec(line);
+        if (!m) continue;
+        const seq = Number(m[1]);
+        if (seq <= since || seq > top) continue;
+        list.push({ seq, day: m[2], off: Number(m[3]), len: Number(m[4]) });
+        if (list.length >= cap) {
+          truncated = true;
+          break;
+        }
+      }
+    } finally {
+      rl.close();
+      input.destroy();
+    }
+    return { list, truncated };
+  }
+
+  async function getLog(req, res) {
+    const q = new URL(req.url, 'http://x').searchParams;
+    const tags = [...new Set(q.getAll('tag'))];
+    if (tags.length < 1 || tags.length > MAX_TAGS_QUERY || !tags.every((t) => STAG_RE.test(t))) throw badRequest(`tag (1 to ${MAX_TAGS_QUERY})`);
+    const sinceRaw = q.get('since') ?? '0';
+    const limitRaw = q.get('limit') ?? String(MAX_LIMIT);
+    if (!/^\d{1,16}$/.test(sinceRaw) || !Number.isSafeInteger(Number(sinceRaw))) throw badRequest('since');
+    if (!/^\d{1,3}$/.test(limitRaw) || Number(limitRaw) < 1 || Number(limitRaw) > MAX_LIMIT) throw badRequest(`limit (1 to ${MAX_LIMIT})`);
+    const since = Number(sinceRaw);
+    const limit = Number(limitRaw);
+    const top = committed;
+    const epoch = meta.epoch;
+
+    const entries = new Map();
+    let cut = Infinity; // a truncated tag scan: nothing past its last entry is known to be complete
+    for (const tag of tags) {
+      const { list, truncated } = await scanIdx(tag, since, top, limit + 1);
+      for (const e of list) if (!entries.has(e.seq)) entries.set(e.seq, e);
+      if (truncated && list.length) cut = Math.min(cut, list[list.length - 1].seq);
+    }
+    const sorted = [...entries.values()].filter((e) => e.seq <= cut).sort((a, b) => a.seq - b.seq);
+    const seen = {};
+    for (const d of devices.values()) {
+      let best = -1;
+      for (const t of tags) if (Number.isSafeInteger(d.acks[t]) && d.acks[t] > best) best = d.acks[t];
+      if (best >= 0) seen[d.id] = best;
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.write(`{"ok":true,"epoch":${JSON.stringify(epoch)},"head":${top},"records":[`);
+    const files = new Map(); // day → FileHandle | null
+    let count = 0;
+    let bytes = 0;
+    let next = since;
+    let more = cut !== Infinity;
+    try {
+      for (const e of sorted) {
+        if (count >= limit || bytes >= RESPONSE_CAP) {
+          more = true;
+          break;
+        }
+        if (res.destroyed) return;
+        const line = await readRecordLine(files, e);
+        next = e.seq;
+        if (line === null) continue;
+        res.write(count ? `,${line}` : line);
+        count++;
+        bytes += line.length;
+      }
+    } finally {
+      for (const fh of files.values()) if (fh) await fh.close().catch(() => {});
+    }
+    res.end(`],"next":${next},"more":${more},"seen":${JSON.stringify(seen)}}`);
+  }
+
+  /** The stored line for an idx entry, without its "\n"; null when it is gone or not a whole record. */
+  async function readRecordLine(files, e) {
+    if (e.len < 10 || e.len > MAX_BODY + 64 * 1024) return null;
+    if (!files.has(e.day)) {
+      let fh = null;
+      try {
+        fh = await fsp.open(segPath(e.day), 'r');
+      } catch {
+        fh = null; // expired or never there
+      }
+      files.set(e.day, fh);
+    }
+    const fh = files.get(e.day);
+    if (!fh) return null;
+    const buf = Buffer.alloc(e.len);
+    let n = 0;
+    try {
+      ({ bytesRead: n } = await fh.read(buf, 0, e.len, e.off));
+    } catch {
+      return null;
+    }
+    if (n !== e.len || buf[e.len - 1] !== 0x0a) return null;
+    const text = buf.toString('utf8', 0, e.len - 1);
+    if (!text.startsWith(`{"seq":${e.seq},`)) return null;
+    return text;
+  }
+
+  async function postAck(req, res, auth) {
+    const b = await readJson(req, BODY_CAP.ack);
+    if (!Array.isArray(b.acks) || b.acks.length > MAX_ACKS) throw badRequest(`acks (at most ${MAX_ACKS})`);
+    for (const a of b.acks) {
+      if (!a || typeof a !== 'object' || typeof a.tag !== 'string' || !STAG_RE.test(a.tag) || !Number.isSafeInteger(a.seq) || a.seq < 0) throw badRequest('ack');
+    }
+    const acks = auth.dev.acks;
+    for (const a of b.acks) if (!(acks[a.tag] >= a.seq)) acks[a.tag] = a.seq;
+    const keys = Object.keys(acks);
+    if (keys.length > MAX_ACK_TAGS) {
+      keys.sort((x, y) => acks[x] - acks[y]);
+      for (const k of keys.slice(0, keys.length - MAX_ACK_TAGS)) delete acks[k];
+    }
+    markDirty();
+    reply(req, res, 200, { ok: true });
+  }
+
+  async function oldestDay() {
+    const days = (await readdirOrEmpty(D.log)).map((n) => SEG_RE.exec(n)?.[1]).filter(Boolean).sort();
+    return days[0] ?? null;
+  }
+
+  async function getUsage(req, res, auth) {
+    const free = await freeBytes();
+    reply(req, res, 200, {
+      ok: true,
+      epoch: meta.epoch,
+      you: auth.dev.id,
+      used,
+      quota: QUOTA,
+      free,
+      floor: FLOOR,
+      full: used >= QUOTA || (free !== null && free < FLOOR),
+      ttlDays: TTL_DAYS,
+      oldestDay: await oldestDay(),
+      limits: LIMITS,
+    });
+  }
+
+  async function postReset(req, res, auth) {
+    const b = await readJson(req, BODY_CAP.reset);
+    if (typeof b.epoch !== 'string') throw badRequest('epoch');
+    const epoch = await maintLock(() => logLock(async () => {
+      if (b.epoch !== meta.epoch) throw new HttpError(409, 'E_STALE', 'the relay was reset meanwhile: read the epoch again', { epoch: meta.epoch });
+      if (segment) {
+        const s = segment;
+        segment = null;
+        await s.fh.close().catch(() => {});
+      }
+      for (const d of [D.log, D.idx, D.obj]) {
+        await fsp.rm(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+        await fsp.mkdir(d, { recursive: true, mode: 0o700 });
+      }
+      shards.clear();
+      for (const d of devices.values()) {
+        d.last = { dseq: 0, seqs: [] };
+        d.acks = {};
+      }
+      used = 0;
+      meta.epoch = crypto.randomBytes(8).toString('hex');
+      dirty = false;
+      await saveDevices();
+      await saveMeta();
+      return meta.epoch;
+    }));
+    log('INFO', `sync: reset by ${auth.kind === 'key' ? 'the relay key' : `device ${short(auth.dev.id)}`}; new epoch ${epoch.slice(0, 6)}…`);
+    try {
+      notify({ t: 'sync', reset: true, epoch }, auth.dev ? auth.dev.machineId : null);
+    } catch { /* push is best effort */ }
+    reply(req, res, 200, { ok: true, epoch });
+  }
+
+  // ------------------------------------------------------------------------------------------- push
+
+  function schedulePush(dev, tags) {
+    let p = pushes.get(dev.id);
+    if (!p) {
+      p = { machine: dev.machineId, tags: new Set() };
+      pushes.set(dev.id, p);
+    }
+    for (const t of tags) p.tags.add(t);
+    if (pushTimer) return;
+    pushTimer = setTimeout(firePush, PUSH_MS);
+    pushTimer.unref();
+  }
+
+  function firePush() {
+    pushTimer = null;
+    const all = [...pushes.entries()];
+    pushes.clear();
+    for (const [dev, p] of all) {
+      const tags = p.tags.size <= 64 ? [...p.tags] : null;
+      try {
+        notify({ t: 'sync', seq: committed, tags, dev }, p.machine);
+      } catch (e) {
+        log('WARN', `sync: push failed (${e.message})`);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------- sweep
+
+  function scheduleSweep(ms) {
+    sweepTimer = setTimeout(() => {
+      sweepTimer = null;
+      maintLock(() => sweep())
+        .catch((e) => log('WARN', `sync: sweep failed (${e.code || e.message})`))
+        .finally(() => {
+          if (enabled && started) scheduleSweep(SWEEP_MS);
+        });
+    }, ms);
+    sweepTimer.unref();
+  }
+
+  /** The day of the first line of an idx file ('' when it is empty or the first line is broken). */
+  async function firstIdxDay(file) {
+    let fh;
+    try {
+      fh = await fsp.open(file, 'r');
+    } catch {
+      return null;
+    }
+    try {
+      const buf = Buffer.alloc(64);
+      const { bytesRead } = await fh.read(buf, 0, 64, 0);
+      if (bytesRead === 0) return null;
+      const first = buf.toString('utf8', 0, bytesRead).split('\n')[0];
+      return IDX_LINE_RE.exec(first)?.[2] ?? '';
+    } finally {
+      await fh.close().catch(() => {});
+    }
+  }
+
+  /** Drops the idx lines of expired days. Holds the log mutex so no append lands between read and rename. */
+  async function compactIdx(tag, cutoff) {
+    const file = idxPath(tag);
+    const first = await firstIdxDay(file);
+    if (first === null || (first !== '' && first >= cutoff)) return;
+    await logLock(async () => {
+      const tmp = tmpName(`${tag}.idx`);
+      let kept = 0;
+      let out = null;
+      let fh = null;
+      try {
+        fh = await fsp.open(file, 'r');
+      } catch (e) {
+        if (e.code === 'ENOENT') return;
+        throw e;
+      }
+      try {
+        out = await fsp.open(tmp, 'wx', 0o600);
+      } catch (e) {
+        await fh.close().catch(() => {});
+        throw e;
+      }
+      // No await between creating the interface and iterating it: lines (and 'close') would be missed.
+      const input = fh.createReadStream({ encoding: 'utf8', autoClose: true });
+      const rl = readline.createInterface({ input, crlfDelay: Infinity });
+      try {
+        let chunk = '';
+        for await (const line of rl) {
+          const m = IDX_LINE_RE.exec(line);
+          if (!m || m[2] < cutoff) continue;
+          chunk += `${line}\n`;
+          kept++;
+          if (chunk.length >= 64 * 1024) {
+            await writeAll(out, Buffer.from(chunk, 'utf8'));
+            chunk = '';
+          }
+        }
+        if (chunk) await writeAll(out, Buffer.from(chunk, 'utf8'));
+        await out.sync();
+        await out.close();
+        out = null;
+      } catch (e) {
+        if (out) await out.close().catch(() => {});
+        await fsp.rm(tmp, { force: true }).catch(() => {});
+        throw e;
+      } finally {
+        rl.close();
+        input.destroy();
+      }
+      try {
+        if (kept === 0) {
+          await fsp.rm(tmp, { force: true });
+          await fsp.rm(file, { force: true });
+        } else {
+          await fsp.rename(tmp, file);
+        }
+      } catch (e) {
+        // Windows refuses to replace a file another request is reading: try again in the next sweep.
+        await fsp.rm(tmp, { force: true }).catch(() => {});
+        if (!['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+      }
+    });
+  }
+
+  /** Unlinks a file; false when Windows refuses because it is in use (the next sweep tries again). */
+  async function removeSoft(file) {
+    try {
+      await fsp.rm(file, { force: true });
+      return true;
+    } catch (e) {
+      if (['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) return false;
+      throw e;
+    }
+  }
+
+  async function sweep() {
+    if (!started) return;
+    const now = Date.now();
+    const cutoff = dayOf(now - TTL_MS);
+    const today = dayOf(now);
+
+    // 1. whole expired days (never the segment POST holds open)
+    let removedDays = 0;
+    for (const name of await readdirOrEmpty(D.log)) {
+      const day = SEG_RE.exec(name)?.[1];
+      if (!day || day >= cutoff || day === today || day === segment?.day) continue;
+      if (await removeSoft(path.join(D.log, name))) removedDays++;
+    }
+
+    // 2. index lines that point into removed days
+    for (const name of await readdirOrEmpty(D.idx)) {
+      const tag = IDX_FILE_RE.exec(name)?.[1];
+      if (tag) await compactIdx(tag, cutoff);
+    }
+
+    // 3. objects nobody referred to for TTL + 1 day; count the rest
+    const objCutoff = now - TTL_MS - DAY_MS;
+    let objBytes = 0;
+    let removedObjs = 0;
+    sweepStored = new Map();
+    try {
+      for (const shard of await readdirOrEmpty(D.obj)) {
+        if (!SHARD_RE.test(shard)) continue;
+        let dir;
+        try {
+          dir = await fsp.opendir(path.join(D.obj, shard));
+        } catch (e) {
+          if (e.code === 'ENOENT' || e.code === 'ENOTDIR') continue;
+          throw e;
+        }
+        for await (const ent of dir) {
+          if (!OBJ_RE.test(ent.name) || sweepStored.has(ent.name)) continue;
+          const file = path.join(D.obj, shard, ent.name);
+          const st = await statOrNull(file);
+          if (!st) continue;
+          if (st.mtimeMs < objCutoff) {
+            // Checked again and removed under the log mutex: POST /log refreshes (utimes + stat) the objects a
+            // record refers to under that mutex, so an object proven present for a record that is being
+            // stored can never be deleted under it.
+            const kept = await logLock(async () => {
+              const again = await statOrNull(file);
+              if (!again) return 0;
+              if (again.mtimeMs >= objCutoff) return again.size;
+              if (!(await removeSoft(file))) return again.size; // Windows: still open; the next sweep
+              removedObjs++;
+              return 0;
+            });
+            objBytes += kept;
+            continue;
+          }
+          objBytes += st.size;
+        }
+      }
+
+      // 4. leftovers in tmp/
+      for (const name of await readdirOrEmpty(D.tmp)) {
+        const file = path.join(D.tmp, name);
+        const st = await statOrNull(file);
+        if (st && now - st.mtimeMs > TMP_MAX_AGE_MS) await fsp.rm(file, { recursive: true, force: true }).catch(() => {});
+      }
+
+      // 5. `used` from scratch: objects walked + objects stored meanwhile + every log segment now
+      await logLock(async () => {
+        let logBytes = 0;
+        for (const name of await readdirOrEmpty(D.log)) {
+          if (!SEG_RE.test(name)) continue;
+          const st = await statOrNull(path.join(D.log, name));
+          if (st) logBytes += st.size;
+        }
+        let storedMeanwhile = 0;
+        for (const n of sweepStored.values()) storedMeanwhile += n;
+        used = objBytes + storedMeanwhile + logBytes;
+      });
+    } finally {
+      sweepStored = null;
+    }
+    if (removedDays || removedObjs) log('INFO', `sync: sweep removed ${removedDays} day(s) of records and ${removedObjs} object(s) older than ${TTL_DAYS} days`);
+    await flushState();
+  }
+
+  return {
+    get enabled() {
+      return enabled;
+    },
+    handle,
+    hello,
+    start,
+    flush,
+  };
+}

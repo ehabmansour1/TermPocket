@@ -50,7 +50,7 @@ const CODICONS = {
   'eye-closed': 0xeae7, link: 0xeb15, 'chrome-maximize': 0xeab9, 'chrome-restore': 0xeabb,
   'loading': 0xeb19, 'circle-large-outline': 0xebb5, 'list-tree': 0xeb86, 'list-flat': 0xeb84,
   menu: 0xeb94, 'debug-disconnect': 0xead0, vm: 0xea7a, 'lock': 0xea75, 'go-to-search': 0xec32, 'arrow-up': 0xeaa1,
-  'arrow-down': 0xea9a, filter: 0xeaf1, 'run-all': 0xeb9e, 'cloud-upload': 0xeb9f,
+  'arrow-down': 0xea9a, filter: 0xeaf1, 'run-all': 0xeb9e, 'cloud-upload': 0xeac3, cloud: 0xebaa, 'cloud-download': 0xeac2,
 };
 
 /** VS Code codicon as a <span class="codicon"> (needs Monaco's CSS for the font). */

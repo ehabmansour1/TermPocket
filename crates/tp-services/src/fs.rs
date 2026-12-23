@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -720,6 +720,165 @@ fn remove_link(path: &Path, _meta: &std::fs::Metadata) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
+// ---- exact bytes (Upload/Get, Undo get) ----------------------------------------------------
+
+/// What a file looked like when it was read: a write is refused when this changed meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub exists: bool,
+    pub size: u64,
+    pub mtime: Option<SystemTime>,
+}
+
+impl FileStamp {
+    /// No file at the path.
+    pub(crate) fn missing() -> FileStamp {
+        FileStamp {
+            exists: false,
+            size: 0,
+            mtime: None,
+        }
+    }
+
+    fn of(meta: &std::fs::Metadata) -> FileStamp {
+        FileStamp {
+            exists: true,
+            size: meta.len(),
+            mtime: meta.modified().ok(),
+        }
+    }
+}
+
+/// The result of [`write_bytes`].
+pub(crate) struct WriteInfo {
+    /// sha256 (hex) of the bytes written.
+    pub sha256: String,
+    /// The file did not exist before.
+    pub created: bool,
+}
+
+/// The current stamp of `path` (a missing file is `exists:false`).
+pub(crate) fn stamp_of(path: &Path) -> std::io::Result<FileStamp> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(FileStamp::of(&meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FileStamp::missing()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads a regular file once: its bytes (at most `limit` + 1, so a caller sees that it is
+/// longer) and the stamp from the same open handle. `None` when there is no file.
+pub(crate) fn read_stamped(
+    path: &Path,
+    limit: u64,
+) -> std::io::Result<Option<(Vec<u8>, FileStamp)>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        let kind = std::io::ErrorKind::InvalidInput;
+        return Err(std::io::Error::new(kind, "it is not a regular file"));
+    }
+    let stamp = FileStamp::of(&meta);
+    let mut bytes = Vec::new();
+    let max = limit.saturating_add(1);
+    file.take(max).read_to_end(&mut bytes)?;
+    Ok(Some((bytes, stamp)))
+}
+
+/// The target must still be what the caller read (inside `write_gate`).
+fn check_stamp(target: &Path, shown: &str, expect: Option<FileStamp>) -> Result<(), SvcError> {
+    let Some(want) = expect else {
+        return Ok(());
+    };
+    let now = stamp_of(target).map_err(|e| SvcError::io("write", shown, &e))?;
+    if now == want {
+        return Ok(());
+    }
+    let msg = format!("{shown} was changed since it was read");
+    Err(SvcError::new("E_CONFLICT", msg))
+}
+
+/// Writes exact bytes (no text check, no BOM logic): resolved as a write, under the workspace's
+/// `write_gate`, refused when `expect` no longer matches the file or the path is a symbolic link,
+/// parent folders created, safe save (`replace_file`). An existing file keeps its permissions; a
+/// new one gets the executable bits when `mode_exec` (Unix).
+pub(crate) fn write_bytes(
+    w: &Workspace,
+    abs: &Path,
+    bytes: &[u8],
+    mode_exec: bool,
+    expect: Option<FileStamp>,
+) -> Result<WriteInfo, SvcError> {
+    let input = display(abs);
+    let r = resolve(w, &input, Access::Write)?;
+    let _gate = lock(&w.write_gate);
+    check_stamp(&r.path, &input, expect)?;
+    let link = std::fs::symlink_metadata(&r.path);
+    if link.as_ref().is_ok_and(|m| m.is_symlink()) {
+        let msg = format!("{input} is a symbolic link here: it was not replaced");
+        return Err(SvcError::new("E_CONFLICT", msg));
+    }
+    let existing = existing_meta(&r.path, &input)?;
+    if existing.as_ref().is_some_and(|m| m.is_dir()) {
+        return Err(is_dir_error(&input));
+    }
+    if existing.as_ref().is_some_and(|m| !m.is_file()) {
+        return Err(not_regular("write", &input));
+    }
+    if let Some(parent) = r.path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| SvcError::io("write", &input, &e))?;
+    }
+    let written = replace_file(&r.path, bytes, existing.as_ref());
+    written.map_err(|e| SvcError::io("write", &input, &e))?;
+    if existing.is_none() && mode_exec {
+        set_executable(&r.path).map_err(|e| SvcError::io("write", &input, &e))?;
+    }
+    Ok(WriteInfo {
+        sha256: hex(&sha256(bytes)),
+        created: existing.is_none(),
+    })
+}
+
+/// Removes a file (never a folder): resolved as an entry, under `write_gate`, refused when
+/// `expect` no longer matches. A file that is already gone is not an error.
+pub(crate) fn remove_file(
+    w: &Workspace,
+    abs: &Path,
+    expect: Option<FileStamp>,
+) -> Result<(), SvcError> {
+    let input = display(abs);
+    let r = resolve(w, &input, Access::Entry)?;
+    let _gate = lock(&w.write_gate);
+    check_stamp(&r.path, &input, expect)?;
+    match std::fs::symlink_metadata(&r.path) {
+        Ok(meta) if meta.is_dir() => return Err(is_dir_error(&input)),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(SvcError::io("delete", &input, &e)),
+    }
+    let removed = std::fs::remove_file(&r.path);
+    removed.map_err(|e| SvcError::io("delete", &input, &e))
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    let mode = perms.mode();
+    // Execute wherever read is allowed (as `git checkout` does for 100755).
+    perms.set_mode(mode | ((mode & 0o444) >> 2));
+    std::fs::set_permissions(path, perms)
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 // ---- shared --------------------------------------------------------------------------------
 
 /// Sets `key` on a JSON object (no-op on anything else).
@@ -1076,6 +1235,85 @@ mod tests {
         let r = delete_in(&w, &json!({"path": "del.txt"})).unwrap();
         assert_eq!(r["trash"], true);
         assert!(!root.join("del.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_bytes_with_a_stamp_check() {
+        let (root, w) = setup("fs-bytes");
+        let file = root.join("deep").join("x.bin");
+        let info = write_bytes(&w, &file, b"a\r\nb\0", false, None).unwrap();
+        assert!(info.created);
+        assert_eq!(info.sha256, hex(&sha256(b"a\r\nb\0")));
+        assert_eq!(bytes(&root, "deep/x.bin"), b"a\r\nb\0");
+        let (read, stamp) = read_stamped(&file, 100).unwrap().unwrap();
+        assert_eq!(read, b"a\r\nb\0");
+        assert_eq!(stamp, stamp_of(&file).unwrap());
+        let nope = root.join("nope");
+        assert!(read_stamped(&nope, 10).unwrap().is_none());
+        assert_eq!(stamp_of(&nope).unwrap(), FileStamp::missing());
+        let (cut, _) = read_stamped(&file, 2).unwrap().unwrap();
+        assert_eq!(cut.len(), 3, "limit + 1 bytes: it is longer");
+
+        // Changed after the read: refused, untouched.
+        std::fs::write(&file, b"edited meanwhile").unwrap();
+        let res = write_bytes(&w, &file, b"new", false, Some(stamp));
+        let e = res.err().unwrap();
+        assert_eq!(e.code, "E_CONFLICT");
+        assert_eq!(bytes(&root, "deep/x.bin"), b"edited meanwhile");
+        let e = remove_file(&w, &file, Some(stamp)).err().unwrap();
+        assert_eq!(e.code, "E_CONFLICT");
+        let now = stamp_of(&file).unwrap();
+        let info = write_bytes(&w, &file, b"new", false, Some(now)).unwrap();
+        assert!(!info.created);
+        // A create-only stamp refuses a file that appeared.
+        let e = write_bytes(&w, &file, b"x", false, Some(FileStamp::missing()));
+        assert_eq!(e.err().unwrap().code, "E_CONFLICT");
+        remove_file(&w, &file, Some(stamp_of(&file).unwrap())).unwrap();
+        assert!(!file.exists());
+        remove_file(&w, &file, None).unwrap();
+        let outside = root.parent().unwrap().join("outside.bin");
+        let res = write_bytes(&w, &outside, b"x", false, None);
+        assert_eq!(res.err().unwrap().code, "E_OUTSIDE");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_bytes_set_the_exec_bit_of_new_files_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, w) = setup("fs-bytes-exec");
+        let file = root.join("run.sh");
+        write_bytes(&w, &file, b"#!/bin/sh\n", true, None).unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_bytes(&w, &file, b"#!/bin/sh\necho\n", true, None).unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "an existing file keeps its mode");
+        let link = root.join("link.sh");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let e = write_bytes(&w, &link, b"x", false, None).err().unwrap();
+        assert_eq!(e.code, "E_CONFLICT");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_writes_serialise_with_fs_write() {
+        let (root, w) = setup("fs-bytes-gate");
+        let w = std::sync::Arc::new(w);
+        let file = root.join("g.txt");
+        let gate = lock(&w.write_gate);
+        let other = std::sync::Arc::clone(&w);
+        let target = file.clone();
+        let handle = std::thread::spawn(move || {
+            write_bytes(&other, &target, b"from get", false, None).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!file.exists(), "the write waits for write_gate");
+        drop(gate);
+        handle.join().unwrap();
+        assert_eq!(bytes(&root, "g.txt"), b"from get");
         let _ = std::fs::remove_dir_all(&root);
     }
 

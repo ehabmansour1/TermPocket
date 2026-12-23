@@ -417,3 +417,78 @@
 @media (prefers-reduced-motion: reduce) {
   .wbc-term-others-chevron .ci { transition: none; }
 }
+
+/* ------------------------------------------------------------------ WP6 (M4): Upload / Get */
+
+/* Commit | Upload ▾ under the message box */
+.wbc-scm-commit { gap: 4px; }
+.wbc-scm-commit > .wbc-button { flex: 1 1 auto; min-width: 0; }
+.wbc-scm-split { display: flex; flex: 0 1 auto; min-width: 0; }
+.wbc-scm-split[hidden] { display: none; }
+.wbc-scm-split .wbc-button { width: auto; background: var(--wbc-btn2-bg); }
+.wbc-scm-split .wbc-button:hover { background: var(--wbc-btn2-hover); }
+.wbc-scm-split .wbc-button[disabled] { background: var(--wbc-btn2-bg); }
+.wbc-scm-up { border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important; min-width: 0; }
+.wbc-scm-up span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wbc-scm-up-drop { flex: none; width: 24px !important; padding: 4px 2px; border-left: 1px solid rgba(255, 255, 255, 0.12) !important; border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; }
+
+/* key / server / busy lines above the tree */
+.wbc-scm-sync-msg { flex: none; padding: 0 12px 6px 20px; font-size: 12px; line-height: 17px; }
+.wbc-scm-sync-msg[hidden] { display: none; }
+.wbc-scm-sync-line { padding: 1px 0; white-space: normal; overflow-wrap: anywhere; }
+.wbc-scm-sync-line.dim { color: var(--wbc-fg-dim); }
+.wbc-scm-sync-line.warn { color: var(--wbc-warn); }
+.wbc-scm-sync-line.busy { color: var(--wbc-fg); }
+.wbc-scm-sync-line.busy::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--wbc-info); vertical-align: middle; animation: wbc-sync-pulse 1.2s ease-in-out infinite; }
+.wbc-scm-sync-line .wbc-link { color: #4daafc; cursor: pointer; background: none; border: 0; padding: 0; font: inherit; }
+.wbc-scm-sync-line .wbc-link:hover { text-decoration: underline; }
+.wbc-scm-sync-line .wbc-link:focus-visible { outline: 1px solid var(--wbc-focus); outline-offset: 1px; }
+@keyframes wbc-sync-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+
+/* "<PC> uploaded on <branch>. You are on <branch>." */
+.wbc-scm-banner {
+  flex: none; display: flex; align-items: flex-start; gap: 6px; margin: 0 8px 6px 12px; padding: 6px 8px;
+  border-left: 2px solid var(--wbc-warn); background: rgba(204, 167, 0, 0.08); font-size: 12px; line-height: 17px;
+}
+.wbc-scm-banner[hidden] { display: none; }
+.wbc-scm-banner-ico { flex: none; display: flex; align-items: center; height: 17px; color: var(--wbc-warn); }
+.wbc-scm-banner-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.wbc-scm-banner-actions { flex: none; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.wbc-scm-banner-btn {
+  height: 20px; padding: 0 6px; border: 1px solid transparent; border-radius: 2px; background: var(--wbc-btn2-bg); color: var(--wbc-fg);
+  font: 12px var(--wbc-font); cursor: pointer; outline: none; white-space: nowrap;
+}
+.wbc-scm-banner-btn:hover { background: var(--wbc-btn2-hover); }
+.wbc-scm-banner-btn:focus-visible { outline: 1px solid var(--wbc-focus); outline-offset: 1px; }
+.wbc-scm-banner .wbc-action { width: 20px; height: 20px; }
+
+/* stream rows ("From LAPTOP · main · 3 min ago") */
+.wbc-row.scm-stream .wbc-label { flex: 0 1 auto; }
+.wbc-sync-stream-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wbc-sync-ico { flex: none; display: flex; align-items: center; justify-content: center; width: 16px; margin-right: 6px; color: var(--wbc-info); }
+.wbc-sync-ico.warn { color: var(--wbc-warn); }
+.wbc-row.scm-stream-commits .wbc-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* chips: state of a file from another PC */
+.wbc-sync-chip {
+  flex: none; margin-left: 6px; padding: 0 5px; border: 1px solid transparent; border-radius: 9px; font-size: 11px; line-height: 15px;
+  white-space: nowrap; color: var(--wbc-fg-dim); background: rgba(128, 128, 128, 0.14);
+}
+.wbc-sync-chip.clean { color: var(--wbc-git-added); background: rgba(129, 184, 139, 0.12); }
+.wbc-sync-chip.merge { color: var(--wbc-info); background: rgba(55, 148, 255, 0.12); }
+.wbc-sync-chip.conflict { color: var(--wbc-git-conflict); background: rgba(199, 78, 57, 0.14); }
+.wbc-sync-chip.markers { color: var(--wbc-err); background: transparent; border-color: var(--wbc-err); }
+.wbc-sync-chip.check { font-style: italic; }
+.wbc-sync-chip.expired { color: var(--wbc-warn); background: rgba(204, 167, 0, 0.12); }
+.wbc-sync-chip.have, .wbc-sync-chip.outside { opacity: 0.8; }
+.wbc-sync-chip.outside { text-decoration: line-through; }
+.wbc-tree:focus-within .wbc-row.selected .wbc-sync-chip { color: #ffffff; border-color: transparent; background: rgba(255, 255, 255, 0.16); }
+
+/* decorations on Changes rows: uploaded (cloud) / never uploaded (lock) */
+.wbc-sync-deco { display: inline-flex; align-items: center; justify-content: center; width: 16px; }
+.wbc-sync-deco.cloud { color: var(--wbc-info); opacity: 0.85; }
+.wbc-sync-deco.lock { color: var(--wbc-fg-dim); }
+
+@media (prefers-reduced-motion: reduce) {
+  .wbc-scm-sync-line.busy::before { animation: none; }
+}

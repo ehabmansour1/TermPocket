@@ -27,6 +27,7 @@ import { loadRelayConfig, startRelayClient } from './relayClient.js';
 import { createLogRing, redactSecrets } from './monitor.js';
 import { createDemoHelper, DEMO_IDENTITY, isDemo } from './demo.js';
 import { createSvcForwarder } from './svcClient.js';
+import { createSyncNet } from './syncNet.js';
 
 // ------------------------------------------------------------------------------------------------
 // Logging: concise timestamped lines. A logger is {info, warn, error, debug, child(scope)};
@@ -323,7 +324,21 @@ async function main() {
   // Managed mode: the desktop host's file services (workspace / fs / git / state / buffer), reached over
   // its services pipe once the host writes the endpoint to our stdin (PROTOCOL.md §10.12). Created before
   // the server, because it adds `ws` to the pty.* methods the server copies.
-  const svc = MANAGED ? createSvcForwarder({ log: log.child('svc'), registry, pty, hostname: os.hostname(), machineId: config.machineId, version: VERSION }) : null;
+  // Upload/Get (PROTOCOL.md §10.15): the engine is only the HTTPS transport of the services to the relay's
+  // /sync/v1 API, with this PC's relay sync credential (<configDir>/sync.json). `svc` is read only from callbacks
+  // that run after it exists (createSyncNet calls nothing during construction).
+  const syncNet = MANAGED
+    ? createSyncNet({
+        configDir: config.configDir ?? null,
+        machineId: config.machineId ?? null,
+        hostname: demo ? DEMO_IDENTITY.hostname : os.hostname(),
+        log: log.child('sync'),
+        getRelay: () => (relayConfig ? { url: relayConfig.url, key: relayConfig.key } : null),
+        onState: (s) => svc?.syncState(s),
+        onSecret: (s) => logRing.addSecret(s),
+      })
+    : null;
+  const svc = MANAGED ? createSvcForwarder({ log: log.child('svc'), registry, pty, hostname: os.hostname(), machineId: config.machineId, version: VERSION, syncNet }) : null;
 
   // ---- Devices, pairing and the relay (PROTOCOL.md §10.13–10.14) -------------------------------------
   // publicUrl as the user set it (config.json / TERMPOCKET_PUBLIC_URL), before any runtime change.
@@ -400,8 +415,24 @@ async function main() {
     logRing.addSecret(cfg.key);
     let settle = () => {};
     const firstState = new Promise((resolve) => (settle = resolve));
+    /**
+     * Upload/Get: register (or check) this PC's sync device when this relay client first connects, and again on
+     * a reconnect while the sync server is not `ok` (the relay was down, restarted or updated to 1.2).
+     */
+    let syncEnsured = false;
+    let relayWasUp = false;
     const onState = (state, detail, info) => {
       if (gen !== relayGen) return;
+      if (syncNet) {
+        // The relay pushes {t:"sync"} on the control socket: while it is up, the services need not poll.
+        const up = state === 'connected';
+        syncNet.setPush(up);
+        if (up && !relayWasUp && (!syncEnsured || syncNet.state().state !== 'ok')) {
+          syncEnsured = true;
+          syncNet.ensure().catch((err) => log.child('sync').warn(`sync: setup failed: ${err.message}`));
+        }
+        relayWasUp = up;
+      }
       const i = info && typeof info === 'object' ? info : {};
       relayInfo = {
         version: typeof i.version === 'string' && i.version ? i.version : null,
@@ -420,7 +451,17 @@ async function main() {
       });
       if (state === 'connected' || state === 'error') settle({ state, detail: detail ?? null });
     };
-    const client = startRelayClient({ relay: cfg, port: boundPort, log: log.child('relay'), machineId: config.machineId ?? null, onState });
+    // A relay 1.2 says another PC uploaded (or its hello carries the sync head): the services fetch. A new
+    // epoch (the relay's sync data was reset or replaced, or a relay just updated to 1.2 on which this PC has
+    // no sync device yet) is checked here first (ensure() probes, or registers), so sync.net carries it too.
+    const onSync = (m) => {
+      if (gen !== relayGen) return;
+      if (syncNet && typeof m.epoch === 'string' && m.epoch !== syncNet.state().epoch) {
+        syncNet.ensure().catch(() => {});
+      }
+      svc?.pushSync(m);
+    };
+    const client = startRelayClient({ relay: cfg, port: boundPort, log: log.child('relay'), machineId: config.machineId ?? null, onState, onSync });
     relayClient = client;
     monitor.relayConfigured = true;
     monitor.relay = () => client.status();
@@ -436,6 +477,7 @@ async function main() {
     relayClient = null;
     relayConfig = null;
     relayInfo = { version: null, multi: null, isDefault: null };
+    syncNet?.setPush(false);
     if (client) {
       try {
         client.dispose();
@@ -471,6 +513,7 @@ async function main() {
 
   const handlerSets = [pty, hub, system, screen, svc, relayAdmin].filter(Boolean);
   disposables.push(...handlerSets, { dispose: () => stopRelay() }, pairing, devices);
+  if (syncNet) disposables.push(syncNet);
 
   // Local monitor (/status, /monitor): log tail, windows helper and (once started) the relay bridge.
   const monitor = {
@@ -492,6 +535,7 @@ async function main() {
     // The desktop app's /pair page shows a pairing code; the standalone agent keeps its token QR code.
     pairingMode: MANAGED ? 'code' : 'legacy',
     routes,
+    syncNet,
     onDeviceConnected: (d) => emit({ t: 'device.connected', id: d.id, name: d.name, ...(d.kind ? { kind: d.kind } : {}), via: d.via, at: Date.now() }),
   });
   svc?.setOnChange(() => registry.broadcast('features.changed', { features: server.features() }));
@@ -626,6 +670,9 @@ async function main() {
   }
   if (!relay && !monitor.relayConfigured) emit({ t: 'relay', state: 'off' });
   if (relay) startRelay(relay);
+  // Upload/Get on a computer without relay.json (enrolled by a paired PC): check its sync device now. With a
+  // relay, the relay client's first connection does it (startRelay).
+  else if (syncNet) syncNet.ensure().catch((err) => log.child('sync').warn(`sync: setup failed: ${err.message}`));
 
   // Managed mode always looks for Tailscale (the app shows it next to the relay and it is a route of the
   // auth result); it only becomes the public base when nothing else is configured, as before.

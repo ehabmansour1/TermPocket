@@ -168,3 +168,19 @@
 .tpw-devices .tpw-device-name { display: flex; align-items: baseline; min-width: 0; }
 .tpw-devices .tpw-device-name .tpw-entry-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tpw-devices .tpw-pending .tpw-actions .wb-btn { cursor: pointer; }
+
+/* Upload/Get card and Pair a computer (M4 §12.7) */
+.tpw-code-big {
+  margin: 6px 0 8px; padding: 8px 10px; border-radius: 4px; background: var(--vsc-input-bg, rgba(128, 128, 128, 0.12));
+  font-family: var(--vsc-mono); font-size: 18px; line-height: 26px; letter-spacing: 0.06em; word-spacing: 0.1em;
+  overflow-wrap: anywhere; user-select: all; -webkit-user-select: all;
+}
+.tpw-computer-code .tpw-code-big { font-size: 16px; }
+.tpw-sync .tpw-sync-devices { margin-top: 2px; }
+.tpw-sync .tpw-sync-device { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 2px 4px; }
+.tpw-sync .tpw-sync-device > .wb-ci { flex: none; color: var(--vsc-fg-dim); }
+.tpw-sync .tpw-sync-device .tpw-entry-text { flex: 1 1 auto; }
+.tpw-sync .tpw-sync-device .tpw-entry-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tpw-sync .tpw-sync-device .wb-btn { flex: none; }
+.tpw-sync .tpw-sync-hint { flex: 0 1 auto; max-width: 45%; text-align: right; }
+.tpw-sync .tpw-form .tpw-sub-h { margin-top: 4px; }

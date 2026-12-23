@@ -18,6 +18,12 @@ const COMMANDS: &[&str] = &[
     "migration_decline",
     "migration_revert",
     "app_quit",
+    "sync_key_status",
+    "sync_key_create",
+    "sync_key_code",
+    "sync_key_set",
+    "sync_key_rotate",
+    "sync_key_forget",
 ];
 
 fn main() {

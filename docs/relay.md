@@ -13,7 +13,8 @@ TermPocket service: you run the relay yourself, on your own server and your own 
 - [4. HTTPS reverse proxy](#4-https-reverse-proxy) — [Caddy](#caddy) · [nginx](#nginx)
 - [5. Connect the PC](#5-connect-the-pc)
 - [Several PCs on one relay](#several-pcs-on-one-relay)
-- [Updating](#updating) — [to relay 1.1](#updating-to-relay-11-several-pcs)
+- [Upload/Get storage](#uploadget-storage-relay-12)
+- [Updating](#updating) — [to relay 1.1](#updating-to-relay-11-several-pcs) · [to relay 1.2](#updating-to-relay-12-uploadget)
 - [Security notes](#security-notes)
 - [Troubleshooting the relay](#troubleshooting-the-relay)
 
@@ -39,6 +40,9 @@ TermPocket service: you run the relay yourself, on your own server and your own 
 - Since relay **1.1** one relay serves **several PCs** (say a desktop and a laptop): each PC registers
   under its own machine id and clients ask for one (`/ws?m=<machineId>`). Links without a machine id
   (phones paired before) reach the **default PC**. See [Several PCs on one relay](#several-pcs-on-one-relay).
+- Since relay **1.2** it also keeps your computers' **Upload/Get** uploads (`/sync/v1`): changed files a
+  computer uploads for your other computers, **encrypted on the computer** with a sync key the relay never
+  sees. See [Upload/Get storage](#uploadget-storage-relay-12).
 - TLS ends at your server's reverse proxy. That server can therefore see the traffic it carries, including
   the pairing token in each connection's first message. **Run the relay only on a server you control and
   trust.** (With Tailscale, no server sits in between.)
@@ -50,7 +54,10 @@ TermPocket service: you run the relay yourself, on your own server and your own 
 - A **domain or sub-domain** pointing at it, e.g. `pc.example.com`, with an **HTTPS certificate**
   (Let's Encrypt through Caddy, certbot, or your host's panel).
 - A reverse proxy that forwards plain HTTP and **WebSocket upgrades** for `/ws`, `/agent` and
-  `/agent/data` to the relay. The relay itself speaks plain HTTP on `127.0.0.1`.
+  `/agent/data` to the relay. The relay itself speaks plain HTTP on `127.0.0.1`. For Upload/Get the proxy
+  must also accept request bodies of a little over **1 MB** (see [4. HTTPS reverse proxy](#4-https-reverse-proxy)).
+- For Upload/Get: disk space for the uploads, **512 MB** by default (`SYNC_QUOTA_MB`), plus the 500 MB the
+  relay always leaves free.
 
 ## 1. Get the relay and the app files
 
@@ -82,10 +89,19 @@ The relay reads its settings from the environment or from a `.env` file next to 
 | `PORT` | yes | – | The local port the relay listens on (the one your reverse proxy forwards to). |
 | `HOST` | no | `127.0.0.1` | Listen address. Keep loopback when the proxy runs on the same machine. |
 | `WEB_ROOT` | no | `./web` | Folder with the app's static files (relative to `relay/`). |
-| `RELAY_DATA` | no | `./data` | Folder for `machines.json`: the PCs the relay has seen and which one is the default, kept across restarts. Created with mode `0700`; the relay's user must be able to write it. Not writable, or inside `WEB_ROOT`: the relay logs a `WARN` line and keeps the list in memory only (after a restart the first PC that connects becomes the default again). |
+| `RELAY_DATA` | no | `./data` | Folder for `machines.json` (the PCs the relay has seen and which one is the default, kept across restarts) and, since 1.2, `sync/` (the Upload/Get storage). Created with mode `0700`; the relay's user must be able to write it. Not writable, or inside `WEB_ROOT`: the relay logs a `WARN` line and keeps the list in memory only (after a restart the first PC that connects becomes the default again). |
 | `RELAY_DEFAULT_MACHINE` | no | – | The machine id of the PC that links without a machine id (phones paired before 1.1) should reach. Empty = the first PC that registered (and allows it), remembered in `RELAY_DATA`. Must be 8–64 characters of `0-9 A-Z a-z _ -`, or the relay refuses to start. |
 | `RELAY_MAX_MACHINES` | no | `16` | How many PC ids the relay knows at most (online and remembered, 1–256). When full, a new PC replaces the remembered, offline, non-default one seen longest ago; with all of them online it is refused (`503 Too many PCs`). |
 | `RELAY_ALLOW_INDEXING` | no | – | By default the relay serves `robots.txt` with `Disallow: /` and an `X-Robots-Tag: noindex` header on every response, so search engines never list your relay's address. Set to `1` to turn that off. |
+| `SYNC` | no | `1` | Upload/Get storage (relay 1.2, in `RELAY_DATA/sync`). `0` turns it off: `/sync/v1` answers `503` and `/healthz` shows `"sync":0`. It is also off, with a `WARN` line, when `RELAY_DATA` is not writable or lies inside `WEB_ROOT`. |
+| `SYNC_QUOTA_MB` | no | `512` | Most space the uploads may take: encrypted files plus the upload log (1–65536). When it is full, new uploads are refused (`507`) until older ones expire. |
+| `SYNC_TTL_DAYS` | no | `30` | Days an upload is kept (1–365). An encrypted file that a newer upload still uses is kept as long as that one. |
+| `SYNC_MIN_FREE_MB` | no | `500` | Free disk space the relay always leaves; below it, uploads are refused (`507`). |
+| `SYNC_MAX_OBJ` | no | `1048576` | Largest encrypted piece per request, in bytes (65536–1048576). Set `524288` if your proxy refuses 1 MB request bodies (see [Updating to relay 1.2](#updating-to-relay-12-uploadget), step 6). |
+| `SYNC_SWEEP_MS` | no | `21600000` | How often expired uploads are deleted (every 6 hours; the first time 30 s after the start). |
+| `SYNC_MAX_DEVICES` | no | `32` | How many computers may use Upload/Get on this relay (1–256). |
+
+A `SYNC_*` value that is out of range is logged as a `WARN` and replaced by its default.
 
 Make a key:
 
@@ -102,6 +118,10 @@ PORT=8080
 # WEB_ROOT=./web
 # RELAY_DATA=./data
 # RELAY_DEFAULT_MACHINE=<the main PC's machineId>
+# Upload/Get (relay 1.2); the defaults suit most servers:
+# SYNC_QUOTA_MB=512
+# SYNC_TTL_DAYS=30
+# SYNC_MAX_OBJ=1048576
 ```
 
 Create the state folder once (the relay creates it too, if it may):
@@ -119,11 +139,13 @@ cd relay
 npm start            # = node server.js
 ```
 
-It logs `TermPocket relay 1.1.0 on 127.0.0.1:8080, web …/relay/web, data …/relay/data`. Check it locally:
+It logs `TermPocket relay 1.2.0 on 127.0.0.1:8080, web …/relay/web, data …/relay/data`, then
+`sync: ready (epoch …, 0 device(s), quota 512 MB, uploads kept 30 days, objects ≤ 1048576 bytes)`. Check it
+locally:
 
 ```sh
 curl http://127.0.0.1:8080/healthz
-# {"ok":true,"relay":"1.1.0","multi":true,"pcOnline":false}
+# {"ok":true,"relay":"1.2.0","multi":true,"pcOnline":false,"sync":1}
 ```
 
 Keep it running with one of the options below.
@@ -148,8 +170,9 @@ RestartSec=3
 # EnvironmentFile=/opt/TermPocket/relay/.env
 NoNewPrivileges=true
 ProtectSystem=strict
-# the only folder the relay writes (RELAY_DATA: machines.json). Create it first (owned by the User above);
-# the leading "-" lets the unit start without it (the relay then keeps the list in memory and logs a WARN)
+# the only folder the relay writes (RELAY_DATA: machines.json and the Upload/Get storage sync/). Create it
+# first (owned by the User above); the leading "-" lets the unit start without it (the relay then keeps the
+# list in memory, turns Upload/Get off and logs a WARN)
 ReadWritePaths=-/opt/TermPocket/relay/data
 ProtectHome=true
 PrivateTmp=true
@@ -182,9 +205,9 @@ FROM node:24-alpine
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-fund --no-audit
-COPY server.js ./
+COPY server.js sync.js ./
 COPY web ./web
-# RELAY_DATA (machines.json): owned by the node user, so a new volume mounted here is writable too
+# RELAY_DATA (machines.json, sync/): owned by the node user, so a new volume mounted here is writable too
 RUN mkdir -p /app/data && chown node:node /app/data && chmod 700 /app/data
 ENV HOST=127.0.0.1
 USER node
@@ -198,8 +221,9 @@ docker run -d --name termpocket-relay --restart unless-stopped \
   --network host --env-file .env -v termpocket-relay-data:/app/data termpocket-relay
 ```
 
-The volume keeps `machines.json` (the default PC) across container rebuilds; it must be writable by the
-image's `node` user (a new named volume takes the folder's owner from the image, so it is).
+The volume keeps `machines.json` (the default PC) and the Upload/Get storage (`sync/`) across container
+rebuilds; it must be writable by the image's `node` user (a new named volume takes the folder's owner from
+the image, so it is).
 
 Use `--network host` with the reverse proxy on the same machine. The relay trusts the client address in
 `X-Forwarded-For` only when the proxy connects **from loopback**; behind Docker's bridge network (`-p
@@ -219,15 +243,23 @@ and put their own HTTPS proxy in front of it:
    Let's Encrypt certificate in the panel. Make sure the proxy passes WebSocket upgrades.
 3. Start the relay with the host's tools (its Node.js app manager, `pm2`, or a cron `@reboot` entry such as
    `@reboot cd ~/TermPocket/relay && node server.js >> relay.log 2>&1`). Make sure `relay/data` exists and
-   is writable by the user the relay runs as.
+   is writable by the user the relay runs as. A cron job that starts the relay again every few minutes is
+   fine too: a second copy finds the port taken and exits without touching `relay/data`.
 4. If the host's proxy does not connect from `127.0.0.1`, the relay sees every client as the proxy's address
    (see the Docker note above): the limits then apply to all clients together.
+5. Check the account's **disk quota**: it must hold `SYNC_QUOTA_MB` (512 MB by default) on top of what you
+   already use. When the disk or the quota is full, uploads are refused (`507`); everything else keeps
+   working.
+6. Many panels cap request bodies at 1 MB: test it once ([Updating to relay 1.2](#updating-to-relay-12-uploadget),
+   step 6) and set `SYNC_MAX_OBJ=524288` if the test fails.
 
 ## 4. HTTPS reverse proxy
 
 The proxy must: terminate TLS for your domain, forward everything to `http://127.0.0.1:<PORT>`, pass
 WebSocket upgrades, keep connections open for hours (the relay pings every 25 s, so a 60 s idle timeout is
-enough), and append the client address to `X-Forwarded-For`.
+enough), append the client address to `X-Forwarded-For`, and accept request bodies of at least **1.1 MB**
+for Upload/Get (one encrypted piece of up to 1 MB per request: Caddy has no limit by default, nginx needs
+`client_max_body_size` as below). If you cannot raise the proxy's limit, set `SYNC_MAX_OBJ=524288`.
 
 ### Caddy
 
@@ -255,7 +287,8 @@ server {
     ssl_certificate     /etc/letsencrypt/live/pc.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/pc.example.com/privkey.pem;
 
-    client_max_body_size 1m;
+    # Upload/Get sends encrypted pieces of up to 1 MB (SYNC_MAX_OBJ) per request
+    client_max_body_size 2m;
 
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -284,7 +317,7 @@ Check from anywhere:
 
 ```sh
 curl https://pc.example.com/healthz
-# {"ok":true,"relay":"1.1.0","multi":true,"pcOnline":false}
+# {"ok":true,"relay":"1.2.0","multi":true,"pcOnline":false,"sync":1}
 ```
 
 The relay answers `/healthz` with `Access-Control-Allow-Origin: *` (the desktop app reads it to show
@@ -339,10 +372,36 @@ Relay 1.1 serves several PCs with the same `RELAY_KEY`, for example your desktop
   10 minutes).
 - "Old phone links open this PC" in the app (Welcome › This PC) makes the PC it runs on the default.
 - Check a PC: `curl "https://pc.example.com/healthz?m=<machineId>"` →
-  `{"ok":true,"relay":"1.1.0","multi":true,"online":true,"pcOnline":true,"lastSeen":…,"default":true}`.
+  `{"ok":true,"relay":"1.2.0","multi":true,"online":true,"pcOnline":true,"lastSeen":…,"default":true,"sync":1}`.
 
 A relay **1.0** ignores all of this and keeps a single PC: two PCs with the same relay would push each
 other out (each retries only every 30 s after being replaced). Update the relay first.
+
+## Upload/Get storage (relay 1.2)
+
+With Upload/Get, a computer **uploads** changed files of a repository and your other computers **get** them
+(see the [user guide](user-guide.md)). Relay 1.2 keeps those uploads for `SYNC_TTL_DAYS` (30) days in
+`RELAY_DATA/sync/`:
+
+- **Everything is encrypted on the computer** with your sync key (AES-256-GCM). The key never reaches the
+  relay or the proxy; the relay stores only ciphertext. Without the key nobody (the server, its admin, a
+  holder of the relay key) can read file names, contents, branch names or commit messages.
+- What the relay **can** see: which computers use it (machine id and name), when they upload, how big each
+  upload is, and random-looking repository tags (32 hex characters derived from the key: uploads of one
+  repository share a tag, but the repository cannot be identified from it).
+- Each computer has its **own credential** (`TP-Sync`): the computer with `relay.json` registers itself with
+  the relay key and registers your other computers when you pair them (a computer without the relay key
+  never receives it). The relay stores only a hash of each credential. Removing a computer in the app
+  (Welcome › Upload/Get › Sync devices) stops its credential at once.
+- Limits: `SYNC_QUOTA_MB` in total, one encrypted piece of at most `SYNC_MAX_OBJ` (1 MB) per request,
+  `SYNC_MAX_DEVICES` computers, 600 requests a minute per computer, 10 bad credentials per address in 10
+  minutes. A full quota or disk refuses new uploads (`507`); remote access keeps working.
+- Layout: `sync/meta.json`, `sync/devices.json`, `sync/log/<day>.jsonl` (the upload records, one file per
+  day), `sync/idx/` (one index per repository tag), `sync/obj/` (the encrypted pieces), `sync/tmp/`. Folders
+  are `0700`, files `0600`. Expired days and pieces are deleted every `SYNC_SWEEP_MS`. A backup is optional:
+  losing the folder loses only uploads nobody has got yet.
+- `SYNC=0` turns it off. The app then says the server has no Upload/Get; **Get directly from an online PC**
+  (which stores nothing on the relay) still works.
 
 ## Updating
 
@@ -372,7 +431,7 @@ app on your PCs:
 5. Optional: `RELAY_DEFAULT_MACHINE=<the desktop's machineId>` in `.env` (the `"machineId"` of
    `%APPDATA%\TermPocket\config.json` on that PC).
 6. Restart the relay the way it runs today.
-7. Check `curl https://pc.example.com/healthz` → `"relay":"1.1.0"`, `"multi":true`, `"pcOnline":true` (a PC
+7. Check `curl https://pc.example.com/healthz` → `"relay":"1.1.0"` (or newer), `"multi":true`, `"pcOnline":true` (a PC
    with the older app is in the "legacy" slot; phones still work). Open an old phone once: it must connect.
 8. Then update the app on the main PC; check
    `curl "https://pc.example.com/healthz?m=<desktop machineId>"` → `"online":true,"default":true`, and an
@@ -384,6 +443,45 @@ app on your PCs:
 11. If a computer that received the relay key (Devices shows "had your relay key") is lost or revoked: set
     a new `RELAY_KEY` in `.env`, restart the relay, and put the new key into `relay.json` on every PC that
     uses it.
+
+### Updating to relay 1.2 (Upload/Get)
+
+Relay 1.2 adds the Upload/Get storage and works with every older app, so update the relay **before** the
+app on your computers:
+
+1. Back up `relay/.env` and the current `relay/server.js` (rolling back = copying it back and restarting;
+   relay 1.1 ignores `data/sync/`).
+2. Upload `relay/server.js`, **`relay/sync.js` (a new file)**, `relay/package.json` and
+   `relay/package-lock.json`. There is no new dependency: `npm ci --omit=dev` is not needed (running it is
+   harmless). Docker: the Dockerfile above copies `sync.js` too (`COPY server.js sync.js ./`); rebuild the
+   image.
+3. `RELAY_DATA` must be writable (as for 1.1, step 4 above); the relay creates `data/sync/` (`0700`) when it
+   starts.
+4. Optional, in `.env`: `SYNC_QUOTA_MB`, `SYNC_TTL_DAYS`, `SYNC_MIN_FREE_MB`, `SYNC_MAX_OBJ` (see
+   [2. Configure it](#2-configure-it)).
+5. Restart the relay; its log shows `sync: ready (…)`. Check `curl https://pc.example.com/healthz` →
+   `"relay":"1.2.0"`, `"sync":1`. `"sync":0` means it is off and the relay log says why (`SYNC=0`, or
+   `RELAY_DATA` is not writable or lies inside `WEB_ROOT`).
+6. **Proxy body check** (once, after the app on one computer is updated): Welcome › Upload/Get › **Test
+   upload size**. It uploads one random 1 MB piece (nothing is removed; it expires after `SYNC_TTL_DAYS`).
+   If it reports that the proxy refuses 1 MB uploads (the proxy answered `413` or dropped the connection),
+   raise the proxy's body limit (nginx: `client_max_body_size 2m;`) or set `SYNC_MAX_OBJ=524288` in `.env`
+   and restart the relay; the app reads the new limit by itself. The same check without the app:
+   ```sh
+   head -c 1048576 /dev/urandom > /tmp/tp-1m.bin
+   curl -s -o /dev/null -w '%{http_code}\n' -X PUT --data-binary @/tmp/tp-1m.bin \
+     https://pc.example.com/sync/v1/obj/0000000000000000000000000000000000000000000000000000000000000000
+   ```
+   `413` means the proxy refuses 1 MB bodies. `401` means the body got through to the relay (which refuses
+   it: no credential). Some proxies answer `502` instead of `401` here, because the relay drops a refused
+   upload without reading it; that also means the proxy let the size through (step 5 already showed the
+   relay is up). Each run counts as one bad credential for your address (10 in 10 minutes block it for a
+   while), so prefer the app's **Test upload size**.
+7. Check that the disk (or the account's quota on a shared host) holds `SYNC_QUOTA_MB` plus the 500 MB the
+   relay leaves free. When a quota the relay cannot see is reached, uploads are refused (`507`).
+8. Then update the app on your computers. Rollback: restore the old `server.js`, delete `sync.js` and
+   restart; the app then says the server needs relay 1.2 for Upload/Get and everything else works as
+   before. `data/sync/` can stay or be deleted.
 
 ## Security notes
 
@@ -411,6 +509,13 @@ app on your PCs:
   are not secrets; `/healthz` never lists them.
 - The relay compares the key in constant time, serves only files inside `WEB_ROOT` (no dot-files, no path
   traversal) and sends `nosniff`, `no-referrer`, `X-Frame-Options: DENY` and HSTS headers.
+- **Upload/Get (relay 1.2)** stores only ciphertext: the sync key stays on your computers. The relay (and
+  anyone with access to the server) sees which computers upload, when, how much, and opaque repository
+  tags, never names or contents. A computer's `TP-Sync` credential lets it store and fetch encrypted
+  uploads until it is removed; it cannot read them without the sync key and gives no access to any PC. The
+  relay key can register and remove sync computers and empty the storage. `/sync/v1` answers `401` before
+  reading any request body, writes nothing for unauthenticated requests, and serves only files of
+  `RELAY_DATA/sync/obj` by their 64-hex id.
 - Keep the relay process unprivileged (the systemd unit above), keep Node.js updated, and don't run other
   untrusted sites on the same domain.
 - The tray monitor and the dashboard show whether the relay is connected and notify you when a **new
@@ -435,4 +540,8 @@ More: [security.md](security.md).
 | Relay log: `RELAY_DATA … is not writable` | Create `relay/data` and give the relay's user write access (systemd: `ReadWritePaths`, Docker: a volume). Until then the default PC is chosen again after each restart. |
 | Phone gets `4504 PC did not answer` | The PC did not open its data socket within 15 s: the PC is asleep or its connection is very slow. |
 | Blank page or missing styles from the relay | `relay/web` is missing or has no `vendor/` folder (see step 1). |
+| `/healthz` says `"sync":0`, or the app says the server has no Upload/Get | The relay log line `sync: off: …` says why: `SYNC=0` in `.env`, or `RELAY_DATA` is not writable or lies inside `WEB_ROOT`. A relay older than 1.2 has no `"sync"` field at all: update it ([Updating to relay 1.2](#updating-to-relay-12-uploadget)). |
+| Upload: "your server's proxy refuses 1 MB uploads" / `413` | The proxy caps request bodies: nginx `client_max_body_size 2m;`, or set `SYNC_MAX_OBJ=524288` and restart the relay. |
+| Upload: the server is full (`507`) | `SYNC_QUOTA_MB` is used up, or the disk has less than `SYNC_MIN_FREE_MB` free. Raise the quota, free disk space, or wait: uploads expire after `SYNC_TTL_DAYS`. |
+| Relay log: `sync: bad credential from …` | A removed computer, or an old credential. After 10 in 10 minutes that address waits (`429`). In the app: Welcome › Upload/Get › "this computer was removed: Set up again". |
 | Connections drop after about a minute | The proxy's idle timeout is too short; set `proxy_read_timeout 3600s` (nginx) or the panel's equivalent. |

@@ -12,6 +12,9 @@
 //              Start at sign-in, and the card that moves the previous TermPocket install into the
 //              app (Move / Not now / Revert)
 //   Devices    paired devices, legacy pairing, pending requests (devices.js; this PC's windows)
+//   Upload/Get the sync key (show / enter / rotate / forget the sync code), the server, Test upload
+//              size, the sync devices (M4 §12.7; this PC's windows, when its TermPocket has `sync`);
+//              This PC › Pair a computer… shows the 38-character computer code (pairing + sync key)
 //   PCs        other PCs: status, route, Add a PC by pairing code, Remove, Pair again (pcs.js)
 //
 // Everything OS-level goes through `bridge` (apps/desktop/ui/workbench.js, Tauri invoke), so this
@@ -20,12 +23,13 @@
 // (installMachineStatus). Remote strings (host names, URLs, details) are rendered with
 // textContent only (h() children).
 
-import { h, setChildren } from '../ui.js';
+import { h, setChildren, copyText } from '../ui.js';
 import { ci, linkCss } from './base.js';
 import { cloneRepository, folderName } from './folders.js';
 import { createPcs } from './pcs.js';
 import { renderDevicesCard, installDeviceNotices } from './devices.js';
 import { offlineText, othersOpenOn, routeLabel } from '../routes.js';
+import { splitCode, normalizeAnyCode, formatSyncCode, formatComputerCode, kidText, agoText } from './sync.js';
 
 // Shown only when the PC has no file services (the previous TermPocket install serves it, or an
 // older version): folders open through the services (PROTOCOL §10.7).
@@ -249,8 +253,9 @@ export function installWelcome(wb, bridge) {
   const migSlot = h('div', { class: 'tpw-slot' });
   const pcSlot = h('div', { class: 'tpw-slot' });
   const devicesSlot = h('div', { class: 'tpw-slot' });
+  const syncSlot = h('div', { class: 'tpw-slot' });
   const machinesSlot = h('div', { class: 'tpw-slot' });
-  const sideCol = h('div', { class: 'tpw-col' }, migSlot, pcSlot, devicesSlot, machinesSlot);
+  const sideCol = h('div', { class: 'tpw-col' }, migSlot, pcSlot, devicesSlot, syncSlot, machinesSlot);
   page.append(closeBtn, h('div', { class: 'tpw-inner' },
     h('header', { class: 'tpw-head' },
       h('span', { class: 'tpw-mark', 'aria-hidden': 'true' }, h('span', null, '>'), h('i', null, '_')),
@@ -282,9 +287,9 @@ export function installWelcome(wb, bridge) {
     const wasHidden = page.hidden;
     page.hidden = !on;
     closeBtn.hidden = !hasEditors();
-    if (wasHidden && on) pcs.refresh();
+    if (wasHidden && on) { pcs.refresh(); loadSync(); }
   }
-  function show() { forced = true; render(); sync(); }
+  function show() { forced = true; render(); sync(); loadSync(); }
   function hide() { forced = false; sync(); if (!page.hidden) return; wb.focusEditor(); }
   try { wb.editors.onTabsChange(() => { if (hasEditors()) forced = false; sync(); }); } catch { /* older editor service */ }
 
@@ -433,9 +438,407 @@ export function installWelcome(wb, bridge) {
     card.append(h('div', { class: 'tpw-actions' },
       button('Pair a device…', { primary: true, disabled: st.engine !== 'running' && st.engine !== 'legacy',
         title: st.engine === 'running' || st.engine === 'legacy' ? 'Show a pairing code (and its QR code) for a phone or another computer' : 'TermPocket is not running',
-        onClick: () => run(bridge.pairDevice()) })),
+        onClick: () => run(bridge.pairDevice()) }),
+      syncAvailable() && engineHasDevices()
+        ? button('Pair a computer…', { disabled: st.engine !== 'running' || pairingComputer,
+          title: 'A 38-character code for another computer with the TermPocket app: the pairing and your sync key (Upload/Get) in one',
+          onClick: () => run(pairComputer()) })
+        : null),
+    computerCodeBox(),
     h('label', { class: 'tpw-check' }, autostartBox, h('span', null, 'Start TermPocket when I sign in (keeps phone access and terminals available)')));
     return card;
+  }
+
+  /* -------------------------------------------------------------- Pair a computer… (M4 §12.7) */
+  let computerCode = null;   // {code, expiresAt, withSync} while shown
+  let computerTimer = 0;
+  let pairingComputer = false;
+  /** pair.begin + the sync code → the 38-character computer code (10 without a sync key). */
+  async function pairComputer() {
+    if (pairingComputer) return;
+    pairingComputer = true;
+    renderThisPcSlot();
+    try {
+      let key;
+      try { key = await wb.app.syncKey.status(); } catch (err) { key = { state: 'error', detail: errText(err) }; }
+      let sync = null;
+      if (key && key.state === 'set') {
+        sync = (await wb.app.syncKey.code()).code;
+      } else if (key && key.state === 'locked') {
+        throw new Error('The sync key is locked: allow TermPocket in the keychain, then try again.');
+      } else {
+        const damaged = key && key.state === 'error';
+        const i = await wb.dialog({
+          message: damaged ? 'The sync key on this computer cannot be read.' : 'Create a sync key for Upload/Get?',
+          detail: damaged
+            ? 'The other computer gets the pairing only. Fix the key in Welcome › Upload/Get (enter the sync code again) to give it Upload/Get.'
+            : 'The computer code carries your sync key, so the other computer can Upload and Get with this PC. Without a key it gets the pairing only.',
+          buttons: damaged ? ['Pair without Upload/Get', 'Cancel'] : ['Create Sync Key', 'Pair without Upload/Get', 'Cancel'],
+          type: 'info', cancelId: damaged ? 1 : 2,
+        });
+        if (damaged ? i !== 0 : i !== 0 && i !== 1) return;
+        if (!damaged && i === 0) {
+          sync = (await wb.app.syncKey.create()).code;
+          loadSync();
+        }
+      }
+      const b = await conn.request('pair.begin', {}, { timeout: 10000 });
+      const pair = splitCode(b && b.code).pair;
+      if (!pair) throw new Error('TermPocket did not make a pairing code: try again.');
+      const syncPart = sync ? normalizeAnyCode(sync) : null;
+      const expiresAt = Number(b.expiresAt) > Date.now() ? Number(b.expiresAt) : Date.now() + 10 * 60 * 1000;
+      computerCode = { code: syncPart ? pair + syncPart : pair, expiresAt, withSync: !!syncPart };
+      clearTimeout(computerTimer);
+      // On expiry the code (and the sync key in it) is dropped from this page, not only hidden.
+      computerTimer = setTimeout(() => {
+        if (computerCode) computerCode = { ...computerCode, code: '' };
+        renderThisPcSlot();
+      }, Math.max(0, Math.min(expiresAt - Date.now() + 200, 11 * 60 * 1000)));
+    } finally {
+      pairingComputer = false;
+      renderThisPcSlot();
+    }
+  }
+  function computerCodeBox() {
+    const c = computerCode;
+    if (!c) return null;
+    const expired = !c.code || Date.now() >= c.expiresAt;
+    const until = new Date(c.expiresAt);
+    const hhmm = `${String(until.getHours()).padStart(2, '0')}:${String(until.getMinutes()).padStart(2, '0')}`;
+    const shown = c.withSync ? formatComputerCode(c.code) : `${c.code.slice(0, 5)}-${c.code.slice(5)}`;
+    return h('div', { class: ['tpw-offer', 'tpw-computer-code'] },
+      h('div', { class: 'tpw-sub-h' }, 'Pair a computer'),
+      expired
+        ? h('p', { class: 'tpw-result tone-warn' }, 'This code has expired: make a new one.')
+        : h('div', { class: 'tpw-code-big', 'aria-label': 'Computer pairing code' }, shown),
+      expired ? null : h('p', null, c.withSync
+        ? 'On the other computer: Welcome › PCs › Add a PC, type your relay\'s address and this code. The last 28 characters are your sync key: they never leave that computer.'
+        : 'On the other computer: Welcome › PCs › Add a PC, type your relay\'s address and this code.'),
+      expired ? null : h('p', { class: 'tpw-note' }, `Valid until ${hhmm}, once. This PC asks before the computer is added.`),
+      h('div', { class: 'tpw-actions' },
+        button('New code', { onClick: () => run(pairComputer()) }),
+        expired ? null : button('Copy', { onClick: () => run(copyText(shown).then((ok) => { if (!ok) wb.notify('Copy failed', { severity: 'error' }); })) }),
+        button('Hide', { onClick: () => { computerCode = null; clearTimeout(computerTimer); renderThisPcSlot(); } })));
+  }
+
+  /* -------------------------------------------------------------- Upload/Get (M4 §12.7) */
+  // The sync key lives in this computer's keychain (wb.app.syncKey, Tauri); the server credentials in
+  // the engine (syncnet.*, this PC's own socket). Only in windows of this computer.
+  const syncUi = {
+    key: null, server: null, devices: null, devicesError: '', error: '', loading: false, busy: false, pcs: [],
+    reveal: null, entering: false, enterError: '', note: null, seq: 0,
+  };
+  let syncCodeInput = null; // the Enter sync code field while that form is open
+  const syncAvailable = () => bridge.machine.local && !!(wb.app && wb.app.syncKey)
+    && !!(conn.info && Array.isArray(conn.info.features) && conn.info.features.includes('sync'));
+  const syncnet = (m, p = {}, timeout = 15000) => conn.request(m, p, { timeout });
+  const mbOf = (n) => Math.max(0, Math.round((Number(n) || 0) / 1048576));
+
+  /** Reads the key and the server while the page is shown (a keychain read can prompt on macOS). */
+  async function loadSync() {
+    if (!syncAvailable() || page.hidden) { renderSync(); return; }
+    const my = ++syncUi.seq;
+    syncUi.loading = true;
+    renderSync();
+    let key = null;
+    let server = null;
+    let devices = null;
+    let devicesError = '';
+    let error = '';
+    try { key = await wb.app.syncKey.status(); } catch (err) { key = { state: 'error', detail: errText(err) }; }
+    try { server = await syncnet('syncnet.status'); } catch (err) { error = errText(err); }
+    if (server && server.state === 'ok') {
+      try {
+        const r = await syncnet('syncnet.devices');
+        devices = r && Array.isArray(r.devices) ? r.devices : [];
+      } catch (err) { devicesError = errText(err); }
+    }
+    let pcsList = [];
+    if (server && (server.state === 'none' || server.state === 'revoked')) pcsList = await savedPcs().catch(() => []);
+    if (my !== syncUi.seq) return;
+    Object.assign(syncUi, { key, server, devices, devicesError, error, loading: false, pcs: pcsList });
+    renderSync();
+    renderThisPcSlot();
+  }
+
+  /** Run a card action: busy while it runs, errors under the card, then reload. */
+  async function syncAct(fn, { reload = true } = {}) {
+    if (syncUi.busy) return;
+    syncUi.busy = true;
+    syncUi.note = null;
+    renderSync();
+    try {
+      await fn();
+    } catch (err) {
+      syncUi.note = { tone: 'err', text: errText(err) };
+    } finally {
+      syncUi.busy = false;
+      renderSync();
+      if (reload) loadSync();
+    }
+  }
+
+  function revealCode(code) {
+    syncUi.reveal = { code: String(code || '') };
+    renderSync();
+  }
+
+  async function turnOnSync() {
+    if (syncUi.server && syncUi.server.state === 'ok') {
+      let list = syncUi.devices;
+      try { const r = await syncnet('syncnet.devices'); list = r && Array.isArray(r.devices) ? r.devices : list; } catch { /* use what we have */ }
+      if ((Array.isArray(list) ? list : []).some((d) => d && !d.you && typeof d.kid === 'string' && d.kid)) {
+        const i = await wb.dialog({
+          message: 'Your other PCs already use a sync key.',
+          detail: 'Enter its sync code (shown on that PC in Welcome › Upload/Get › Show sync code).',
+          buttons: ['Enter Sync Code…', 'Cancel'], type: 'info', cancelId: 1,
+        });
+        if (i === 0) { syncUi.entering = true; syncUi.enterError = ''; }
+        return;
+      }
+    }
+    const r = await wb.app.syncKey.create();
+    revealCode(r && r.code);
+  }
+
+  async function setSyncCode(text) {
+    const { sync } = splitCode(text);
+    if (!sync) {
+      const n = (normalizeAnyCode(text) || '').length;
+      syncUi.enterError = n && n !== 28 ? `That sync code is not complete (28 characters; this one has ${n}).` : 'Enter the 28-character sync code of your other PC.';
+      renderSync();
+      return;
+    }
+    const k = syncUi.key;
+    if (k && (k.state === 'set' || k.state === 'error')) {
+      const i = await wb.dialog({
+        message: 'Replace this computer\'s sync key?',
+        detail: 'Uploads made with the old key can no longer be read here.',
+        buttons: ['Replace Key', 'Cancel'], type: 'warning', cancelId: 1,
+      });
+      if (i !== 0) return;
+    }
+    await syncAct(async () => {
+      try {
+        const r = await wb.app.syncKey.set(sync);
+        syncUi.entering = false;
+        syncUi.enterError = '';
+        syncUi.note = { tone: 'ok', text: `Sync key set: ${kidText(r && r.kid)}.` };
+      } catch (err) {
+        syncUi.enterError = errText(err); // the host's text ("… has a typo …") verbatim
+      }
+    });
+  }
+
+  async function rotateSyncKey() {
+    const i = await wb.dialog({
+      message: 'Rotate the sync key?',
+      detail: 'A new key makes every upload on your server unreadable and clears it. Each of your other computers then needs the new sync code.',
+      buttons: ['Rotate Key', 'Cancel'], type: 'warning', cancelId: 1,
+    });
+    if (i !== 0) return;
+    await syncAct(async () => {
+      const r = await wb.app.syncKey.rotate();
+      syncUi.reveal = { code: r && r.code };
+    });
+  }
+
+  async function forgetSyncKey() {
+    const i = await wb.dialog({
+      message: 'Forget the sync key on this computer?',
+      detail: 'Upload and Get stop here until you enter the sync code again. Your other computers keep their key.',
+      buttons: ['Forget', 'Cancel'], type: 'warning', cancelId: 1,
+    });
+    if (i !== 0) return;
+    await syncAct(async () => {
+      await wb.app.syncKey.forget();
+      syncUi.reveal = null;
+    });
+  }
+
+  /** The other PCs saved on this computer (the candidates for "Use DESKTOP-PC's server"). */
+  async function savedPcs() {
+    const list = await bridge.machinesList();
+    return (Array.isArray(list) ? list : []).filter((m) => m && typeof m.id === 'string' && m.id !== 'local' && m.local !== true);
+  }
+  /** "Use DESKTOP-PC's server": enrol this computer through a saved PC, then syncnet.set. */
+  async function useOtherServer() {
+    const pcsList = await savedPcs();
+    if (!pcsList.length) { syncUi.note = { tone: 'warn', text: 'Add your other PC first (PCs › Add a PC), then use its server.' }; return; }
+    let pick = pcsList[0];
+    if (pcsList.length > 1) {
+      const it = await wb.quickPick(pcsList.map((m) => ({ label: String(m.name || 'A PC'), value: m })), { placeholder: 'Use the server of which PC?' });
+      pick = it && it.value;
+      if (!pick) return;
+    }
+    const cred = await bridge.syncEnroll(pick.id);
+    await syncnet('syncnet.set', { url: cred.url, id: cred.id, secret: cred.secret }, 20000);
+    syncUi.note = { tone: 'ok', text: `This computer now uses ${pick.name || 'that PC'}'s server for Upload/Get.` };
+  }
+
+  const relayOnHere = () => {
+    const st = bridge.status();
+    return !!(st && st.relay && st.relay.state && st.relay.state !== 'off');
+  };
+
+  async function setUpServer() {
+    if (relayOnHere()) {
+      const r = await syncnet('syncnet.ensure', {}, 30000);
+      if (r && r.state === 'ok') { syncUi.note = { tone: 'ok', text: 'Upload/Get uses this PC\'s relay.' }; return; }
+      const others = await savedPcs().catch(() => []);
+      if (!others.length) {
+        const why = r && typeof r.state === 'string' && r.state !== 'ok' ? ` (server: ${r.state}${typeof r.detail === 'string' && r.detail ? `, ${r.detail}` : ''})` : '';
+        syncUi.note = { tone: 'warn', text: `This PC's relay could not be set up for Upload/Get${why}.` };
+        return;
+      }
+    }
+    await useOtherServer();
+  }
+
+  async function testUploadSize() {
+    const r = await syncnet('syncnet.status', { probeSize: true }, 70000);
+    const p = r && r.probe;
+    if (p === 'ok') syncUi.note = { tone: 'ok', text: `Test upload: ok (${Math.round((Number(r.limits && r.limits.obj) || 1048576) / 1024)} KB went through).` };
+    else if (p === 'too-big') syncUi.note = { tone: 'err', text: 'Your server\'s proxy refuses 1 MB uploads: set SYNC_MAX_OBJ=524288 on the relay (docs/relay.md).' };
+    else syncUi.note = { tone: 'err', text: `The test upload failed${r && r.state && r.state !== 'ok' ? ` (server: ${r.state})` : ''}.` };
+  }
+
+  async function removeSyncDevice(d) {
+    const name = String(d.name || 'That computer');
+    const i = await wb.dialog({
+      message: `Remove ${name} from Upload/Get?`,
+      detail: `${name} can no longer Upload or Get. To be safe, also rotate the sync key.`,
+      buttons: ['Remove', 'Cancel'], type: 'warning', cancelId: 1,
+    });
+    if (i !== 0) return;
+    await syncAct(() => syncnet('syncnet.remove', { id: d.id }));
+  }
+
+  function renderSync() {
+    if (!syncAvailable()) { setChildren(syncSlot); return; }
+    const u = syncUi;
+    const busy = u.busy;
+    const card = h('section', { class: ['tpw-card', 'tpw-sync'] }, h('h2', null, 'Upload/Get'));
+    const k = u.key;
+    const kid = k && k.state === 'set' && typeof k.kid === 'string' ? k.kid.toLowerCase() : null;
+    // Other keys first: uploads this computer cannot read.
+    if (kid && Array.isArray(u.devices)) {
+      for (const d of u.devices) {
+        if (!d || d.you || typeof d.kid !== 'string' || !d.kid || d.kid.toLowerCase() === kid) continue;
+        const name = String(d.name || 'another computer');
+        card.append(statusRow('warning', 'warn', `Uploads from ${name} use a different sync key. Enter ${name}'s sync code here.`));
+      }
+    }
+    // Key
+    if (!k) card.append(statusRow('sync', 'off', 'Sync key: checking…'));
+    else if (k.state === 'set') card.append(statusRow('lock', 'ok', `Sync key: ${kidText(kid)} (set)`));
+    else if (k.state === 'locked') card.append(statusRow('lock', 'warn', 'Sync key: locked — allow TermPocket in the keychain.'));
+    else if (k.state === 'error') card.append(statusRow('error', 'err', `Sync key: cannot be read${k.detail ? ` (${k.detail})` : ''}. Enter the sync code again.`));
+    else card.append(statusRow('circle-large-outline', 'off', 'Sync key: none on this computer. Upload and Get send your files encrypted through your server.'));
+    const keyActs = [];
+    if (k && k.state === 'set') {
+      keyActs.push(
+        button('Show sync code', { disabled: busy, onClick: () => syncAct(async () => { const r = await wb.app.syncKey.code(); u.reveal = { code: r && r.code }; }, { reload: false }) }),
+        button('Enter sync code…', { disabled: busy, onClick: () => { u.entering = true; u.enterError = ''; renderSync(); } }),
+        button('Rotate sync key…', { disabled: busy, onClick: () => rotateSyncKey() }),
+        button('Forget on this computer', { disabled: busy, onClick: () => forgetSyncKey() }));
+    } else if (k && k.state === 'locked') {
+      keyActs.push(button('Try again', { disabled: busy, onClick: () => loadSync() }));
+    } else if (k) {
+      keyActs.push(
+        button('Turn on Upload/Get', { primary: true, disabled: busy, onClick: () => syncAct(() => turnOnSync()) }),
+        button('Enter sync code…', { disabled: busy, onClick: () => { u.entering = true; u.enterError = ''; renderSync(); } }));
+    }
+    if (keyActs.length) card.append(h('div', { class: 'tpw-actions' }, ...keyActs));
+    if (u.reveal && u.reveal.code) {
+      const shown = formatSyncCode(u.reveal.code);
+      card.append(h('div', { class: ['tpw-offer', 'tpw-sync-reveal'] },
+        h('div', { class: 'tpw-sub-h' }, 'Sync code'),
+        h('div', { class: 'tpw-code-big', 'aria-label': 'Sync code' }, shown),
+        h('p', null, 'Type it on your other computers: Welcome › Upload/Get › Enter sync code. Anyone with this code and access to your server can read your uploads.'),
+        h('div', { class: 'tpw-actions' },
+          button('Copy', { onClick: () => run(copyText(shown).then((ok) => { if (!ok) wb.notify('Copy failed', { severity: 'error' }); })) }),
+          button('Hide', { onClick: () => { u.reveal = null; renderSync(); } }))));
+    }
+    if (u.entering) {
+      // One input for the whole time the form is open: re-renders (status events) keep what is typed.
+      if (!syncCodeInput) {
+        syncCodeInput = h('input', {
+          type: 'text', class: ['tpw-input', 'tpw-code'], autocomplete: 'off', spellcheck: false, autocapitalize: 'characters',
+          maxlength: '80', placeholder: 'Sync code (XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX)', 'aria-label': 'Sync code',
+        });
+        syncCodeInput.spellcheck = false;
+        const fresh = syncCodeInput;
+        requestAnimationFrame(() => { if (fresh.isConnected) fresh.focus(); });
+      }
+      const input = syncCodeInput;
+      const form = h('form', { class: 'tpw-form', onSubmit: (e) => { e.preventDefault(); run(setSyncCode(input.value)); } },
+        h('div', { class: 'tpw-sub-h' }, 'Enter sync code'),
+        input,
+        u.enterError ? h('p', { class: ['tpw-result', 'tone-err'] }, u.enterError) : null,
+        h('div', { class: 'tpw-actions' },
+          h('button', { type: 'submit', class: ['wb-btn', 'primary', 'small'], disabled: busy }, 'Set Key'),
+          button('Cancel', { onClick: () => { u.entering = false; u.enterError = ''; renderSync(); } })),
+        h('p', { class: 'tpw-note' }, 'Shown on your other PC in Welcome › Upload/Get › Show sync code. It stays on this computer (in its keychain).'));
+      card.append(form);
+    } else {
+      syncCodeInput = null;
+    }
+    // Server
+    const srv = u.server;
+    card.append(h('div', { class: 'tpw-sub-h' }, 'Server'));
+    const srvActs = [];
+    if (!srv) {
+      card.append(u.error ? statusRow('error', 'err', `Server: ${u.error}`) : statusRow('sync', 'off', 'Server: checking…'));
+    } else if (srv.state === 'ok') {
+      const used = Number(srv.quota) > 0 ? ` (${mbOf(srv.used)} MB of ${mbOf(srv.quota)} MB used${Number(srv.ttlDays) > 0 ? `, uploads kept ${Number(srv.ttlDays)} days` : ''})` : '';
+      card.append(statusRow('check', 'ok', `Server: ready${used}`));
+      srvActs.push(button('Test upload size', { disabled: busy, onClick: () => syncAct(() => testUploadSize(), { reload: false }) }));
+    } else if (srv.state === 'none') {
+      card.append(statusRow('circle-large-outline', 'off', 'Server: not set up'));
+      if (relayOnHere()) srvActs.push(button('Use this PC\'s relay', { primary: true, disabled: busy, onClick: () => syncAct(() => setUpServer()) }));
+      srvActs.push(button(u.pcs.length === 1 ? `Use ${String(u.pcs[0].name || 'that PC')}'s server` : 'Use another PC\'s server…', {
+        disabled: busy, title: 'Set this computer up on the server of a PC you added under PCs', onClick: () => syncAct(() => useOtherServer()),
+      }));
+    } else if (srv.state === 'old') {
+      card.append(statusRow('warning', 'warn', 'Server: update the relay to 1.2 (docs/relay.md)'));
+    } else if (srv.state === 'off') {
+      card.append(statusRow('warning', 'warn', 'Server: Upload/Get is turned off on your relay (docs/relay.md)'));
+    } else if (srv.state === 'revoked') {
+      card.append(statusRow('error', 'err', 'Server: this computer was removed from Upload/Get'));
+      srvActs.push(button('Set up again', { disabled: busy, onClick: () => syncAct(async () => { await syncnet('syncnet.forget', {}, 10000); await setUpServer(); }) }));
+    } else if (srv.state === 'unreachable') {
+      card.append(statusRow('error', 'err', 'Server: cannot be reached right now'));
+      srvActs.push(button('Check again', { disabled: busy, onClick: () => loadSync() }));
+    } else {
+      card.append(statusRow('info', 'off', `Server: ${srv.state || 'unknown'}`));
+    }
+    if (srvActs.length) card.append(h('div', { class: 'tpw-actions' }, ...srvActs));
+    // Sync devices
+    if (Array.isArray(u.devices) && u.devices.length) {
+      card.append(h('div', { class: 'tpw-sub-h' }, 'Sync devices'));
+      const rows = u.devices.filter(Boolean).map((d) => {
+        const name = String(d.name || d.machineId || 'A computer');
+        const notes = [];
+        if (d.you) notes.push('this computer');
+        else if (Number(d.lastSeen) > 0) notes.push(`seen ${agoText(Number(d.lastSeen))}`);
+        if (typeof d.kid === 'string' && d.kid) notes.push(!kid ? `uses ${kidText(d.kid)}` : d.kid.toLowerCase() === kid ? 'same key ✓' : 'different key');
+        else notes.push('no key yet');
+        let tail = null;
+        if (!d.you && d.removable) tail = button('Remove', { disabled: busy, onClick: () => removeSyncDevice(d) });
+        else if (!d.you) tail = h('span', { class: 'tpw-note tpw-sync-hint' }, 'remove it on the PC that has your relay key');
+        return h('li', { class: 'tpw-sync-device' },
+          ci(d.you ? 'vm' : 'remote'),
+          h('span', { class: 'tpw-entry-text' }, h('span', { class: 'tpw-entry-label' }, name), h('span', { class: 'tpw-entry-sub' }, notes.join(' · '))),
+          tail);
+      });
+      card.append(h('ul', { class: 'tpw-list tpw-sync-devices' }, ...rows));
+    } else if (u.devicesError) {
+      card.append(h('p', { class: 'tpw-note' }, `Sync devices: ${u.devicesError}`));
+    }
+    if (u.note) card.append(h('p', { class: ['tpw-result', `tone-${u.note.tone}`] }, u.note.text));
+    if (u.loading && !busy) card.append(h('p', { class: 'tpw-note' }, 'Checking…'));
+    setChildren(syncSlot, card);
   }
   function renderThisPcSlot() {
     if (!bridge.machine.local) { setChildren(pcSlot); return; }
@@ -628,14 +1031,17 @@ export function installWelcome(wb, bridge) {
     setChildren(migSlot, bridge.machine.local ? renderMigration(st) : null);
     renderThisPcSlot();
     renderDevices();
+    renderSync();
     // The PCs card (pcs.card()) updates itself: a half-filled Add form survives status changes.
   }
 
   bridge.onStatus(() => { if (!page.hidden) render(); else renderDevices(); });
   try {
-    conn.on('ready', () => { render(); loadRecentList(); });
+    conn.on('ready', () => { render(); loadRecentList(); loadSync(); });
     // The file services connect after the engine: Open Folder / Recent appear then.
-    conn.on('features.changed', () => { render(); loadRecentList(); });
+    conn.on('features.changed', () => { render(); loadRecentList(); loadSync(); });
+    // Upload/Get: the key or the server changed (this PC's own events).
+    conn.on('sync.changed', (p) => { if (p && (p.reason === 'key' || p.reason === 'server') && !page.hidden) loadSync(); });
     conn.on('workspace.changed', (p) => { if (p && !p.ws && p.reason === 'recent') loadRecentList(); });
   } catch { /* ignore */ }
   wb.commands.register('workbench.action.openWelcome', 'Welcome', () => show(), { category: 'Help' });
@@ -648,6 +1054,7 @@ export function installWelcome(wb, bridge) {
   loadRecentList();
   render();
   sync();
+  loadSync();
   return {
     show,
     hide,

@@ -5,6 +5,7 @@
 // and passed after `--` with --literal-pathspecs (or as `<ref>:<rel>` to cat-file).
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -98,6 +99,31 @@ static GIT_PATH: Mutex<Option<GitPathCache>> = Mutex::new(None);
 #[cfg(test)]
 static TEST_GIT_ENV: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
 
+/// Fills the test git environment once (a temp global config, no system config); false when git
+/// is missing (the git tests are then skipped). Shared by every module's git tests.
+#[cfg(test)]
+pub(crate) fn test_git_env() -> bool {
+    if let Err(why) = git_path() {
+        eprintln!("git tests skipped: {why}");
+        return false;
+    }
+    let env = TEST_GIT_ENV.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("tp-svc-gitcfg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = dir.join("gitconfig");
+        let text = "[user]\n\tname = Test\n\temail = test@example.com\n\
+                    [init]\n\tdefaultBranch = main\n\
+                    [core]\n\tautocrlf = false\n\
+                    [commit]\n\tgpgsign = false\n";
+        let _ = std::fs::write(&cfg, text);
+        vec![
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+            ("GIT_CONFIG_GLOBAL".to_string(), display(&cfg)),
+        ]
+    });
+    !env.is_empty()
+}
+
 pub(crate) struct GitOut {
     pub code: i32,
     pub stdout: Vec<u8>,
@@ -117,6 +143,8 @@ pub(crate) enum OnTimeout {
 pub(crate) struct RepoLoc {
     pub top: PathBuf,
     pub git_dir: PathBuf,
+    /// The common git dir (`--git-common-dir`, absolute): `git_dir` except in linked worktrees.
+    pub common: PathBuf,
     /// The root relative to `top`, '/'-joined; "" when the root is the top.
     pub sub: String,
 }
@@ -226,16 +254,16 @@ fn no_git(reason: String) -> SvcError {
     SvcError::new("E_NOGIT", format!("Git is not available: {reason}"))
 }
 
-fn require_git() -> Result<(), SvcError> {
+pub(crate) fn require_git() -> Result<(), SvcError> {
     git_path().map(|_| ()).map_err(no_git)
 }
 
-fn git_err(message: String) -> SvcError {
+pub(crate) fn git_err(message: String) -> SvcError {
     SvcError::new("E_GIT", message)
 }
 
 /// `git <sub> failed: <first 500 characters of stderr (or stdout)>`.
-fn git_fail(sub: &str, out: &GitOut) -> SvcError {
+pub(crate) fn git_fail(sub: &str, out: &GitOut) -> SvcError {
     let mut text = out.stderr.trim().to_string();
     if text.is_empty() {
         text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -253,6 +281,19 @@ pub(crate) fn run_git(
     timeout: Duration,
     on_timeout: OnTimeout,
 ) -> Result<GitOut, SvcError> {
+    run_git_env(cwd, args, stdin, timeout, on_timeout, &[])
+}
+
+/// [`run_git`] with extra environment, applied after the location variables are removed (so a
+/// temporary `GIT_INDEX_FILE` reaches git).
+pub(crate) fn run_git_env(
+    cwd: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    on_timeout: OnTimeout,
+    env: &[(&str, &OsStr)],
+) -> Result<GitOut, SvcError> {
     let git = git_path().map_err(no_git)?;
     let mut cmd = Command::new(git);
     cmd.arg("-C").arg(cwd);
@@ -266,6 +307,9 @@ pub(crate) fn run_git(
     // another repository.
     for var in GIT_LOCATION_VARS {
         cmd.env_remove(var);
+    }
+    for &(key, value) in env {
+        cmd.env(key, value);
     }
     if args.contains(&"status") {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
@@ -424,25 +468,38 @@ fn timeout_message(args: &[&str], timeout: Duration) -> String {
 }
 
 /// `run_git` with the usual 20 s deadline, killed on timeout.
-fn git_op(cwd: &Path, args: &[&str]) -> Result<GitOut, SvcError> {
+pub(crate) fn git_op(cwd: &Path, args: &[&str]) -> Result<GitOut, SvcError> {
     run_git(cwd, args, None, OP_TIMEOUT, OnTimeout::Kill)
 }
 
 // ---- repositories --------------------------------------------------------------------------
 
-/// The repository that contains `root`: `rev-parse --show-toplevel --absolute-git-dir`.
+/// The repository that contains `root`: `rev-parse --show-toplevel --absolute-git-dir
+/// --path-format=absolute --git-common-dir`. git < 2.31 has no `--path-format`: then the probe
+/// runs again without it and a relative common dir is made absolute here.
 pub(crate) fn repo_loc(root: &Path) -> RepoProbe {
-    let args = [
+    let mut args = vec![
         "-c",
         "core.fsmonitor=false",
         "rev-parse",
         "--show-toplevel",
         "--absolute-git-dir",
+        "--path-format=absolute",
+        "--git-common-dir",
     ];
     let out = match run_git(root, &args, None, PROBE_TIMEOUT, OnTimeout::Kill) {
         Ok(out) => out,
         Err(e) if e.code == "E_NOGIT" => return RepoProbe::NotARepo,
         Err(e) => return RepoProbe::Refused(e.message),
+    };
+    let out = if out.code != 0 && out.stderr.contains("path-format") {
+        args.retain(|a| *a != "--path-format=absolute");
+        match run_git(root, &args, None, PROBE_TIMEOUT, OnTimeout::Kill) {
+            Ok(out) => out,
+            Err(e) => return RepoProbe::Refused(e.message),
+        }
+    } else {
+        out
     };
     if out.code != 0 {
         // "not a git repository (or any of the parent directories)"; a `.git` that points
@@ -453,9 +510,11 @@ pub(crate) fn repo_loc(root: &Path) -> RepoProbe {
         return RepoProbe::Refused(first_line(&out.stderr));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = text.lines();
-    let (top, git_dir) = match (lines.next(), lines.next()) {
-        (Some(top), Some(git_dir)) => (native_dir(top), native_dir(git_dir)),
+    // A git that does not know `--path-format` may echo it as a line of its own (rev-parse
+    // passes unknown options through) instead of failing.
+    let mut lines = text.lines().filter(|l| !l.starts_with("--path-format"));
+    let (top, git_dir, common) = match (lines.next(), lines.next(), lines.next()) {
+        (Some(top), Some(git_dir), Some(common)) => (native_dir(top), native_dir(git_dir), common),
         _ => return RepoProbe::Refused("git rev-parse did not name the folder".to_string()),
     };
     // Never treat the root as the top when it is not under it: a subfolder view would then
@@ -464,8 +523,34 @@ pub(crate) fn repo_loc(root: &Path) -> RepoProbe {
         let msg = format!("git names {} as the repository folder", display(&top));
         return RepoProbe::Refused(msg);
     }
+    let common = common_dir(root, &top, common);
     let sub = rel_after(root, &top);
-    RepoProbe::Repo(RepoLoc { top, git_dir, sub })
+    RepoProbe::Repo(RepoLoc {
+        top,
+        git_dir,
+        common,
+        sub,
+    })
+}
+
+/// The common dir, absolute and canonical (old gits print it relative to the folder git ran in,
+/// some relative to the top).
+fn common_dir(root: &Path, top: &Path, text: &str) -> PathBuf {
+    let text = text.trim();
+    let raw = if cfg!(windows) {
+        PathBuf::from(text.replace('/', "\\"))
+    } else {
+        PathBuf::from(text)
+    };
+    if raw.is_absolute() {
+        return native_dir(text);
+    }
+    let from_root = root.join(&raw);
+    if from_root.exists() {
+        return dunce::canonicalize(&from_root).unwrap_or(from_root);
+    }
+    let from_top = top.join(&raw);
+    dunce::canonicalize(&from_top).unwrap_or(from_top)
 }
 
 /// The root is in a repository (also one git refuses to read). False when git is missing.
@@ -494,7 +579,7 @@ fn native_dir(text: &str) -> PathBuf {
 }
 
 /// `repo_loc`, cached for 10 s per workspace root.
-fn probe(w: &Workspace, root: &Path) -> RepoProbe {
+pub(crate) fn probe(w: &Workspace, root: &Path) -> RepoProbe {
     {
         let cache = lock(&w.git);
         if let Some((at, found)) = cache.probes.get(root) {
@@ -1189,29 +1274,6 @@ mod tests {
     use super::*;
     use crate::fs::test_workspace;
 
-    /// Fills TEST_GIT_ENV once (temp global config, no system config); false when git is missing.
-    fn test_git_env() -> bool {
-        if let Err(why) = git_path() {
-            eprintln!("git tests skipped: {why}");
-            return false;
-        }
-        let env = TEST_GIT_ENV.get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("tp-svc-gitcfg-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let cfg = dir.join("gitconfig");
-            let text = "[user]\n\tname = Test\n\temail = test@example.com\n\
-                        [init]\n\tdefaultBranch = main\n\
-                        [core]\n\tautocrlf = false\n\
-                        [commit]\n\tgpgsign = false\n";
-            std::fs::write(&cfg, text).unwrap();
-            vec![
-                ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
-                ("GIT_CONFIG_GLOBAL".to_string(), display(&cfg)),
-            ]
-        });
-        !env.is_empty()
-    }
-
     fn temp_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tp-svc-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1471,6 +1533,54 @@ mod tests {
         assert_eq!(st["repos"][0]["changes"], json!([]));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&broken);
+    }
+
+    #[test]
+    fn run_git_env_passes_a_temporary_index() {
+        let Some((dir, _)) = repo("git-env", &["a.txt"]) else {
+            return;
+        };
+        let index = dir.join(".git").join("index");
+        let before = std::fs::read(&index).unwrap();
+        let tmp = dir.join(".git").join("tp-test-index");
+        let env = [("GIT_INDEX_FILE", tmp.as_os_str())];
+        let timeout = Duration::from_secs(20);
+        let args = ["read-tree", "--empty"];
+        let out = run_git_env(&dir, &args, None, timeout, OnTimeout::Kill, &env).unwrap();
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert!(tmp.is_file(), "git wrote the temporary index");
+        let after = std::fs::read(&index).unwrap();
+        assert_eq!(after, before, ".git/index untouched");
+        let staged = git(&dir, &["ls-files"]);
+        assert_eq!(staged, "a.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_common_dir_of_a_repository_and_a_linked_worktree() {
+        let Some((dir, _)) = repo("git-common", &["a.txt"]) else {
+            return;
+        };
+        let RepoProbe::Repo(loc) = repo_loc(&dir) else {
+            panic!("not a repo");
+        };
+        let dot_git = dunce::canonicalize(dir.join(".git")).unwrap();
+        assert_eq!(loc.common, dot_git);
+        assert_eq!(loc.git_dir, loc.common);
+        let linked = dir.with_file_name(format!("tp-svc-git-common-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&linked);
+        let target = display(&linked);
+        let args = ["worktree", "add", "-q", "-b", "other", target.as_str()];
+        git(&dir, &args);
+        let RepoProbe::Repo(wt) = repo_loc(&linked) else {
+            panic!("the worktree is not a repo");
+        };
+        assert_eq!(wt.top, dunce::canonicalize(&linked).unwrap());
+        assert_eq!(wt.common, loc.common);
+        assert_ne!(wt.git_dir, wt.common);
+        assert!(path_starts_with(&wt.git_dir, &loc.common));
+        let _ = std::fs::remove_dir_all(&linked);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

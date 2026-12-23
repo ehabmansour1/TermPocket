@@ -27,6 +27,9 @@
 //               WEB_ROOT: the state is kept in memory only (a WARN line says so).
 //   RELAY_DEFAULT_MACHINE  fixed default machine id (empty = the first PC that registered without default=0)
 //   RELAY_MAX_MACHINES     max known machine ids, online + remembered (1–256, default 16)
+//   SYNC, SYNC_QUOTA_MB, SYNC_TTL_DAYS, SYNC_MIN_FREE_MB, SYNC_MAX_OBJ, SYNC_SWEEP_MS, SYNC_MAX_DEVICES
+//               Relay 1.2 Upload/Get storage under RELAY_DATA/sync (sync.js; PROTOCOL.md §10.16). SYNC=0 turns
+//               it off; it is off as well when RELAY_DATA is memory-only.
 //
 // The PC side is configured in <agent config dir>/relay.json: { "url": "wss://pc.example.com", "key": "<RELAY_KEY>" }.
 
@@ -36,6 +39,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { createSync } from './sync.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 loadDotEnv(path.join(HERE, '.env'));
@@ -90,7 +94,7 @@ function readVersion() {
     const v = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8')).version;
     if (typeof v === 'string' && v) return v;
   } catch { /* falls through */ }
-  return '1.1.0';
+  return '1.2.0';
 }
 
 function readMaxMachines() {
@@ -281,6 +285,19 @@ const pending = new Map();    // id → { client, machine: key, queue, bytes, ti
 const perMachine = new Map(); // key → open client count
 let clientCount = 0;
 
+// Relay 1.2: /sync/v1 (Upload/Get). createSync touches no file; start() runs once the port is ours.
+const sync = createSync({
+  dataDir: persist ? path.join(RELAY_DATA, 'sync') : null,
+  env: process.env,
+  keyMatches,
+  clientIp,
+  makeLimiter,
+  log,
+  notify: (msg, exceptMachine) => {
+    for (const [k, m] of machines) if (k !== LEGACY && k !== exceptMachine && m.ws.readyState === 1) m.ws.send(JSON.stringify(msg));
+  },
+});
+
 /** The default machine id (may be offline), or null. */
 const defaultKey = () => ENV_DEFAULT ?? state.default;
 
@@ -383,7 +400,7 @@ function healthz(req, res, url) {
   if (m === null) {
     const d = defaultKey();
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, relay: VERSION, multi: true, pcOnline: machines.has(LEGACY) || (d !== null && machines.has(d)) }));
+    res.end(JSON.stringify({ ok: true, relay: VERSION, multi: true, pcOnline: machines.has(LEGACY) || (d !== null && machines.has(d)), sync: sync.enabled ? 1 : 0 }));
     return;
   }
   if (!MACHINE_RE.test(m)) {
@@ -394,12 +411,13 @@ function healthz(req, res, url) {
   const online = machines.has(m);
   const lastSeen = online ? Date.now() : (state.machines[m]?.lastSeen ?? null);
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ ok: true, relay: VERSION, multi: true, online, pcOnline: online, lastSeen, default: defaultKey() === m }));
+  res.end(JSON.stringify({ ok: true, relay: VERSION, multi: true, online, pcOnline: online, lastSeen, default: defaultKey() === m, sync: sync.enabled ? 1 : 0 }));
 }
 
 const server = http.createServer((req, res) => {
   securityHeaders(res);
   const url = req.url || '/';
+  if (url.startsWith('/sync/v1/') || url === '/sync/v1' || url.startsWith('/sync/v1?')) { sync.handle(req, res); return; }
   if (url === '/healthz' || url.startsWith('/healthz?')) { healthz(req, res, url); return; }
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
   if ((url === '/robots.txt' || url.startsWith('/robots.txt?')) && process.env.RELAY_ALLOW_INDEXING !== '1') {
@@ -552,7 +570,7 @@ function onAgent(ws, ip, key, mayDefault) {
   });
   ws.on('error', () => {});
   if (ws.readyState === 1) {
-    ws.send(JSON.stringify({ t: 'hello', relay: VERSION, multi: true, machine: key === LEGACY ? null : key, isDefault: key !== LEGACY && defaultKey() === key }));
+    ws.send(JSON.stringify({ t: 'hello', relay: VERSION, multi: true, machine: key === LEGACY ? null : key, isDefault: key !== LEGACY && defaultKey() === key, sync: sync.hello() }));
   }
 }
 
@@ -581,6 +599,23 @@ setInterval(() => {
   }
 }, 25_000).unref();
 
-server.listen(PORT, HOST, () => log('INFO', `TermPocket relay ${VERSION} on ${HOST}:${PORT}, web ${WEB_ROOT}, data ${persist ? RELAY_DATA : '(memory only)'}${ENV_DEFAULT ? `, default PC ${label(ENV_DEFAULT)} (RELAY_DEFAULT_MACHINE)` : ''}`));
-for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { log('INFO', `${sig}, exiting`); process.exit(0); });
+// Bounded request reading (an upgraded WebSocket is not affected by either).
+server.headersTimeout = 20_000;
+server.requestTimeout = 120_000;
+// Another relay already listening (e.g. a cron restart while the old one runs): exit before touching any file.
+server.on('error', (e) => {
+  if (server.listening) { log('WARN', `server error: ${e.code || e.message}`); return; }
+  log('ERROR', `cannot listen on ${HOST}:${PORT} (${e.code || e.message}); exiting`);
+  process.exit(1);
+});
+server.listen(PORT, HOST, () => {
+  log('INFO', `TermPocket relay ${VERSION} on ${HOST}:${PORT}, web ${WEB_ROOT}, data ${persist ? RELAY_DATA : '(memory only)'}${ENV_DEFAULT ? `, default PC ${label(ENV_DEFAULT)} (RELAY_DEFAULT_MACHINE)` : ''}`);
+  sync.start();
+});
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    log('INFO', `${sig}, exiting`);
+    Promise.race([sync.flush().catch(() => {}), new Promise((r) => setTimeout(r, 2000))]).finally(() => process.exit(0));
+  });
+}
 process.on('uncaughtException', (e) => log('ERROR', 'uncaught', e && e.stack || e));

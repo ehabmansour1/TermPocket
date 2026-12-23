@@ -111,6 +111,8 @@ pub struct Core {
     /// A presence push is scheduled (see [`touch_recent`]).
     pub(crate) recent_pending: AtomicBool,
     pub(crate) stopping: AtomicBool,
+    /// Upload / Get (M4): the sync key, the net bridge, the local sync store.
+    pub(crate) sync: crate::syncstore::SyncCore,
 }
 
 impl Core {
@@ -132,6 +134,7 @@ impl Core {
             recent_gate: Mutex::new(()),
             recent_pending: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            sync: crate::syncstore::SyncCore::new(),
         };
         if let Some(line) = warning {
             core.log(&line);
@@ -277,9 +280,11 @@ impl Core {
         lock(&self.links).iter().any(|l| l.id == id)
     }
 
-    /// The link closed: its clients leave every room. True when someone left a room.
+    /// The link closed: its clients leave every room, its net requests fail. True when someone
+    /// left a room.
     pub fn remove_link(&self, id: u64) -> bool {
         lock(&self.links).retain(|l| l.id != id);
+        crate::syncnet::detach(self, id);
         lock(&self.rooms).drop_link(id)
     }
 

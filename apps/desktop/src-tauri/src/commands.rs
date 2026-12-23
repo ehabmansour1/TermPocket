@@ -2,26 +2,36 @@
 //!
 //! Saved PCs and their pairing tokens (OS keychain), connecting a window to a machine, the host
 //! status, windows, the folder dialog, opening a folder of this PC (the file services) and
-//! revealing its files, start at login, the legacy migration and quitting.
+//! revealing its files, start at login, the legacy migration, the Upload/Get sync key (OS
+//! keychain; windows of this computer only) and quitting.
 
 use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use termpocket_desktop_core::engine::HostStatus;
 use termpocket_desktop_core::machines::{
     self, Machine, MachineInput, RouteUrl, TokenChange, LOCAL_ID,
 };
+use termpocket_desktop_core::synckey::{self, KeyStatus};
 
 use crate::Host;
 
 type HostState<'a> = State<'a, Host>;
 
 /// Keychain service of the pairing tokens: one entry per saved PC, user = machine id. Kept from
-/// M0 ("TermPocket Desktop"), so imported PCs keep their tokens.
-const KEYRING_SERVICE: &str = "TermPocket Desktop";
+/// M0 ("TermPocket Desktop"), so imported PCs keep their tokens. The sync key shares it (user
+/// `sync:key`).
+const KEYRING_SERVICE: &str = synckey::SERVICE;
+/// The sync key commands answer only windows of this computer (a window of another PC renders
+/// data that PC or the relay controls).
+const NOT_LOCAL: &str = "Upload/Get keys can only be managed in a window of this computer";
+const KEY_EXISTS: &str = "This computer already has a sync key";
+const NO_KEY: &str = "This computer has no sync key yet: turn on Upload/Get first";
+const ROTATE_NOT_SAVED: &str = "the new key could not be saved; nothing changed here, but your \
+                                server's uploads were cleared";
 /// Longest workspace id a window accepts.
 const MAX_WS: usize = 128;
 const NOT_READY: &str = "TermPocket is still starting: try again in a moment";
@@ -65,6 +75,25 @@ impl From<Result<String, String>> for Outcome {
             Err(detail) => Outcome { ok: false, detail },
         }
     }
+}
+
+/// The sync key's id and its 28-character sync code (display form). No `Debug`: never logged.
+#[derive(Serialize)]
+pub struct SyncKeyCode {
+    kid: String,
+    code: String,
+}
+
+/// The result of "Enter sync code": the key's id and whether another key was replaced.
+#[derive(Debug, Serialize)]
+pub struct SyncKeySet {
+    kid: String,
+    replaced: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SyncKeyForgot {
+    forgot: bool,
 }
 
 /// This PC first, then the saved PCs, most recently used first.
@@ -298,6 +327,175 @@ pub async fn migration_revert(app: AppHandle) -> Result<Outcome, String> {
 #[tauri::command]
 pub async fn app_quit(app: AppHandle, end_terminals: bool) -> Result<(), String> {
     let job = move || crate::quit(&app, end_terminals);
+    run_blocking(job).await?
+}
+
+// ------------------------------------------------------------------------------------------------
+// The Upload/Get sync key (synckey.rs; tp-services keeps K in memory only)
+// ------------------------------------------------------------------------------------------------
+
+/// `{state, kid?, detail?}` of this computer's sync key; never creates one. A window of another PC
+/// gets only `{state, kid}`.
+#[tauri::command]
+pub async fn sync_key_status(app: AppHandle, window: WebviewWindow) -> Result<KeyStatus, String> {
+    let local = crate::wins::is_local_window(&app, window.label());
+    let job = move || {
+        let host = app.state::<Host>();
+        if host.services.is_none() {
+            return Err(crate::NO_SERVICES.to_string());
+        }
+        let mut status = synckey::status();
+        if !local {
+            status.detail = None;
+        }
+        Ok(status)
+    };
+    run_blocking(job).await?
+}
+
+/// "Turn on Upload/Get": a new key in the keychain and in the file services; its sync code.
+#[tauri::command]
+pub async fn sync_key_create(app: AppHandle, window: WebviewWindow) -> Result<SyncKeyCode, String> {
+    require_local(&app, &window)?;
+    key_job(app, |host, services| {
+        // A damaged key may be replaced; a good one never is (Rotate does that, with the server).
+        let old = synckey::load()?;
+        if old.as_deref().is_some_and(|old| synckey::kid_of(old).is_ok()) {
+            return Err(KEY_EXISTS.into());
+        }
+        let stored = tp_services::generate_stored()?;
+        let kid = synckey::kid_of(&stored)?;
+        let code = tp_services::code_from_stored(&stored)?;
+        synckey::store(&stored)?;
+        if let Err(e) = services.set_sync_key(Some(stored.as_str())) {
+            // Keep nothing the services refused.
+            if let Err(undo) = synckey::forget() {
+                host.log(&format!("sync key not removed again: {undo}"));
+            }
+            return Err(e);
+        }
+        host.log(&format!("sync key created (key {kid})"));
+        Ok(SyncKeyCode { kid, code })
+    })
+    .await
+}
+
+/// "Show sync code" / "Pair a computer…": the key's sync code, for display only.
+#[tauri::command]
+pub async fn sync_key_code(app: AppHandle, window: WebviewWindow) -> Result<SyncKeyCode, String> {
+    require_local(&app, &window)?;
+    key_job(app, |_, _| {
+        let Some(stored) = synckey::load()? else {
+            return Err(NO_KEY.into());
+        };
+        let kid = synckey::kid_of(&stored)?;
+        let code = tp_services::code_from_stored(&stored)?;
+        Ok(SyncKeyCode { kid, code })
+    })
+    .await
+}
+
+/// "Enter sync code": the key of the user's other PC replaces this computer's (if any).
+#[tauri::command]
+pub async fn sync_key_set(
+    app: AppHandle,
+    window: WebviewWindow,
+    code: String,
+) -> Result<SyncKeySet, String> {
+    require_local(&app, &window)?;
+    key_job(app, move |host, services| {
+        // The code's own errors ("not complete", "has a typo") are shown as they are.
+        let stored = tp_services::stored_from_code(&code)?;
+        let kid = synckey::kid_of(&stored)?;
+        // An unreadable or damaged old key is replaced as well.
+        let before = synckey::load().ok().flatten();
+        let before_kid = before.as_deref().and_then(|old| synckey::kid_of(old).ok());
+        let replaced = before.is_some() && before_kid.as_deref() != Some(kid.as_str());
+        synckey::store(&stored)?;
+        if let Err(e) = services.set_sync_key(Some(stored.as_str())) {
+            // Put the keychain back as it was (a damaged old value is not kept).
+            let undo = match (&before, &before_kid) {
+                (Some(old), Some(_)) => synckey::store(old),
+                _ => synckey::forget(),
+            };
+            if let Err(undo) = undo {
+                host.log(&format!("sync key not restored: {undo}"));
+            }
+            return Err(e);
+        }
+        host.log(&format!("sync key set from a sync code (key {kid})"));
+        Ok(SyncKeySet { kid, replaced })
+    })
+    .await
+}
+
+/// "Rotate sync key…": a new key; the server's uploads are cleared and this device re-tagged
+/// (tp-services) before the keychain changes. Returns the new code.
+#[tauri::command]
+pub async fn sync_key_rotate(app: AppHandle, window: WebviewWindow) -> Result<SyncKeyCode, String> {
+    require_local(&app, &window)?;
+    key_job(app, |host, services| {
+        let Some(old) = synckey::load()? else {
+            return Err(NO_KEY.into());
+        };
+        // A damaged key cannot be rotated: entering a sync code replaces it.
+        synckey::kid_of(&old)?;
+        let new = tp_services::generate_stored()?;
+        let code = tp_services::code_from_stored(&new)?;
+        // Resets the relay with the current epoch and swaps K; on failure nothing changed.
+        let kid = services.rotate_sync_key(&new)?;
+        if let Err(e) = synckey::store(&new) {
+            host.log(&format!("rotated sync key not saved: {e}"));
+            if let Err(back) = services.set_sync_key(Some(old.as_str())) {
+                host.log(&format!("previous sync key not restored: {back}"));
+            }
+            return Err(ROTATE_NOT_SAVED.into());
+        }
+        host.log(&format!("sync key rotated (key {kid})"));
+        Ok(SyncKeyCode { kid, code })
+    })
+    .await
+}
+
+/// "Turn off Upload/Get": the key leaves the keychain and the file services.
+#[tauri::command]
+pub async fn sync_key_forget(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<SyncKeyForgot, String> {
+    require_local(&app, &window)?;
+    key_job(app, |host, services| {
+        synckey::forget()?;
+        services.set_sync_key(None)?;
+        host.log("sync key removed from this computer");
+        Ok(SyncKeyForgot { forgot: true })
+    })
+    .await
+}
+
+/// The key commands answer windows of this computer only (RV4).
+fn require_local(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
+    if crate::wins::is_local_window(app, window.label()) {
+        return Ok(());
+    }
+    Err(NOT_LOCAL.into())
+}
+
+/// Runs a key command's work off the async runtime, with the file services, one at a time.
+async fn key_job<T, F>(app: AppHandle, work: F) -> Result<T, String>
+where
+    F: FnOnce(&Host, &tp_services::Services) -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    let job = move || {
+        let state = app.state::<Host>();
+        let host: &Host = state.inner();
+        let Some(services) = host.services.as_ref() else {
+            return Err(crate::NO_SERVICES.to_string());
+        };
+        let _gate = synckey::gate();
+        work(host, services)
+    };
     run_blocking(job).await?
 }
 

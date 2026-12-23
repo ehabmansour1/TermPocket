@@ -858,8 +858,8 @@ For screenshots, videos and docs. The wire protocol is unchanged; only what the 
 Added for the TermPocket desktop app (one program: the agent runs inside it as the hidden "engine").
 Everything here is **additive**: protocol-1 clients (phone PWA, VS Code extension) keep working unchanged.
 M2 ("Edit local folders") adds the file services of §10.5–10.12 (`features` `fs git workspace state
-buffer`, only while they are connected); M3 adds `devices` (§10.13, relay 1.1 in §10.14); later milestones add
-`sync` (M4) and `pty2` (M5).
+buffer`, only while they are connected); M3 adds `devices` (§10.13, relay 1.1 in §10.14); M4 adds `sync`
+(§10.15, relay 1.2 in §10.16); a later milestone adds `pty2` (M5).
 
 ### 10.1 machineId
 
@@ -1101,3 +1101,50 @@ multi:true, online, pcOnline, lastSeen, default}`; both with `Access-Control-All
 PC → relay: `{t:"ping",at}`, `{t:"pair",tags:[…]}` (≤3, replaces the PC's set), `{t:"make-default"}`; relay → PC:
 `{t:"hello",relay,multi:true,machine,isDefault}`, `{t:"state",isDefault}`, `{t:"open",id,ip,origin,ua}`,
 `{t:"cancel",id}`, `{t:"pong",at}`. A second connection with the same `m` replaces the first (close 4000 `replaced`).
+
+### 10.15 Upload / Get (feature `sync`)
+
+Files are uploaded encrypted to the user's own relay and fetched by the user's other computers, or exported
+directly from an online PC. Everything is encrypted on the computer with the sync key K (128 bits, in the OS
+keychain, never sent over the network; typed as a 28-character sync code). The relay stores ciphertext objects
+(≤ 1 MiB each) and records (≤ 64 KiB) whose readable header holds only repository tags, the device id, a per-device
+counter (dseq), object ids and sizes.
+
+`sync.status {ws, refresh?}` → `{available, key, server, repos:[{root, branch, tags, up, uploaded, skipped, commits,
+streams:[{id, source, machine, branch, at, files:[{path, rel, op, state, local, binary, size}], commits?}],
+lastGet?}]}` · `sync.upload {ws, paths?|all, commits?, force?}` · `sync.retract {ws, paths}` · `sync.preview {ws, stream,
+path, which?}` (the `git.show` shape) · `sync.apply {ws, stream, paths?, commits?, choices?, expect?}` → `{batch, applied,
+conflicts, skipped, commits?, group}` (pass `group` to join the previous call's Get) · `sync.undo {ws, batch?, force?}`
+(undoes the newest Get, all its batches) · `sync.dismiss {ws, stream, paths?}` · `sync.export {tags, kid, nonce,
+branch?, cursor?}` → page (records sealed for `"live:<nonce>"`, so a page cannot be replayed into another Get) ·
+`sync.import {ws, page, nonce}`. Event `sync.changed {ws, reason}`.
+
+File states: `have` (same as yours), `clean` (you did not change it: Get replaces it), `merge` (both changed different
+lines), `conflict` (same lines, a delete, or binary: Get needs a choice), `markers`, `expired` (gone from the server
+after 30 days), `outside` (not in this folder), `check` (being compared).
+
+Get never writes over a local change without the user choosing; every Get is logged in
+`<git-common-dir>/termpocket/apply-log.jsonl` and can be undone. Errors: `E_SYNC_NOKEY` `E_SYNC_NOSERVER` `E_SYNC_OFFLINE`
+`E_SYNC_FULL` `E_SYNC_KEY` `E_SYNC_EXPIRED` `E_SYNC_DAMAGED` `E_SYNC_OLD`.
+
+Engine-only methods (this PC): `syncnet.status/ensure/set/forget/devices/remove`; `syncnet.enroll {machineId, name}`
+(this PC or a paired computer) → a relay sync credential for that computer.
+
+Services pipe: the host may send `{"t":"net","id","req":{method, path, query?, json?|b64?}}` for an allowlisted
+`/sync/v1` path; the engine answers `{"op":"net.res","id","status","json"|"b64"|"e"}` and reports
+`{"op":"sync.net","state","dev","epoch","limits","push"}` and `{"op":"sync.push",…}`.
+
+### 10.16 Relay 1.2: /sync/v1
+
+Authorization: `"TP-Sync <deviceId>.<secret>"` (devices) or `"Bearer <RELAY_KEY>"` (registration, device list,
+revoke, reset). `POST /sync/v1/devices {machineId, name, kid?}` → `{id, secret, epoch, limits}`;
+`GET /sync/v1/devices`; `POST /sync/v1/devices/self {kid?, name?}`; `DELETE /sync/v1/devices/:id`;
+`POST /sync/v1/obj/have {ids}` → `{missing}`; `PUT|GET /sync/v1/obj/:id` (64 hex, ≤ `limits.obj`);
+`POST /sync/v1/log {records:[{dseq, tags, objs, body}]}` → `{seqs, head}`; `GET /sync/v1/log?tag=…&since=&limit=`
+→ `{epoch, head, records, next, more, seen}`; `POST /sync/v1/ack {acks:[{tag, seq}]}`; `GET /sync/v1/usage`;
+`POST /sync/v1/reset {epoch}`. A device credential may re-register (upsert) or delete only itself and the devices it
+created; `RELAY_KEY` may do both for any device. Errors `{ok:false, code, e}`: 400 `E_BADREQ`, 401 `E_AUTH`,
+403 `E_FORBIDDEN`, 404 `E_NOTFOUND`, 409 `E_MISSING {missing}` / `E_STALE {lastDseq}` / `E_LIMIT`, 411 `E_LENGTH`,
+413 `E_TOOBIG`, 429 `E_RATE`, 503 `E_SYNC_OFF` / `E_BUSY`, 507 `E_FULL`. After a `POST /log` the relay sends
+`{t:"sync", seq, tags, dev}` to the other PCs' control sockets; `hello` gains `sync:{api:1, epoch, head}`.
+`/healthz` gains `sync:1|0`.

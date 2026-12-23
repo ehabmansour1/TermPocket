@@ -9,6 +9,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 - [Defenses](#defenses)
 - [Devices and pairing](#devices-and-pairing)
 - [Several PCs on one relay](#several-pcs-on-one-relay)
+- [Upload/Get](#uploadget)
 - [What an attacker with the token can do](#what-an-attacker-with-the-token-can-do)
 - [What is out of scope](#what-is-out-of-scope)
 - [Do and don't](#do-and-dont)
@@ -25,6 +26,8 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 | **Relay key** (`RELAY_KEY`, only with the optional relay) | `relay/.env` on your server; `%APPDATA%\TermPocket\relay.json` on each PC that uses the relay; the answer to `relay.share` (this PC and paired computers only) | Registering as any PC on your relay (and so receiving the logins its devices send meanwhile) — not access to a PC |
 | **Terminals host secret** | `%APPDATA%\TermPocket\ptyhost.json`, readable only by your Windows account | Talking to the terminals host on its named pipe |
 | **Services secret** (desktop app; 32 random bytes, base64url) | In the app's memory only; handed to the engine on its stdin; new on every start; never on disk or in the environment | Talking to the app's file services (folders, files, git, unsaved buffers) on their pipe |
+| **Sync key** (Upload/Get; 128 random bits, shown as a 28-character **sync code**) | The OS keychain of each of your computers (Windows Credential Manager, macOS login keychain) and the memory of the app's file services; you type it on your other computers. Never sent over the network, never given to the engine, a phone or the relay, never in a log or a plain file | Reading your uploads — together with a copy of the relay's Upload/Get data |
+| **Relay sync credential** (`s_…` id and secret, one per computer) | `%APPDATA%\TermPocket\sync.json` (mode 0600) on that computer, used only by the engine; on the relay only a hash | Storing and fetching **encrypted** objects and records on your relay as that computer, until it is removed — not reading them (that needs the sync key) |
 
 ## The pieces and who can talk to them
 
@@ -112,8 +115,8 @@ check this with a decoy server.
 - Pairing codes, device tokens, `#pair=` links, the relay key and the services secret are **never logged**.
   As a safety net, log lines are **redacted** both for the dashboard and on the engine's stderr (which the
   desktop app copies into `engine.log`): the token, device tokens, pairing codes, the relay key, `#token=` and
-  `#pair=` links, `?token=` / `?key=` values, `Bearer` values and JSON `token` / `key` fields become
-  `[redacted]`. The logs name devices and routes, never their tokens.
+  `#pair=` links, `?token=` / `?key=` values, `Bearer` values, relay sync credentials (`TP-Sync` values), sync
+  codes after `sync code` / `#sk=`, and JSON `token` / `key` / `secret` fields become `[redacted]`. The logs name devices and routes, never their tokens.
 - The tray monitor never reads the token or the relay key.
 
 ### Terminals host pipe
@@ -229,6 +232,46 @@ connect to `?m=<machineId>`. Things to know:
 - `relay.set` keeps a copy of a hand-made `relay.json` (`relay.json.bak`) and removes only a `relay.json` the
   app wrote itself.
 
+## Upload/Get
+
+Upload/Get (desktop app, relay 1.2) copies your uncommitted changes, and optionally commits, from one of your
+computers to another through your own relay. Everything is **encrypted on your computer** with the sync key
+(AES-256-GCM, a fresh key and nonce from HKDF-SHA256 for every object and record); the relay only stores
+ciphertext.
+
+- **What the relay sees** (and whoever runs it or breaks into it): repository tags (keyed hashes of the
+  repository's first commit and remote address, not the names), device ids, a per-device counter, object ids,
+  sizes and times. It can tell that two uploads share content (equal object ids) and roughly how large files
+  are. It can delete or withhold data and replay old records (receivers ignore a counter that goes backwards).
+- **What the relay cannot do**: read or change contents, file names, branch names or commit messages; move
+  pieces between files or records between computers (the encryption authenticates the object id, the device
+  and the tags). Fields it can change undetected (order numbers, times, limits, push messages, the storage
+  epoch) only cause a re-fetch or a smaller upload; they never decide what is written.
+- **The sync code is the key.** Anyone with the sync code **and** a copy of the relay's Upload/Get data can
+  decrypt your uploads. It is shown only by the desktop app on this PC (never by `/pair`, never in a window
+  showing another PC) and typed by you. A **computer pairing code** (38 characters) is the 10-character pairing
+  code followed by the sync code: the new computer sends only the first 10 characters; the sync part never
+  leaves it.
+- **Relay sync credentials.** A PC with the relay key registers itself; a laptop without the relay key is set
+  up by a paired PC (this PC, or a paired device of kind computer: a label chosen at pairing, so pair only
+  computers you trust). Each paired device is bound to one computer for this, and a credential can only change
+  or remove itself and the computers it set up. The engine sends only `/sync/v1` requests from a fixed list
+  and adds the credential itself; the file services never see it or the relay key, and the engine never sees
+  the sync key or your files' contents.
+- **Removing a computer** (Welcome › Upload/Get › Sync devices) revokes its relay credential at once. If it
+  could have kept the sync code, also **Rotate sync key…**: it makes a new key, wipes the relay's Upload/Get
+  data, and every other computer asks for the new sync code.
+- **Phones never get the sync key** and show no Upload/Get. A phone can still ask a PC to upload (with that
+  PC's key) or receive an encrypted export, but cannot read it.
+- **Get never overwrites a local change** without you choosing; every Get is backed up and logged in the
+  repository's `.git/termpocket/` and can be undone. Incoming paths are checked like any write from a client
+  (no `..`, no `.git`, no symbolic links on the way), and objects are verified (authenticated decryption,
+  size and decompression caps, git object ids).
+- **Not uploaded by default**: `.env*`, `*.pem`, `*.key`, `id_*`, files over 8 MiB, symbolic links,
+  submodules and Git LFS files. The first four can be uploaded one by one with **Upload anyway…**.
+- A computer that received the relay key (**Use the same relay on this PC**) can also register sync devices;
+  the advice for revoking it (change `RELAY_KEY`) is the same.
+
 ## What an attacker with the token can do
 
 Assume someone has a device token (or the master token while legacy pairing is on) **and** can reach the agent (they are on your tailnet, on your relay, or on
@@ -257,7 +300,8 @@ So: **the token is as sensitive as your Windows password while you are logged in
 - A relay server you don't control: it can read the traffic it carries. Use Tailscale, or your own server.
   That includes **file contents and git data**: when you edit a folder through the relay, the files you open,
   save and compare cross it readable by whoever runs it (the relay only forwards; this version adds no
-  end-to-end encryption on top).
+  end-to-end encryption on top). [Upload/Get](#uploadget) is different: it stores only what your computer
+  encrypted.
 - Physical access to an unlocked PC.
 
 ## Do and don't

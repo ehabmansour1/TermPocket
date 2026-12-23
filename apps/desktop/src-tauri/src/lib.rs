@@ -1,14 +1,15 @@
 //! TermPocket's logic that needs no window.
 //!
 //! Folders, saved PCs, the engine (staging, supervision, status lines), start at login, the
-//! legacy-agent migration and the command line. Kept apart from main.rs so `cargo test` never
-//! links the webview.
+//! legacy-agent migration, the Upload/Get sync key in the keychain and the command line. Kept
+//! apart from main.rs so `cargo test` never links the webview.
 
 pub mod autostart;
 pub mod engine;
 pub mod machines;
 pub mod migrate;
 pub mod paths;
+pub mod synckey;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

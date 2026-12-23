@@ -477,6 +477,112 @@ async function boot() {
   }
   /** relay.share {} on a saved PC (D13: the relay's address and key, for "Use the same relay"). */
   const relayShare = (savedId) => shortCall(savedId, (call) => call('relay.share', {}, 10000));
+
+  /* ------------------------------------------------------------ Upload / Get (M4 §12.0) */
+  const coded = (message, code) => Object.assign(new Error(message), { code });
+  /** Tauri command errors arrive as strings: make them Errors (their text is shown verbatim). */
+  const keyCall = (cmd, args) => invoke(cmd, args).catch((err) => { throw err instanceof Error ? err : new Error(errText(err)); });
+  /** The host's sync-key commands (the host refuses all but status in windows of another PC, RV4). */
+  const syncKey = {
+    status: () => keyCall('sync_key_status'),
+    create: () => keyCall('sync_key_create'),
+    code: () => keyCall('sync_key_code'),
+    set: (code) => keyCall('sync_key_set', { code: String(code ?? '') }),
+    rotate: () => keyCall('sync_key_rotate'),
+    forget: () => keyCall('sync_key_forget'),
+  };
+
+  /**
+   * One socket to a saved PC that runs `after(call, info)` exactly once: the route race only
+   * probes, then the winning route alone gets the work (a call that must not run twice, like an
+   * enrolment that mints a secret or an export whose pages are imported here).
+   */
+  async function oneCall(savedId, after, { timeoutMs = 10000 } = {}) {
+    const r = await invoke('machine_connect', { id: savedId, probe: true });
+    const name = (r && r.name) || 'That PC';
+    if (!r || !r.token) throw coded(`No pairing is saved for ${name}.`, 'E_NOROUTE');
+    const opts = { token: String(r.token), device: bootDevice, machineId: validMachineId(r.machineId), probe: true };
+    const pick = await pickRoute(routesOf(r), opts);
+    if (!pick.route) {
+      const verdict = routeVerdict(pick);
+      if (verdict === 'rejected' || verdict === 'revoked') throw coded(`${name} refused this computer's pairing: pair again (Welcome › PCs).`, 'E_REJECTED');
+      const why = failureText(pick.failed);
+      throw coded(`Could not reach ${name}${why ? `: ${why}` : ''}.`, 'E_NOROUTE');
+    }
+    const res = await tryRoute(pick.route.wsUrl, { ...opts, timeoutMs, after: (call, info) => after(call, info, name) });
+    if (!res.ok) throw coded(`Could not reach ${name}${res.detail ? `: ${res.detail}` : ''}.`, 'E_NOROUTE');
+    if (res.error) throw res.error;
+    return res.value;
+  }
+
+  /** syncnet.enroll on a saved PC: Upload/Get credentials for this computer on that PC's server. */
+  async function syncEnroll(savedId) {
+    const mid = hostStatus && typeof hostStatus.machineId === 'string' && hostStatus.machineId ? hostStatus.machineId : null;
+    if (!mid) throw new Error('TermPocket on this computer is still starting: try again in a moment.');
+    const name = (bootDevice || (hostStatus && hostStatus.hostname) || (conn.info && conn.info.hostname) || 'Computer').slice(0, 64);
+    const res = await oneCall(savedId, (call, info, pcName) => {
+      const feats = info && Array.isArray(info.features) ? info.features : [];
+      if (!feats.includes('sync')) throw coded(`${pcName} runs an older TermPocket without Upload/Get: update it`, 'E_SYNC_OLD');
+      return call('syncnet.enroll', { machineId: mid, name }, 20000);
+    });
+    if (!res || typeof res.url !== 'string' || typeof res.id !== 'string' || typeof res.secret !== 'string') throw new Error('That PC sent incomplete Upload/Get credentials.');
+    return res;
+  }
+
+  /** Saved PCs for "Get directly from an online PC…": probed (at most 3 at a time), refused ones not. */
+  async function syncPeerList() {
+    const list = await invoke('machines_list');
+    const saved = (Array.isArray(list) ? list : []).filter((m) => m && typeof m.id === 'string' && m.id !== 'local' && m.local !== true);
+    const out = new Array(saved.length);
+    const probe = async (m) => {
+      const cached = cacheGet(m.id) || {};
+      const base = { id: m.id, name: String(m.name || 'A PC'), online: false, route: cached.route || null, lastSeen: Number(cached.lastSeen) || null, state: 'offline' };
+      if (cached.rejected) return { ...base, state: 'rejected' };
+      try {
+        const r = await invoke('machine_connect', { id: m.id, probe: true });
+        if (!r || !r.token) return base;
+        const res = await pickRoute(routesOf(r), { token: String(r.token), device: bootDevice, machineId: validMachineId(r.machineId), probe: true });
+        const verdict = routeVerdict(res);
+        if (verdict === 'ok') {
+          const now = Date.now();
+          cachePut(m.id, { lastSeen: now, route: res.route.kind });
+          return { ...base, online: true, route: res.route.kind, lastSeen: now, state: 'online' };
+        }
+        return verdict === 'rejected' || verdict === 'revoked' ? { ...base, state: 'rejected' } : base;
+      } catch {
+        return base;
+      }
+    };
+    let next = 0;
+    const worker = async () => { while (next < saved.length) { const i = next++; out[i] = await probe(saved[i]); } };
+    await Promise.all([worker(), worker(), worker()]);
+    return out.filter(Boolean);
+  }
+
+  /**
+   * sync.export page by page on a saved PC (60 s per page, following page.next), each page handed to
+   * onPage before the next is asked for → the number of pages.
+   */
+  function syncExport(savedId, params, onPage) {
+    return oneCall(savedId, async (call, info, pcName) => {
+      const feats = info && Array.isArray(info.features) ? info.features : [];
+      if (!feats.includes('sync')) throw coded(`${pcName} runs an older TermPocket without Upload/Get: update it`, 'E_SYNC_OLD');
+      let cursor = null;
+      let pages = 0;
+      for (;;) {
+        const p = { ...params };
+        if (cursor) p.cursor = cursor;
+        else delete p.cursor;
+        const page = await call('sync.export', p, 60000);
+        pages++;
+        await onPage(page);
+        const nextCursor = page && typeof page.next === 'string' && page.next ? page.next : null;
+        if (!nextCursor) return pages;
+        if (nextCursor === cursor || pages >= 2000) throw coded(`${pcName} sent an export that does not end`, 'E_SYNC_DAMAGED');
+        cursor = nextCursor;
+      }
+    });
+  }
   /** Before a PC is removed: take this computer off its devices (best effort, ≤ 3 s, errors ignored). */
   async function forgetRemote(savedId) {
     const work = (async () => {
@@ -568,6 +674,10 @@ async function boot() {
     clone: () => cloneRepo().catch(report),
   };
   Object.defineProperty(app, 'deviceName', { get: deviceLabel, enumerable: true });
+  // Upload / Get (M4 §12.0): the key API in every window (the UI manages keys only in windows of this
+  // computer; the host enforces it), the other PCs for "Get directly" only in windows of this computer.
+  app.syncKey = syncKey;
+  if (machine.local) app.syncPeers = { list: syncPeerList, export: syncExport };
   if (machine.local && info) app.reveal = (path) => invoke('reveal', { ws: bootWs, path: String(path) });
   conn.on('ready', () => {
     conn.request('sys.info').then((si) => app.noteSysInfo(si)).catch(() => {});
@@ -646,6 +756,8 @@ async function boot() {
     repair: (id) => { if (welcomeApi) welcomeApi.repair(id); },
     repaired: (id) => onRepaired(id),
     relayShare,
+    /** Upload/Get credentials for this computer from a saved PC (syncnet.enroll there). */
+    syncEnroll,
     relaySet: (p) => localRequest('relay.set', p, 20000),
     relayMakeDefault: () => localRequest('relay.makeDefault', {}, 10000),
     forgetRemote,

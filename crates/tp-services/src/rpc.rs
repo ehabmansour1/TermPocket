@@ -10,10 +10,16 @@ use crate::params::{opt_bool, req_str};
 use crate::svccore::{touch_recent, Caller, Core};
 use crate::util::lock;
 use crate::workspace::valid_ws;
-use crate::{buffer, git, search, state, watch, workspace};
+use crate::{buffer, git, search, state, sync, synclive, watch, workspace};
 
-/// Methods after which the caller does not join the room.
-const NO_JOIN: [&str; 3] = ["workspace.close", "workspace.forget", "workspace.resolve"];
+/// Methods after which the caller does not join the room (`sync.export`: the caller is another
+/// PC and names no workspace).
+const NO_JOIN: [&str; 4] = [
+    "workspace.close",
+    "workspace.forget",
+    "workspace.resolve",
+    "sync.export",
+];
 
 /// Runs method `m`. A `p` that is not an object is treated as `{}`.
 pub fn dispatch(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
@@ -62,6 +68,15 @@ fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
         "buffer.list" => buffer::list(core, p, caller),
         "buffer.get" => buffer::get(core, p, caller),
         "buffer.drop" => buffer::drop_buffer(core, p, caller),
+        "sync.status" => sync::status(core, p, caller),
+        "sync.upload" => sync::upload(core, p, caller),
+        "sync.retract" => sync::retract(core, p, caller),
+        "sync.preview" => sync::preview(core, p, caller),
+        "sync.apply" => sync::apply(core, p, caller),
+        "sync.undo" => sync::undo(core, p, caller),
+        "sync.dismiss" => sync::dismiss(core, p, caller),
+        "sync.export" => synclive::export(core, p, caller),
+        "sync.import" => synclive::import(core, p, caller),
         _ => Err(SvcError::new("E_NOMETHOD", format!("unknown method: {m}"))),
     }
 }

@@ -119,6 +119,38 @@ export function makeRepo(dir, env) {
   return dir;
 }
 
+/**
+ * A bare "remote" with one commit on `main` and clones of it (same root commit, so the same Upload/Get root tag;
+ * a local remote URL gives no remote tag). `<baseDir>/<name>.git` is the bare repository; the clones go to
+ * `into` (default `<baseDir>/<name>-a` and `-b`; their parent folders are created) and track origin/main.
+ * `files` maps '/'-separated relative paths to contents (string or Buffer) for the first commit.
+ * → {bare, dirs, a, b, head} (head = the commit's oid).
+ */
+export function makeClones(baseDir, env, { name = 'repo', into = null, files = { 'README.md': '# test\n' }, message = 'Initial commit' } = {}) {
+  fs.mkdirSync(baseDir, { recursive: true });
+  const bare = path.join(baseDir, `${name}.git`);
+  git(baseDir, env, 'init', '-q', '--bare', bare);
+  git(baseDir, env, '--git-dir', bare, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+  const seed = makeRepo(path.join(baseDir, `${name}-seed`), env);
+  git(seed, env, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+  for (const [rel, content] of Object.entries(files)) {
+    const file = path.join(seed, ...rel.split('/'));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  }
+  git(seed, env, 'add', '-A');
+  git(seed, env, 'commit', '-q', '-m', message);
+  git(seed, env, 'push', '-q', bare, 'HEAD:refs/heads/main');
+  const head = git(seed, env, 'rev-parse', 'HEAD');
+  fs.rmSync(seed, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  const dirs = into ?? [path.join(baseDir, `${name}-a`), path.join(baseDir, `${name}-b`)];
+  for (const d of dirs) {
+    fs.mkdirSync(path.dirname(d), { recursive: true });
+    git(path.dirname(d), env, 'clone', '-q', bare, d);
+  }
+  return { bare, dirs, a: dirs[0], b: dirs[1], head };
+}
+
 // ------------------------------------------------------------------------------------------------
 // Processes
 // ------------------------------------------------------------------------------------------------
@@ -210,8 +242,8 @@ async function stopChild(c, { graceful = true, timeoutMs = 8000 } = {}) {
  * Spawn `tp-svc --config home --data data --pipe <unique>` and read its handoff line
  * `{"t":"svc","pipe","secret"}`. `onChild(child)` gets the process wrapper before the line is read.
  */
-async function spawnSvc(home, data, gitEnv, onChild = () => {}) {
-  const s = startChild(SVC_BIN, ['--config', home, '--data', data, '--pipe', testPipeName()], { ...cleanEnv(), ...gitEnv }, 'tp-svc');
+async function spawnSvc(home, data, gitEnv, onChild = () => {}, extraArgs = []) {
+  const s = startChild(SVC_BIN, ['--config', home, '--data', data, '--pipe', testPipeName(), ...extraArgs], { ...cleanEnv(), ...gitEnv }, 'tp-svc');
   onChild(s);
   const line = await s.next((l) => l.t === 'svc' || l.t === 'fatal', 'the svc handoff line');
   if (line.t === 'fatal') throw new Error(`tp-svc failed to start: ${line.message}\n${s.stderr()}`);
@@ -284,14 +316,20 @@ export async function closeAll() {
 
 /**
  * Start tp-svc and the engine on fresh temp folders.
- * @param {{ptyHost?: boolean, machineId?: string, relay?: {url: string, key: string, mayDefault?: boolean}}} [opts]
+ * @param {{ptyHost?: boolean, machineId?: string, relay?: {url: string, key: string, mayDefault?: boolean},
+ *          syncKeyFile?: string|null}} [opts]
  *   ptyHost: run a real (detached) PTY host on a test pipe, so terminals survive an engine restart; it is
  *   shut down by close(). machineId: this stack's id in config.json (default MACHINE_ID). relay: write
  *   relay.json so the engine registers with that relay (a test relay from startRelay(), never a real one).
+ *   syncKeyFile: an absolute path passed to tp-svc as `--sync-key-file` (the Upload/Get key in its stored
+ *   form, see syncStoredForm / writeSyncKeyFile; never the keychain). tp-svc reads it when it first needs the
+ *   key, so rewrite the file before restartAll() to change the key; a missing file means "no key".
  */
-export async function startStack({ ptyHost = false, machineId = MACHINE_ID, relay = null } = {}) {
+export async function startStack({ ptyHost = false, machineId = MACHINE_ID, relay = null, syncKeyFile = null } = {}) {
   if (!SVC_BIN) throw new Error('TERMPOCKET_TEST_SVC_BIN is not set');
   if (!fs.existsSync(SVC_BIN)) throw new Error(`TERMPOCKET_TEST_SVC_BIN does not exist: ${SVC_BIN}`);
+  if (syncKeyFile !== null && !path.isAbsolute(syncKeyFile)) throw new Error(`syncKeyFile must be an absolute path: ${syncKeyFile}`);
+  const svcArgs = syncKeyFile ? ['--sync-key-file', syncKeyFile] : [];
   const base = fs.mkdtempSync(path.join(REAL_TMP, 'tp-conf-'));
   const home = path.join(base, 'home');
   const data = path.join(base, 'data');
@@ -313,6 +351,8 @@ export async function startStack({ ptyHost = false, machineId = MACHINE_ID, rela
     token,
     machineId,
     gitEnv,
+    /** The --sync-key-file of tp-svc, or null. */
+    syncKeyFile,
     svc: null,
     engine: null,
     svcLine: '',
@@ -343,9 +383,15 @@ export async function startStack({ ptyHost = false, machineId = MACHINE_ID, rela
   };
 
   async function startSvc() {
-    const s = await spawnSvc(home, data, gitEnv, (child) => {
-      stack.svc = child;
-    });
+    const s = await spawnSvc(
+      home,
+      data,
+      gitEnv,
+      (child) => {
+        stack.svc = child;
+      },
+      svcArgs,
+    );
     stack.svcLine = JSON.stringify({ t: 'svc', pipe: s.pipe, secret: s.secret });
     stack.endpoint = { pipe: s.pipe, secret: s.secret };
   }
@@ -524,6 +570,15 @@ export async function rejectsWith(promise, code, re) {
   return err;
 }
 
+/**
+ * Waits for an event on any client of this file (rpc() or wsClient(): both keep `events`): the first `ev` whose
+ * payload matches `pred(p, frame)`, looking only at events from index `from` on (take `client.events.length`
+ * before the action that should cause it). Resolves with the whole frame.
+ */
+export function waitEvent(client, ev, pred = () => true, timeoutMs = 10_000, from = 0) {
+  return waitFor(() => client.events.slice(from).find((e) => e.ev === ev && pred(e.p ?? {}, e)), timeoutMs, `event ${ev}`);
+}
+
 /** Every file and folder under `dir` (relative, '/'-joined), for "nothing was created" checks. */
 export function listTree(dir) {
   const out = [];
@@ -565,8 +620,11 @@ export function freePort() {
  * RELAY_DATA (`data` reuses a folder, e.g. for a restart), and an empty RELAY_DEFAULT_MACHINE (a developer's
  * relay/.env must not leak in). Never the user's relay. Resolves {url: "ws://127.0.0.1:<port>", http, port,
  * key, data, out(), stop()}; stopped by closeAll() too.
+ * Relay 1.2's Upload/Get store (RELAY_DATA/sync) is on with its defaults except SYNC_MIN_FREE_MB=0 (a test
+ * must not depend on the runner's free disk); `env` adds or overrides relay settings (e.g. SYNC_QUOTA_MB).
+ * Resolves once the store has started (or reported that it is off).
  */
-export async function startRelay({ data = null } = {}) {
+export async function startRelay({ data = null, env = {} } = {}) {
   if (!RELAY_AVAILABLE) throw new Error('relay/node_modules is missing (npm ci in relay/)');
   const base = fs.mkdtempSync(path.join(REAL_TMP, 'tp-relay-'));
   const web = path.join(base, 'web');
@@ -585,6 +643,14 @@ export async function startRelay({ data = null } = {}) {
       RELAY_DATA: dataDir,
       RELAY_DEFAULT_MACHINE: '',
       RELAY_MAX_MACHINES: '',
+      SYNC: '',
+      SYNC_QUOTA_MB: '',
+      SYNC_TTL_DAYS: '',
+      SYNC_MIN_FREE_MB: '0',
+      SYNC_MAX_OBJ: '',
+      SYNC_SWEEP_MS: '',
+      SYNC_MAX_DEVICES: '',
+      ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -630,7 +696,8 @@ export async function startRelay({ data = null } = {}) {
     await waitFor(
       () => {
         if (child.exitCode !== null || child.signalCode !== null) throw new Error(`the relay exited (${child.exitCode ?? child.signalCode}):\n${out}`);
-        return out.includes('TermPocket relay');
+        // Relay 1.2 logs "sync: ready" once its store started ("sync: off" when it cannot or must not).
+        return out.includes('TermPocket relay') && /sync: (ready|off)/.test(out);
       },
       15_000,
       `the relay to listen\n${out}`,
@@ -716,3 +783,33 @@ export async function wsClient(url, { headers = {} } = {}) {
   open.add(client);
   return client;
 }
+
+// ------------------------------------------------------------------------------------------------
+// Upload/Get sync keys for tp-svc --sync-key-file (m4-spec §3.1–3.2; never the keychain)
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * The stored form "v1.<kid 16 hex>.<base64url(K)>" of a 16-byte sync key K (random when omitted; a Buffer or 32
+ * hex characters). kid = HMAC-SHA256(K_index, "kid")[0..8], K_index = HKDF-SHA256(salt "termpocket-sync v1",
+ * K, info "index", 32): the same derivation as crates/tp-services/src/synckey.rs.
+ */
+export function syncStoredForm(k = crypto.randomBytes(16)) {
+  const key = Buffer.isBuffer(k) ? k : Buffer.from(String(k), 'hex');
+  if (key.length !== 16) throw new Error('a sync key is 16 bytes');
+  const index = Buffer.from(crypto.hkdfSync('sha256', key, Buffer.from('termpocket-sync v1'), Buffer.from('index'), 32));
+  const kid = crypto.createHmac('sha256', index).update('kid').digest().subarray(0, 8).toString('hex');
+  return `v1.${kid}.${key.toString('base64url')}`;
+}
+
+/** The kid (16 hex) of a stored form. */
+export const kidOfStored = (stored) => String(stored).split('.')[1];
+
+/** Writes a stored form to `file` (0600, created with its folder) and returns `file`. */
+export function writeSyncKeyFile(file, stored = syncStoredForm()) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${stored}\n`, { mode: 0o600 });
+  return file;
+}
+
+/** `n` random bytes as lowercase hex (e.g. a sync.export nonce: randomHex(16) → 32 hex). */
+export const randomHex = (n) => crypto.randomBytes(n).toString('hex');

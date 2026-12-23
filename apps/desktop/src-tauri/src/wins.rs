@@ -79,6 +79,20 @@ pub fn local_window_focused(app: &AppHandle) -> bool {
     windows.any(|w| matches!(w.is_focused(), Ok(true)))
 }
 
+/// Whether the window `label` is an editor window of This PC (Welcome for this PC, or one of its
+/// folders). A window that shows another PC renders data that PC (or a relay on the route)
+/// controls, so the sync key commands refuse it. Unknown labels are not local. Only the newest
+/// entry of a label counts: closed windows are pruned lazily, and a label can be reused by a window
+/// of another machine (`wb-local-a-b` is ws `a-b` of This PC or ws `b` of a PC with id `local-a`).
+pub fn is_local_window(app: &AppHandle, label: &str) -> bool {
+    let Some(host) = app.try_state::<Host>() else {
+        return false;
+    };
+    let entries = lock(&host.windows);
+    let newest = entries.iter().rev().find(|e| e.label == label);
+    newest.is_some_and(|e| e.machine == LOCAL_ID)
+}
+
 /// The boot script of an editor window. `device` is this PC's name (what other devices see).
 fn boot_script(machine: &str, ws: Option<&str>, device: &str) -> String {
     let boot = serde_json::json!({ "machineId": machine, "ws": ws, "device": device });

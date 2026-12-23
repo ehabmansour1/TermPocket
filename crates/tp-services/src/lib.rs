@@ -2,14 +2,15 @@
 //!
 //! The desktop host runs them in-process ([`start`]) and hands the pipe name and secret to the
 //! engine ([`Services::handoff_line`]), which forwards its clients' `fs.*`, `git.*`,
-//! `workspace.*`, `state.*` and `buffer.*` calls over that pipe. `tp-svc` runs them alone, for
-//! the conformance suite.
+//! `workspace.*`, `state.*`, `buffer.*` and `sync.*` calls over that pipe. `tp-svc` runs them
+//! alone, for the conformance suite.
 
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod applylog;
 mod auth;
 mod buffer;
 mod error;
@@ -25,6 +26,15 @@ mod rpc;
 mod search;
 mod state;
 mod svccore;
+mod sync;
+mod syncfmt;
+mod syncget;
+mod syncgit;
+mod synckey;
+mod synclive;
+mod syncnet;
+mod syncstore;
+mod syncup;
 mod text;
 mod trash;
 mod util;
@@ -43,6 +53,11 @@ use crate::svccore::{spawn_tick, to_line, Core};
 use crate::util::{lock, str_of};
 
 pub use crate::svccore::LogFn;
+pub use crate::synckey::{code_from_stored, generate_stored, kid_from_stored, stored_from_code};
+
+/// Gives the sync key's stored form (`v1.<kid>.<b64url>`), `Ok(None)` when there is none, or
+/// `Err` when it cannot be read now (a locked keychain). Called lazily, never with a lock held.
+pub type SyncKeyFn = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 
 /// How to start the services.
 pub struct Config {
@@ -187,6 +202,26 @@ impl Services {
         }
     }
 
+    /// Where the sync key comes from: stored now, called on the first use of the key (and again
+    /// at most once a minute while it fails).
+    pub fn set_key_provider(&self, f: SyncKeyFn) {
+        syncstore::set_provider(&self.inner.core, f);
+    }
+
+    /// A new sync key (stored form), or none. Returns its kid. When the kid changes, what was
+    /// received with the old key is forgotten; then a fetch runs and every open window hears
+    /// `sync.changed {reason:"key"}`. Blocking (file writes): call it off the async runtime.
+    pub fn set_sync_key(&self, stored: Option<&str>) -> Result<Option<String>, String> {
+        syncstore::set_key(&self.inner.core, stored)
+    }
+
+    /// Rotates the sync key (§11.3): the server must be reachable; its sync data is reset, the
+    /// new key replaces the old one and this computer's uploads and received uploads are
+    /// forgotten. Returns the new kid. Blocking (network): call it off the async runtime.
+    pub fn rotate_sync_key(&self, stored: &str) -> Result<String, String> {
+        syncstore::rotate_key(&self.inner.core, stored)
+    }
+
     /// Stops the watchers and the runtime (without blocking on it). Safe to call twice.
     pub fn shutdown(&self) {
         let rt = lock(&self.inner.rt).take();
@@ -202,6 +237,21 @@ impl Services {
         remove_socket(&self.inner.pipe);
         core.log("stopped");
     }
+}
+
+/// The git the services use and its version (`<path> (git version 2.47.1)`), for host.log.
+pub fn git_check() -> Result<String, String> {
+    let path = git::git_path()?;
+    let cwd = std::env::temp_dir();
+    let timeout = std::time::Duration::from_secs(10);
+    let out = git::run_git(&cwd, &["--version"], None, timeout, git::OnTimeout::Kill);
+    let out = out.map_err(|e| e.message)?;
+    if out.code != 0 {
+        let why = out.stderr.trim();
+        return Err(format!("{} --version failed: {why}", util::display(&path)));
+    }
+    let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(format!("{} ({version})", util::display(&path)))
 }
 
 fn opened(info: &Value) -> OpenedFolder {
@@ -285,6 +335,33 @@ mod tests {
         assert!(services.resolve_path("../../x", "a").is_err());
         assert!(services.open_folder(&base.join("missing")).is_err());
         services.shutdown();
+        services.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_keys_through_the_services() {
+        let (cfg, base) = config("lib-sync");
+        let services = start(cfg).unwrap();
+        let stored = generate_stored().unwrap();
+        let kid = kid_from_stored(&stored).unwrap();
+        let code = code_from_stored(&stored).unwrap();
+        assert_eq!(stored_from_code(&code).unwrap(), stored);
+        let given = stored.clone();
+        services.set_key_provider(Arc::new(move || -> Result<Option<String>, String> {
+            Ok(Some(given.clone()))
+        }));
+        let state = syncstore::key_state(&services.inner.core);
+        assert_eq!(state, json!({"state": "set", "kid": kid}));
+        assert_eq!(services.set_sync_key(None).unwrap(), None);
+        assert_eq!(services.set_sync_key(Some(&stored)).unwrap(), Some(kid));
+        assert!(services.set_sync_key(Some("v1.x.y")).is_err());
+        let next = generate_stored().unwrap();
+        let e = services.rotate_sync_key(&next).unwrap_err();
+        assert!(e.contains("reachable"));
+        if let Ok(line) = git_check() {
+            assert!(line.contains("git version"));
+        }
         services.shutdown();
         let _ = std::fs::remove_dir_all(&base);
     }

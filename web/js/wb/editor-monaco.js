@@ -10,7 +10,10 @@
 // * VS Code's own diagnostics (diagnostics.list / diagnostics.changed) become Monaco markers;
 //   Monaco's built-in TS/JS/JSON/CSS/HTML validation and language workers are switched off.
 // * Diff editor for {diffWith: 'HEAD' | '~' (index)} via git.show, and {diffWith: 'disk'} (the file
-//   on disk ↔ the unsaved text) via fs.read.
+//   on disk ↔ the unsaved text) via fs.read. Upload/Get (M4 §12.4, desktop app): 'sync:<stream>'
+//   (another PC's upload) and 'sync:<stream>:merged' (the merge preview) via sync.preview, and the
+//   banner "LAPTOP-A uploaded a newer version · 5 min ago [Compare] [Get]" (the unsaved-changes
+//   banner of another device wins).
 // * Per VS Code window an editor group (tabs, MRU, closed stack) — switching windows swaps groups.
 // * With a shared wb.state (a folder opened through the file services) the tabs and the view state
 //   (cursor, scroll) live in the folder's state document, so every device reopens the same tabs.
@@ -23,6 +26,7 @@ import { registerDirtySource } from '../editor.js';
 import * as connModule from '../conn.js';
 import { ci, fileIcon, notify, dialog, progressBar, pathKey, relativeTo, kbBoxes, MONACO_BASE, contextMenu, actionBtn } from './base.js';
 import { createTabStrip, tabContextMenu, createBreadcrumbs } from './tabs.js';
+import { loadSyncLib } from './c-common.js';
 
 export const THEME = 'termpocket-dark-modern';
 
@@ -323,6 +327,14 @@ function hashKey(s) {
 }
 
 const NOT_FOUND_RE = /not found|ENOENT|does not exist|FileNotFound|EntryNotFound/i;
+
+/** A diff ref of Upload/Get: 'sync:<stream>' (theirs) or 'sync:<stream>:merged' → {stream, which}, else null. */
+function parseSyncRef(ref) {
+  if (typeof ref !== 'string' || !ref.startsWith('sync:')) return null;
+  const merged = ref.endsWith(':merged');
+  const stream = ref.slice(5, merged ? -7 : undefined);
+  return stream ? { stream, which: merged ? 'merged' : 'theirs' } : null;
+}
 /** The /ws frame limit is 16 MiB (server.js MAX_PAYLOAD): a bigger frame closes the socket. */
 const MAX_SAVE_JSON = 15 * 1024 * 1024;
 const BUFFER_MAX_BYTES = 4 * 1024 * 1024; // buffer.put limit per file (services §3.12)
@@ -858,6 +870,12 @@ export function createEditorService(wb, part) {
    * the disk side also takes its hash: after comparing, saving overwrites what was compared.
    */
   async function readOriginal(tab) {
+    const sref = parseSyncRef(tab.ref);
+    if (sref) {
+      // Another PC's upload (theirs) or the merge preview, in the PC's line endings (sync.preview).
+      const r = await wb.call('sync.preview', { path: tab.path, stream: sref.stream, which: sref.which });
+      return { text: r && r.exists !== false && !r.binary ? String(r.content ?? '') : '', binary: !!(r && r.binary) };
+    }
     if (tab.ref !== 'disk') {
       const r = await wb.call('git.show', { path: tab.path, ref: tab.ref });
       return { text: r && r.exists !== false && !r.binary ? String(r.content ?? '') : '', binary: !!(r && r.binary) };
@@ -1064,9 +1082,15 @@ export function createEditorService(wb, part) {
     // The modified (right) side is always the working-tree file, as in VS Code's 'Open Changes'.
     // 'disk': the file on the PC ↔ the unsaved text here (the save conflict's Compare).
     const disk = t.kind === 'diff' && t.ref === 'disk';
-    const label = t.kind === 'diff' ? (disk ? `${name} (On Disk ↔ Unsaved)` : `${name} (Working Tree)`) : name;
+    const sref = t.kind === 'diff' ? parseSyncRef(t.ref) : null;
+    let label = t.kind === 'diff' ? (disk ? `${name} (On Disk ↔ Unsaved)` : `${name} (Working Tree)`) : name;
     let tooltip;
-    if (disk) tooltip = `${t.path} (on ${machineName()}) ↔ ${t.path} (your unsaved changes)`;
+    if (sref) {
+      // Upload/Get: another PC's version (or the merge preview) ↔ the working tree.
+      const who = syncMachine(sref.stream);
+      label = sref.which === 'merged' ? `${name} (merge preview ↔ Working Tree)` : `${name} (${who} ↔ Working Tree)`;
+      tooltip = `${t.path} (${sref.which === 'merged' ? `merge preview with ${who}'s upload` : `uploaded by ${who}`}) ↔ ${t.path} (Working Tree)`;
+    } else if (disk) tooltip = `${t.path} (on ${machineName()}) ↔ ${t.path} (your unsaved changes)`;
     else if (t.kind === 'diff') tooltip = `${t.path} (${t.ref === '~' || t.ref === ':0' ? 'Index' : t.ref}) ↔ ${t.path} (Working Tree)`;
     else tooltip = t.path + (d && d.dirty ? ' • Modified' : '') + (d && d.diskChanged ? ' • Changed on disk' : '');
     return {
@@ -1618,6 +1642,10 @@ export function createEditorService(wb, part) {
   // in the editor (Restore / Discard) when their file is shown.
   const foreign = new Map(); // pathKey → buffer.list entry made by another client
   const dismissed = new Set(); // pathKeys whose offer this window closed (the backup stays)
+  // Upload/Get (desktop app only): the sync model of this window, once sync.js is loaded.
+  let syncLib = null;
+  let syncM = null;
+  const syncDismissed = new Set(); // "<stream id>\n<pathKey>" whose "newer version" banner was closed
   const tooBigSaid = new Set();
   let ownRestored = false;
   let restoring = null;
@@ -1864,6 +1892,7 @@ export function createEditorService(wb, part) {
     const d = t && t.kind === 'file' ? docs.get(docKey(t.path)) : null;
     const e = d && buffersOn() && shown && shown.key === t.key && d.state === 'ready' && !d.readOnly ? foreign.get(pathKey(t.path)) : null;
     if (!e || dismissed.has(pathKey(t.path))) {
+      if (renderSyncBanner(t, d)) return;
       banner.hidden = true;
       setChildren(banner);
       return;
@@ -1879,6 +1908,59 @@ export function createEditorService(wb, part) {
       actionBtn('close', 'Hide (keeps the unsaved changes on the PC)', () => { dismissed.add(pathKey(e.path)); renderBanner(); }));
     banner.hidden = false;
   }
+
+  /**
+   * Upload/Get banner of the active file (§12.4): a newer version uploaded by another PC (clean /
+   * merge / conflict: Compare, Get, ×) or the conflict-markers hint. → whether it is shown.
+   */
+  function renderSyncBanner(t, d) {
+    if (!t || t.kind !== 'file' || !d || d.state !== 'ready' || !shown || shown.key !== t.key) return false;
+    if (!syncM || !syncLib || !syncLib.syncOn(wb)) return false;
+    const st = syncM.status;
+    if (!st || !st.key || st.key.state !== 'set') return false;
+    const hit = syncM.streamFile(t.path);
+    if (!hit || !['clean', 'merge', 'conflict', 'markers'].includes(hit.file.state)) return false;
+    const dkey = `${hit.stream.id}\n${pathKey(t.path)}`;
+    if (syncDismissed.has(dkey)) return false;
+    const who = hit.stream.machine && hit.stream.machine.name ? String(hit.stream.machine.name) : 'Another PC';
+    const btn = (label, cls, fn) => h('button', { type: 'button', class: ['wb-btn', cls, 'small'], onClick: fn }, label);
+    const close = actionBtn('close', 'Hide', () => { syncDismissed.add(dkey); renderBanner(); });
+    if (hit.file.state === 'markers') {
+      setChildren(banner,
+        h('span', { class: 'wb-editor-banner-icon' }, ci('warning')),
+        h('span', { class: 'wb-editor-banner-text' }, 'Conflict markers from Get: edit the file and remove the <<<<<<< ||||||| ======= >>>>>>> lines.'),
+        close);
+    } else {
+      const ago = syncLib.agoText(hit.stream.at);
+      const path = t.path;
+      const streamId = hit.stream.id;
+      setChildren(banner,
+        h('span', { class: 'wb-editor-banner-icon' }, ci('cloud-download')),
+        h('span', { class: 'wb-editor-banner-text' }, `${who} uploaded a newer version${ago ? ` · ${ago}` : ''}`),
+        h('span', { class: 'wb-editor-banner-actions' },
+          btn('Compare', 'secondary', () => { open(path, { diffWith: `sync:${streamId}`, preview: false }); }),
+          btn('Get', 'primary', () => {
+            try { Promise.resolve(wb.commands.run('termpocket.scm.getFile', path)).catch((err) => notify(String(err && err.message ? err.message : err), { severity: 'error' })); } catch (err) { console.warn('[wb] Get', err); }
+          })),
+        close);
+    }
+    banner.hidden = false;
+    return true;
+  }
+  /** The name of the PC that uploaded stream `id` (tab labels), else "Upload". */
+  function syncMachine(id) {
+    const hit = syncM ? syncM.stream(id) : null;
+    const n = hit && hit.stream && hit.stream.machine ? hit.stream.machine.name : '';
+    return typeof n === 'string' && n.trim() ? n.trim() : 'Upload';
+  }
+  loadSyncLib(wb).then((lib) => {
+    if (!lib || !alive()) return;
+    syncLib = lib;
+    syncM = lib.syncModel(wb);
+    syncM.on(() => { if (!alive()) return; renderBanner(); renderTabsSoon(); });
+    renderBanner();
+    renderTabsSoon();
+  }).catch((err) => console.warn('[wb] Upload/Get in the editor', err));
 
   /* ------------------------------------------------------------- changes on disk */
   // fs.changed (file services): a clean open document is re-read; a dirty one is marked "changed on

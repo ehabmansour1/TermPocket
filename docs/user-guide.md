@@ -8,6 +8,7 @@ problems see [troubleshooting](troubleshooting.md).
 - [Terminals](#terminals)
 - [VS Code terminals: Live view and mirrored terminals](#vs-code-terminals-live-view-and-mirrored-terminals)
 - [The Code tab and the desktop workbench](#the-code-tab-and-the-desktop-workbench)
+- [Upload / Get: move changes between your computers](#upload--get-move-changes-between-your-computers)
 - [Screen and Remote Desktop mode](#screen-and-remote-desktop-mode)
 - [System](#system)
 - [Monitor: tray icon, dashboard, self-test](#monitor-tray-icon-dashboard-self-test)
@@ -211,6 +212,109 @@ the title bar.
   and before answering, so you see current changes.
 - Files that are not valid UTF-8 open read-only; untitled documents can be edited but not saved from the
   phone (that would open a Save As dialog on the PC).
+
+## Upload / Get: move changes between your computers
+
+Upload and Get move uncommitted work from one of your computers to another — for example from a
+desktop PC to a laptop — without committing, pushing or a cloud account. They work in the TermPocket
+app's workbench (a folder window), not on phones.
+
+**How it works.** **Upload** encrypts the changed files of a Git repository on this computer and puts
+them on *your server* (your relay, 1.2 or later). **Get** on another computer reads them back and writes
+them into the same repository there. The key that encrypts them, the **sync key**, stays on your
+computers (in each computer's keychain): the relay only stores ciphertext and cannot read file names or
+contents. Uploads are kept 30 days by default (`SYNC_TTL_DAYS` on the relay).
+
+### Turning it on
+
+1. On the computer that has your relay key (the one your relay was set up from): Welcome › **Upload/Get**
+   › **Turn on Upload/Get**. This creates the sync key and shows the **sync code** (28 characters, like
+   `000G-40R4-0M30-E209-185G-R38E-1WXG`). The card also shows the server: "Server: ready (… MB of … MB
+   used)". If it says "not set up", press **Use this PC's relay** (or **Use another PC's server…**).
+2. On each other computer, either:
+   - **Pair it with a computer code:** on the first PC, Welcome › This PC › **Pair a computer…** shows a
+     38-character code: the 10-character pairing code followed by the sync code. On the other computer,
+     Welcome › PCs › **Add a PC**, type the relay's address (for example `pc.example.com`) and the whole
+     code. Only the first 10 characters go over the network; the last 28 never leave that computer. After
+     **Allow** on the PC, the other computer is paired, gets the sync key and is set up on your server.
+   - or, if it is already paired: Welcome › Upload/Get › **Enter sync code…** and type the sync code
+     (shown on the first PC with **Show sync code**). If it has no server yet, press **Use another PC's
+     server…**.
+3. Codes are not case-sensitive; dashes and spaces do not matter, and O / I / L are read as 0 / 1 / 1.
+   The last two characters of a sync code are a check: a typo is caught before anything is stored.
+
+Anyone with the sync code *and* access to your server can read your uploads: treat it like a password.
+
+### Uploading
+
+In **Source Control**:
+
+- **Upload** (next to Commit) or **…** › **Upload All** uploads every changed file of the repository.
+  If an editor has unsaved changes, you are asked first: **Save All and Upload**, **Upload as Saved** or
+  Cancel.
+- The cloud-upload icon on a file (or right-click › **Upload**) uploads one file; **Remove Upload** takes
+  it off the server again.
+- **Upload with N Commits** also uploads your local commits that are not pushed yet, so the other
+  computer can get them without a push.
+- Some files are never uploaded on their own: names that look like secrets (`.env*`, `*.pem`, `*.key`,
+  `id_*`), files over 8 MB, Git LFS files, symbolic links, submodules and unmerged files. A lock icon on
+  the row says why. For a file that only looks like a secret, right-click › **Upload anyway…** uploads it
+  after you confirm.
+- A cloud icon on a row means the current version is uploaded (its tooltip says when, and which of your
+  computers already have it).
+- The status bar shows `↑2 ↓3`: 2 changed files not uploaded, 3 files to Get. On a slow connection an
+  upload can take a while: the view says "Still uploading…" and a notification follows when it is done.
+
+### Getting
+
+Uploads from your other computers appear in Source Control as **From LAPTOP-A · main · 5 min ago**,
+with a chip on each file:
+
+| Chip | Meaning |
+| --- | --- |
+| **clean** | Your copy is unchanged since that version's base: Get replaces it. |
+| **merge** | Both sides changed different lines: Get merges them. |
+| **conflict** | Both sides changed the same lines: Get asks what to keep (theirs, yours, or both with conflict markers). |
+| **have** | You already have exactly this version. |
+| **comparing…** | Still being compared. |
+| **markers** | The file still has conflict markers from an earlier Get. |
+| **expired** | The upload is no longer on the server (older than the TTL): upload it again on the other computer. |
+| **outside** | Not in this folder (or outside your sparse checkout): Get leaves it alone. |
+
+- Click a file to compare their version with yours (**theirs ↔ working tree**); for a *merge* or
+  *conflict* file, right-click › **Compare Merge Preview** shows what Get would write.
+- **Get** on a file, **Get All** on the section, or **…** › **Get All**. A Get never touches a file
+  that has unsaved changes in an editor: save or revert it first.
+- **Get Commits** (on the "N commits" row) brings the uploaded commits into your repository: as a
+  fast-forward when you have not committed since, otherwise as a branch named after the computer.
+- **Undo Get** puts back exactly what the last Get changed (if you edited those files since, it asks
+  first).
+- **Dismiss** hides an upload until that computer uploads again.
+- If the other computer uploaded on another branch, a banner says so: **Get anyway**, or **Switch in
+  Terminal** (types `git switch <branch>` in a new terminal; you press Enter).
+- An open editor shows "LAPTOP-A uploaded a newer version" with **Compare** and **Get**.
+
+**Get directly from an online PC…** (Source Control › **…**, in windows of this computer) asks one of
+your paired PCs for its changes over Tailscale or your relay, without its uploading first. A computer
+that is only set up for Upload/Get (not on your relay or Tailscale) cannot be reached that way: press
+Upload All on it instead.
+
+### Managing it
+
+Welcome › **Upload/Get**:
+
+- **Show sync code**, **Enter sync code…**, **Rotate sync key…** (a new key makes every upload on the
+  server unreadable and clears it; each of your other computers then needs the new code) and **Forget on
+  this computer**.
+- **Test upload size** uploads one 1 MB test object. If your relay sits behind a proxy that refuses
+  bodies that large, set `SYNC_MAX_OBJ=524288` on the relay ([relay setup](relay.md)).
+- **Sync devices** lists the computers set up on your server, when each was last seen and whether it
+  uses the same key. **Remove** is offered where this computer may remove that device (on the PC that
+  has your relay key, or for a computer this one set up); after removing a
+  computer you no longer trust, rotate the sync key too. Revoking a computer under Devices does not
+  remove it from Upload/Get by itself.
+- "Uploads from LAPTOP-A use a different sync key" means that computer has another key: enter the same
+  sync code on both.
 
 ## Screen and Remote Desktop mode
 

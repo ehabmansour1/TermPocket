@@ -16,9 +16,12 @@ name: Desktop
 # alone (crates/tp-services, debug `tp-svc`), runs their unit tests and the Node conformance suite
 # (agent/test/conformance: engine /ws -> services pipe -> tp-services), plus the agent unit tests,
 # the PWA static check and the extension tests on this branch. It also installs the relay's
-# dependencies: the relay tests (agent/test/relay*.test.mjs) and the two-PC end-to-end test
-# (conformance/80-remote: one relay + two engines with their tp-svc on the runner, a laptop pairing by
-# code through the relay) start the real relay/server.js on 127.0.0.1.
+# dependencies: the relay tests (agent/test/relay*.test.mjs, relay-sync for its Upload/Get storage
+# /sync/v1) and the two-PC end-to-end tests start the real relay/server.js on 127.0.0.1:
+# conformance/80-remote (one relay + two engines with their tp-svc on the runner, a laptop pairing by
+# code through the relay) and conformance/90-sync (Upload -> Get between two stacks through the relay's
+# sync storage, each tp-svc with a --sync-key-file, never a keychain). npm test also runs the other sync
+# tests (syncnet, sync-vectors, wb-sync); conformance/45-sync-live covers Get directly from a PC.
 #
 # cargo fmt is a gate and nobody on this project has a local Rust toolchain: when it fails, the Windows
 # job also uploads the diff `cargo fmt --all` would apply (artifact cargo-fmt-diff), to apply as is.
@@ -301,8 +304,12 @@ jobs:
           TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/tp-svc${{ runner.os == 'Windows' && '.exe' || '' }}
         run: npm run test:conformance
 
+      # bash (-e) on both OSes: in pwsh only the last command's exit code would fail the step.
       - name: Relay syntax check
-        run: node --check relay/server.js
+        shell: bash
+        run: |
+          node --check relay/server.js
+          node --check relay/sync.js
 
       # ci.yml only runs these on main / pull requests; the desktop branch needs them too.
       # The agent tests target Windows (ci.yml runs them there only). On macOS some PTY tests time out and

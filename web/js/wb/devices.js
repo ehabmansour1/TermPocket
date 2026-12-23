@@ -170,7 +170,7 @@ export function renderDevicesCard({ wb, conn, onPair } = {}) {
   async function revoke(d) {
     const i = await ask({
       message: `Revoke ${d.name}?`,
-      detail: `${d.name} can no longer connect. Pair it again to bring it back.${d.relayKeyShared ? ' It has your relay key: change RELAY_KEY afterwards (docs/relay.md).' : ''}`,
+      detail: `${d.name} can no longer connect. Pair it again to bring it back.${d.relayKeyShared ? ' It has your relay key: change RELAY_KEY afterwards (docs/relay.md).' : ''}${d.kind === 'computer' ? ' If it could Upload/Get: remove it under Upload/Get and rotate the sync key.' : ''}`,
       buttons: ['Revoke', 'Cancel'], type: 'warning', cancelId: 1,
     });
     if (i !== 0) return;

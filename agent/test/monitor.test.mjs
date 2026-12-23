@@ -614,6 +614,31 @@ describe('log ring, redaction and status hooks', () => {
     assert.equal(ring.entries()[0].msg, 'link https://pc.example.com/#pair=[redacted] token [redacted]');
   });
 
+  test('redactSecrets: sync credentials, "secret" fields and sync codes (M4)', () => {
+    const cred = `s_0123456789abcdef01234567.${'A'.repeat(42)}_`;
+    assert.equal(redactSecrets(`Authorization: TP-Sync ${cred}`), 'Authorization: TP-Sync [redacted]');
+    assert.equal(redactSecrets(`cred ${cred} ok`), 'cred [redacted] ok');
+    assert.equal(redactSecrets(JSON.stringify({ m: `x ${cred}` })), JSON.stringify({ m: 'x [redacted]' }));
+    assert.equal(redactSecrets('{"id":"s_0123456789abcdef01234567","secret":"abc-DEF_123","v":1}'), '{"id":"s_0123456789abcdef01234567","secret":"[redacted]","v":1}');
+    // The sync code, after "sync code" or #sk=, in all its written forms.
+    for (const code of ['000G-40R4-0M30-E209-185G-R38E-1WXG', '000G40R40M30E209185GR38E1WXG', '7KQ2M-X9PDA-000G-40R4-0M30-E209-185G-R38E-1WXG', '7KQ2MX9PDA000G40R40M30E209185GR38E1WXG']) {
+      assert.equal(redactSecrets(`your sync code: ${code} done`), 'your sync code: [redacted] done', code);
+      assert.equal(redactSecrets(`Sync code ${code.toLowerCase()}`), 'Sync code [redacted]', code);
+      assert.equal(redactSecrets(`https://pc.example.com/#sk=${code}`), 'https://pc.example.com/#sk=[redacted]', code);
+    }
+    // Not secrets: a sync device id alone, an object id, a code without its label, the error messages about codes.
+    for (const plain of [
+      'sync device s_0123456789abcdef01234567 created',
+      'GET /sync/v1/obj/881adfb53a25fe4e42e59c24ca087c0a6aa4f438372a93de9197a6267fb4b3e7 200 12ms',
+      'tag d70bb4348da240ef48f3c0c3697b9a99',
+      'that sync code has a typo (the check does not match)',
+      'the sync code is not complete (28 characters)',
+    ]) assert.equal(redactSecrets(plain), plain);
+    const ring = createLogRing(10);
+    ring.push('DEBUG', 'sync', `enrolled with ${cred}, sync code 000G-40R4-0M30-E209-185G-R38E-1WXG`);
+    assert.equal(ring.entries()[0].msg, 'enrolled with [redacted], sync code [redacted]');
+  });
+
   test('redactSecrets handles query tokens and bearer credentials', () => {
     assert.equal(redactSecrets('GET /x?token=abc123&y=1'), 'GET /x?token=[redacted]&y=1');
     assert.equal(redactSecrets('Authorization: Bearer abc.def-ghi'), 'Authorization: Bearer [redacted]');

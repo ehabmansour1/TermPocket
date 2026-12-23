@@ -10,11 +10,19 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
-import { loadRelayConfig, MACHINE_RE, probeRelay, removeRelayConfig, startRelayClient, writeRelayConfig } from '../src/relayClient.js';
+import { loadRelayConfig, MACHINE_RE, parseHelloSync, parseSyncPush, probeRelay, removeRelayConfig, startRelayClient, writeRelayConfig } from '../src/relayClient.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RELAY_DIR = path.resolve(HERE, '..', '..', 'relay');
 const relayAvailable = fs.existsSync(path.join(RELAY_DIR, 'node_modules', 'ws'));
+/** The version the real relay reports (1.1.0, or 1.2.0 once it serves Upload/Get): its package.json. */
+const RELAY_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(RELAY_DIR, 'package.json'), 'utf8')).version;
+  } catch {
+    return null;
+  }
+})();
 const quiet = { info() {}, warn() {}, error() {}, debug() {}, child() { return quiet; } };
 const cleanups = [];
 after(async () => { for (const c of cleanups.reverse()) await c(); });
@@ -414,7 +422,7 @@ test('probeRelay: a relay 1.0 answer, errors and timeouts', async () => {
   await assert.rejects(probeRelay('not a url'), /not a valid relay address/);
 });
 
-test('relay client ⇄ real relay 1.1: registers by machine id, data sockets carry &m=, probeRelay', { skip: !relayAvailable && 'run npm install in relay/' }, async () => {
+test('relay client ⇄ real relay (1.1+): registers by machine id, data sockets carry &m=, probeRelay', { skip: !relayAvailable && 'run npm install in relay/' }, async () => {
   const key = crypto.randomBytes(32).toString('base64url');
   const relayPort = await freePort();
   const webRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vsc-relayweb-'));
@@ -437,14 +445,14 @@ test('relay client ⇄ real relay 1.1: registers by machine id, data sockets car
 
   const relayUrl = `ws://127.0.0.1:${relayPort}`;
   const before = await probeRelay(relayUrl, { machineId: MACHINE });
-  assert.deepEqual(before, { ok: true, version: '1.1.0', multi: true, online: false, lastSeen: null });
+  assert.deepEqual(before, { ok: true, version: RELAY_VERSION, multi: true, online: false, lastSeen: null });
 
   const infos = [];
   const client = startRelayClient({ relay: { url: relayUrl, key }, port: agentHttp.address().port, log: quiet, machineId: MACHINE, onState: (s, d, info) => infos.push(info) });
   cleanups.push(() => client.dispose());
   await waitFor(() => client.status().isDefault === true);
-  assert.deepEqual({ v: client.status().relayVersion, multi: client.status().multi }, { v: '1.1.0', multi: true });
-  assert.deepEqual(infos.at(-1), { url: `http://127.0.0.1:${relayPort}`, version: '1.1.0', multi: true, isDefault: true });
+  assert.deepEqual({ v: client.status().relayVersion, multi: client.status().multi }, { v: RELAY_VERSION, multi: true });
+  assert.deepEqual(infos.at(-1), { url: `http://127.0.0.1:${relayPort}`, version: RELAY_VERSION, multi: true, isDefault: true });
   const probed = await probeRelay(relayUrl, { machineId: MACHINE });
   assert.equal(probed.online, true);
   assert.ok(Number.isFinite(probed.lastSeen));
@@ -473,4 +481,101 @@ test('relay client ⇄ real relay 1.1: registers by machine id, data sockets car
   });
   assert.equal(viaTag, 'tagged');
   assert.ok(!JSON.stringify(client.status()).includes(key));
+});
+
+// ------------------------------------------------------------------------------------------------
+// Relay 1.2 client side: Upload/Get pushes (hello.sync, {t:"sync"}), PROTOCOL.md §10.16
+// ------------------------------------------------------------------------------------------------
+
+const EPOCH = '0123456789abcdef';
+const SYNC_TAG = 'd70bb4348da240ef48f3c0c3697b9a99';
+const SYNC_DEV = 's_0123456789abcdef01234567';
+
+test('parseSyncPush / parseHelloSync accept exactly the relay 1.2 shapes', () => {
+  assert.deepEqual(parseSyncPush({ t: 'sync', seq: 5, tags: [SYNC_TAG, SYNC_TAG, TAGS[0]], dev: SYNC_DEV }), { seq: 5, tags: [SYNC_TAG, TAGS[0]] });
+  assert.deepEqual(parseSyncPush({ t: 'sync', seq: 0, tags: null, dev: SYNC_DEV }), { seq: 0, tags: null });
+  assert.deepEqual(parseSyncPush({ t: 'sync', seq: 9 }), { seq: 9, tags: null });
+  assert.deepEqual(parseSyncPush({ t: 'sync', seq: 9, tags: [], epoch: EPOCH }), { seq: 9, tags: [], epoch: EPOCH });
+  assert.deepEqual(parseSyncPush({ t: 'sync', reset: true, epoch: EPOCH }), { reset: true, epoch: EPOCH });
+  for (const bad of [
+    null,
+    'sync',
+    { t: 'sync' },
+    { t: 'sync', seq: -1 },
+    { t: 'sync', seq: 1.5 },
+    { t: 'sync', seq: '3' },
+    { t: 'sync', seq: 2 ** 53 },
+    { t: 'sync', seq: 1, tags: 'x' },
+    { t: 'sync', seq: 1, tags: ['NOT-HEX'] },
+    { t: 'sync', seq: 1, tags: [SYNC_TAG.toUpperCase()] },
+    { t: 'sync', seq: 1, tags: Array(65).fill(SYNC_TAG) },
+    { t: 'sync', seq: 1, epoch: 'short' },
+    { t: 'sync', seq: 1, epoch: 1234567890123456 },
+    { t: 'sync', reset: true },
+    { t: 'sync', reset: true, epoch: 1234567890123456 },
+    { t: 'sync', reset: 'yes', seq: 1 },
+  ]) assert.equal(parseSyncPush(bad), null, JSON.stringify(bad));
+  assert.deepEqual(parseHelloSync({ api: 1, epoch: EPOCH, head: 12 }), { epoch: EPOCH, head: 12 });
+  assert.deepEqual(parseHelloSync({ api: 1, epoch: EPOCH, head: 0, more: 'ignored' }), { epoch: EPOCH, head: 0 });
+  for (const bad of [undefined, null, 0, { api: 2, epoch: EPOCH, head: 1 }, { api: 1, epoch: 'x', head: 1 }, { api: 1, epoch: EPOCH, head: -1 }, { api: 1, epoch: EPOCH }, { api: 1, epoch: 1234567890123456, head: 1 }]) {
+    assert.equal(parseHelloSync(bad), null, JSON.stringify(bad));
+  }
+});
+
+test('relay client: a 1.2 hello with sync → onSync {seq: head, tags: null, epoch, hello} and status().sync', async () => {
+  const relay = await standInRelay({ hello: () => ({ t: 'hello', relay: '1.2.0', multi: true, machine: MACHINE, isDefault: true, sync: { api: 1, epoch: EPOCH, head: 41 } }) });
+  const got = [];
+  const client = startRelayClient({ relay: { url: relay.url, key: 'k'.repeat(40) }, port: 1, log: quiet, machineId: MACHINE, onSync: (m) => got.push(m) });
+  cleanups.push(() => client.dispose());
+  await waitFor(() => got.length === 1);
+  assert.deepEqual(got[0], { seq: 41, tags: null, epoch: EPOCH, hello: true });
+  assert.equal(client.status().sync, true);
+  assert.equal(client.status().relayVersion, '1.2.0');
+
+  // Pushes: valid ones reach onSync in order, invalid ones are ignored, a reset is passed on.
+  const ctl = relay.ctl[0];
+  ctl.send(JSON.stringify({ t: 'sync', seq: 42, tags: [SYNC_TAG], dev: SYNC_DEV }));
+  ctl.send(JSON.stringify({ t: 'sync', seq: -3, tags: null, dev: SYNC_DEV }));
+  ctl.send(JSON.stringify({ t: 'sync', seq: 43, tags: ['../x'], dev: SYNC_DEV }));
+  ctl.send(JSON.stringify({ t: 'sync', seq: 44, tags: null, dev: SYNC_DEV }));
+  ctl.send(JSON.stringify({ t: 'sync', reset: true, epoch: 'fedcba9876543210' }));
+  await waitFor(() => got.length === 4);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(got.slice(1), [{ seq: 42, tags: [SYNC_TAG] }, { seq: 44, tags: null }, { reset: true, epoch: 'fedcba9876543210' }]);
+  assert.ok(client.status().connected, 'a bad push never drops the control socket');
+});
+
+test('relay client: onSync throwing does not break the control socket; a hello without sync → sync:false', async () => {
+  const relay = await standInRelay({ hello: () => ({ t: 'hello', relay: '1.2.0', multi: true, machine: MACHINE, isDefault: true, sync: { api: 1, epoch: EPOCH, head: 0 } }) });
+  let calls = 0;
+  const client = startRelayClient({
+    relay: { url: relay.url, key: 'k'.repeat(40) },
+    port: 1,
+    log: quiet,
+    machineId: MACHINE,
+    onSync: () => {
+      calls += 1;
+      throw new Error('boom');
+    },
+  });
+  cleanups.push(() => client.dispose());
+  await waitFor(() => calls === 1);
+  relay.ctl[0].send(JSON.stringify({ t: 'sync', seq: 1, tags: null, dev: SYNC_DEV }));
+  await waitFor(() => calls === 2);
+  assert.equal(client.status().connected, true);
+
+  // A relay 1.1 (or 1.2 with SYNC=0): no sync in hello; a stray {t:"sync"} still goes to onSync only if valid.
+  const old = await standInRelay();
+  const seen = [];
+  const c2 = startRelayClient({ relay: { url: old.url, key: 'k'.repeat(40) }, port: 1, log: quiet, machineId: MACHINE, onSync: (m) => seen.push(m) });
+  cleanups.push(() => c2.dispose());
+  await waitFor(() => c2.status().relayVersion === '1.1.0');
+  assert.equal(c2.status().sync, false);
+  assert.deepEqual(seen, []);
+  const off = await standInRelay({ hello: () => ({ t: 'hello', relay: '1.2.0', multi: true, machine: MACHINE, isDefault: true, sync: null }) });
+  const c3 = startRelayClient({ relay: { url: off.url, key: 'k'.repeat(40) }, port: 1, log: quiet, machineId: MACHINE, onSync: (m) => seen.push(m) });
+  cleanups.push(() => c3.dispose());
+  await waitFor(() => c3.status().relayVersion === '1.2.0');
+  assert.equal(c3.status().sync, false);
+  assert.deepEqual(seen, []);
 });

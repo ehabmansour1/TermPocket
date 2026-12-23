@@ -12,14 +12,14 @@
 //   everything else           → E_UNSUPPORTED
 //
 // With a folder (info = its WorkspaceInfo, PROTOCOL §10.7), every call carries its `ws`:
-//   fs.* · git.* · buffer.* · workspace.info → the same method with {...p, ws}
+//   fs.* · git.* · buffer.* · sync.* · workspace.info → the same method with {...p, ws}
 //   terminals.list            → pty.list {ws}                (this folder's terminals)
 //   terminals.create          → pty.create {ws, cwd?, title?, cols?, rows?}
 //   terminals.others          → pty.list {} minus this folder's, + {ws, wsName}
 //   terminals.assign {tid}    → pty.assign {id, ws}          ("Move to this Folder")
 //   diagnostics.list / commands.list → []; editor.active → null; editor.open / commands.run → E_UNSUPPORTED
 // Events: pty.changed → terminals.changed {terminals, others}; fs.changed, git.changed,
-// state.changed, buffer.changed and workspace.changed are passed through for this folder only
+// state.changed, buffer.changed, sync.changed and workspace.changed are passed through for this folder only
 // (workspace.changed {reason:"recent"} without ws — the PC's Recent list and presence — is not).
 // Each (re)connect, and each features.changed that lists `workspace` (the file services came back
 // while /ws stayed up), calls workspace.info again: that rejoins the folder's room on the PC.
@@ -48,16 +48,23 @@ export function terminalOfSession(s) {
   };
 }
 
-/** Timeouts of the forwarded calls (ms). The engine's own svc timeout is 30 s, 70 s for git.*. */
+/**
+ * Timeouts of the forwarded calls (ms). The engine's own svc timeout is 30 s, 70 s for git.*; for
+ * sync.* 150 s (upload, apply, undo, export, import), 60 s (status, preview), else 30 s. The
+ * workbench waits 10 s longer than the engine (M4 §4.1).
+ */
 export function callTimeout(m) {
+  if (m === 'sync.upload' || m === 'sync.apply' || m === 'sync.undo' || m === 'sync.import') return 160000;
+  if (m === 'sync.status' || m === 'sync.preview') return 70000;
+  if (typeof m === 'string' && m.startsWith('sync.')) return 40000;
   if (m === 'fs.search') return 25000;
   if (m === 'git.commit') return 45000;
   if (m === 'git.stage' || m === 'git.unstage' || m === 'git.discard') return 65000;
   return 30000;
 }
 
-const FORWARD_NS = /^(?:fs|git|buffer)\.[A-Za-z]+$/;
-const ROOM_EVENTS = new Set(['fs.changed', 'git.changed', 'state.changed', 'buffer.changed', 'workspace.changed']);
+const FORWARD_NS = /^(?:fs|git|buffer|sync)\.[A-Za-z]+$/;
+const ROOM_EVENTS = new Set(['fs.changed', 'git.changed', 'state.changed', 'buffer.changed', 'sync.changed', 'workspace.changed']);
 const RECENT_TTL_MS = 10000;
 
 /** WorkspaceInfo → the {name, folders} shape the workbench modules read (wb.workspace). */

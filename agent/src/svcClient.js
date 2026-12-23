@@ -1,6 +1,6 @@
 // File services forwarder (PROTOCOL.md §10.5–10.12): the engine's client of the desktop host's services
 // pipe. The host (TermPocket.exe, crates/tp-services) runs workspaces, files, git, state and unsaved
-// buffers; the engine only forwards `workspace.* fs.* git.* state.* buffer.*` from phone sockets to it,
+// buffers (and Upload/Get); the engine only forwards `workspace.* fs.* git.* state.* buffer.* sync.*` to it,
 // routes the events it sends back (`to:[clientId]` → only those sockets), and adds `ws` to `pty.*`.
 //
 // The host hands the pipe name and a per-start secret to the engine as one JSON line on stdin (index.js);
@@ -14,6 +14,12 @@
 //                  {"op":"engine"|"client.closed"|"pty.link"|"pty.unlink"|"pty.live"|"pty.attention",…}
 //   host → engine  {"t":"res","id","ok","r"|"e","code"?,"data"?} · {"t":"evt","ev","p","to"?:[clientId]}
 //
+// Upload/Get (M4, feature `sync`, PROTOCOL.md §10.15): the host may send `{"t":"net","id","req"}`, an HTTPS request
+// to the relay's /sync/v1 API that the engine makes for it (syncNet.js: allowlist, credential, queue); the engine
+// answers `{"op":"net.res","id","status","json"|"b64"|"e"}`. When the host advertises `sync` in `ready.features`
+// the engine reports `{"op":"sync.net",state,dev,epoch,limits,push}` after every ready and on every change, and
+// passes the relay's pushes on as `{"op":"sync.push",seq,tags,epoch?}` / `{"op":"sync.push","reset":true,epoch}`.
+//
 // The engine checks the host's proof first (an impostor on the pipe learns nothing); a wrong proof stops
 // the forwarder for good. Otherwise it reconnects with a 1 s → 10 s backoff.
 
@@ -22,10 +28,14 @@ import net from 'node:net';
 import path from 'node:path';
 import { handshakeProof } from './server.js';
 import { proofEquals } from './ptyhost.js';
+import { DEFAULT_LIMITS } from './syncNet.js';
 
 /** Namespaces forwarded to the services. */
-export const SVC_NS = new Set(['workspace', 'fs', 'git', 'state', 'buffer']);
-/** Features the auth result adds while the services pipe is connected. */
+export const SVC_NS = new Set(['workspace', 'fs', 'git', 'state', 'buffer', 'sync']);
+/**
+ * Features the auth result adds while the services pipe is connected. `sync` is added on top only while the
+ * connected host advertises it in its `ready.features` (an M2/M3 host never does).
+ */
 export const SVC_FEATURES = ['fs', 'git', 'workspace', 'state', 'buffer'];
 
 /** Proof the HOST returns for the engine's hello: label "termpocket-svc", engine nonce then host nonce. */
@@ -42,6 +52,21 @@ export const SVC_MAX_INFLIGHT = 16;
 export const SVC_CALL_TIMEOUT_MS = 30_000;
 /** git.* calls: the clients wait up to 65 s for stage/unstage/discard, so the engine waits longer. */
 export const SVC_GIT_TIMEOUT_MS = 70_000;
+/** sync.upload / apply / undo / export / import (they move files through the relay). */
+export const SVC_SYNC_LONG_TIMEOUT_MS = 150_000;
+/** sync.status / sync.preview (they may fetch from the relay or run a merge first). */
+export const SVC_SYNC_STATUS_TIMEOUT_MS = 60_000;
+
+const SYNC_LONG = new Set(['sync.upload', 'sync.apply', 'sync.undo', 'sync.export', 'sync.import']);
+
+/** How long the engine waits for the services to answer method `m` (the workbench waits 10 s longer). */
+export function timeoutFor(m) {
+  if (typeof m !== 'string') return SVC_CALL_TIMEOUT_MS;
+  if (m.startsWith('git.')) return SVC_GIT_TIMEOUT_MS;
+  if (SYNC_LONG.has(m)) return SVC_SYNC_LONG_TIMEOUT_MS;
+  if (m === 'sync.status' || m === 'sync.preview') return SVC_SYNC_STATUS_TIMEOUT_MS;
+  return SVC_CALL_TIMEOUT_MS;
+}
 
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const RECONNECT_MIN_MS = 1000;
@@ -106,9 +131,16 @@ function attentionIds(sessions) {
  * @param {string} [opts.hostname] this PC's name (the device name of local clients)
  * @param {string|null} [opts.machineId]
  * @param {string} [opts.version]
+ * @param {object|null} [opts.syncNet]  the relay transport for Upload/Get (syncNet.js); null: every `net`
+ *                                      request is answered "sync is not available in this engine"
  */
-export function createSvcForwarder({ log, registry, pty, hostname = '', machineId = null, version = '' } = {}) {
+export function createSvcForwarder({ log, registry, pty, hostname = '', machineId = null, version = '', syncNet = null } = {}) {
   const logger = log ?? quiet;
+  /** The connected host advertised `sync` in its ready.features. */
+  let hostSync = false;
+  /** Bumped on every ready and every close: a `net.res` for an older connection is dropped. */
+  let connGen = 0;
+  let netSendWarned = false;
   let endpoint = null; // {pipe, secret}, set once by start()
   let disposed = false;
   let stopped = false; // the host failed its proof: never reconnect
@@ -208,6 +240,8 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
         connected = false;
         since = null;
         attentionSent = null;
+        hostSync = false;
+        connGen += 1;
         for (const [, entry] of [...pending]) entry.done(noSvc());
         pending.clear();
         // dispose() already reported the change (and nothing reconnects after it).
@@ -285,6 +319,9 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
       since = Date.now();
       reconnectDelay = RECONNECT_MIN_MS;
       failuresLogged = 0;
+      connGen += 1;
+      netSendWarned = false;
+      hostSync = Array.isArray(msg.features) && msg.features.includes('sync');
       ptyWs.clear();
       const links = msg.ptyWs && typeof msg.ptyWs === 'object' && !Array.isArray(msg.ptyWs) ? msg.ptyWs : {};
       for (const [id, e] of Object.entries(links)) {
@@ -292,6 +329,8 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
       }
       logger.info(`services: connected (protocol ${msg.protocol ?? '?'}, ${ptyWs.size} linked terminal(s))`);
       send({ op: 'engine', machineId: machineId ?? null, hostname: String(hostname || ''), version: String(version || '') });
+      // Upload/Get: what the engine knows about the relay's sync API, after every ready.
+      if (hostSync) sendSyncNet(syncNet ? syncNet.state() : null);
       changed();
       // Once the terminal list is known: which links are still live (terminals that ended while no
       // engine was connected, or before a reboot, are dropped by the host).
@@ -312,7 +351,51 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
     }
   }
 
+  // ---- Upload/Get transport (feature sync) ---------------------------------------------------------
+
+  /** `{op:"sync.net"}` from syncNet.state() (null: no transport in this engine). Never the secret or the url. */
+  function sendSyncNet(s) {
+    const lim = s && s.limits && typeof s.limits === 'object' ? s.limits : DEFAULT_LIMITS;
+    return send({
+      op: 'sync.net',
+      state: typeof s?.state === 'string' ? s.state : 'none',
+      dev: typeof s?.dev === 'string' ? s.dev : '',
+      epoch: typeof s?.epoch === 'string' ? s.epoch : '',
+      limits: { obj: lim.obj, log: lim.log, have: lim.have, records: lim.records, objs: lim.objs },
+      push: !!s?.push,
+    });
+  }
+
+  /** `{t:"net", id, req}`: an HTTPS request to the relay for the host; answered `{op:"net.res", id, …}`. */
+  function onNet(msg) {
+    if (!Number.isSafeInteger(msg.id)) return;
+    const id = msg.id;
+    const gen = connGen;
+    const answer = (r) => {
+      // The link this request came on is gone: its waiter in the host already failed.
+      if (gen !== connGen) return;
+      if (!send({ op: 'net.res', id, ...r }) && !netSendWarned) {
+        netSendWarned = true;
+        logger.warn('services: could not send a relay answer to the host');
+      }
+    };
+    if (!syncNet) {
+      answer({ status: 0, e: 'sync is not available in this engine' });
+      return;
+    }
+    Promise.resolve()
+      .then(() => syncNet.request(msg.req))
+      .then(
+        (r) => answer(r && typeof r === 'object' && Number.isInteger(r.status) ? r : { status: 0, e: 'no answer' }),
+        (err) => answer({ status: 0, e: String(err?.message || err || 'failed').slice(0, 300) }),
+      );
+  }
+
   function onMessage(msg) {
+    if (msg.t === 'net') {
+      onNet(msg);
+      return;
+    }
     if (msg.t === 'res') {
       const entry = pending.get(msg.id);
       if (!entry) return;
@@ -337,7 +420,7 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
   // ---- calls ------------------------------------------------------------------------------------
 
   /** Forward `m` to the services for `client`; resolves `r`, rejects Error(e) with code/data. */
-  function call(m, p, client, timeoutMs = m.startsWith('git.') ? SVC_GIT_TIMEOUT_MS : SVC_CALL_TIMEOUT_MS) {
+  function call(m, p, client, timeoutMs = timeoutFor(m)) {
     if (!connected) return Promise.reject(noSvc());
     const owner = client ?? internalClient;
     const inflight = owner.svcInflight ?? 0;
@@ -479,7 +562,26 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
     methods,
 
     features() {
-      return connected ? [...SVC_FEATURES] : [];
+      if (!connected) return [];
+      return hostSync ? [...SVC_FEATURES, 'sync'] : [...SVC_FEATURES];
+    },
+
+    /** syncNet's state changed (index.js wires syncNet.onState here): tell a host that has `sync`. */
+    syncState(s) {
+      if (!connected || !hostSync) return false;
+      return sendSyncNet(s && typeof s === 'object' ? s : syncNet ? syncNet.state() : null);
+    },
+
+    /**
+     * The relay pushed `{t:"sync"}` (or its hello carried `sync`): the host fetches. `msg` as relayClient's
+     * onSync passes it: `{seq, tags, epoch?}` or `{reset:true, epoch}`.
+     */
+    pushSync(msg) {
+      if (!connected || !hostSync || !msg || typeof msg !== 'object') return false;
+      if (msg.reset === true) return send({ op: 'sync.push', reset: true, epoch: msg.epoch });
+      const out = { op: 'sync.push', seq: msg.seq, tags: Array.isArray(msg.tags) ? msg.tags : null };
+      if (typeof msg.epoch === 'string') out.epoch = msg.epoch;
+      return send(out);
     },
 
     /** The handler for a forwarded method (`fn(p, client)`), or null. */
@@ -525,6 +627,8 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
       reconnectTimer = null;
       const wasConnected = connected;
       connected = false;
+      hostSync = false;
+      connGen += 1;
       since = null;
       for (const [, entry] of [...pending]) entry.done(noSvc());
       pending.clear();

@@ -185,6 +185,49 @@ test('wb-backend: events are filtered by ws', async () => {
   off();
 });
 
+test('wb-backend: sync.* (Upload/Get, M4) is forwarded with the ws and its own timeouts', async () => {
+  const { conn, source } = folderSource({
+    'sync.status': { available: true, key: { state: 'set', kid: 'bdf301efdecf499b' }, server: { state: 'ok', push: true }, repos: [] },
+    'sync.upload': { uploaded: [], skipped: [], objects: { sent: 0, reused: 0 }, bytes: 0, records: 0 },
+    'sync.apply': { batch: null, group: null, applied: [], conflicts: [], skipped: [] },
+    'sync.undo': { batch: 'b1', restored: [], refs: [] },
+    'sync.import': { stream: 's1', files: 1, done: true },
+    'sync.preview': { path: 'a', which: 'theirs', exists: true, content: 'x', binary: false, truncated: false },
+    'sync.retract': { retracted: [] },
+    'sync.dismiss': true,
+  });
+  const st = await source.call('sync.status', { refresh: true });
+  assert.equal(st.key.state, 'set');
+  await source.call('sync.upload', { all: true });
+  await source.call('sync.apply', { stream: 's1', ws: OTHER });
+  await source.call('sync.undo', {});
+  await source.call('sync.import', { page: { v: 1 }, nonce: '0'.repeat(32) });
+  await source.call('sync.preview', { stream: 's1', path: 'a' });
+  await source.call('sync.retract', { paths: ['a'] });
+  await source.call('sync.dismiss', { stream: 's1' });
+  const got = conn.calls.filter((c) => c.m.startsWith('sync.'));
+  assert.deepEqual(got.map((c) => c.m), ['sync.status', 'sync.upload', 'sync.apply', 'sync.undo', 'sync.import', 'sync.preview', 'sync.retract', 'sync.dismiss']);
+  for (const c of got) assert.equal(c.p.ws, WS, `${c.m} carries the folder's ws`);
+  assert.deepEqual(got[0].p, { refresh: true, ws: WS });
+  const timeouts = Object.fromEntries(got.map((c) => [c.m, c.opts.timeout]));
+  assert.deepEqual(timeouts, {
+    'sync.status': 70000, 'sync.upload': 160000, 'sync.apply': 160000, 'sync.undo': 160000,
+    'sync.import': 160000, 'sync.preview': 70000, 'sync.retract': 40000, 'sync.dismiss': 40000,
+  });
+  assert.equal(callTimeout('sync.export'), 40000);
+  assert.equal(callTimeout('git.status'), 30000, 'other methods keep their timeouts');
+});
+
+test('wb-backend: sync.changed reaches room listeners only for its own ws', () => {
+  const { conn, source } = folderSource({});
+  const seen = [];
+  source.onEvent('sync.changed', (p, ws) => seen.push([p.reason, ws]));
+  conn.emit('sync.changed', { ws: OTHER, reason: 'upload' });
+  conn.emit('sync.changed', { ws: WS, reason: 'incoming', down: 3 });
+  conn.emit('sync.changed', { ws: OTHER, reason: 'apply' });
+  assert.deepEqual(seen, [['incoming', WS]]);
+});
+
 test('wb-backend: terminals.changed comes from pty.changed, split into this folder and the others', () => {
   const { conn, source } = folderSource({});
   const got = [];

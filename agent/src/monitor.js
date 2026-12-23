@@ -50,7 +50,15 @@ const SECRET_PATTERNS = [
   [/(?<![A-Za-z0-9_-])d_[0-9A-HJKMNP-TV-Z]{26}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g, REDACTED],
   [/([?&](?:token|key|access_token)=)[^\s&"'<>\\]+/gi, `$1${REDACTED}`],
   [/(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi, `$1${REDACTED}`],
-  [/("(?:token|key|relayKey|proof)"\s*:\s*")[^"]*(")/gi, `$1${REDACTED}$2`],
+  [/("(?:token|key|relayKey|proof|secret)"\s*:\s*")[^"]*(")/gi, `$1${REDACTED}$2`],
+  // Upload/Get (M4): a relay sync credential `s_<24 hex>.<43 base64url>` ("TP-Sync <id>.<secret>")…
+  [/(?<![A-Za-z0-9_-])s_[0-9a-f]{24}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g, REDACTED],
+  // …and a sync code (28 characters, shown in groups of 4) or a computer pairing code (38 characters), only right
+  // after "sync code" or "#sk=": a broad base32 rule would eat ids and hashes.
+  [
+    /((?:\bsync code|#sk=)[\s:="'`]{0,3})(?:[0-9A-Za-z]{5}-[0-9A-Za-z]{5}(?:-[0-9A-Za-z]{4}){7}|[0-9A-Za-z]{4}(?:-[0-9A-Za-z]{4}){6}|[0-9A-Za-z]{38}|[0-9A-Za-z]{28})(?![0-9A-Za-z])/gi,
+    `$1${REDACTED}`,
+  ],
 ];
 
 /**

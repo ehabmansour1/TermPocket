@@ -31,7 +31,7 @@ const LINE_CAP: usize = 24 * 1024 * 1024;
 /// At most this many calls run at once per link.
 const MAX_INFLIGHT: usize = 64;
 /// The features of the `ready` line.
-const FEATURES: [&str; 5] = ["fs", "git", "workspace", "state", "buffer"];
+const FEATURES: [&str; 6] = ["fs", "git", "workspace", "state", "buffer", "sync"];
 /// A client id is at most this long.
 const CLIENT_ID_MAX: usize = 32;
 /// A `pty.attention` op lists at most this many terminals.
@@ -191,6 +191,7 @@ where
     }
     tokio::spawn(write_loop(write_half, rx));
     let link = core.add_link(tx.clone());
+    crate::syncnet::attach(&core, link, tx.clone());
     core.log(&format!("engine link {link} connected"));
     let ctx = LinkCtx {
         core: Arc::clone(&core),
@@ -349,6 +350,9 @@ fn on_message(ctx: &LinkCtx, msg: &Value) {
         "client.closed" => on_client_closed(ctx, msg),
         "engine" => on_engine(&ctx.core, msg),
         "pty.link" | "pty.unlink" | "pty.live" | "pty.attention" => on_pty(&ctx.core, msg),
+        "net.res" => crate::syncnet::on_response(&ctx.core, msg),
+        "sync.net" => crate::syncnet::on_state(&ctx.core, msg),
+        "sync.push" => crate::syncstore::on_push(&ctx.core, msg),
         _ => {}
     }
 }
@@ -692,6 +696,7 @@ mod tests {
             assert_eq!(ready["t"], "ready");
             assert_eq!(ready["protocol"], 1);
             assert_eq!(ready["features"], json!(FEATURES));
+            assert_eq!(ready["features"][5], "sync");
             assert_eq!(ready["ptyWs"], json!({}));
             let client = json!({"id": "c1", "via": "direct", "local": true});
             let call = json!({"op": "call", "id": 1, "m": "fs.roots", "p": {}, "client": client});

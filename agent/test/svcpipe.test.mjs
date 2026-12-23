@@ -17,7 +17,17 @@ import { WebSocket } from 'ws';
 
 import { createAgentServer, createPhoneRegistry, cleanDevice } from '../src/server.js';
 import { createPtyManager } from '../src/pty.js';
-import { createSvcForwarder, svcClientProof, svcProof, SVC_FEATURES, SVC_MAX_INFLIGHT, wellFormedJson } from '../src/svcClient.js';
+import {
+  createSvcForwarder,
+  svcClientProof,
+  svcProof,
+  SVC_FEATURES,
+  SVC_MAX_INFLIGHT,
+  SVC_NS,
+  timeoutFor,
+  wellFormedJson,
+} from '../src/svcClient.js';
+import { DEFAULT_LIMITS } from '../src/syncNet.js';
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} };
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -46,9 +56,10 @@ const pipeName = () => {
 /**
  * Speaks the host side of §10.12. Answers `call` with `{m, p, client}`; `fs.err` with an E_CONFLICT error;
  * `workspace.resolve` with `{ws, roots:[root]}` (E_NOWS for UNKNOWN_WS); `fs.hang` never. `push(ev, p, to)`
- * sends an event. `badProof` makes the host prove a different secret.
+ * sends an event. `badProof` makes the host prove a different secret. `features`: what `ready` advertises
+ * (add 'sync' for an M4 host). `send(obj)` writes any line to every connection (e.g. a `{t:"net"}` request).
  */
-async function startFakeSvc({ pipe, secret, root, badProof = false }) {
+async function startFakeSvc({ pipe, secret, root, badProof = false, features = SVC_FEATURES }) {
   const received = [];
   /** Every line as it arrived on the pipe (before JSON.parse). */
   const rawLines = [];
@@ -94,7 +105,7 @@ async function startFakeSvc({ pipe, secret, root, badProof = false }) {
       if (stage === 'auth') {
         if (msg.op !== 'auth' || msg.proof !== svcClientProof(secret, cn, sn)) return sock.destroy();
         stage = 'open';
-        return send({ t: 'ready', protocol: 1, version: 'fake', features: SVC_FEATURES, ptyWs: {} });
+        return send({ t: 'ready', protocol: 1, version: 'fake', features, ptyWs: {} });
       }
       if (msg.op !== 'call') return;
       const { id, m, p, client } = msg;
@@ -120,6 +131,10 @@ async function startFakeSvc({ pipe, secret, root, badProof = false }) {
     ops: (op) => received.filter((x) => x.op === op),
     push(ev, p, to) {
       for (const s of socks) s.write(`${JSON.stringify(to ? { t: 'evt', ev, p, to } : { t: 'evt', ev, p })}\n`);
+    },
+    /** Any message from the host to the engine. */
+    send(obj) {
+      for (const s of socks) s.write(`${JSON.stringify(obj)}\n`);
     },
     /** Kill the host: stop listening and drop every connection. */
     kill() {
@@ -577,6 +592,188 @@ describe('services forwarder: the host must prove the secret', () => {
     } finally {
       f.dispose();
       await new Promise((r) => srv.close(() => r()));
+    }
+  });
+});
+
+// ------------------------------------------------------------------------------------------------
+// Upload/Get (M4, PROTOCOL.md §10.15): `net` requests, sync.net, sync.push, the `sync` feature
+// ------------------------------------------------------------------------------------------------
+
+describe('services forwarder: Upload/Get transport (feature sync)', () => {
+  const SYNC_STATE = {
+    state: 'ok',
+    url: 'https://pc.example.com',
+    id: 's_0123456789abcdef01234567',
+    dev: 's_0123456789abcdef01234567',
+    epoch: '0123456789abcdef',
+    limits: { obj: 1048576, log: 65536, have: 1024, records: 64, objs: 256 },
+    used: 10,
+    quota: 100,
+    how: 'relay-key',
+    push: true,
+    detail: 'x',
+  };
+  let s;
+  let f;
+  let srv;
+  let reg;
+  let p;
+  let sec;
+  let host;
+  let hostPlain;
+  let sPort;
+  const reqs = [];
+  /** request() answers held until released (key: the request path). */
+  const holds = new Map();
+  const stub = {
+    state: () => ({ ...SYNC_STATE }),
+    request(req) {
+      reqs.push(req);
+      if (req?.path === '/sync/v1/hang') return new Promise((r) => holds.set(req.path, r));
+      if (req?.path === '/sync/v1/throw') return Promise.reject(new Error('kaboom'));
+      if (req?.path === '/sync/v1/weird') return Promise.resolve('nonsense');
+      return Promise.resolve({ status: 200, json: { ok: true, echo: req } });
+    },
+  };
+
+  before(async () => {
+    const config = { token: TOKEN, port: 0, host: '127.0.0.1', defaultShell: 'sh', scrollbackBytes: 65536 };
+    reg = createPhoneRegistry();
+    f = createSvcForwarder({ log: quiet, registry: reg, hostname: 'TEST-PC', machineId: '01TESTMACHINE0000000000000', version: '9.9.9', syncNet: stub });
+    srv = createAgentServer({ config, log: quiet, registry: reg, handlerSets: [f], authTimeoutMs: 2000 });
+    f.setOnChange(() => reg.broadcast('features.changed', { features: srv.features() }));
+    ({ port: sPort } = await srv.listen(0, '127.0.0.1'));
+    p = pipeName();
+    sec = crypto.randomBytes(32).toString('base64url');
+    host = await startFakeSvc({ pipe: p, secret: sec, root, features: [...SVC_FEATURES, 'sync'] });
+    f.start({ pipe: p, secret: sec });
+    await waitFor(() => f.features().includes('fs'), 8000, 'the pipe');
+  });
+
+  after(async () => {
+    for (const r of holds.values()) r({ status: 0, e: 'test over' });
+    f?.dispose();
+    await srv?.close();
+    await host?.kill().catch(() => {});
+    await hostPlain?.kill().catch(() => {});
+  });
+
+  test('timeoutFor: sync.* writes 150 s, status/preview 60 s, git.* 70 s, the rest 30 s; sync.* is forwarded', () => {
+    for (const m of ['sync.upload', 'sync.apply', 'sync.undo', 'sync.export', 'sync.import']) assert.equal(timeoutFor(m), 150_000, m);
+    assert.equal(timeoutFor('sync.status'), 60_000);
+    assert.equal(timeoutFor('sync.preview'), 60_000);
+    assert.equal(timeoutFor('git.commit'), 70_000);
+    for (const m of ['sync.dismiss', 'sync.list', 'fs.read', 'workspace.open', null]) assert.equal(timeoutFor(m), 30_000, String(m));
+    assert.ok(SVC_NS.has('sync'));
+    assert.equal(typeof f.forward('sync.status'), 'function');
+    assert.equal(f.forward('syncnet.status'), null, 'syncnet.* is answered by the engine, never forwarded');
+  });
+
+  test('a host with `sync`: the auth features list sync; sync.net follows ready with exactly the documented fields', async () => {
+    const c = await RawClient.open(sPort);
+    try {
+      assert.deepEqual(c.info.features, ['pty', 'vscode', 'devices', ...SVC_FEATURES, 'sync']);
+    } finally {
+      c.close();
+    }
+    const ready = await waitFor(() => host.ops('sync.net')[0], 5000, 'sync.net');
+    assert.deepEqual(ready, { op: 'sync.net', state: 'ok', dev: SYNC_STATE.dev, epoch: SYNC_STATE.epoch, limits: SYNC_STATE.limits, push: true });
+    // It comes after the `engine` op (the host knows which engine it is talking to first).
+    const ops = host.received.map((m) => m.op);
+    assert.ok(ops.indexOf('engine') !== -1 && ops.indexOf('engine') < ops.indexOf('sync.net'));
+    assert.ok(!host.rawLines.some((l) => l.includes('pc.example.com')), 'never the relay url');
+  });
+
+  test('syncState(): every change reaches the host; odd input falls back to safe defaults', async () => {
+    const before = host.ops('sync.net').length;
+    assert.equal(f.syncState({ state: 'revoked', dev: '', epoch: '', limits: DEFAULT_LIMITS, push: false }), true);
+    await waitFor(() => host.ops('sync.net').length === before + 1, 5000, 'sync.net');
+    assert.deepEqual(host.ops('sync.net').at(-1), { op: 'sync.net', state: 'revoked', dev: '', epoch: '', limits: { ...DEFAULT_LIMITS }, push: false });
+    f.syncState({ state: 'none', dev: 5, epoch: null, limits: null, push: 'yes' });
+    await waitFor(() => host.ops('sync.net').length === before + 2, 5000, 'sync.net');
+    assert.deepEqual(host.ops('sync.net').at(-1), { op: 'sync.net', state: 'none', dev: '', epoch: '', limits: { ...DEFAULT_LIMITS }, push: true });
+  });
+
+  test('{t:"net"} is answered {op:"net.res"} with the same id; a bad id is ignored; errors become status 0', async () => {
+    const n = reqs.length;
+    host.send({ t: 'net', id: 7, req: { method: 'GET', path: '/sync/v1/usage' } });
+    const res = await waitFor(() => host.ops('net.res').find((m) => m.id === 7), 5000, 'net.res 7');
+    assert.deepEqual(res, { op: 'net.res', id: 7, status: 200, json: { ok: true, echo: { method: 'GET', path: '/sync/v1/usage' } } });
+    assert.deepEqual(reqs[n], { method: 'GET', path: '/sync/v1/usage' });
+    for (const id of ['7', 1.5, null, -0.5, 2 ** 60]) host.send({ t: 'net', id, req: { method: 'GET', path: '/sync/v1/usage' } });
+    host.send({ t: 'net', id: 8, req: { method: 'GET', path: '/sync/v1/throw' } });
+    host.send({ t: 'net', id: 9, req: { method: 'GET', path: '/sync/v1/weird' } });
+    const thrown = await waitFor(() => host.ops('net.res').find((m) => m.id === 8), 5000, 'net.res 8');
+    assert.deepEqual(thrown, { op: 'net.res', id: 8, status: 0, e: 'kaboom' });
+    const weird = await waitFor(() => host.ops('net.res').find((m) => m.id === 9), 5000, 'net.res 9');
+    assert.deepEqual(weird, { op: 'net.res', id: 9, status: 0, e: 'no answer' });
+    await delay(100);
+    assert.equal(reqs.length, n + 3, 'the bad ids never reached syncNet');
+    assert.equal(host.ops('net.res').filter((m) => typeof m.id !== 'number' || !Number.isSafeInteger(m.id)).length, 0);
+  });
+
+  test('pushSync(): the relay push and a reset reach the host', async () => {
+    assert.equal(f.pushSync({ seq: 42, tags: ['d70bb4348da240ef48f3c0c3697b9a99'], dev: 's_0123456789abcdef01234567' }), true);
+    assert.equal(f.pushSync({ seq: 43, tags: null, epoch: '0123456789abcdef', hello: true }), true);
+    assert.equal(f.pushSync({ reset: true, epoch: 'fedcba9876543210' }), true);
+    assert.equal(f.pushSync(null), false);
+    await waitFor(() => host.ops('sync.push').length === 3, 5000, 'three pushes');
+    assert.deepEqual(host.ops('sync.push'), [
+      { op: 'sync.push', seq: 42, tags: ['d70bb4348da240ef48f3c0c3697b9a99'] },
+      { op: 'sync.push', seq: 43, tags: null, epoch: '0123456789abcdef' },
+      { op: 'sync.push', reset: true, epoch: 'fedcba9876543210' },
+    ]);
+  });
+
+  test('an answer for a link that is gone is dropped (the next host never sees it)', async () => {
+    host.send({ t: 'net', id: 77, req: { method: 'GET', path: '/sync/v1/hang' } });
+    await waitFor(() => holds.has('/sync/v1/hang'), 5000, 'the held request');
+    await host.kill();
+    host = await startFakeSvc({ pipe: p, secret: sec, root, features: [...SVC_FEATURES, 'sync'] });
+    await waitFor(() => host.ops('sync.net').length === 1, 15_000, 'sync.net on the new link');
+    holds.get('/sync/v1/hang')({ status: 200, json: { ok: true } });
+    holds.delete('/sync/v1/hang');
+    await delay(200);
+    assert.equal(host.ops('net.res').length, 0);
+  });
+
+  test('a host without `sync`: no sync feature, no sync.net, pushes are not sent, net is still answered', async () => {
+    await host.kill();
+    host = null;
+    hostPlain = await startFakeSvc({ pipe: p, secret: sec, root });
+    await waitFor(() => hostPlain.ops('auth').length === 1 && f.features().includes('fs'), 15_000, 'the plain host');
+    assert.deepEqual(f.features(), [...SVC_FEATURES]);
+    const c = await RawClient.open(sPort);
+    try {
+      assert.ok(!c.info.features.includes('sync'));
+    } finally {
+      c.close();
+    }
+    assert.equal(f.pushSync({ seq: 1, tags: null }), false);
+    assert.equal(f.syncState(SYNC_STATE), false);
+    hostPlain.send({ t: 'net', id: 3, req: { method: 'GET', path: '/sync/v1/usage' } });
+    await waitFor(() => hostPlain.ops('net.res').length === 1, 5000, 'net.res');
+    await delay(100);
+    assert.equal(hostPlain.ops('sync.net').length, 0);
+    assert.equal(hostPlain.ops('sync.push').length, 0);
+  });
+
+  test('an engine without a transport answers "sync is not available in this engine"', async () => {
+    const p2 = pipeName();
+    const s2 = crypto.randomBytes(32).toString('base64url');
+    const h = await startFakeSvc({ pipe: p2, secret: s2, root, features: [...SVC_FEATURES, 'sync'] });
+    const g = createSvcForwarder({ log: quiet, registry: createPhoneRegistry() });
+    try {
+      g.start({ pipe: p2, secret: s2 });
+      const net0 = await waitFor(() => h.ops('sync.net')[0], 8000, 'sync.net');
+      assert.deepEqual(net0, { op: 'sync.net', state: 'none', dev: '', epoch: '', limits: { ...DEFAULT_LIMITS }, push: false });
+      h.send({ t: 'net', id: 1, req: { method: 'GET', path: '/sync/v1/usage' } });
+      const r = await waitFor(() => h.ops('net.res')[0], 5000, 'net.res');
+      assert.deepEqual(r, { op: 'net.res', id: 1, status: 0, e: 'sync is not available in this engine' });
+    } finally {
+      g.dispose();
+      await h.kill();
     }
   });
 });

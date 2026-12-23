@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::error::{SvcError, SvcResult};
 use crate::params::{content_str, hash_param, HashParam};
-use crate::pathsafe::{resolve_param, Access};
+use crate::pathsafe::{resolve, resolve_param, Access};
 use crate::svccore::{Caller, Core, Workspace};
 use crate::util::{atomic_write, display, hex, is_id_byte, is_lower_hex, json_bytes, load_json};
 use crate::util::{lock, now_ms, quarantine, sha256, str_of};
@@ -277,6 +277,21 @@ pub fn drop_buffer(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     Ok(Value::Bool(true))
 }
 
+/// Some editor (any window, any device) holds unsaved changes for this path: a read-only lookup
+/// in the workspace's buffer index (or its files when the index is not loaded yet). The path is
+/// absolute or relative to the first root, spelled as `buffer.put` stores it.
+pub(crate) fn has_buffer(w: &Workspace, rel_or_abs: &std::path::Path) -> bool {
+    let input = display(rel_or_abs);
+    let Ok(target) = resolve(w, &input, Access::Read) else {
+        return false;
+    };
+    let key = key_for(&target.display);
+    if let Some(index) = lock(&w.buffers).as_ref() {
+        return index.entries.contains_key(&key);
+    }
+    buffer_file(w, &key).is_file()
+}
+
 fn emit_changed(core: &Core, ws: &str, caller: &Caller, path: &str, op: &str, saved_at: u64) {
     let by = json!({"client": caller.client, "device": caller.device});
     let payload = json!({
@@ -353,6 +368,25 @@ mod tests {
         assert_eq!(drop_buffer(&core, &drop_p, &me).unwrap(), json!(true));
         let e = get(&core, &drop_p, &me).err().unwrap();
         assert_eq!(e.code, "E_NOTFOUND");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn has_buffer_sees_loaded_and_unloaded_indexes() {
+        let (core, base, ws) = setup("buffer-has");
+        let me = Caller::test(1, "c1");
+        let w = core.workspace_by_id(&ws).unwrap();
+        let root = w.roots[0].clone();
+        let rel = std::path::Path::new("src/a.txt");
+        assert!(!has_buffer(&w, rel));
+        let p = json!({"ws": ws, "path": "src/a.txt", "content": "unsaved"});
+        put(&core, &p, &me).unwrap();
+        assert!(has_buffer(&w, rel));
+        assert!(has_buffer(&w, &root.join("src").join("a.txt")));
+        assert!(!has_buffer(&w, std::path::Path::new("src/b.txt")));
+        *lock(&w.buffers) = None;
+        assert!(has_buffer(&w, rel), "found through the buffer files");
+        assert!(!has_buffer(&w, std::path::Path::new("../x.txt")));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

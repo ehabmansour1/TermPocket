@@ -46,6 +46,9 @@ const CODICON = {
   'debug-disconnect': 0xead0, loading: 0xeb19, 'circle-filled': 0xea71, 'kebab-vertical': 0xeb10,
   'screen-full': 0xeb4c, 'whole-word': 0xeb7e, regex: 0xeb38, 'word-wrap': 0xeb80, pass: 0xeba4,
   gear: 0xeaf8, 'settings-gear': 0xeb51, 'new-file': 0xea7f, files: 0xeaf0, 'zoom-in': 0xeb81, 'zoom-out': 0xeb82,
+  // Upload / Get (M4 §12.8)
+  'cloud-download': 0xeac2, cloud: 0xebaa, 'git-merge': 0xeafe, 'arrow-swap': 0xebcb, 'check-all': 0xebb1, lock: 0xea75,
+  'git-compare': 0xeafd,
 };
 // Older camelCase names used across these modules → codicon ids.
 const ALIAS = {
@@ -422,6 +425,26 @@ export function contextMenu(x, y, items, { onClose } = {}) {
   const api = { el: menu, close };
   openMenu = api;
   return api;
+}
+
+/* ------------------------------------------------------------------ Upload / Get */
+
+let syncLib = null;
+/**
+ * The Upload/Get module (sync.js) → Promise<module|null>. Only the desktop app has Upload/Get
+ * (wb.app.syncKey, M4 §12.0): the PWA never loads the module, so it stays out of the PWA's module
+ * graph and sw.js. The URL is built at run time on purpose (check-refs follows literal imports).
+ */
+export function loadSyncLib(wb) {
+  if (!wb || !wb.app || !wb.app.syncKey) return Promise.resolve(null);
+  if (!syncLib) {
+    syncLib = import(new URL('./sync.js', import.meta.url).href).catch((err) => {
+      console.warn('[wb] the Upload/Get module failed to load', err);
+      syncLib = null;
+      return null;
+    });
+  }
+  return syncLib;
 }
 
 /* ------------------------------------------------------------------ toolbar helpers */
