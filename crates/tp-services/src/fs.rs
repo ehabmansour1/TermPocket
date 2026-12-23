@@ -753,7 +753,8 @@ impl FileStamp {
 pub(crate) struct WriteInfo {
     /// sha256 (hex) of the bytes written.
     pub sha256: String,
-    /// The file did not exist before.
+    /// The file did not exist before (read by the tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub created: bool,
 }
 

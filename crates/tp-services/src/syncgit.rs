@@ -63,8 +63,9 @@ struct TagEntry {
 
 static TAGS: Mutex<BTreeMap<String, TagEntry>> = Mutex::new(BTreeMap::new());
 /// `<repoKey>\0<rel>` → (size, mtime, normalised oid) of working files (D25).
-static OIDS: Mutex<BTreeMap<String, (u64, Option<SystemTime>, String)>> =
-    Mutex::new(BTreeMap::new());
+static OIDS: Mutex<BTreeMap<String, OidEntry>> = Mutex::new(BTreeMap::new());
+/// (size, mtime, normalised oid) of one working file.
+type OidEntry = (u64, Option<SystemTime>, String);
 
 /// One repository as sync sees it (M4 §10.3).
 #[derive(Debug, Clone)]
@@ -1197,9 +1198,18 @@ mod tests {
                     branch.main.remote\nfork\0branch.dev.remote\norigin\0";
         let url = pick_remote_url(raw, Some("main"));
         assert_eq!(url.as_deref(), Some("git@h:f.git"));
-        assert_eq!(pick_remote_url(raw, Some("dev")).as_deref(), Some("https://h/o.git"));
-        assert_eq!(pick_remote_url(raw, Some("x")).as_deref(), Some("https://h/o.git"));
-        assert_eq!(pick_remote_url(raw, None).as_deref(), Some("https://h/o.git"));
+        assert_eq!(
+            pick_remote_url(raw, Some("dev")).as_deref(),
+            Some("https://h/o.git")
+        );
+        assert_eq!(
+            pick_remote_url(raw, Some("x")).as_deref(),
+            Some("https://h/o.git")
+        );
+        assert_eq!(
+            pick_remote_url(raw, None).as_deref(),
+            Some("https://h/o.git")
+        );
         assert_eq!(pick_remote_url(b"remote.up.url\nu\0", None), None);
     }
 

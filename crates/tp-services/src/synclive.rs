@@ -19,8 +19,8 @@ use crate::error::{SvcError, SvcResult};
 use crate::params::{opt_str, req_str, req_str_array};
 use crate::svccore::{Caller, Core};
 use crate::syncfmt::{
-    apply_record, open_record, pack_records, plan_blob, seal_chunk, seal_record, validate_body,
-    valid_machine, BlobPlan, Body, FileEntry, Incoming, RelayLine, Sealed, LIVE_CHUNK,
+    apply_record, open_record, pack_records, plan_blob, seal_chunk, seal_record, valid_machine,
+    validate_body, BlobPlan, Body, FileEntry, Incoming, RelayLine, Sealed, LIVE_CHUNK,
 };
 use crate::synckey::SyncKey;
 use crate::syncstore::{self, StreamState};
@@ -310,7 +310,9 @@ fn build(
     };
     lock(&core.sync.live).export = Some(pack);
     let count = sealed.objects.len();
-    core.log(&format!("sync: prepared a direct transfer ({count} objects)"));
+    core.log(&format!(
+        "sync: prepared a direct transfer ({count} objects)"
+    ));
     Ok(id)
 }
 
@@ -514,8 +516,10 @@ fn serve(core: &Core, id: &str, n: usize, nonce: &str) -> SvcResult {
     } else {
         Value::Null
     };
-    Ok(json!({"v": 1, "kid": kid, "from": from, "export": id, "nonce": nonce,
-              "records": records, "objects": objects, "next": next}))
+    Ok(
+        json!({"v": 1, "kid": kid, "from": from, "export": id, "nonce": nonce,
+              "records": records, "objects": objects, "next": next}),
+    )
 }
 
 /// Called every second by the sync timer: drops packs and imports idle for 5 minutes.
@@ -702,7 +706,9 @@ fn finish(core: &Core, done: Importing) -> Option<String> {
     }
     let count = streams.len();
     syncstore::put_streams(core, streams);
-    core.log(&format!("sync: received a direct transfer ({count} streams)"));
+    core.log(&format!(
+        "sync: received a direct transfer ({count} streams)"
+    ));
     first
 }
 

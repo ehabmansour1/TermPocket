@@ -460,9 +460,18 @@ mod tests {
     #[test]
     fn remote_urls() {
         let cases = [
-            ("git@github.com:Owner/Repo.git", Some("github.com/owner/repo")),
-            ("https://user:tok@GitHub.com/Owner/Repo.git/", Some("github.com/owner/repo")),
-            ("ssh://git@github.com:22/owner/repo", Some("github.com/owner/repo")),
+            (
+                "git@github.com:Owner/Repo.git",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "https://user:tok@GitHub.com/Owner/Repo.git/",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "ssh://git@github.com:22/owner/repo",
+                Some("github.com/owner/repo"),
+            ),
             (
                 "https://gitlab.example.com/group/sub/proj",
                 Some("gitlab.example.com/group/sub/proj"),

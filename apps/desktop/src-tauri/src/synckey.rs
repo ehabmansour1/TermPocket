@@ -105,7 +105,10 @@ fn forget_in(entry: &keyring::Entry) -> Result<(), String> {
 
 /// The keychain refused access (locked, denied) or is not available right now: "Try again".
 fn is_locked(e: &keyring::Error) -> bool {
-    matches!(e, keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_))
+    matches!(
+        e,
+        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)
+    )
 }
 
 fn status_in(entry: &keyring::Entry) -> KeyStatus {
@@ -188,7 +191,10 @@ mod tests {
         mock.set_error(keyring::Error::NoStorageAccess(Box::new(denied)));
         let status = status_in(&entry);
         assert_eq!(status.state, "locked");
-        assert!(status.detail.unwrap_or_default().starts_with("Keychain error: "));
+        assert!(status
+            .detail
+            .unwrap_or_default()
+            .starts_with("Keychain error: "));
 
         let busy = std::io::Error::other("busy");
         mock.set_error(keyring::Error::PlatformFailure(Box::new(busy)));

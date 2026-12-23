@@ -443,11 +443,7 @@ pub(crate) fn rotate(common: &Path) -> Result<(), SvcError> {
         return Ok(());
     }
     let all_young = |g: &String| batches.iter().filter(|b| &b.group == g).all(|b| !old(b));
-    let young: Vec<String> = groups
-        .iter()
-        .filter(|g| all_young(g))
-        .cloned()
-        .collect();
+    let young: Vec<String> = groups.iter().filter(|g| all_young(g)).cloned().collect();
     let keep: HashSet<String> = young.iter().rev().take(KEEP_GROUPS).cloned().collect();
     let kept: Vec<&Logged> = batches.iter().filter(|b| keep.contains(&b.group)).collect();
     let mut wanted: Vec<usize> = kept.iter().flat_map(|b| b.lines.iter().copied()).collect();

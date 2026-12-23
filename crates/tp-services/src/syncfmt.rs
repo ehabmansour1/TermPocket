@@ -691,7 +691,7 @@ fn hfs_ignorable(c: char) -> bool {
 fn is_git_name(component: &str) -> bool {
     let cleaned: String = component.chars().filter(|c| !hfs_ignorable(*c)).collect();
     let lower = cleaned.to_lowercase();
-    let trimmed = lower.trim_end_matches(|c: char| c == '.' || c == ' ');
+    let trimmed = lower.trim_end_matches(['.', ' ']);
     if trimmed == ".git" {
         return true;
     }
@@ -1182,7 +1182,8 @@ mod tests {
                         00000000000000010000000000000006609628c2ffc6983cab47691eef9fcc4b1db8d58d08e4";
     const OBJ2: &str = "54504f3101000000bdf301efdecf499b303132333435363738393a3b3c3d3e3f\
                         000000000000000100000000000000186a04f91c27f4e137892afc2401b5cfd75816f12d5ed8260577218a";
-    const REC: &str = "VFBSMQAAAAC98wHv3s9JmyAhIiMkJSYnKCkqKywtLi8M8C-aGNxVDytQbOgTVZO8-h-RhHv-QtS5\
+    const REC: &str =
+        "VFBSMQAAAAC98wHv3s9JmyAhIiMkJSYnKCkqKywtLi8M8C-aGNxVDytQbOgTVZO8-h-RhHv-QtS5\
                        cWvhytez1InhARnunOGxZVxUgdVobrjeyuaDHtORzUZd";
     const OID_A: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
     const OID_B: &str = "38df49a8e0e8b97dcb77e25c48043be4c3b0ae7d";
@@ -1440,7 +1441,10 @@ mod tests {
         let mut body = base_body("put");
         let entry = with_base(&key, put_entry(&key, "src/app.js", 1234), 999);
         body.files.push(entry);
-        let tags = vec![ROOT_TAG.to_string(), "fbfa57677ef63f874b0136c646e75471".to_string()];
+        let tags = vec![
+            ROOT_TAG.to_string(),
+            "fbfa57677ef63f874b0136c646e75471".to_string(),
+        ];
         let sealed = seal_record(&key, DEV, 42, &tags, &body).unwrap();
         assert_eq!(sealed.objs.len(), 2);
         let opened = open_all(&key, std::slice::from_ref(&sealed));
@@ -1509,20 +1513,46 @@ mod tests {
         let empty = empty.unwrap();
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0].dseq, 0);
-        assert!(pack_records(&key, DEV, 1, &tags, &base_body("put"), Vec::new(), "put")
-            .unwrap()
-            .is_empty());
+        assert!(
+            pack_records(&key, DEV, 1, &tags, &base_body("put"), Vec::new(), "put")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
     fn path_rules() {
-        for good in ["a.txt", "src/app.js", "a/.gitignore", "a/.github/x", "git~x/y", "a b/c"] {
+        for good in [
+            "a.txt",
+            "src/app.js",
+            "a/.gitignore",
+            "a/.github/x",
+            "git~x/y",
+            "a b/c",
+        ] {
             assert!(valid_path(good), "{good}");
         }
         let bad = [
-            "", "/a", "a//b", "a/./b", "../x", "a/..", "a\\b", "x\ry", "x\ny", "a\0b",
-            ".git/config", "a/.git/hooks/x", ".GIT/config", ".git./x", ".git /x", "GIT~1/x",
-            "a/git~12/x", "a/.g\u{200c}it/x", "\u{feff}.git/x", "sub/.Git",
+            "",
+            "/a",
+            "a//b",
+            "a/./b",
+            "../x",
+            "a/..",
+            "a\\b",
+            "x\ry",
+            "x\ny",
+            "a\0b",
+            ".git/config",
+            "a/.git/hooks/x",
+            ".GIT/config",
+            ".git./x",
+            ".git /x",
+            "GIT~1/x",
+            "a/git~12/x",
+            "a/.g\u{200c}it/x",
+            "\u{feff}.git/x",
+            "sub/.Git",
         ];
         for p in bad {
             assert!(!valid_path(p), "{p:?}");
@@ -1643,7 +1673,10 @@ mod tests {
         let key = test_key();
         let (mut streams, mut pending) = (Streams::new(), Pending::new());
         let mut put = base_body("put");
-        put.files = vec![put_entry(&key, "keep/x.txt", 1), put_entry(&key, "src/gone.txt", 1)];
+        put.files = vec![
+            put_entry(&key, "keep/x.txt", 1),
+            put_entry(&key, "src/gone.txt", 1),
+        ];
         apply_record(&mut streams, &mut pending, incoming(1, put), "server", 1);
         let p2 = set_part(&key, 2, 3, "src", &["src/c.txt"]);
         let p0 = set_part(&key, 0, 3, "src", &["src/a.txt"]);

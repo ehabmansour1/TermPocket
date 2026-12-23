@@ -360,7 +360,10 @@ pub async fn sync_key_create(app: AppHandle, window: WebviewWindow) -> Result<Sy
     key_job(app, |host, services| {
         // A damaged key may be replaced; a good one never is (Rotate does that, with the server).
         let old = synckey::load()?;
-        if old.as_deref().is_some_and(|old| synckey::kid_of(old).is_ok()) {
+        if old
+            .as_deref()
+            .is_some_and(|old| synckey::kid_of(old).is_ok())
+        {
             return Err(KEY_EXISTS.into());
         }
         let stored = tp_services::generate_stored()?;

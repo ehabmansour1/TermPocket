@@ -382,7 +382,12 @@ fn write_doc(core: &Core, name: &str, value: serde_json::Result<Value>) -> Resul
     let path = sync_dir(core).join(name);
     let bytes = match value.and_then(|v| serde_json::to_vec(&v)) {
         Ok(bytes) => bytes,
-        Err(e) => return Err(SvcError::new("E_IO", format!("could not encode {name}: {e}"))),
+        Err(e) => {
+            return Err(SvcError::new(
+                "E_IO",
+                format!("could not encode {name}: {e}"),
+            ))
+        }
     };
     match atomic_write(&path, &bytes) {
         Ok(()) => Ok(()),
@@ -576,7 +581,9 @@ pub(crate) fn rotate_key(core: &Arc<Core>, stored: &str) -> Result<String, Strin
     }
     if let Err(e) = syncnet::devices_self(core, &kid) {
         let why = e.message;
-        core.log(&format!("sync: could not tag this device with the new key: {why}"));
+        core.log(&format!(
+            "sync: could not tag this device with the new key: {why}"
+        ));
         core.sync.announce.store(true, Ordering::SeqCst);
     }
     core.log("sync: the sync key was rotated");
@@ -731,7 +738,7 @@ pub(crate) fn streams_for(core: &Core, tags: &[String], hash: &str) -> Vec<Strea
         st.other_remote = other_remote(&st.tags, tags);
         out.push(st);
     }
-    out.sort_by(|a, b| b.at.cmp(&a.at));
+    out.sort_by_key(|a| std::cmp::Reverse(a.at));
     out
 }
 
@@ -1275,7 +1282,10 @@ fn fetch(core: &Arc<Core>, only: Option<&BTreeSet<String>>, reason: &str) {
     hygiene(core);
     learn_names(core);
     if done.records > 0 {
-        core.log(&format!("sync: received {} uploads ({reason})", done.records));
+        core.log(&format!(
+            "sync: received {} uploads ({reason})",
+            done.records
+        ));
     }
     announce_changes(core, &done.streams);
 }
@@ -1543,9 +1553,8 @@ fn announce_changes(core: &Arc<Core>, streams: &BTreeSet<String>) {
     };
     for w in core.loaded() {
         let near = |root: &PathBuf| {
-            let related = |top: &PathBuf| {
-                path_starts_with(root, top) || path_starts_with(top, root)
-            };
+            let related =
+                |top: &PathBuf| path_starts_with(root, top) || path_starts_with(top, root);
             tops.iter().any(related)
         };
         if w.roots.iter().any(near) {
@@ -1629,7 +1638,9 @@ fn announce(core: &Core) -> bool {
         Ok(()) => true,
         Err(e) => {
             let why = e.message;
-            core.log(&format!("sync: could not tag this device with its key: {why}"));
+            core.log(&format!(
+                "sync: could not tag this device with its key: {why}"
+            ));
             core.sync.announce.store(true, Ordering::SeqCst);
             false
         }
@@ -1834,7 +1845,11 @@ mod tests {
         let bad = std::fs::read_dir(sync_dir(&core))
             .unwrap()
             .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with("inbox.json.bad-"));
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("inbox.json.bad-")
+            });
         assert!(bad);
         // A corrupt state.json drops the server streams.
         {
@@ -1875,7 +1890,12 @@ mod tests {
         dismiss(&core, "bbbbbbbbbbbbbbbb", None).unwrap();
         assert_eq!(streams_for(&core, &local, "sha1").len(), 1);
         // A newer record brings the stream back.
-        store(&core).inbox.streams.get_mut("bbbbbbbbbbbbbbbb").unwrap().dseq = 4;
+        store(&core)
+            .inbox
+            .streams
+            .get_mut("bbbbbbbbbbbbbbbb")
+            .unwrap()
+            .dseq = 4;
         assert_eq!(streams_for(&core, &local, "sha1").len(), 2);
         let unknown = dismiss(&core, "cccccccccccccccc", None).unwrap_err();
         assert_eq!(unknown.code, "E_BADPARAM");
@@ -2031,7 +2051,12 @@ mod tests {
         let s = store(&core);
         let stream = s.inbox.streams.values().next().unwrap();
         assert_eq!(stream.files.keys().collect::<Vec<_>>(), vec!["a.txt"]);
-        assert!(s.state.warning.as_ref().unwrap().contains("older upload from LAPTOP-A"));
+        assert!(s
+            .state
+            .warning
+            .as_ref()
+            .unwrap()
+            .contains("older upload from LAPTOP-A"));
         assert_eq!(s.state.other_key.get(dev_x), Some(&1));
         assert_eq!(s.state.cursors.get(REPO), Some(&9));
         drop(s);
@@ -2052,7 +2077,9 @@ mod tests {
         let (core, base) = test_core("syncstore-tags");
         {
             let mut s = store(&core);
-            s.state.repo_tags.insert(REPO.to_string(), vec![ROOT.to_string()]);
+            s.state
+                .repo_tags
+                .insert(REPO.to_string(), vec![ROOT.to_string()]);
             s.state.cursors.insert(REPO.to_string(), 50);
             let mut max = BTreeMap::new();
             max.insert(DEV1.to_string(), 7);

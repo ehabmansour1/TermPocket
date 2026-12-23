@@ -27,7 +27,7 @@ export const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 export const RELAY_SERVER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'relay', 'server.js');
 export const RELAY_AVAILABLE = fs.existsSync(path.join(path.dirname(RELAY_SERVER), 'node_modules', 'ws'));
 export const MACHINE_ID = '01CONFORMANCE000000000000A';
-export const SVC_FEATURES = ['fs', 'git', 'workspace', 'state', 'buffer'];
+export const SVC_FEATURES = ['fs', 'git', 'workspace', 'state', 'buffer', 'sync'];
 export const IS_WIN = process.platform === 'win32';
 /** Case-insensitive file systems (Windows, and macOS by default). */
 export const CASE_INSENSITIVE = IS_WIN || process.platform === 'darwin';

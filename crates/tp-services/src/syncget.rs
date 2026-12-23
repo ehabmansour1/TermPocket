@@ -49,7 +49,9 @@ static TEST_OBJECTS: Mutex<std::collections::BTreeMap<String, Option<Vec<u8>>>> 
     Mutex::new(std::collections::BTreeMap::new());
 /// A test's hook, run just before Get writes or removes this path.
 #[cfg(test)]
-static BEFORE_WRITE: Mutex<Option<(std::path::PathBuf, fn(&Path))>> = Mutex::new(None);
+static BEFORE_WRITE: Mutex<Option<BeforeWrite>> = Mutex::new(None);
+#[cfg(test)]
+type BeforeWrite = (std::path::PathBuf, fn(&Path));
 
 /// What an uploaded file means here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1558,7 +1560,11 @@ fn merge_one(
             return Ok(());
         }
     };
-    let mine_read = (mine_here.bytes.as_deref(), mine_here.oid.as_deref(), f.e.oid.as_deref());
+    let mine_read = (
+        mine_here.bytes.as_deref(),
+        mine_here.oid.as_deref(),
+        f.e.oid.as_deref(),
+    );
     let (Some(read), Some(l), Some(t)) = mine_read else {
         out.conflict(repo, rel, false);
         return Ok(());

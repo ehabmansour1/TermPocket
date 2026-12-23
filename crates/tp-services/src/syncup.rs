@@ -1186,10 +1186,7 @@ pub(crate) fn export_pack(
             Src::Git(oid) => loaded.remove(&oid).unwrap_or_default(),
             Src::Bytes(bytes) => bytes,
         };
-        out.push(PackBlob {
-            o: b.plan.o,
-            bytes,
-        });
+        out.push(PackBlob { o: b.plan.o, bytes });
     }
     Ok(Pack {
         tags: repo.tags.clone(),
@@ -1247,10 +1244,23 @@ mod tests {
             assert!(bad_name(s), "{s:?}");
         }
         assert!(!bad_name("normal name.txt"));
-        for s in [".env", ".env.local", "a/b/.ENV.prod", "server.pem", "x/a.KEY", "id_rsa"] {
+        for s in [
+            ".env",
+            ".env.local",
+            "a/b/.ENV.prod",
+            "server.pem",
+            "x/a.KEY",
+            "id_rsa",
+        ] {
             assert!(is_secret(s), "{s}");
         }
-        for s in ["env.txt", "key.txt", "a.pem.txt", "my_id_rsa", "src/.envrc.d/x"] {
+        for s in [
+            "env.txt",
+            "key.txt",
+            "a.pem.txt",
+            "my_id_rsa",
+            "src/.envrc.d/x",
+        ] {
             assert!(!is_secret(s), "{s}");
         }
         assert!(keep_base(300 * 1024, false, false));
@@ -1432,7 +1442,9 @@ mod tests {
 
     #[test]
     fn renames_are_paired() {
-        let lines: String = (1..=20).map(|i| format!("line {i} of the file\n")).collect();
+        let lines: String = (1..=20)
+            .map(|i| format!("line {i} of the file\n"))
+            .collect();
         let Some(dir) = test_repo("up-renames", &["other.txt"]) else {
             return;
         };
