@@ -1,7 +1,20 @@
 name: Desktop
 
-# TermPocket Desktop (apps/desktop, Tauri 2): fmt, clippy and tests for the Rust workspace, then an
-# unsigned Windows installer (NSIS) and a universal macOS disk image (ad-hoc signed) as artifacts.
+# TermPocket (apps/desktop, Tauri 2): one program that hosts the TermPocket engine (the Node agent,
+# bundled with its own Node runtime) and opens VS Code-like editor windows.
+#
+# Per OS / architecture: cargo fmt, stage the web workbench (dist/) and the bundled engine
+# (resources/engine/: node, agent + production node_modules, web/), an engine smoke test with the
+# macOS PTY gate, clippy -D warnings, the Rust unit tests, then the installer as an artifact:
+#   Windows x64     NSIS installer (unsigned)
+#   macOS arm64     disk image (ad-hoc signed)
+#   macOS x64       disk image (ad-hoc signed; Intel runner, allowed to fail)
+# One disk image per architecture: the bundled node binary and the node-pty prebuild are per-arch,
+# so there is no universal build while Node is bundled (until M7).
+#
+# TODO(updater): sign update bundles with a minisign key from secrets (TAURI_SIGNING_PRIVATE_KEY /
+# TAURI_SIGNING_PRIVATE_KEY_PASSWORD) and publish latest.json with the GitHub release, once
+# tauri-plugin-updater is wired in.
 
 on:
   push:
@@ -12,7 +25,7 @@ on:
       - 'Cargo.*'
       - 'crates/**'
       - 'web/**'
-      - 'agent/src/server.js'
+      - 'agent/**'
       - '.github/workflows/desktop.yml'
   workflow_dispatch:
 
@@ -30,26 +43,38 @@ jobs:
   build:
     name: Desktop (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 75
+    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Windows
+          - name: Windows x64
             os: windows-latest
-            rust_targets: ''
-            build_args: ''
+            arch: x64
+            artifact: termpocket-windows-x64
+            experimental: false
             bundle: |
               target/release/bundle/nsis/*.exe
-          - name: macOS universal
+          - name: macOS arm64
             os: macos-latest
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-            build_args: -- --target universal-apple-darwin
+            arch: arm64
+            artifact: termpocket-macos-arm64
+            experimental: false
             bundle: |
-              target/universal-apple-darwin/release/bundle/dmg/*.dmg
+              target/release/bundle/dmg/*.dmg
+          - name: macOS x64
+            os: macos-15-intel
+            arch: x64
+            artifact: termpocket-macos-x64
+            experimental: true
+            bundle: |
+              target/release/bundle/dmg/*.dmg
     steps:
       - uses: actions/checkout@v4
 
+      # This Node is also the runtime bundled into the app (stage-resources copies its binary), so it
+      # must match the target architecture: each job builds natively on its own runner.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -68,17 +93,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: ${{ matrix.rust_targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.os }}
+          key: ${{ matrix.os }}-${{ matrix.arch }}
 
       - name: cargo fmt
         run: cargo fmt --all --check
 
-      # tauri-build / generate_context! need the icons and the frontend (dist/) at compile time, so
-      # both exist before clippy, the tests and the build.
+      # tauri-build / generate_context! check the icons, the frontend (dist/) and the bundle resources
+      # (resources/engine/) at compile time, so all three exist before clippy, the tests and the build.
       - name: Generate icons
         working-directory: apps/desktop
         run: npm run icons
@@ -87,25 +111,78 @@ jobs:
         working-directory: apps/desktop
         run: npm run stage
 
+      - name: Stage the bundled engine into apps/desktop/resources/engine
+        working-directory: apps/desktop
+        run: npm run stage:resources -- --arch ${{ matrix.arch }}
+
+      # Runs the staged engine (--managed) twice with a temporary TERMPOCKET_HOME: ready line, /healthz,
+      # /ws auth + machineId, pty.list, a terminal that survives the engine restart, exit on stdin EOF
+      # and SIGTERM. Includes the macOS PTY gate: on macOS a PTY failure is a warning in the job
+      # summary (the Mac build then ships as editor + client only until M5), not a failed build.
+      - name: Engine smoke test (and macOS PTY gate)
+        working-directory: apps/desktop
+        timeout-minutes: 10
+        run: node scripts/smoke-engine.mjs --pty-gate auto
+
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: cargo test
         run: cargo test --workspace
 
+      # dist/ and resources/ are staged above, so this calls the Tauri CLI directly (`npm run build`
+      # would stage both again).
       - name: Build the app and its installer
         working-directory: apps/desktop
-        run: npm run build ${{ matrix.build_args }}
+        run: npm run tauri -- build
+
+      # `TermPocket migrate --dry-run` against a fabricated legacy install (old tasks, old folder): it
+      # must exit 0, write the report and change nothing.
+      - name: Migration dry run against a fabricated legacy install
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = @('target/release/TermPocket.exe', 'target/release/termpocket-desktop.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $exe) { throw 'no TermPocket.exe in target/release' }
+
+          $legacy = Join-Path $env:LOCALAPPDATA 'Programs\TermPocket'
+          New-Item -ItemType Directory -Force (Join-Path $legacy 'agent\src') | Out-Null
+          Set-Content -Path (Join-Path $legacy 'agent\src\index.js') -Value '// fabricated legacy agent (CI)'
+          $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit 0'
+          $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+          foreach ($name in 'TermPocket Agent', 'TermPocket Monitor') {
+            Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Force | Out-Null
+          }
+          $before = Get-ScheduledTask -TaskName 'TermPocket Agent', 'TermPocket Monitor' | ForEach-Object { "$($_.TaskName)=$($_.State)" }
+
+          $p = Start-Process -FilePath $exe -ArgumentList 'migrate', '--dry-run' -PassThru -NoNewWindow
+          $null = $p.Handle
+          if (-not $p.WaitForExit(60000)) { Stop-Process -Id $p.Id -Force; throw 'migrate --dry-run did not exit within 60 s' }
+          if ($p.ExitCode -ne 0) { throw "migrate --dry-run exited with $($p.ExitCode)" }
+
+          $report = Join-Path $env:LOCALAPPDATA 'TermPocketData\logs\migrate-report.txt'
+          if (-not (Test-Path $report)) { throw "no report at $report" }
+          $text = Get-Content -Raw $report
+          if (-not $text.Trim()) { throw 'the report is empty' }
+          Write-Host $text
+          "### migrate --dry-run report (fabricated legacy install)`n`n``````text`n$text`n``````" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          if ($text -notmatch 'TermPocket Agent') { Write-Host '::warning::the report does not mention the "TermPocket Agent" task' }
+
+          $after = Get-ScheduledTask -TaskName 'TermPocket Agent', 'TermPocket Monitor' | ForEach-Object { "$($_.TaskName)=$($_.State)" }
+          if (($before -join ',') -ne ($after -join ',')) { throw "the dry run changed the old tasks: $before -> $after" }
+          if (-not (Test-Path (Join-Path $legacy 'agent\src\index.js'))) { throw 'the dry run changed the old install folder' }
+          Write-Host "dry run left the legacy install untouched ($($after -join ', '))"
 
       - name: Upload the installer
         uses: actions/upload-artifact@v4
         with:
-          name: termpocket-desktop-${{ runner.os }}
+          name: ${{ matrix.artifact }}
           path: ${{ matrix.bundle }}
           if-no-files-found: error
           retention-days: 14
 
-      # There is no Cargo.lock in the repo yet: keep the one this build resolved, to commit later.
+      # Keep the Cargo.lock this build resolved (M1 adds dependencies), to commit when it changed.
       - name: Upload Cargo.lock
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4

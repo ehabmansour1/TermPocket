@@ -436,7 +436,8 @@ function createQuickAccess(wb) {
 
   function loadRemoteCommands(force = false) {
     const wid = wb.windowId;
-    if (!wid) return Promise.resolve({ items: [], error: 'No VS Code window is selected' });
+    // Without a VS Code window there are no remote commands — for a source without one, that's no error.
+    if (!wid) return Promise.resolve({ items: [], error: noVscode() ? null : 'No VS Code window is selected' });
     const c = commandsCache.get(wid);
     if (c && c.promise) return c.promise;
     if (c && !force && Date.now() - c.at < COMMANDS_TTL_MS && !c.error) return Promise.resolve(c);
@@ -656,8 +657,10 @@ function createQuickAccess(wb) {
   }
 
   let filesSeq = 0;
+  /** The workbench's source has no VS Code window at all (desktop app, source.js). */
+  function noVscode() { return typeof wb.can === 'function' && !wb.can('vscode'); }
   async function filesProvider(query) {
-    if (!wb.windowId) return { items: [], message: 'No VS Code window is selected.' };
+    if (!wb.windowId) return { items: [], message: noVscode() ? 'Open a folder to search its files by name.' : 'No VS Code window is selected.' };
     const roots = windowFolders(wb);
     const pos = parsePosition(query);
     const q = pos.name.trim();

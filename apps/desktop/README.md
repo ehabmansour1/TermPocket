@@ -1,110 +1,336 @@
-# TermPocket Desktop
+# TermPocket (desktop app)
 
-**Status: M0 (first milestone, unsigned test builds).**
+**Status: M1 "One program" (unsigned test builds, version 0.2.0).**
 
-TermPocket Desktop is the TermPocket workbench, the same `web/` app the agent serves to phones and
-laptop browsers, packaged as a native Windows and macOS app with [Tauri 2](https://tauri.app). It
-connects over WebSocket to any TermPocket agent:
+TermPocket for Windows and macOS is **one program** with two jobs:
 
-- **this PC**: the local agent at `http://127.0.0.1:8765`, found automatically;
-- **another PC on your tailnet**: `https://<pc>.<tailnet>.ts.net`;
-- **a PC behind your self-hosted relay** ([docs/relay.md](../../docs/relay.md)), e.g. `https://pc.example.com`.
+1. **It hosts TermPocket on this computer.** It starts at logon, sits in the tray (menu bar on
+   macOS) and runs the TermPocket engine in the background: it keeps your terminals alive, serves the
+   phone app, reaches you through your relay (for example `https://pc.example.com`) or Tailscale, and
+   shows the **Pair a device** QR code. There is no separate agent to install, no PowerShell tray and
+   no second autostart entry.
+2. **It opens a VS Code-like editor window** (no TermPocket sidebar). In M1 that window has a
+   Welcome page and a terminal panel; folders, the editor and Source Control arrive in M2.
 
-It opens on a **Choose a PC** page (`ui/launcher.html`). After you pick a PC, the workbench starts
-in the desktop layout, on the Code tab, with Source Control as the side view.
+Closing a window, or quitting the app, never ends a terminal. Reopen TermPocket and the same
+terminals are still there, still running.
+
+## What M1 includes
+
+- **The engine inside the app.** The TermPocket agent (`agent/`) runs as a hidden child process on
+  its own bundled Node.js runtime. It uses the same settings folder, pairing token, port (8765) and
+  `relay.json` as before, so phones that are already paired keep working.
+- **Tray / menu bar**: Open TermPocket, Pair a device…, phone access status (relay / Tailscale),
+  Start at login, Revert to previous agent (for 14 days after a move), Quit (terminals keep
+  running) and Quit and end all terminals.
+- **Start at login**: a per-user scheduled task on Windows, a LaunchAgent on macOS. At login the
+  app starts in the background with no window (`TermPocket --background`).
+- **Moving the old install in** (Windows): detection, a dry run that only writes a report, the move
+  itself with a health check and automatic rollback, and a 14-day Revert. See
+  [Moving from the old TermPocket install](#moving-from-the-old-termpocket-install).
+- **Editor windows**: a Welcome page (New Terminal, This PC card with phone access, Pair a device…,
+  the move card), a terminal panel that lists **every** live terminal on the PC, and "Open through
+  a VS Code window" to use Source Control through a running VS Code until M2. Open Folder is shown
+  but disabled until M2.
+- **Other PCs**: saved PCs (`machines`) with their pairing tokens in the OS keychain (Windows
+  Credential Manager, macOS Keychain), never in a file.
+
+Not in M1: opening folders, the editor and Source Control without VS Code (M2), continuing on
+another laptop (M3), Upload / Get (M4), terminals that survive a reboot (M5), auto-update (the
+updater is not signed yet), and code signing.
+
+## Install
+
+Download the installer from the **Artifacts** section of a
+[Desktop workflow](../../.github/workflows/desktop.yml) run (there are no releases of the desktop
+app yet).
+
+### Windows
+
+1. Run `TermPocket_<version>_x64-setup.exe`. It installs for your user only (no admin prompt).
+2. The build is not signed, so SmartScreen says "Windows protected your PC". Click **More info**,
+   then **Run anyway**.
+3. The app needs the WebView2 runtime, which Windows 10 and 11 normally have. If it is missing, the
+   installer downloads it.
+
+If the old TermPocket install is on the PC, read
+[Moving from the old TermPocket install](#moving-from-the-old-termpocket-install) first. The safe
+first step is `TermPocket migrate --dry-run`, which changes nothing.
+
+### macOS
+
+1. Pick the disk image for your Mac: `..._aarch64.dmg` for Apple silicon (M1 and later), `..._x64.dmg`
+   for Intel. (The app bundles a Node.js runtime, which is built per architecture, so there is no
+   universal build for now.)
+2. Open the `.dmg` and drag **TermPocket** to Applications.
+3. The app is only ad-hoc signed. macOS 15 no longer lets you bypass Gatekeeper with right-click →
+   Open, so clear the download quarantine flag once, in Terminal:
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/TermPocket.app
+   ```
+
+   (Alternatively: try to open it, then **System Settings → Privacy & Security → Open Anyway**.)
+4. macOS may ask once for permission to read saved tokens from the keychain, and again for folder
+   access (Documents, Desktop) after each update, because ad-hoc signed builds have no stable
+   identity.
+
+On macOS a fresh install always starts with an empty settings folder; there is nothing to move.
+Hosting terminals on a Mac depends on the node-pty build for macOS: CI checks it on every build
+(the "PTY gate" in the job summary). If that check fails for a build, that Mac build works as an
+editor and a client of your other PCs only, until terminals move to Rust in M5.
+
+## How phones connect
+
+Exactly as before: the engine serves the phone app and its WebSocket on `127.0.0.1:8765`, and you
+reach it from outside through one of:
+
+- **Tailscale Serve**: `https://<pc>.<tailnet>.ts.net` (see the main [README](../../README.md#option-a--tailscale-recommended));
+- **your own relay** ([docs/relay.md](../../docs/relay.md)), for example `https://pc.example.com`;
+- the LAN, if you enabled it.
+
+To pair a new phone, choose **Pair a device…** in the tray (or on the Welcome page). It opens the
+engine's local pairing page with the QR code. Phones that were paired with the old install keep
+working after the move: the token, the port and `relay.json` do not change.
+
+## Moving from the old TermPocket install
+
+<!-- BEGIN migration section (owned by migrate.rs; edit together with it) -->
+
+Before the app, TermPocket ran as a Node.js agent that a scheduled task (or a Startup shortcut)
+started at logon, plus a PowerShell tray monitor. On Windows the app detects that install and
+offers to **move** it in, so that the app's engine takes over. On macOS there is nothing to move:
+the app always starts fresh there.
+
+The move changes **who runs TermPocket**, not your settings. The engine uses the same settings
+folder, so the pairing token, the port and `relay.json` stay the same, and paired phones keep
+working.
+
+### 1. Dry run first
+
+```
+TermPocket migrate --dry-run
+```
+
+This writes `%LOCALAPPDATA%\TermPocketData\logs\migrate-report.txt` (and prints it) and changes
+nothing: no task, process, shortcut or file is touched. The report lists what was found and what a
+move would do:
+
+- **Scheduled tasks** `TermPocket Agent` and `TermPocket Monitor`, and the older `VS Control Agent`
+  and `VS Control Monitor`, with their command line and whether each is enabled. The tasks are read
+  with `schtasks /Query /XML`.
+- **Startup shortcuts** with the same names (`TermPocket Agent.lnk`, …), for installs that used
+  them instead of tasks.
+- **Launchers**: `%APPDATA%\TermPocket\termpocket-agent.vbs` and `termpocket-monitor.vbs` (or
+  `%APPDATA%\VSControl\vscontrol-*.vbs`). They are kept.
+- **Install folders**: a git checkout, or the release install in
+  `%LOCALAPPDATA%\Programs\TermPocket`.
+- **The processes a move stops**, in this order, with their pids: the monitor's `wscript.exe`
+  launcher, the monitor (`powershell.exe … scripts\monitor-tray.ps1`), the agent's `wscript.exe`
+  launcher (it restarts the agent 30 s after it exits, so it has to stop too), the agent's
+  `cmd.exe` wrapper, and the agent itself (`node.exe … agent\src\index.js`).
+- **The processes a move never touches**: the old **terminals host** (`node.exe …
+  agent\src\ptyhost.js`) that keeps your terminals running, and any other `agent\src\index.js`
+  that does not belong to the detected install (for example a second checkout you run by hand).
+
+Processes are listed with `Get-CimInstance Win32_Process`. Only processes that belong to the
+detected install count: the launchers above and their children, or a command line inside a
+detected install folder. The app's own engine (under `TermPocketData\runtime`, or started with
+`--managed`) is never listed.
+
+### 2. The move
+
+Choose **Move** on the Welcome page (or in the tray). The app:
+
+1. records the current state of the old tasks in `%LOCALAPPDATA%\TermPocketData\migration.json`;
+2. disables the old tasks (`schtasks /Change /TN <task> /DISABLE`) and moves the old Startup
+   shortcuts to `%LOCALAPPDATA%\TermPocketData\migration-backup\`. Nothing is deleted;
+3. asks the tray monitor to exit, then stops the processes from the report with
+   `taskkill /F /PID <pid>`, only those, in that order, and checks once more that the old agent is
+   gone. The terminals host is never stopped, so your terminals keep running;
+4. waits up to 15 s until the agent's port (8765 unless `config.json` says otherwise) is free;
+5. starts the engine and waits up to 60 s until it reports that it is ready.
+
+If any step fails, the move is **rolled back**: the app stops the engine, re-enables the tasks that
+were enabled, starts them again (`schtasks /Run`, or the `.vbs` launcher for a shortcut-only
+install), puts the shortcuts back, and shows what went wrong. If the app is killed in the middle
+of a move, the app rolls it back the same way the next time it starts (once five minutes have
+passed since the move began).
+
+A move never deletes tasks, registry entries, the Apps & features entry, the settings folder or
+any install folder. Running it again after a successful move does nothing.
+
+### 3. Revert (14 days)
+
+For 14 days after a move, **Revert to previous agent** in the tray (or
+`TermPocket migrate --revert` while the app is not running) goes back. The app stops its engine
+and turns off its own start at login. It then re-enables the old tasks, starts them, and puts the
+Startup shortcuts back. After a revert, or after **Not now** on the move card, the old agent stays
+in charge and the app works as its client. You can still move later.
+
+### 4. Cleanup after the revert window
+
+Once the 14 days are over **and** the old terminals host has exited (for example after a reboot),
+the app removes what the move left behind, the next time it starts:
+
+- it deletes the old tasks (`schtasks /Delete /TN <task> /F`);
+- it deletes `%LOCALAPPDATA%\Programs\TermPocket`, but **only** if that folder is the detected
+  install and still holds the release install's files (`termpocket-install.json` and
+  `agent\src\index.js`, and no `.git` folder). A git checkout is **never** deleted, and neither
+  is any other folder;
+- it never touches the registry, the Apps & features entry or the settings folder
+  (`%APPDATA%\TermPocket`). Remove the old entry in **Settings → Apps** yourself if you like.
+
+Every step of a move, a rollback, a revert and the cleanup is logged to
+`%LOCALAPPDATA%\TermPocketData\logs\migrate.log`.
+
+<!-- END migration section -->
+
+## Command line
+
+The same `TermPocket` program has a few modes, chosen before any window opens:
+
+| Command | What it does |
+|---|---|
+| `TermPocket` | Opens a window. If TermPocket is already running, the running copy opens (or focuses) it; otherwise this copy becomes the host and opens a window. |
+| `TermPocket --background` | Becomes the host with no window (used by Start at login). |
+| `TermPocket migrate --dry-run` | Writes the move report and exits. Changes nothing. |
+| `TermPocket migrate --revert` | Moves back to the old install and exits. |
+
+## Where things live
+
+| | Windows | macOS |
+|---|---|---|
+| Settings (`config.json` with the pairing token, `relay.json`, `devices.json`, saved PCs) | `%APPDATA%\TermPocket` (or the folder in `TERMPOCKET_HOME`) | `~/Library/Application Support/TermPocket` |
+| Data: engine runtime copies, logs, move state | `%LOCALAPPDATA%\TermPocketData` (`runtime\`, `logs\`, `migration.json`) | `~/Library/Application Support/TermPocket/data` |
+| The app | `%LOCALAPPDATA%\TermPocket` (installer default) | `/Applications/TermPocket.app` |
+
+The settings folder is the one the old install used, so pairings carry over. The data folder is
+outside the install folder, so uninstalling or repairing the app never deletes it. The app starts
+the engine from a versioned copy, `<data>/runtime/engine-<version>/`, so an update never has to
+replace a `node.exe` that is in use, and terminals keep running across updates.
 
 ## How it fits together
 
 ```
-apps/desktop/
-  ui/                 launcher page (launcher.html / .js / .css), copied next to web/'s files
-  scripts/stage-web.mjs   builds dist/ = web/ (with web/vendor) + ui/, minus PWA-only files
-  dist/               the staged frontend (generated, git-ignored)
-  src-tauri/          the Rust app: window, plugins, commands (Cargo workspace member)
-    src/main.rs         app setup: single instance, window state, command handler
-    src/commands.rs     Tauri commands + OS keychain
-    src/hosts.rs        hosts.json: saved PCs (library code, unit tested)
-    src/local_agent.rs  finds the local agent's config.json (library code, unit tested)
-    capabilities/       what the main window may call
-    icons/              generated by `npm run icons` (git-ignored)
+TermPocket(.exe)                       the host: tray, autostart, windows, engine supervisor
+ ├─ editor windows (WebView2 / WKWebView), each with its own WebSocket to ws://127.0.0.1:<port>/ws
+ └─ engine: <data>/runtime/engine-<ver>/node agent/src/index.js --managed   (TERMPOCKET_HOME = settings)
+      └─ terminals host (ptyhost.js): its own process, outlives the engine and the app
 ```
 
-- **Saved PCs** are kept in `hosts.json` in the app's config folder (`{id, name, url, lastUsed}`
-  only). **Pairing tokens** go to the OS keychain (Windows Credential Manager, macOS Keychain),
-  service `TermPocket Desktop`, account = the PC's id. They are never written to `hosts.json`.
-- **This PC** is read from the agent's own `config.json` (`%APPDATA%\TermPocket\config.json` on
-  Windows, or the folder named by `TERMPOCKET_HOME`): `port` and `token`, plus `host` when the
-  agent listens on one specific address (otherwise `127.0.0.1`). It is offered without pairing.
-- The page origin is `http://tauri.localhost` on Windows and `tauri://localhost` on macOS. The
-  agent accepts these Origins on `/ws`, directly and through the relay.
+The engine reports its state on stdout as JSON lines (`{"t":"ready", ...}`, `relay`, `tailscale`,
+`pair`, `fatal`), writes its log to stderr, and exits when the app closes its stdin or sends
+SIGTERM. It never stops the terminals host. See [PROTOCOL.md](../../PROTOCOL.md) §10.
 
-Commands the pages call (`window.__TAURI__.core.invoke`):
+```
+apps/desktop/
+  ui/                       workbench.html / workbench.js: the editor window's entry (copied into dist/)
+  scripts/
+    stage-web.mjs           dist/ = web/ (with web/vendor) + ui/, minus the phone app's own files
+    stage-resources.mjs     resources/engine/ = Node runtime + agent + production node_modules + web/
+    engine-manifest.mjs     MANIFEST.sha256 of resources/engine/ (written and checked)
+    smoke-engine.mjs        black-box test of the staged engine (CI), incl. the macOS PTY gate
+  dist/                     the staged frontend (generated, git-ignored)
+  resources/engine/         the bundled engine (generated, git-ignored), installed as engine/
+  src-tauri/                the Rust app (Cargo workspace member): host, engine supervisor, tray,
+                            autostart, migration, windows, Tauri commands; pure logic is in the
+                            library part (src/lib.rs) with unit tests
+```
+
+The bundled engine (`resources/engine/`, see `scripts/stage-resources.mjs`):
+
+```
+node(.exe)          Node.js 24, the runtime CI builds with (per OS and architecture)
+agent/              src/, monitor/, package.json, package-lock.json, production node_modules
+                    (npm ci --omit=dev; monaco-editor and xterm only feed web/vendor and are left out)
+web/                the phone app the engine serves, with web/vendor
+VERSION             the app version
+BUILD.json          Node version, platform, architecture, agent version
+MANIFEST.sha256     "<sha256>  <path>" for every other file, sorted
+```
+
+The host copies it to `<data>/runtime/engine-<version>/` (copy to a temporary folder, then rename),
+and skips the copy when one exists whose `MANIFEST.sha256` is identical.
+
+### Commands the windows call
+
+Pages call these with `window.__TAURI__.core.invoke(name, args)` (arguments in camelCase). Every
+window gets `window.__TP_BOOT__ = {machineId, ws}` before its scripts run.
 
 | Command | Arguments | Returns |
 |---|---|---|
-| `hosts_list` | none | `Host[]`, most recently used first |
-| `host_save` | `{host: {id?, name, url, token?}}` | `Host` (`token`: absent = keep, blank = forget) |
-| `host_delete` | `{id}` | `null` (also removes the token) |
-| `host_token` | `{id}` | `string \| null` (also sets `lastUsed`) |
-| `local_agent` | none | `{url, token} \| null` |
+| `machines_list` | none | `[{id, name, url, lastUsed, local}]`; this PC is `id: "local"` |
+| `machine_save` | `{machine: {id?, name, url, token?}}` | the machine |
+| `machine_delete` | `{id}` | `null` (also removes the token) |
+| `machine_connect` | `{id}` | `{wsUrl, token, name}` (the token stays in memory) |
+| `host_status` | none | `{engine, port, machineId, relay, tailscale, pairUrl, migration}` |
+| `window_open` | `{machineId, ws?}` | `null` |
+| `pair_open` | none | `null` (opens the engine's loopback `/pair` page in its own window) |
+| `pick_folder` | none | a path or `null` |
+| `autostart_get` / `autostart_set` | none / `{enabled}` | `boolean` / `null` |
+| `migration_run` / `migration_decline` / `migration_revert` | none | `{ok, detail}` / `null` / `{ok, detail}` |
+| `app_quit` | `{endTerminals}` | `null` |
 
-`Host` is `{id, name, url, lastUsed}`. `url` is `http(s)://host[:port]` with no path and no final slash,
-and `lastUsed` is milliseconds since the epoch, or `null`.
+Windows also receive a `host-status` event (the `host_status` payload) whenever it changes.
 
 ## Builds (CI)
 
-There are no signed releases yet. Every push to `main` or `desktop`, and every pull request that
-touches the app, the web workbench or the Rust workspace, runs
-[`.github/workflows/desktop.yml`](../../.github/workflows/desktop.yml) on Windows and macOS. It
-runs `cargo fmt`, `clippy -D warnings` and the unit tests, then builds:
+[`.github/workflows/desktop.yml`](../../.github/workflows/desktop.yml) runs on every push to `main`
+or `desktop` and on pull requests that touch the app, the agent, the web app or the Rust
+workspace. Each job builds natively on its own runner:
 
-- **Windows**: an NSIS installer, `TermPocket Desktop_<version>_x64-setup.exe` (per-user, no admin);
-- **macOS**: a universal (Apple silicon + Intel) disk image, `TermPocket Desktop_<version>_universal.dmg`,
-  ad-hoc signed (no Apple Developer account).
+| Job | Runner | Artifact |
+|---|---|---|
+| Windows x64 | `windows-latest` | `termpocket-windows-x64`: NSIS installer, unsigned |
+| macOS arm64 | `macos-latest` | `termpocket-macos-arm64`: disk image, ad-hoc signed |
+| macOS x64 | `macos-15-intel` | `termpocket-macos-x64`: disk image, ad-hoc signed (allowed to fail) |
 
-Download them from the workflow run's **Artifacts** section. The run also keeps the resolved
-`Cargo.lock` as the `cargo-lock` artifact, to commit once the first build is green.
+Steps: `cargo fmt --check`; stage `dist/` and `resources/engine/`; the **engine smoke test**
+(`scripts/smoke-engine.mjs`: the engine is started twice in `--managed` mode with a temporary
+settings folder; it must print its ready line, answer `/healthz`, accept the token on `/ws` with
+the same `machineId`, list terminals, keep a terminal alive across its own restart, and exit on
+stdin EOF and on SIGTERM); `clippy -D warnings`; the Rust unit tests; `tauri build`; and on Windows
+`TermPocket migrate --dry-run` against a fabricated old install, which must write its report and
+change nothing.
 
-## Installing an unsigned build
+The smoke test includes the **macOS PTY gate**: it spawns a shell through node-pty with the bundled
+Node, and through the engine's `pty.create`. Its result is in each job's summary. On macOS a failure
+is a warning, not a failed build. The job also keeps the resolved `Cargo.lock` as an artifact.
 
-- **Windows**: SmartScreen says "Windows protected your PC". Click **More info**, then **Run anyway**.
-  The app needs the WebView2 runtime, which Windows 10 and 11 normally have. If it is missing, the
-  installer downloads it.
-- **macOS**: open the `.dmg` and drag the app to Applications. The first time, **right-click the app,
-  choose Open**, then **Open** again. If macOS says the app "is damaged", clear the download
-  quarantine flag and open it again:
+Update signing (minisign key for the Tauri updater) is not set up yet.
 
-  ```sh
-  xattr -cr "/Applications/TermPocket Desktop.app"
-  ```
+## Trying an M1 build on your PC
 
-  On a new build, macOS may ask once for permission to read the saved tokens from the keychain.
-
-## Adding a PC
-
-1. On the PC, install and run the TermPocket agent ([Install](../../README.md#install)). To reach it
-   from another computer, set up Tailscale Serve or the relay, as for a phone.
-2. In TermPocket Desktop, choose **Add PC** and enter the address, such as `https://pc.example.com`,
-   `https://<pc>.<tailnet>.ts.net` or `http://127.0.0.1:8765`.
-3. Paste the **pairing link or token**. On that PC, `http://127.0.0.1:8765/pair` (or the tray menu's
-   **Open pairing page**) shows the link, and the agent's console prints it at start.
-4. Choose **Save & connect**. To change PCs later, use **Menu → Switch PC…**.
-
-The agent on the same computer shows up as **This PC** and needs no token.
+1. Run `TermPocket migrate --dry-run` and read the report (`%LOCALAPPDATA%\TermPocketData\logs\migrate-report.txt`).
+2. Install.
+3. Check that your phone connects over the relay.
+4. Check that your old terminals are listed in the terminal panel.
+5. Quit and reopen: the terminals are still there.
+6. Reboot: the app starts in the tray.
+7. Revert, then move again.
 
 ## Local development
 
-You need Node.js 20+ (24 in CI), Rust stable (`rustup`), and on Windows the MSVC build tools and
-WebView2. On macOS you need the Xcode command line tools.
+You need Node.js 24 (20 or later works for the scripts), Rust stable (`rustup`), and on Windows the
+MSVC build tools and WebView2. On macOS you need the Xcode command line tools.
 
 ```sh
-cd agent && npm ci                 # also vendors xterm.js + Monaco into web/vendor
+cd agent && npm ci                 # agent deps; also vendors xterm.js + Monaco into web/vendor
 cd ../apps/desktop && npm install  # the Tauri CLI (no lockfile yet)
 npm run icons                      # src-tauri/icons/ from docs/images/logo.svg (once)
-npm run dev                        # stage web/ + ui/ into dist/, run the app
-npm run build                      # release build + installer (macOS universal: npm run build -- --target universal-apple-darwin)
+npm run stage:all                  # dist/ (stage-web) and resources/engine/ (stage-resources)
+npm run smoke                      # optional: the engine smoke test against resources/engine/
+npm run dev                        # stage again, run the app
+npm run build                      # stage again, release build + installer for this OS/arch
 ```
 
-The app serves the files staged in `dist/`. After editing `web/` or `ui/`, run `npm run stage`, or
-restart `npm run dev`, then reload. From the repository root, `cargo test --workspace` runs the Rust
-unit tests. It needs the icons and `dist/`, because `tauri-build` checks them at compile time.
+`stage-resources.mjs` bundles the Node binary that runs it (or `--node <file>` /
+`TERMPOCKET_ENGINE_NODE`), so run it with the Node you want to ship, on the OS and architecture you
+build for. `--no-install` copies `agent/node_modules` from your checkout instead of running
+`npm ci` (offline). `cargo test --workspace` (from the repository root) needs the icons, `dist/` and
+`resources/engine/`, because `tauri-build` checks them at compile time.
+
+On a PC that runs the old TermPocket install, a development build detects it and offers to move it
+in. Answer **Not now**, and never run `migrate` without `--dry-run` from a development build on the
+PC you depend on.

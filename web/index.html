@@ -39,12 +39,6 @@
        unless the user forced a layout in the menu. */
     (function () {
       try {
-        /* TermPocket Desktop (Tauri) is always desktop; with no PC chosen yet it shows the launcher. */
-        if (window.__TAURI__ || window.__TAURI_INTERNALS__) {
-          document.documentElement.classList.add('desk');
-          if (!sessionStorage.getItem('termpocket.desktop.session')) location.replace('launcher.html');
-          return;
-        }
         var pref = JSON.parse(localStorage.getItem('termpocket.layout') || '"auto"');
         var wide = matchMedia('(min-width: 900px)').matches;
         var desk = pref === 'phone' ? false : pref === 'desktop' ? wide : matchMedia('(min-width: 900px) and (pointer: fine)').matches;

@@ -1,0 +1,92 @@
+/* Welcome page + no-folder side views of the TermPocket desktop app (welcome.js). VS Code's
+   Welcome look (Dark Modern), scoped under .tpw / .tpw-view inside the workbench (.wb). */
+
+.tpw {
+  position: absolute; inset: 0; z-index: 2; overflow: auto;
+  background: var(--vsc-editor-bg); color: var(--vsc-fg);
+  user-select: text; -webkit-user-select: text;
+}
+.tpw[hidden] { display: none; }
+.tpw-inner { max-width: 1020px; margin: 0 auto; padding: 48px 48px 64px; }
+.tpw-close {
+  position: absolute; top: 8px; right: 12px; width: 26px; height: 26px; display: grid; place-items: center;
+  border: 0; border-radius: 5px; background: transparent; color: var(--vsc-icon); cursor: pointer;
+}
+.tpw-close:hover { background: var(--vsc-toolbar-hover); }
+.tpw-close[hidden] { display: none; }
+
+.tpw-head { display: flex; align-items: center; gap: 16px; margin-bottom: 36px; }
+.tpw-mark {
+  display: inline-flex; align-items: baseline; justify-content: center; flex: none;
+  width: 52px; height: 52px; border-radius: 13px;
+  background: linear-gradient(135deg, #1a2633, #090b10); border: 1px solid #2b3540;
+  font: 700 24px/52px var(--vsc-mono); color: #8bf7d2; letter-spacing: -1px;
+  box-shadow: inset 0 0 16px rgba(45, 226, 176, 0.15);
+}
+.tpw-mark i { font-style: normal; color: #46c9e6; }
+.tpw-title { margin: 0; font-size: 30px; font-weight: 400; color: #e0e0e0; }
+.tpw-sub { margin: 4px 0 0; color: var(--vsc-fg-dim); font-size: 14px; }
+
+.tpw-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 48px; align-items: start; }
+@media (max-width: 860px) { .tpw-cols { grid-template-columns: minmax(0, 1fr); gap: 24px; } }
+.tpw-col h2, .tpw-card h2 { margin: 0 0 10px; font-size: 16px; font-weight: 400; color: #e0e0e0; }
+.tpw-slot:empty { display: none; }
+
+.tpw-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.tpw-entry, .tpw-pc {
+  display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 5px 6px; text-align: left;
+  border: 0; border-radius: 4px; background: transparent; color: var(--vsc-link); cursor: pointer; font: inherit;
+}
+.tpw-entry:hover:not(:disabled), .tpw-pc:hover { background: var(--vsc-hover); }
+.tpw-entry:disabled { color: var(--vsc-fg-dim); cursor: default; opacity: 0.75; }
+.tpw-entry .wb-ci, .tpw-pc .wb-ci { flex: none; font-size: 16px; line-height: 20px; }
+.tpw-entry-text { display: flex; flex-direction: column; min-width: 0; }
+.tpw-entry-label { font-size: 13px; line-height: 20px; }
+.tpw-entry-sub { font-size: 12px; line-height: 16px; color: var(--vsc-fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.tpw-card {
+  margin-bottom: 18px; padding: 14px 16px; border: 1px solid var(--vsc-widget-border); border-radius: 6px;
+  background: var(--vsc-widget-bg);
+}
+.tpw-card p { margin: 6px 0; font-size: 13px; line-height: 19px; }
+.tpw-migrate { border-color: #0078d4; }
+.tpw-migrate.state-failed { border-color: #be1100; }
+.tpw-migrate.state-done { border-color: var(--vsc-widget-border); }
+.tpw-sub-h { margin: 12px 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--vsc-fg-dim); }
+.tpw-row { display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 22px; overflow-wrap: anywhere; }
+.tpw-row .wb-ci { flex: none; }
+.tone-ok .wb-ci, .tpw-result.tone-ok { color: #89d185; }
+.tone-warn .wb-ci, .tpw-result.tone-warn { color: var(--vsc-warning); }
+.tone-err .wb-ci, .tpw-result.tone-err { color: var(--vsc-error); }
+.tone-off .wb-ci { color: var(--vsc-fg-dim); }
+.tpw-dim { color: var(--vsc-fg-dim); }
+.tpw-note { color: var(--vsc-fg-dim); font-size: 12px !important; }
+.tpw-result { overflow-wrap: anywhere; }
+.tpw-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.tpw-actions .wb-btn { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.tpw-actions .wb-btn:disabled, .tpw-view-actions .wb-btn:disabled { opacity: 0.5; cursor: default; }
+.tpw-check { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; font-size: 13px; cursor: pointer; }
+.tpw-check input { margin: 3px 0 0; accent-color: #0078d4; }
+
+.tpw-pcs { list-style: none; margin: 0 0 4px; padding: 0; }
+.tpw-pcs li { display: flex; align-items: center; gap: 4px; }
+.tpw-pc { flex: 1; min-width: 0; }
+.tpw-icon-btn {
+  flex: none; width: 26px; height: 26px; display: grid; place-items: center; border: 0; border-radius: 5px;
+  background: transparent; color: var(--vsc-icon); cursor: pointer; visibility: hidden;
+}
+.tpw-pcs li:hover .tpw-icon-btn, .tpw-icon-btn:focus-visible { visibility: visible; }
+.tpw-icon-btn:hover { background: var(--vsc-toolbar-hover); }
+
+.tpw-form { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.tpw-input {
+  height: 26px; padding: 3px 6px; border: 1px solid var(--vsc-input-border); border-radius: 2px;
+  background: var(--vsc-input-bg); color: var(--vsc-fg); font: 13px var(--vsc-font);
+}
+.tpw-input:focus { outline: 1px solid var(--vsc-focus); outline-offset: -1px; }
+.tpw-input::placeholder { color: var(--vsc-placeholder); }
+
+/* side views while there is no folder */
+.tpw-view p { color: var(--vsc-fg); }
+.tpw-view-actions { display: flex; flex-direction: column; gap: 8px; margin: 14px 0 0; }
+.tpw-view-actions .wb-btn { width: 100%; height: 28px; cursor: pointer; }

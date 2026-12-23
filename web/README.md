@@ -159,11 +159,17 @@ reload). The phone layout keeps the classic Code tab; switching layouts live swa
 * **Explorer:** lazy `fs.list` tree with VS Code keyboard navigation, inline New File / New Folder / Rename
   (F2), Delete (Recycle Bin, confirmed), Copy Path, Reveal in File Explorer / Open in VS Code on the PC,
   problems and Git decorations, auto-reveal of the active file, VS Code's default `files.exclude`.
-* **Shell API** (`createWorkbench(rootEl, app)` → `wb`): `activity`, `panel`, `status`, `commands`, `keys`,
-  `editors`, `quickInput` / `setQuickInput`, `call`, `onVsc`, `onWindowChange`. Optional modules
+* **Shell API** (`createWorkbench(rootEl, app, opts?)` → `wb`): `activity`, `panel`, `status`, `commands`, `keys`,
+  `editors`, `quickInput` / `setQuickInput`, `call`, `onVsc`, `onWindowChange`, `source`, `can`. Optional modules
   `js/wb/<name>.js` (`C_MODULES` in shell.js: palette, statusbar, problems, panel, wbterminal, scm, search)
   export `register(wb)` (idempotent) and are loaded at start-up; a missing or failing one is skipped and the
   shell falls back to a minimal palette / status bar. `tools/check-refs.mjs` follows `C_MODULES` like imports.
+* **Sources** (`createWorkbench(rootEl, app, {source, defaultView, onSettings})`): where windows, files,
+  git and terminals come from (`js/wb/source.js`). The default, `source-vscode.js`, is one VS Code window
+  through `vsc.call` (the phone app's Code tab). The TermPocket desktop app (`apps/desktop/ui/workbench.js`)
+  uses `backend.js` `createWorkspaceSource`: in M1 the PC's durable `pty.*` terminals and no folder, with
+  `welcome.js` for the Welcome page. `wb.source` / `wb.can('vscode' | 'fs' | 'git' | 'pty' …)` let modules
+  hide VS Code-only items; `wb.windowId` / `wb.windowKey` / `wb.workspace` stay aliases of the source's.
 * **Never stuck loading:** every view ends in data, an empty message, or an error with *Retry*; calls carry
   deadlines (15 s in the panel / palette / SCM / search modules, `conn.vsc` 35 s, the extension answers
   within 20–25 s). The phone Code tab drops answers for a previous window or a superseded request

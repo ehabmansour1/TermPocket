@@ -22,6 +22,8 @@ const require = createRequire(import.meta.url);
 const pkg = require('../package.json');
 
 export const VERSION = pkg.version;
+/** Phone-socket protocol generation sent in the `auth` result (PROTOCOL.md §10). */
+export const PROTOCOL_VERSION = 2;
 export const DEFAULT_WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'web');
 
 const AUTH_TIMEOUT_MS = 10_000;
@@ -490,8 +492,12 @@ export function createAgentServer({
   if (methods['screen.start']) features.push('screen');
   if (methods['input.mouse']) features.push('input');
 
+  // `auth` result (§4). PROTOCOL.md §10 "Protocol 2" adds `protocol` and `machineId` (additive: older
+  // clients ignore them; a config without a machineId, e.g. a test fixture, leaves it null).
   const helloInfo = () => ({
     version: VERSION,
+    protocol: PROTOCOL_VERSION,
+    machineId: typeof config.machineId === 'string' && config.machineId ? config.machineId : null,
     hostname: isDemo() ? DEMO_IDENTITY.hostname : os.hostname(),
     platform: process.platform,
     user: isDemo() ? DEMO_IDENTITY.user : safeUsername(),

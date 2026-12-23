@@ -5,10 +5,13 @@
 //
 //   1. empties dist/,
 //   2. copies web/** (with web/vendor: xterm.js and Monaco, vendored by `npm ci` in agent/),
-//      minus what only the PWA needs: sw.js, manifest.webmanifest, tools/ and README.md,
-//   3. copies apps/desktop/ui/* (launcher.html, ...) over the top.
+//      minus what only the phone app (PWA) needs: index.html, app.js, sw.js, manifest.webmanifest,
+//      tools/ and README.md. The desktop windows load workbench.html, never the phone app,
+//   3. copies apps/desktop/ui/* (workbench.html, workbench.js, ...) over the top (an M0 launcher.*
+//      left in a working tree is not copied).
 //
-// Node built-ins only, no build step: the files are served exactly as the agent serves web/.
+// The engine's own copy of web/ (served to phones by the bundled agent) is staged separately by
+// stage-resources.mjs. Node built-ins only, no build step: the files are served as they are.
 
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -21,9 +24,11 @@ const UI = join(DESKTOP, 'ui');
 const DIST = join(DESKTOP, 'dist');
 
 /** Paths under web/ (forward slashes) that the desktop app does not ship. */
-const SKIP = new Set(['sw.js', 'manifest.webmanifest', 'tools', 'README.md']);
+const SKIP = new Set(['index.html', 'app.js', 'sw.js', 'manifest.webmanifest', 'tools', 'README.md']);
+/** apps/desktop/ui/ files that are never staged (the M0 launcher, removed in M1). */
+const UI_SKIP = /^launcher\./;
 /** Files that must be present after staging (vendored ones first: the usual thing to be missing). */
-const REQUIRED = ['vendor/xterm.js', 'vendor/addon-fit.js', 'vendor/monaco/vs/loader.js', 'index.html', 'app.js', 'launcher.html'];
+const REQUIRED = ['vendor/xterm.js', 'vendor/addon-fit.js', 'vendor/monaco/vs/loader.js', 'workbench.html', 'workbench.js'];
 
 function fail(message) {
   console.error(`stage-web: ${message}`);
@@ -32,7 +37,7 @@ function fail(message) {
 
 const rel = (base, p) => relative(base, p).split(sep).join('/');
 
-if (!existsSync(join(WEB, 'index.html'))) fail(`web/ not found at ${WEB}`);
+if (!existsSync(join(WEB, 'js'))) fail(`web/ not found at ${WEB}`);
 if (!existsSync(join(WEB, 'vendor', 'xterm.js'))) {
   fail('web/vendor is missing (xterm.js, Monaco): run npm ci in agent/ first.');
 }
@@ -48,6 +53,7 @@ cpSync(WEB, DIST, {
   filter: (src) => !SKIP.has(rel(WEB, src)),
 });
 for (const name of readdirSync(UI)) {
+  if (UI_SKIP.test(name)) continue;
   cpSync(join(UI, name), join(DIST, name), { recursive: true, dereference: true });
 }
 

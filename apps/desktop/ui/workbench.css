@@ -1,0 +1,27 @@
+/* TermPocket desktop editor window (workbench.html): the workbench fills the window. */
+
+html, body { height: 100%; margin: 0; overflow: hidden; background: #1f1f1f; }
+.tpd-root { position: fixed; inset: 0; display: flex; }
+.tpd-root > .wb { flex: 1; min-width: 0; }
+
+/* before the workbench is built, and when the window cannot start */
+.tpd-boot, .tpd-fail {
+  margin: auto; display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 24px;
+  color: #9d9d9d; font: 13px/1.5 "Segoe WPC", "Segoe UI", system-ui, -apple-system, sans-serif; text-align: center;
+}
+.tpd-boot-mark {
+  display: inline-flex; align-items: baseline; justify-content: center;
+  width: 48px; height: 48px; border-radius: 12px;
+  background: linear-gradient(135deg, #1a2633, #090b10); border: 1px solid #2b3540;
+  font: 700 22px/48px Consolas, "Courier New", monospace; color: #8bf7d2;
+}
+.tpd-boot-mark i { font-style: normal; color: #46c9e6; }
+.tpd-fail h1 { margin: 0; font-size: 18px; font-weight: 400; color: #e0e0e0; }
+.tpd-fail p { margin: 0; max-width: 520px; overflow-wrap: anywhere; }
+.tpd-fail button {
+  height: 28px; padding: 4px 14px; border: 0; border-radius: 2px; background: #0078d4; color: #fff; cursor: pointer; font: inherit;
+}
+.tpd-fail button:hover { background: #026ec1; }
+
+/* the terminal list's "(exited)" hint (wbterminal.js, durable terminals) */
+.wbc-term-desc { color: #9d9d9d; margin-left: 4px; white-space: nowrap; }

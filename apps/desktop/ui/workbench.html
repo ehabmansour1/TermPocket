@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en" class="desk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <title>TermPocket</title>
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="vendor/xterm.css">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="workbench.css">
+  <!-- xterm.js UMD builds (globals Terminal and FitAddon.FitAddon); run before the module below. -->
+  <script src="vendor/xterm.js" defer></script>
+  <script src="vendor/addon-fit.js" defer></script>
+  <script type="module" src="workbench.js"></script>
+</head>
+<body>
+  <!-- TermPocket desktop editor window: the workbench (web/js/wb) is built into #wb by workbench.js. -->
+  <div id="wb" class="tpd-root">
+    <div class="tpd-boot" role="status"><span class="tpd-boot-mark" aria-hidden="true"><span>&gt;</span><i>_</i></span><span class="tpd-boot-text">Starting TermPocket…</span></div>
+  </div>
+  <div id="views"></div>
+  <div id="layers"></div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+</body>
+</html>

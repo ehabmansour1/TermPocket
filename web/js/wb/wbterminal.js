@@ -7,6 +7,11 @@
 // by CSS and the Dark Modern terminal colours passed as ctx.termTheme.
 // "+" = terminals.create (mirrored by default, so it has its whole history here); the chevron
 // offers an ordinary VS Code terminal; trash = terminals.dispose.
+//
+// Without a VS Code window (source without the 'vscode' capability, e.g. the desktop app's
+// workspace source, backend.js) the panel lists the machine's durable terminals instead (pty.*
+// through the backend's terminals.* shim): create / attach / kill / rename, all in the agent PTY
+// view. Closing the panel or the window only detaches; the terminals keep running.
 
 import { h, store, clamp, resizer, debounce, VSCODE_TERM_THEME, VSCODE_TERM_FONT } from '../ui.js';
 import { openTermView } from '../termview.js';
@@ -25,9 +30,13 @@ const NARROW_W = 80;
 /** VS Code "Dark Modern" terminal colours (panel background #181818) — shared with the Terminals tab. */
 export { VSCODE_TERM_THEME };
 
+/** The workbench drives a VS Code window (else: the machine's own terminals, see above). */
+const vscodeMode = (wb) => typeof wb.can !== 'function' || wb.can('vscode');
+
 function callT(wb, m, p, ms = CALL_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`VS Code did not answer ${m} within ${Math.round(ms / 1000)} s`)), ms);
+    const who = vscodeMode(wb) ? 'VS Code' : 'The PC';
+    const t = setTimeout(() => reject(new Error(`${who} did not answer ${m} within ${Math.round(ms / 1000)} s`)), ms);
     Promise.resolve().then(() => wb.call(m, p)).then((r) => { clearTimeout(t); resolve(r); }, (e) => { clearTimeout(t); reject(e); });
   });
 }
@@ -38,6 +47,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   ensureCss();
   const app = wb.app;
   const conn = app.conn;
+  const vsc = vscodeMode(wb); // fixed for the workbench's life (one source per workbench)
   let terms = [];          // terminals.list of the current window
   let loaded = false;
   let loading = false;
@@ -80,7 +90,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   main.append(empty);
   const sash = h('div', { class: 'wbc-term-sash', role: 'separator', 'aria-orientation': 'vertical', 'aria-label': 'Resize terminal tabs' });
   const newBtn = actionBtn('add', 'New Terminal (Ctrl+Shift+`)', () => createTerminal({ mirror: true }));
-  const moreBtn = actionBtn('chevronDown', 'Launch Profile...', (e) => profileMenu(e.currentTarget));
+  const moreBtn = actionBtn('chevronDown', vsc ? 'Launch Profile...' : 'More Terminal Actions...', (e) => profileMenu(e.currentTarget));
   const killBtn = actionBtn('trash', 'Kill the Active Terminal Instance', () => { if (activeTid) killTerminal(activeTid); });
   // VS Code shows these in the panel's title bar (next to maximize / close).
   const tabsBar = h('div', { class: 'wbc-panel-actions wbc-term-actions' }, newBtn, moreBtn, killBtn,
@@ -116,6 +126,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       row.append(
         h('span', { class: 'wbc-term-ico' }, cicon(t.isMirror ? 'remote' : 'terminal', { size: 16 })),
         h('span', { class: 'wbc-label' }, t.name || 'Terminal'),
+        t.pty && t.exited ? h('span', { class: 'wbc-term-desc' }, ' (exited)') : null,
         v && v.state ? h('span', { class: ['wbc-term-dot', v.state === 'err' ? 'err' : 'warn'], title: v.state === 'err' ? 'Disconnected' : 'Needs attention' }) : null,
         h('span', { class: 'wbc-row-end wbc-hover-actions' },
           actionBtn('trash', 'Kill Terminal', () => killTerminal(t.tid))));
@@ -135,6 +146,14 @@ function mountTerminal(wb, container, hooks, panelCtx) {
 
   function tabTooltip(t) {
     const lines = [t.name || 'Terminal'];
+    if (t.pty) {
+      lines.push(t.exited ? `Exited${t.exitCode != null ? ` with code ${t.exitCode}` : ''}` : 'Runs on the PC: closing this window or the app does not end it');
+      if (t.inVscode) lines.push('Also shown in a VS Code window');
+      if (t.shell) lines.push(`Shell: ${t.shell}`);
+      if (t.pid) lines.push(`Process ID (PID): ${t.pid}`);
+      if (t.cwd) lines.push(`Started in: ${t.cwd}`);
+      return lines.join('\n');
+    }
     if (t.isMirror) lines.push('Phone-visible (mirrored by TermPocket): exactly as in VS Code, with its whole history');
     else lines.push(t.hasShellIntegration ? 'VS Code terminal (live view through shell integration)' : 'VS Code terminal without shell integration: its screen is read on open and after typing');
     if (t.pid) lines.push(`Process ID (PID): ${t.pid}`);
@@ -148,7 +167,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     const my = ++seq;
     const wid = wb.windowId;
     windowId = wid;
-    if (!wid) { terms = []; loaded = true; listError = null; render(); return; }
+    if (!wid && vsc) { terms = []; loaded = true; listError = null; render(); return; }
     loading = !quiet;
     if (!quiet) render();
     try {
@@ -194,9 +213,10 @@ function mountTerminal(wb, container, hooks, panelCtx) {
 
   function ensureView(t) {
     let v = views.get(t.tid);
-    // Mirrored → agent PTY view; a mirrored terminal whose PTY is still starting (no ptyId yet) waits;
-    // ordinary → Live view. A view of the wrong kind (or of another PTY) is replaced.
-    const kind = t.isMirror ? (t.ptyId ? 'pty' : 'wait') : 'vst';
+    // Mirrored (or a durable terminal of the machine) → agent PTY view; a mirrored terminal whose PTY
+    // is still starting (no ptyId yet) waits; ordinary → Live view. A view of the wrong kind (or of
+    // another PTY) is replaced.
+    const kind = t.isMirror || t.pty ? (t.ptyId ? 'pty' : 'wait') : 'vst';
     if (v && (v.kind !== kind || (kind === 'pty' && v.ptyId !== t.ptyId))) { closeView(t.tid, v); v = null; }
     if (v) return v;
     const pane = h('div', { class: 'wbc-term-pane', hidden: true });
@@ -293,6 +313,19 @@ function mountTerminal(wb, container, hooks, panelCtx) {
 
   function renderEmpty() {
     const kids = [];
+    if (!vsc) {
+      if (!conn.online) kids.push(h('div', 'Not connected to the PC.'));
+      else if (listError && !terms.length) {
+        kids.push(h('div', `Could not list the terminals of this PC: ${listError}`));
+        kids.push(h('button', { type: 'button', class: 'wbc-button', onClick: () => refresh() }, 'Retry'));
+      } else if (!loaded || loading) kids.push(h('div', 'Loading terminals…'));
+      else {
+        kids.push(h('div', 'There are no terminals on this PC yet. They keep running when you close this window.'));
+        kids.push(h('button', { type: 'button', class: 'wbc-button', onClick: () => createTerminal() }, cicon('add', { size: 16 }), 'New Terminal'));
+      }
+      empty.replaceChildren(...kids);
+      return;
+    }
     if (!wb.windowId) kids.push(h('div', 'No VS Code window is selected.'));
     else if (!conn.online) kids.push(h('div', 'Not connected to the PC.'));
     else if (listError && !terms.length) {
@@ -309,6 +342,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   /* ---------------------------------------------------------------- actions */
 
   async function createTerminal({ mirror = true } = {}) {
+    if (!vsc) { createPtyTerminal(); return; }
     if (!wb.windowId) { notify('Choose a VS Code window first (title bar).', 'warning'); return; }
     const folders = windowFolders(wb);
     const p = { mirror };
@@ -332,9 +366,42 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     }
   }
 
+  /** A new durable terminal of the machine (workspace source): pty.create, then fit it to the panel. */
+  async function createPtyTerminal() {
+    if (!conn.online) { notify('Not connected to the PC.', 'warning'); return; }
+    const p = {};
+    const folders = windowFolders(wb);
+    if (folders[0]) p.cwd = folders[0];
+    try {
+      const r = await callT(wb, 'terminals.create', p, 25000);
+      if (r && r.tid) {
+        pendingSelect = r.tid;
+        fitOnOpen.add(r.tid);
+        if (!visible) wb.panel.show('terminal');
+        await refresh({ quiet: true });
+        select(r.tid, { focus: true });
+        const v = views.get(r.tid);
+        if (v && v.api && v.api.fit && fitOnOpen.delete(r.tid)) {
+          setTimeout(() => { if (views.get(r.tid) === v && !v.pane.hidden) v.api.fit({ quiet: true }); }, 300);
+        }
+      }
+    } catch (err) {
+      reportError(err, 'Could not create a terminal');
+    }
+  }
+
   async function killTerminal(tid) {
     const t = terms.find((x) => x.tid === tid);
     if (!t) return;
+    // A durable terminal may be running something long (Claude, a build) that the phone also shows.
+    if (t.pty && !t.exited) {
+      const ok = await confirm({
+        message: `Kill the terminal “${t.name || t.tid}”?`,
+        detail: `The shell and any program running in it end${t.inVscode ? ', also in VS Code' : ''} and on your phone.`,
+        primary: 'Kill Terminal',
+      });
+      if (!ok) return;
+    }
     try {
       await callT(wb, 'terminals.dispose', { tid });
       // terminals.changed follows; drop it locally right away so the panel reacts instantly.
@@ -352,6 +419,13 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     const name = await wb.quickInput({ input: true, value: t.name || '', prompt: 'Enter a new name for the terminal', placeholder: 'Terminal name', validate: (v) => (v.trim() ? null : 'A name is required') });
     if (typeof name !== 'string' || !name.trim() || name.trim() === t.name) return;
     try {
+      if (t.pty) {
+        await callT(wb, 'terminals.rename', { tid: t.tid, name: name.trim() });
+        t.name = name.trim();
+        renderTabs();
+        setTimeout(() => refresh({ quiet: true }), 200);
+        return;
+      }
       if (t.isMirror && t.ptyId) {
         await conn.request('pty.rename', { id: t.ptyId, title: name.trim() });
       }
@@ -373,7 +447,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   function tabMenu(t, x, y, { keys = false } = {}) {
     const v = views.get(t.tid);
     const items = [
-      { label: 'Show in VS Code', onSelect: () => showOnPc(t) },
+      vsc ? { label: 'Show in VS Code', onSelect: () => showOnPc(t) } : null,
       'sep',
       { label: 'Rename...', kbd: 'F2', onSelect: () => renameTerminal(t) },
     ];
@@ -391,7 +465,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
           { label: 'Fit to Panel', onSelect: () => v.api.zoom(0) });
       }
     }
-    if (t.isMirror && v && v.api && v.api.fit) {
+    if ((t.isMirror || t.pty) && v && v.api && v.api.fit) {
       items.push('sep', { label: 'Fit Terminal to Panel', onSelect: () => { select(t.tid); v.api.fit(); } });
       if (v.api.setFont) {
         items.push({ label: 'Increase Font Size', onSelect: () => v.api.setFont(v.api.fontSize + 1) },
@@ -408,6 +482,14 @@ function mountTerminal(wb, container, hooks, panelCtx) {
 
   async function profileMenu(anchor) {
     const r = anchor.getBoundingClientRect();
+    if (!vsc) {
+      contextMenu(r.left, r.bottom + 2, [
+        { label: 'New Terminal', kbd: 'Ctrl+Shift+`', onSelect: () => createTerminal() },
+        'sep',
+        { label: 'Refresh', onSelect: () => refresh() },
+      ]);
+      return;
+    }
     const mirrorDefault = await getMirrorDefault(conn, app.vs, wb.windowId);
     contextMenu(r.left, r.bottom + 2, [
       // Phone-visible (mirrored) = one shell shown in VS Code and here, exactly as it is, with its
@@ -437,7 +519,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   /** Once ever: an ordinary terminal opened here while new terminals are not phone-visible → tip. */
   let tipChecked = false;
   async function maybeMirrorTip() {
-    if (tipChecked || store.get(MIRROR_TIP_KEY, false)) return;
+    if (!vsc || tipChecked || store.get(MIRROR_TIP_KEY, false)) return;
     tipChecked = true;
     const on = await getMirrorDefault(conn, app.vs, wb.windowId);
     if (on !== false || disposed) return; // already on, or that window can't tell (older extension)
@@ -454,15 +536,17 @@ function mountTerminal(wb, container, hooks, panelCtx) {
 
   /* ---------------------------------------------------------------- events */
 
+  // Subscribed before terminals.changed (the workspace source derives that one from pty.changed, and
+  // listeners run in subscription order): a view created for a new terminal finds its session.
+  offs.push(conn.on('pty.changed', (p) => {
+    if (p && Array.isArray(p.sessions)) sessions = p.sessions;
+  }));
   offs.push(onVsc(wb, 'terminals.changed', (p) => {
     if (!p || !Array.isArray(p.terminals)) { refresh({ quiet: true }); return; }
     setTerms(p.terminals);
     loaded = true;
     listError = null;
     render();
-  }));
-  offs.push(conn.on('pty.changed', (p) => {
-    if (p && Array.isArray(p.sessions)) sessions = p.sessions;
   }));
   offs.push(conn.on('ready', () => refresh({ quiet: true })));
   try {
@@ -505,7 +589,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     createTerminal,
     killActive() { if (activeTid) killTerminal(activeTid); },
     renameActive() { const t = terms.find((x) => x.tid === activeTid); if (t) renameTerminal(t); },
-    showActiveOnPc() { const t = terms.find((x) => x.tid === activeTid); if (t) showOnPc(t); },
+    showActiveOnPc() { const t = terms.find((x) => x.tid === activeTid); if (t && vsc) showOnPc(t); },
     next(delta = 1) {
       if (!terms.length) return;
       const i = terms.findIndex((t) => t.tid === activeTid);
@@ -559,15 +643,18 @@ function registerImpl(wb) {
     show();
     if (view) view.createTerminal({ mirror: true });
   }, { keybinding: 'ctrl+shift+`', category: 'Terminal', terminal: true });
-  registerCommand(wb, 'workbench.action.terminal.newOrdinary', 'Create New Ordinary VS Code Terminal', () => {
-    show();
-    if (view) view.createTerminal({ mirror: false });
-  }, { category: 'Terminal' });
+  const vsc = vscodeMode(wb);
+  if (vsc) {
+    registerCommand(wb, 'workbench.action.terminal.newOrdinary', 'Create New Ordinary VS Code Terminal', () => {
+      show();
+      if (view) view.createTerminal({ mirror: false });
+    }, { category: 'Terminal' });
+  }
   registerCommand(wb, 'workbench.action.terminal.focus', 'Focus Terminal', () => { show(); focusTerminal(); }, { category: 'Terminal' });
   registerCommand(wb, 'workbench.action.terminal.kill', 'Kill the Active Terminal Instance', () => { if (view) view.killActive(); }, { category: 'Terminal' });
   registerCommand(wb, 'workbench.action.terminal.rename', 'Rename...', () => { if (view) view.renameActive(); }, { category: 'Terminal' });
   registerCommand(wb, 'workbench.action.terminal.focusNext', 'Focus Next Terminal Group', () => { if (view) { show(); view.next(1); } }, { category: 'Terminal' });
   registerCommand(wb, 'workbench.action.terminal.focusPrevious', 'Focus Previous Terminal Group', () => { if (view) { show(); view.next(-1); } }, { category: 'Terminal' });
-  registerCommand(wb, 'workbench.action.terminal.showInVsCode', 'Show Active Terminal in VS Code on the PC', () => { if (view) view.showActiveOnPc(); }, { category: 'Terminal' });
+  if (vsc) registerCommand(wb, 'workbench.action.terminal.showInVsCode', 'Show Active Terminal in VS Code on the PC', () => { if (view) view.showActiveOnPc(); }, { category: 'Terminal' });
   return { get view() { return view; } };
 }

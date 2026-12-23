@@ -1,0 +1,68 @@
+// The workbench's source: where its windows/folders, files, git and terminals come from. The shell
+// (shell.js) talks to exactly one source for its whole life:
+//
+//   * source-vscode.js  — a VS Code window on the PC, relayed through vsc.call (the PWA's Code tab,
+//                         and the desktop app's "Open through a VS Code window");
+//   * backend.js        — createWorkspaceSource: the PC's own backend (M1: the durable pty.* terminals
+//                         of the machine, no folder yet; M2 adds fs/git/workspace/state).
+//
+// A source is created by a factory `(host) => source`. The host is what the shell hands it:
+//   { conn, vs, app, S(key, def), W(key, value), notify, quickPick,
+//     emitWindow(id), emitWorkspace(), renderTitle() }
+//
+// A source has:
+//   kind                       'vscode' | 'workspace'
+//   caps                       capabilities, read through wb.can(cap) (see CAPS)
+//   windowId / window / windowKey / workspace
+//                              getters; wb.windowId & co. stay aliases of these, so every
+//                              `if (!wb.windowId)` check in the workbench modules keeps working
+//   call(m, p) → Promise       the wb.call of the workbench modules
+//   onEvent(ev, fn) → off      the wb.onVsc of the workbench modules
+//   title() → {windows, windowLabel, windowCount, hasWindow, center}
+//                              title bar: the window switcher (only when `windows`) and the command center
+//   switchWindow?()            the window switcher's quick pick
+//   modules?                   names of the optional workbench modules to load (default: all of C_MODULES)
+//   views?                     side bar views that replace the built-in ones (same spec as activity.register)
+//   start() · onShow() · dispose()
+
+/** Capabilities a source can advertise (wb.can). */
+export const CAPS = Object.freeze({
+  VSCODE: 'vscode',           // a VS Code window: commands.*, editor follow, "Show in VS Code"
+  WINDOWS: 'windows',         // several windows to switch between (title bar switcher)
+  FS: 'fs',                   // files of the open folder (Explorer, Quick Open, Search)
+  GIT: 'git',                 // Source Control
+  DIAGNOSTICS: 'diagnostics', // Problems
+  TERMINALS: 'terminals',     // terminals.* (VS Code shape)
+  PTY: 'pty',                 // the machine's durable terminals (pty.*), listed in the terminal panel
+});
+
+/** Error for a call the current source does not support (wb.call). */
+export function unsupported(m) {
+  const err = new Error(`${m} is not available here`);
+  err.code = 'E_UNSUPPORTED';
+  return err;
+}
+
+const noop = () => {};
+
+/**
+ * Build the source from a factory (or an already-made object) and fill in the defaults, so the
+ * shell can call every member without checks.
+ */
+export function resolveSource(spec, host) {
+  const src = typeof spec === 'function' ? spec(host) : spec;
+  if (!src || typeof src !== 'object') throw new Error('workbench: invalid source');
+  const caps = new Set(Array.isArray(src.caps) ? src.caps : []);
+  const out = src;
+  if (!out.kind) out.kind = 'custom';
+  out.can = (cap) => caps.has(cap);
+  if (typeof out.call !== 'function') out.call = (m) => Promise.reject(unsupported(m));
+  if (typeof out.onEvent !== 'function') out.onEvent = () => noop;
+  if (typeof out.title !== 'function') out.title = () => ({ windows: false, center: '' });
+  for (const k of ['start', 'onShow', 'dispose']) if (typeof out[k] !== 'function') out[k] = noop;
+  for (const k of ['windowId', 'window', 'windowKey']) {
+    if (!(k in out)) Object.defineProperty(out, k, { get: () => (k === 'windowKey' ? '' : null), enumerable: true });
+  }
+  if (!('workspace' in out)) Object.defineProperty(out, 'workspace', { get: () => ({ name: '', folders: [] }), enumerable: true });
+  return out;
+}

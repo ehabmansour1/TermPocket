@@ -39,11 +39,15 @@ export function loadRelayConfig(configDir) {
 
 /**
  * @param {{relay: {url: string, key: string}, port: number, log: object, pingMs?: number, silenceMs?: number,
- *          staleMs?: number}} opts   (the timing options exist for tests)
+ *          staleMs?: number, onState?: (state: 'connecting'|'connected'|'error', detail: string|null) => void}} opts
+ *   (the timing options exist for tests). onState is called whenever the control socket's state changes
+ *   (consecutive duplicates are dropped; never after dispose): 'connecting' until the first connection or
+ *   while retrying without an error, 'connected', or 'error' with the reason (kept while retrying, so a
+ *   flapping relay does not flicker). The detail never contains the key.
  * @returns {{dispose(): void, status(): {configured: true, url: string, connected: boolean, since: number|null,
  *            sessions: number, lastError: string|null, reconnects: number}}}
  */
-export function startRelayClient({ relay, port, log, pingMs = PING_MS, silenceMs = SILENCE_MS, staleMs = STALE_MS }) {
+export function startRelayClient({ relay, port, log, pingMs = PING_MS, silenceMs = SILENCE_MS, staleMs = STALE_MS, onState = null }) {
   const RELAY = relay.url;
   const AUTH = { Authorization: `Bearer ${relay.key}` };
   const PUBLIC_HOST = new URL(RELAY.replace(/^ws/i, 'http')).host;
@@ -60,11 +64,36 @@ export function startRelayClient({ relay, port, log, pingMs = PING_MS, silenceMs
   let connectedSince = null;
   let lastError = null;
   let reconnects = 0;
+  let lastReported = '';
+
+  /** The control socket's state as onState reports it (same rules as status()). */
+  function currentState() {
+    const open = !!ctl && ctl.readyState === WebSocket.OPEN;
+    const silentMs = Date.now() - lastPong;
+    if (open && silentMs > staleMs) return ['error', `relay not answering (no reply for ${Math.round(silentMs / 1000)} s)`];
+    if (open) return ['connected', null];
+    return lastError ? ['error', lastError] : ['connecting', null];
+  }
+
+  function report() {
+    if (disposed || typeof onState !== 'function') return;
+    const [state, detail] = currentState();
+    // The "no reply for N s" count changes every tick: compare without it.
+    const key = `${state}|${state === 'error' && /^relay not answering/.test(detail) ? 'stale' : detail}`;
+    if (key === lastReported) return;
+    lastReported = key;
+    try {
+      onState(state, detail);
+    } catch (e) {
+      log.warn(`relay state listener failed: ${e.message}`);
+    }
+  }
 
   function connect() {
     if (disposed) return;
     const ws = new WebSocket(`${RELAY}/agent`, { headers: AUTH, handshakeTimeout: 15_000 });
     ctl = ws;
+    report();
     let refused = false;
     ws.on('open', () => {
       backoff = 1000;
@@ -73,15 +102,16 @@ export function startRelayClient({ relay, port, log, pingMs = PING_MS, silenceMs
       connectedSince = Date.now();
       lastError = null;
       log.info(`connected to relay ${RELAY}`);
+      report();
     });
     ws.on('message', (data) => {
       let m;
       try { m = JSON.parse(data); } catch { return; }
       if (m?.t === 'open') openSession(m);
       else if (m?.t === 'cancel') closeSession(m.id);
-      else if (m?.t === 'pong') lastPong = Date.now();
+      else if (m?.t === 'pong') { lastPong = Date.now(); report(); }
     });
-    ws.on('pong', () => { lastPong = Date.now(); });
+    ws.on('pong', () => { lastPong = Date.now(); report(); });
     ws.on('unexpected-response', (_req, res) => {
       lastError = `relay refused the connection: HTTP ${res.statusCode}${res.statusCode === 401 ? ' (wrong key in relay.json?)' : ''}`;
       log.warn(lastError);
@@ -101,12 +131,14 @@ export function startRelayClient({ relay, port, log, pingMs = PING_MS, silenceMs
       log.info(`relay connection closed (${code}); retrying in ${Math.round(backoff / 1000)}s`);
       retryTimer = setTimeout(connect, backoff);
       backoff = Math.min(backoff * 2, 30_000);
+      report();
     });
   }
 
   // Detect half-open control connections (sleep/resume, NAT rebinding…).
   const pinger = setInterval(() => {
     if (!ctl || ctl.readyState !== WebSocket.OPEN) return;
+    report(); // an open but silent control socket turns into 'error' (and back once a pong arrives)
     if (Date.now() - lastPong > silenceMs) {
       lastError = `relay silent for ${Math.round(silenceMs / 1000)} s; reconnecting`;
       log.warn(lastError);

@@ -1112,7 +1112,7 @@ export function createEditorService(wb, part) {
       ['Find in Files', 'ctrl+shift+f'],
       ['Toggle Terminal', 'ctrl+`'],
       ['Switch Window', null, 'workbench.action.switchWindow'],
-    ];
+    ].filter(([, kb, cmd]) => kb || wb.commands.has(cmd)); // e.g. no Switch Window without VS Code windows
     setChildren(watermark,
       h('div', { class: 'wb-letterpress', 'aria-hidden': 'true' }, letterpress()),
       h('div', { class: 'wb-watermark-box' }, h('dl', null, entries.map(([label, kb, cmd]) => h('div', { class: 'wb-watermark-entry' },
@@ -1332,9 +1332,13 @@ export function createEditorService(wb, part) {
   };
 }
 
-/** Large grey VS Code-style logo for the empty editor (letterpress). Static markup. */
+/** Large grey app mark for the empty editor (letterpress, as in VS Code). Static markup. */
 function letterpress() {
+  // The TermPocket mark (">_" under the pocket's lip), one colour like VS Code's letterpress.
   const tpl = document.createElement('template');
-  tpl.innerHTML = '<svg viewBox="0 0 100 100" width="100%" height="100%"><path fill="currentColor" d="M96.5 10.8 75.9.9a6.2 6.2 0 0 0-7.1 1.2L29.4 38 12.2 25a4.2 4.2 0 0 0-5.3.2l-5.5 5a4.2 4.2 0 0 0 0 6.2L16.3 50 1.4 63.6a4.2 4.2 0 0 0 0 6.2l5.5 5a4.2 4.2 0 0 0 5.3.2l17.2-13L68.8 97.9a6.2 6.2 0 0 0 7.1 1.2l20.6-9.9a6.2 6.2 0 0 0 3.5-5.6V16.4a6.2 6.2 0 0 0-3.5-5.6zM75 72.7 45.1 50 75 27.3z"/></svg>';
+  tpl.innerHTML = '<svg viewBox="0 0 512 512" width="100%" height="100%" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">'
+    + '<path d="M102.4 169H409.6" stroke-width="30"/>'
+    + '<path d="M120.3 200V348.2a53.8 53.8 0 0 0 53.8 53.8H337.9a53.8 53.8 0 0 0 53.8-53.8V200" stroke-width="12"/>'
+    + '<g transform="translate(256 291.8) scale(0.6) translate(-256 -256)" stroke-width="47"><path d="M130.6 161.3 233 256 130.6 350.7"/><path d="M271.4 350.7H381.4"/></g></svg>';
   return tpl.content.firstElementChild;
 }

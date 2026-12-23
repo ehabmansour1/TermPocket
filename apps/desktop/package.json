@@ -1,7 +1,7 @@
 {
   "name": "termpocket-desktop",
-  "version": "0.1.0",
-  "description": "TermPocket Desktop: the TermPocket workbench as a Windows / macOS app (Tauri 2) for any TermPocket agent.",
+  "version": "0.2.0",
+  "description": "TermPocket: one program for Windows and macOS that hosts your terminals for the phone app and opens a VS Code-like editor (Tauri 2).",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -12,9 +12,12 @@
   },
   "scripts": {
     "stage": "node scripts/stage-web.mjs",
+    "stage:resources": "node scripts/stage-resources.mjs",
+    "stage:all": "npm run stage && npm run stage:resources",
+    "smoke": "node scripts/smoke-engine.mjs",
     "icons": "tauri icon ../../docs/images/logo.svg",
-    "dev": "npm run stage && tauri dev",
-    "build": "npm run stage && tauri build",
+    "dev": "npm run stage:all && tauri dev",
+    "build": "npm run stage:all && tauri build",
     "tauri": "tauri"
   },
   "devDependencies": {

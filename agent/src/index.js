@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 // TermPocket agent entry point: load config, start the HTTP/WebSocket server with all handler sets,
 // print the pairing info (URL + QR), and shut down gracefully on SIGINT/SIGTERM.
+//
+// `--managed` (the TermPocket desktop app's "engine", PROTOCOL.md §10): no banner or QR; stdout carries
+// only JSON status lines ({"t":"ready"|"relay"|"tailscale"|"pair"|"fatal", ...}), every log line goes to
+// stderr, and the agent exits when its stdin reaches EOF (the app went away) as well as on SIGTERM.
+// Exiting never ends the terminals: they live in the PTY host, which is a separate process.
 
 import './legacyEnv.js'; // first: old VSCONTROL_* variables → TERMPOCKET_* before anything reads them
 import fs from 'node:fs';
@@ -24,6 +29,50 @@ import { createDemoHelper, DEMO_IDENTITY, isDemo } from './demo.js';
 
 const DEBUG = /^(1|true|yes)$/i.test(process.env.TERMPOCKET_DEBUG ?? '');
 const logRing = createLogRing(200);
+
+// ------------------------------------------------------------------------------------------------
+// Managed mode (--managed): stdout is a machine-read channel of JSON lines, so nothing else may write
+// there. console.log/info (our logger and any module that logs on its own) go to stderr instead.
+// ------------------------------------------------------------------------------------------------
+
+const MANAGED = process.argv.slice(2).includes('--managed');
+if (MANAGED) {
+  const toStderr = (...args) => console.error(...args);
+  console.log = toStderr;
+  console.info = toStderr;
+  console.debug = toStderr;
+}
+
+/** Set once the `ready` line went out: a `fatal` line is only sent for a failed start. */
+let managedReady = false;
+
+/** Managed mode: one JSON status line on stdout (PROTOCOL.md §10). A no-op otherwise. */
+function emit(obj) {
+  if (!MANAGED) return;
+  try {
+    process.stdout.write(`${JSON.stringify(obj)}\n`);
+  } catch {
+    /* the app closed its end; stdin EOF ends us shortly */
+  }
+}
+
+/** Managed mode: tell the app why the start failed (before exiting non-zero). */
+function emitFatal(message, extra = {}) {
+  if (managedReady) return;
+  emit({ t: 'fatal', message: String(message), ...extra });
+}
+
+/** Exit once stdout has been flushed (pipes are asynchronous on macOS: a last line could be lost). */
+function exitAfterFlush(code) {
+  const done = () => process.exit(code);
+  const t = setTimeout(done, 1000);
+  t.unref?.();
+  try {
+    process.stdout.write('', done);
+  } catch {
+    done();
+  }
+}
 
 function stamp() {
   const d = new Date();
@@ -113,6 +162,9 @@ function tailscaleCandidates(env = process.env) {
     for (const base of [env.ProgramFiles, env['ProgramFiles(x86)']]) {
       if (base) out.push(path.join(base, 'Tailscale', 'tailscale.exe'));
     }
+  } else if (process.platform === 'darwin') {
+    // An app started by launchd gets PATH=/usr/bin:/bin:/usr/sbin:/sbin: try Homebrew and the Mac app too.
+    out.push('/opt/homebrew/bin/tailscale', '/usr/local/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale');
   }
   return out;
 }
@@ -147,6 +199,13 @@ function lanAddresses() {
     }
   }
   return out;
+}
+
+/** http://<loopback>:<port> for a bind host (a wildcard bind is reached through 127.0.0.1). */
+function loopbackUrl(bindHost, port) {
+  let host = !bindHost || bindHost === '0.0.0.0' || bindHost === '::' ? '127.0.0.1' : bindHost;
+  if (host.includes(':') && !host.startsWith('[')) host = `[${host}]`;
+  return `http://${host}:${port}`;
 }
 
 function printBanner(config, port, detectedUrl) {
@@ -188,7 +247,8 @@ async function main() {
     config = loadConfig();
   } catch (err) {
     log.error(`cannot load config: ${err.message}`);
-    process.exitCode = 1;
+    emitFatal(`cannot load config: ${err.message}`, { code: 'ECONFIG' });
+    exitAfterFlush(1);
     return;
   }
 
@@ -280,7 +340,8 @@ async function main() {
       log.warn(`helper dispose failed: ${err.message}`);
     }
     clearTimeout(force);
-    process.exit(code);
+    if (MANAGED) exitAfterFlush(code);
+    else process.exit(code);
   }
 
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP']) {
@@ -292,8 +353,18 @@ async function main() {
   }
   process.on('uncaughtException', (err) => {
     log.error('uncaught exception:', err);
+    emitFatal(`uncaught exception: ${err && err.message ? err.message : err}`);
     shutdown('uncaught exception', 1);
   });
+  if (MANAGED) {
+    // The app holds our stdin open; EOF (or a broken pipe) means it went away: stop, terminals keep running.
+    process.stdin.on('end', () => shutdown('stdin closed'));
+    process.stdin.on('error', () => shutdown('stdin error'));
+    process.stdin.on('data', () => {}); // nothing is read yet; drain so the pipe never fills up
+    process.stdin.resume();
+    // Same for stdout: once the app stops reading, writing there fails with EPIPE.
+    process.stdout.on('error', () => shutdown('stdout closed'));
+  }
   process.on('unhandledRejection', (err) => {
     log.error('unhandled rejection:', err instanceof Error ? err : String(err));
   });
@@ -304,12 +375,17 @@ async function main() {
   } catch (err) {
     if (err.code === 'EADDRINUSE') {
       log.error(`port ${config.port} on ${config.host} is already in use — is another agent running? (set TERMPOCKET_PORT to use another port)`);
+      emitFatal(`port ${config.port} on ${config.host} is already in use`, { code: 'EADDRINUSE', port: config.port });
     } else {
       log.error(`cannot listen on ${config.host}:${config.port}: ${err.message}`);
+      emitFatal(`cannot listen on ${config.host}:${config.port}: ${err.message}`, { code: err.code || 'ELISTEN', port: config.port });
     }
     await shutdown('listen failed', 1);
     return;
   }
+  managedReady = true;
+  emit({ t: 'ready', machineId: config.machineId ?? null, version: VERSION, port: bound.port, host: config.host });
+  emit({ t: 'pair', url: `${loopbackUrl(config.host, bound.port)}/pair` });
 
   // Public relay (relay.json in the config dir): outbound bridge so the PC is reachable without
   // opening ports. Its https URL becomes the pairing base unless publicUrl is set explicitly.
@@ -321,27 +397,36 @@ async function main() {
     // relay.json exists but is unusable: show it on the monitor (never the key).
     monitor.relayConfigured = true;
     monitor.relay = () => ({ configured: true, url: null, connected: false, since: null, sessions: 0, lastError: `relay disabled: ${err.message}`, reconnects: 0 });
+    emit({ t: 'relay', state: 'error', detail: `relay disabled: ${err.message}` });
   }
+  if (!relay && !monitor.relayConfigured) emit({ t: 'relay', state: 'off' });
   if (relay) {
     logRing.addSecret(relay.key);
-    const relayClient = startRelayClient({ relay, port: bound.port, log: log.child('relay') });
+    const onState = MANAGED ? (state, detail) => emit(detail ? { t: 'relay', state, detail } : { t: 'relay', state }) : null;
+    const relayClient = startRelayClient({ relay, port: bound.port, log: log.child('relay'), onState });
     disposables.push(relayClient);
     monitor.relayConfigured = true;
     monitor.relay = () => relayClient.status();
     if (!config.publicUrl) config.publicUrl = relay.url.replace(/^ws/i, 'http');
   }
 
-  const detected = config.publicUrl ? null : await detectTailscaleUrl(bound.port).catch(() => null);
+  // Managed mode always looks for Tailscale (the app shows it next to the relay); it only becomes the
+  // pairing base when nothing else is configured, as before.
+  const tailscaleUrl = config.publicUrl && !MANAGED ? null : await detectTailscaleUrl(bound.port).catch(() => null);
+  const detected = config.publicUrl ? null : tailscaleUrl;
   if (detected) {
     // Runtime only (not persisted): makes the banner QR and the /pair page use the https URL.
     config.publicUrl = detected;
     log.info(`tailscale serve detected: ${detected}`);
   }
-  printBanner(config, bound.port, detected);
+  emit(tailscaleUrl ? { t: 'tailscale', state: 'on', url: tailscaleUrl } : { t: 'tailscale', state: 'off' });
+  if (MANAGED) log.info(`listening on ${config.host}:${bound.port} (managed; config ${config.configPath})`);
+  else printBanner(config, bound.port, detected);
   log.info(`ready (features: ${['pty', 'vscode', system && 'sys', screen && 'screen', screen && 'input'].filter(Boolean).join(', ')})`);
 }
 
 main().catch((err) => {
   log.error('fatal:', err);
-  process.exit(1);
+  emitFatal(err && err.message ? err.message : String(err));
+  exitAfterFlush(1);
 });

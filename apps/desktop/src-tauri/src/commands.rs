@@ -1,46 +1,65 @@
-//! The commands the pages call through `window.__TAURI__.core.invoke`.
+//! The commands the editor windows call through `window.__TAURI__.core.invoke`.
 //!
-//! Saved PCs, their pairing tokens in the OS keychain, and the local agent.
+//! Saved PCs and their pairing tokens (OS keychain), connecting a window to a machine, the host
+//! status, windows, the folder dialog, start at login, the legacy migration and quitting.
 
-use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use serde::Serialize;
+use tauri::{AppHandle, State};
+use tauri_plugin_dialog::DialogExt;
+use termpocket_desktop_core::engine::HostStatus;
+use termpocket_desktop_core::machines::{self, Machine, MachineInput, TokenChange, LOCAL_ID};
 
-use tauri::{AppHandle, Manager};
-use termpocket_desktop_core::hosts::{self, Host, HostInput, TokenChange};
-use termpocket_desktop_core::local_agent::LocalAgent;
+use crate::Host;
 
-/// Keychain service of the pairing tokens: one entry per saved PC, user = host id.
+type HostState<'a> = State<'a, Host>;
+
+/// Keychain service of the pairing tokens: one entry per saved PC, user = machine id. Kept from
+/// M0 ("TermPocket Desktop"), so imported PCs keep their tokens.
 const KEYRING_SERVICE: &str = "TermPocket Desktop";
+/// Longest workspace id a window accepts.
+const MAX_WS: usize = 128;
+const NOT_READY: &str = "TermPocket is still starting: try again in a moment";
 
-/// Serialises read-modify-write cycles of hosts.json and the matching keychain change.
-#[derive(Default)]
-pub struct HostStore {
-    gate: Mutex<()>,
+/// Where a window connects. The token stays in the window's memory.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Connection {
+    ws_url: String,
+    token: String,
+    name: String,
 }
 
-impl HostStore {
-    fn lock(&self) -> MutexGuard<'_, ()> {
-        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+/// The result of a migration step, for the Welcome page.
+#[derive(Debug, Serialize)]
+pub struct Outcome {
+    ok: bool,
+    detail: String,
+}
+
+impl From<Result<String, String>> for Outcome {
+    fn from(result: Result<String, String>) -> Self {
+        match result {
+            Ok(detail) => Outcome { ok: true, detail },
+            Err(detail) => Outcome { ok: false, detail },
+        }
     }
 }
 
-/// The saved PCs, most recently used first.
+/// This PC first, then the saved PCs, most recently used first.
 #[tauri::command]
-pub async fn hosts_list(app: AppHandle) -> Result<Vec<Host>, String> {
-    let path = hosts_path(&app)?;
-    let store = app.state::<HostStore>();
-    let _guard = store.lock();
-    hosts::list(&path)
+pub async fn machines_list(host: HostState<'_>) -> Result<Vec<Machine>, String> {
+    let _gate = host.machines_gate();
+    let mut list = vec![host.local_machine()];
+    list.extend(machines::list(&host.machines_file())?);
+    Ok(list)
 }
 
 /// Adds or updates a PC; a token, if given, goes to the keychain (blank: forget it).
 #[tauri::command]
-pub async fn host_save(app: AppHandle, host: HostInput) -> Result<Host, String> {
-    let change = hosts::token_change(host.token.as_deref())?;
-    let path = hosts_path(&app)?;
-    let store = app.state::<HostStore>();
-    let _guard = store.lock();
-    let saved = hosts::save(&path, &host)?;
+pub async fn machine_save(host: HostState<'_>, machine: MachineInput) -> Result<Machine, String> {
+    let change = machines::token_change(machine.token.as_deref())?;
+    let _gate = host.machines_gate();
+    let saved = machines::save(&host.machines_file(), &machine)?;
     let stored = match change {
         TokenChange::Keep => Ok(()),
         TokenChange::Set(token) => token_set(&saved.id, &token),
@@ -55,39 +74,147 @@ pub async fn host_save(app: AppHandle, host: HostInput) -> Result<Host, String> 
 
 /// Forgets a PC and its token.
 #[tauri::command]
-pub async fn host_delete(app: AppHandle, id: String) -> Result<(), String> {
-    hosts::check_id(&id)?;
-    let path = hosts_path(&app)?;
-    let store = app.state::<HostStore>();
-    let _guard = store.lock();
-    hosts::remove(&path, &id)?;
+pub async fn machine_delete(host: HostState<'_>, id: String) -> Result<(), String> {
+    machines::check_id(&id)?;
+    let _gate = host.machines_gate();
+    machines::remove(&host.machines_file(), &id)?;
     token_delete(&id)
 }
 
-/// The PC's token from the keychain (null if none). Also marks the PC as just used.
+/// `{wsUrl, token, name}` for a window's WebSocket. Also marks a saved PC as just used.
 #[tauri::command]
-pub async fn host_token(app: AppHandle, id: String) -> Result<Option<String>, String> {
-    hosts::check_id(&id)?;
-    let path = hosts_path(&app)?;
-    let store = app.state::<HostStore>();
-    let _guard = store.lock();
-    if !hosts::touch(&path, &id, hosts::now_ms())? {
-        return Ok(None);
+pub async fn machine_connect(host: HostState<'_>, id: String) -> Result<Connection, String> {
+    if id == LOCAL_ID {
+        return local_connection(&host);
     }
-    token_get(&id)
+    machines::check_id(&id)?;
+    let _gate = host.machines_gate();
+    let file = host.machines_file();
+    let Some(machine) = machines::get(&file, &id)? else {
+        return Err("That PC is not saved any more".into());
+    };
+    let Some(token) = token_get(&id)? else {
+        return Err(format!("No pairing token is saved for {}", machine.name));
+    };
+    machines::touch(&file, &id, machines::now_ms())?;
+    Ok(Connection {
+        ws_url: machines::ws_url(&machine.url)?,
+        token,
+        name: machine.name,
+    })
 }
 
-/// `{url, token}` of the TermPocket agent on this computer, or null.
+/// This PC: the engine (or the legacy agent) on loopback, with the token from its config.json.
+fn local_connection(host: &Host) -> Result<Connection, String> {
+    let mut config = machines::local_config(&host.paths.config_dir);
+    if let Some(port) = host.engine.status().port {
+        config.port = port;
+    }
+    let Some(token) = config.token.clone() else {
+        return Err(NOT_READY.into());
+    };
+    Ok(Connection {
+        ws_url: config.ws_url(),
+        token,
+        name: host.pc_name().to_string(),
+    })
+}
+
 #[tauri::command]
-pub async fn local_agent(app: AppHandle) -> Option<LocalAgent> {
-    let home = app.path().home_dir().ok();
-    let config = app.path().config_dir().ok();
-    termpocket_desktop_core::local_agent::find(home, config)
+pub async fn host_status(host: HostState<'_>) -> Result<HostStatus, String> {
+    Ok(host.status())
 }
 
-fn hosts_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_config_dir().map_err(err_text)?;
-    Ok(dir.join(hosts::FILE_NAME))
+fn check_ws(ws: &str) -> Result<(), String> {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    if ws.is_empty() || ws.len() > MAX_WS || !ws.bytes().all(ok) {
+        return Err("Invalid workspace id".into());
+    }
+    Ok(())
+}
+
+/// Focuses the window of this machine (and workspace), or opens one.
+#[tauri::command]
+pub async fn window_open(
+    app: AppHandle,
+    machine_id: String,
+    ws: Option<String>,
+) -> Result<(), String> {
+    if machine_id != LOCAL_ID {
+        machines::check_id(&machine_id)?;
+    }
+    if let Some(ws) = &ws {
+        check_ws(ws)?;
+    }
+    crate::wins::open(&app, &machine_id, ws.as_deref())
+}
+
+/// "Pair a device…": the engine's loopback pairing page (QR code) in its own window.
+#[tauri::command]
+pub async fn pair_open(app: AppHandle) -> Result<(), String> {
+    crate::wins::open_pair(&app)
+}
+
+/// The native folder dialog; null when cancelled.
+#[tauri::command]
+pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+    let picked = app.dialog().file().blocking_pick_folder();
+    let Some(picked) = picked else {
+        return Ok(None);
+    };
+    let path = picked.into_path().map_err(|e| e.to_string())?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+pub async fn autostart_get(host: HostState<'_>) -> Result<bool, String> {
+    Ok(host.autostart_enabled())
+}
+
+#[tauri::command]
+pub async fn autostart_set(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let job = move || crate::set_autostart(&app, enabled);
+    run_blocking(job).await?
+}
+
+/// "Move": migrate the legacy install into the app (takes up to about a minute).
+#[tauri::command]
+pub async fn migration_run(app: AppHandle) -> Result<Outcome, String> {
+    let job = move || crate::run_migration(&app);
+    let result = run_blocking(job).await?;
+    Ok(Outcome::from(result))
+}
+
+/// "Not now": keep the legacy agent; this app is its client.
+#[tauri::command]
+pub async fn migration_decline(app: AppHandle) -> Result<(), String> {
+    crate::decline_migration(&app);
+    Ok(())
+}
+
+/// "Revert": back to the legacy agent.
+#[tauri::command]
+pub async fn migration_revert(app: AppHandle) -> Result<Outcome, String> {
+    let job = move || crate::run_revert(&app);
+    let result = run_blocking(job).await?;
+    Ok(Outcome::from(result))
+}
+
+/// Quits the host. Terminals keep running unless `endTerminals`.
+#[tauri::command]
+pub async fn app_quit(app: AppHandle, end_terminals: bool) -> Result<(), String> {
+    let job = move || crate::quit(&app, end_terminals);
+    run_blocking(job).await?
+}
+
+/// Runs slow work (processes, waits) off the async runtime's threads.
+async fn run_blocking<T, F>(job: F) -> Result<T, String>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let joined = tauri::async_runtime::spawn_blocking(job).await;
+    joined.map_err(|e| e.to_string())
 }
 
 fn keychain_entry(id: &str) -> Result<keyring::Entry, String> {

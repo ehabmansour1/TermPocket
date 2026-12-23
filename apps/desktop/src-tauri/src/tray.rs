@@ -1,0 +1,216 @@
+//! The tray icon: the host's only UI while no window is open.
+//!
+//! Open TermPocket · Pair a device… · the phone-access status line · Start at login · Revert to
+//! previous agent (only after a migration, within its revert window) · Quit (terminals keep
+//! running) · Quit and end all terminals. The menu is rebuilt when what it shows changes.
+
+use std::thread;
+
+use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, Wry};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use termpocket_desktop_core::engine::{self, HostStatus};
+use termpocket_desktop_core::machines::now_ms;
+
+use crate::{lock, wins, Host};
+
+const TRAY_ID: &str = "main";
+const NO_KEY: Option<&str> = None;
+
+const OPEN: &str = "Open TermPocket";
+const PAIR: &str = "Pair a device…";
+const LOGIN: &str = "Start at login";
+const REVERT: &str = "Revert to previous agent";
+const QUIT: &str = "Quit (terminals keep running)";
+const QUIT_ALL: &str = "Quit and end all terminals";
+const END_ALL: &str = "End every terminal on this PC (including Claude sessions and the
+terminals your phone uses) and quit TermPocket?";
+
+/// What the menu shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    status: String,
+    pair: bool,
+    autostart: bool,
+    revert: bool,
+}
+
+impl Model {
+    fn of(host: &Host, status: &HostStatus) -> Model {
+        Model {
+            status: engine::status_line(status),
+            pair: matches!(status.engine.as_str(), "running" | "legacy"),
+            autostart: host.autostart_enabled(),
+            revert: status.migration.can_revert(now_ms()),
+        }
+    }
+}
+
+fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
+    let open = MenuItem::with_id(app, "open", OPEN, true, NO_KEY)?;
+    let pair = MenuItem::with_id(app, "pair", PAIR, model.pair, NO_KEY)?;
+    let status = MenuItem::with_id(app, "status", &model.status, false, NO_KEY)?;
+    let login = CheckMenuItem::with_id(app, "autostart", LOGIN, true, model.autostart, NO_KEY)?;
+    let revert = MenuItem::with_id(app, "revert", REVERT, true, NO_KEY)?;
+    let quit = MenuItem::with_id(app, "quit", QUIT, true, NO_KEY)?;
+    let quit_all = MenuItem::with_id(app, "quit-all", QUIT_ALL, true, NO_KEY)?;
+    let line1 = PredefinedMenuItem::separator(app)?;
+    let line2 = PredefinedMenuItem::separator(app)?;
+    let line3 = PredefinedMenuItem::separator(app)?;
+    let head: [&dyn IsMenuItem<Wry>; 6] = [&open, &pair, &line1, &status, &login, &line2];
+    let tail: [&dyn IsMenuItem<Wry>; 2] = [&quit, &quit_all];
+    let mut items = head.to_vec();
+    if model.revert {
+        items.push(&revert);
+        items.push(&line3);
+    }
+    items.extend(tail);
+    Menu::with_items(app, &items)
+}
+
+/// Adds the tray icon.
+pub fn create(app: &AppHandle) -> tauri::Result<()> {
+    let host = app.state::<Host>();
+    let model = Model::of(&host, &host.status());
+    let menu = build_menu(app, &model)?;
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip("TermPocket")
+        .menu(&menu)
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
+        .on_menu_event(on_menu)
+        .on_tray_icon_event(on_icon);
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    *lock(&host.tray_model) = Some(model);
+    Ok(())
+}
+
+/// Shows the new status. No lock is held while the menu is built (that may wait for the main
+/// thread).
+pub fn refresh(app: &AppHandle, host: &Host, status: &HostStatus) {
+    let model = Model::of(host, status);
+    {
+        let mut last = lock(&host.tray_model);
+        if last.as_ref() == Some(&model) {
+            return;
+        }
+        *last = Some(model.clone());
+    }
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let Ok(menu) = build_menu(app, &model) else {
+        return;
+    };
+    let _ = tray.set_menu(Some(menu));
+    let tip = format!("TermPocket: {}", model.status);
+    let _ = tray.set_tooltip(Some(tip));
+}
+
+/// Windows: a left click opens a window (the menu is on the right button). macOS: a click shows
+/// the menu only.
+fn on_icon(tray: &TrayIcon, event: TrayIconEvent) {
+    if !cfg!(target_os = "macos") && is_left_click(&event) {
+        wins::open_any(tray.app_handle());
+    }
+}
+
+fn is_left_click(event: &TrayIconEvent) -> bool {
+    let TrayIconEvent::Click { button, .. } = event else {
+        return false;
+    };
+    let TrayIconEvent::Click { button_state, .. } = event else {
+        return false;
+    };
+    let up = matches!(button_state, MouseButtonState::Up);
+    *button == MouseButton::Left && up
+}
+
+fn on_menu(app: &AppHandle, event: MenuEvent) {
+    match event.id().0.as_str() {
+        "open" => wins::open_any(app),
+        "pair" => pair(app),
+        "autostart" => toggle_autostart(app),
+        "revert" => in_background(app, revert),
+        "quit" => in_background(app, quit),
+        "quit-all" => confirm_quit_all(app),
+        _ => {}
+    }
+}
+
+/// Long actions (stopping the engine, schtasks) run off the main thread.
+fn in_background(app: &AppHandle, job: impl FnOnce(&AppHandle) + Send + 'static) {
+    let app = app.clone();
+    let spawned = thread::Builder::new()
+        .name("tray-action".into())
+        .spawn(move || job(&app));
+    if let Err(e) = spawned {
+        eprintln!("TermPocket: tray action failed: {e}");
+    }
+}
+
+fn tell(app: &AppHandle, text: String, kind: MessageDialogKind) {
+    app.dialog()
+        .message(text)
+        .title("TermPocket")
+        .kind(kind)
+        .show(|_| {});
+}
+
+fn pair(app: &AppHandle) {
+    if let Err(e) = wins::open_pair(app) {
+        tell(app, e, MessageDialogKind::Info);
+    }
+}
+
+fn toggle_autostart(app: &AppHandle) {
+    let host = app.state::<Host>();
+    let enabled = !host.autostart_enabled();
+    // The check mark flipped itself: redraw the menu from the real state afterwards.
+    *lock(&host.tray_model) = None;
+    in_background(app, move |app| {
+        if let Err(e) = crate::set_autostart(app, enabled) {
+            let message = format!("Start at login: {e}");
+            tell(app, message, MessageDialogKind::Error);
+        }
+    });
+}
+
+fn revert(app: &AppHandle) {
+    match crate::run_revert(app) {
+        Ok(detail) => tell(app, detail, MessageDialogKind::Info),
+        Err(e) => {
+            let message = format!("Revert failed: {e}");
+            tell(app, message, MessageDialogKind::Error);
+        }
+    }
+}
+
+fn quit(app: &AppHandle) {
+    if let Err(e) = crate::quit(app, false) {
+        tell(app, e, MessageDialogKind::Error);
+    }
+}
+
+fn quit_all(app: &AppHandle) {
+    if let Err(e) = crate::quit(app, true) {
+        tell(app, e, MessageDialogKind::Error);
+    }
+}
+
+fn confirm_quit_all(app: &AppHandle) {
+    let handle = app.clone();
+    app.dialog()
+        .message(END_ALL)
+        .title(QUIT_ALL)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancel)
+        .show(move |ok| {
+            if ok {
+                in_background(&handle, quit_all);
+            }
+        });
+}

@@ -11,7 +11,10 @@
 //   4. the ES-module import graph starting at app.js resolves, and every module
 //      in it is pre-cached by sw.js (so the app works offline),
 //   5. every .js under web/ (except tools/ and vendor/) passes `node --check`
-//      (as an ES module; sw.js as a classic script).
+//      (as an ES module; sw.js as a classic script),
+//   6. the desktop app's editor window (apps/desktop/ui/workbench.html + workbench.js, staged next to
+//      web/'s files) references existing files and its import graph resolves. Modules only the
+//      desktop app imports (js/wb/backend.js, welcome.js …) need not be cached by sw.js.
 // Exit code 0 = OK, 1 = problems found.
 
 import { readFileSync, existsSync, statSync, readdirSync } from 'node:fs';
@@ -128,6 +131,43 @@ for (const f of seen) {
   if (!swSet.has(r)) errors.push(`module ${r} is imported but not cached by sw.js`);
 }
 ok.push(`module graph: ${seen.size} modules resolved from app.js`);
+
+/* 6. desktop editor window ------------------------------------------------------- */
+// apps/desktop/ui/* is copied over web/'s files when the desktop app is staged, so its references
+// resolve against web/ (or apps/desktop/ui/ for its own files).
+const DESK_UI = resolve(WEB, '..', 'apps', 'desktop', 'ui');
+const pwaModules = new Set(seen);
+let deskEntries = 0;
+if (existsSync(join(DESK_UI, 'workbench.html'))) {
+  const deskHtml = readFileSync(join(DESK_UI, 'workbench.html'), 'utf8');
+  if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(deskHtml)) errors.push('apps/desktop/ui/workbench.html: inline <script> (the CSP allows only files)');
+  const deskRefs = [...deskHtml.matchAll(/\s(?:src|href)\s*=\s*"([^"]+)"/g)].map((m) => m[1]).filter(isLocal);
+  for (const r of deskRefs) {
+    const clean = r.split(/[?#]/)[0];
+    if (existsSync(join(DESK_UI, clean))) continue;
+    checkExists(r, 'apps/desktop/ui/workbench.html');
+  }
+  for (const entry of ['workbench.js']) {
+    const file = join(DESK_UI, entry);
+    if (!existsSync(file)) { errors.push(`apps/desktop/ui/${entry} does not exist`); continue; }
+    deskEntries++;
+    const src = readFileSync(file, 'utf8');
+    const res = spawnSync(process.execPath, ['--check', '--input-type=module'], { input: src, encoding: 'utf8' });
+    if (res.status !== 0) errors.push(`syntax error in apps/desktop/ui/${entry}:\n${(res.stderr || '').trim()}`);
+    const specs = [
+      ...src.matchAll(/^\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/gm),
+      ...src.matchAll(/\bimport\(\s*['"]([^'"]+)['"]\s*\)/g),
+    ].map((m) => m[1]);
+    for (const sp of specs) {
+      if (!sp.startsWith('./')) { errors.push(`apps/desktop/ui/${entry}: import "${sp}" must start with ./ (staged next to web/)`); continue; }
+      const own = join(DESK_UI, sp);
+      if (existsSync(own)) continue;
+      walk(resolve(WEB, sp));
+    }
+  }
+  const deskOnly = [...seen].filter((f) => !pwaModules.has(f));
+  ok.push(`desktop window: ${deskRefs.length} references, ${deskEntries} entry module(s), ${deskOnly.length} desktop-only web module(s)`);
+}
 
 /* 5. syntax check ------------------------------------------------------------- */
 function listJs(dir) {

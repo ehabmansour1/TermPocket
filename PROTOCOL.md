@@ -51,7 +51,8 @@ Design constraints (do not fight them):
 
 ## 1. Config & pairing
 
-Config dir: `%APPDATA%\TermPocket\` (override with env `TERMPOCKET_HOME` — tests use this). One-time
+Config dir: `%APPDATA%\TermPocket\` (override with env `TERMPOCKET_HOME` — tests and the desktop app use this;
+without it on macOS: `~/Library/Application Support/TermPocket/`, see §10.4). One-time
 migration: when `TERMPOCKET_HOME` / `VSCONTROL_HOME` is not set, the new dir has no `config.json` and
 `%APPDATA%\VSControl\config.json` exists, the agent copies that dir's `*.json` files except `ptyhost.json`
 (never overwriting) into the new dir before loading, so the pairing token and `relay.json` stay the same.
@@ -62,6 +63,7 @@ migration: when `TERMPOCKET_HOME` / `VSCONTROL_HOME` is not set, the new dir has
   "port": 8765,
   "host": "127.0.0.1",
   "token": "<32 random bytes, base64url>",
+  "machineId": "<26-char ULID-like id, §10.1>",
   "defaultShell": "powershell.exe",
   "scrollbackBytes": 262144,
   "screen": { "fps": 2, "quality": 50, "maxWidth": 1280 }
@@ -816,3 +818,65 @@ For screenshots, videos and docs. The wire protocol is unchanged; only what the 
   `clip.set`, `sys.open`, `proc.kill` are only recorded.
 * `TERMPOCKET_DEMO_CWD`: default working directory of new terminals (instead of the user's home), so
   prompts show a sample project. Terminals, files and VS Code otherwise stay real.
+
+---------------------------------------------------------------------------------------------------
+
+## 10. Protocol 2 (TermPocket Desktop) — stub
+
+Added for the TermPocket desktop app (one program: the agent runs inside it as the hidden "engine").
+Everything here is **additive**: protocol-1 clients (phone PWA, VS Code extension) keep working unchanged.
+Later milestones add methods and `features` here (M2 `fs git workspace state buffer`, M3 `devices`,
+M4 `sync`, M5 `pty2`).
+
+### 10.1 machineId
+
+A stable id for the PC: 26 Crockford base32 characters, ULID-shaped (10 chars of creation time in ms, then
+80 random bits). Created once by the agent and stored in `config.json` as `"machineId"` (an existing file
+gets it added on the next start; any value matching `[0-9A-Za-z_-]{8,64}` is kept as is, anything else is
+replaced). It is not a secret.
+
+### 10.2 `auth` result (§4)
+
+Gains two fields:
+
+```json
+{ "version":"1.0.0", "protocol":2, "machineId":"01JH7Q3S5X9W2M4N6P8R0T2V4Y",
+  "hostname":"PC", "platform":"win32", "user":"…", "features":["pty","vscode","sys","screen","input"] }
+```
+
+`protocol` is absent from older agents (treat as 1). `machineId` is `null` only when the config has none.
+
+### 10.3 Managed mode: `node agent/src/index.js --managed`
+
+How the desktop app runs the agent. The app starts it with `cwd` = the `agent/` folder, env
+`TERMPOCKET_HOME` = the app's config folder, and **stdin, stdout and stderr as pipes**.
+
+* No banner, no QR code. **stdout carries only JSON lines** (one object per line, field `t`); every log line
+  goes to stderr. Parsers must ignore unknown `t` values and unknown fields.
+* Lines:
+
+  | line | when |
+  |---|---|
+  | `{"t":"ready","machineId":"…","version":"1.0.0","port":8765,"host":"127.0.0.1"}` | once, as soon as the server listens (`port` is the bound port) |
+  | `{"t":"pair","url":"http://127.0.0.1:8765/pair"}` | once, right after `ready`: the loopback pairing page (QR) |
+  | `{"t":"relay","state":"off"\|"connecting"\|"connected"\|"error","detail":"…"?}` | after `ready`, then on every change. `off` = no `relay.json`; `error` + `detail` = unusable `relay.json`, refused or dropped connection, or no reply for 45 s; while retrying after an error the state stays `error` until connected again. Never contains the relay key |
+  | `{"t":"tailscale","state":"off"\|"on","url":"https://…"?}` | once, after `ready` (detection takes up to a few seconds): `on` when `tailscale serve` proxies to this port. Checked even when a relay or `publicUrl` is set; it only becomes the pairing URL when neither is |
+  | `{"t":"fatal","message":"…","code":"EADDRINUSE"?,"port":8765?}` | only before `ready`, when the start fails (port in use: `code` `EADDRINUSE`; unreadable config: `ECONFIG`); the process then exits non-zero |
+
+* **Exit:** on stdin EOF (the app closed the pipe or died), on SIGTERM/SIGINT, and when stdout breaks. Exit
+  code 0 after a clean shutdown.
+* **Terminals survive the exit:** they live in the PTY host (§7), a separate process the agent starts
+  outside its own process tree (Windows: WMI `Win32_Process.Create`, so not in the app's job object; macOS:
+  a detached session). The agent never shuts the PTY host down when it exits.
+
+### 10.4 Folders
+
+* `TERMPOCKET_HOME` is honoured on every OS and used as given (resolved), without Windows-only assumptions.
+  The PTY host pipe stays `sha256(user + config dir)` (§7), so an engine using an existing install's config
+  folder reconnects to that install's running PTY host.
+* Without `TERMPOCKET_HOME` on macOS (no `APPDATA`) the default is `~/Library/Application Support/TermPocket/`
+  (the desktop app's folder), unless `~/AppData/Roaming/TermPocket/config.json` already exists from an older run.
+* The agent finds its files relative to itself: `web/` = `<agent>/../web`, the monitor page =
+  `<agent>/monitor`, the Windows helper = `<agent>/src/winhelper.ps1`, the PTY host =
+  `process.execPath <agent>/src/ptyhost.js`. A copied layout `<dir>/{node(.exe), agent/, web/}` therefore
+  runs as is; `scripts/` is not needed.

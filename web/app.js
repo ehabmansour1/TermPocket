@@ -14,7 +14,6 @@ import { h, btn, toast, sheet, confirmDialog, store, setChildren, pill, segmente
 import { icon } from './js/icons.js';
 import { isDesktop, onLayoutChange, layoutPref, setLayoutPref } from './js/layout.js';
 import { getMirrorDefault, setMirrorDefault, MIRROR_PROFILE } from './js/vsterm.js';
-import { DESKTOP_APP, readSession, socketUrlFor, displayAddress, goToLauncher } from './js/desktop.js';
 
 const APP_VERSION = '0.2.0';
 const TABS = [
@@ -52,17 +51,8 @@ syncViewport();
 
 /* ----------------------------------------------------------------- boot */
 
-// TermPocket Desktop: the PC (address + token) comes from the launcher's session, never from this
-// origin or localStorage. Without one, go back to the PC chooser.
-const desktopSession = DESKTOP_APP ? readSession() : null;
-if (DESKTOP_APP && !desktopSession) goToLauncher();
-
-const tokenFromLink = DESKTOP_APP ? false : captureTokenFromHash();
-const conn = DESKTOP_APP
-  ? new Conn({ getToken: () => (desktopSession ? desktopSession.token : null), url: (desktopSession && socketUrlFor(desktopSession.url)) || undefined })
-  : new Conn({ getToken });
-/** host[:port] of the agent this window talks to (shown in status / about). */
-const agentAddress = () => (desktopSession ? displayAddress(desktopSession.url) : location.host);
+const tokenFromLink = captureTokenFromHash();
+const conn = new Conn({ getToken });
 const vs = createVsState(conn);
 
 const app = {
@@ -172,7 +162,7 @@ function setBadge(tabId, value) {
   b.textContent = text.length > 3 ? '99+' : text;
 }
 
-showTab(DESKTOP_APP ? 'code' : store.get('tab', 'terminals'));
+showTab(store.get('tab', 'terminals'));
 
 /* ---------------------------------------------------------------- status */
 
@@ -200,12 +190,12 @@ function renderStatus() {
   statusText.textContent = text;
   statusPill.title = s === STATUS.ONLINE ? `Connected to ${text}` : text;
   sideFoot.dataset.status = s;
-  sideHost.textContent = (conn.info && conn.info.hostname) || (desktopSession && desktopSession.name) || 'Your PC';
+  sideHost.textContent = (conn.info && conn.info.hostname) || 'Your PC';
   sideHost.title = sideHost.textContent;
   sideState.textContent = s === STATUS.ONLINE
     ? `Online${conn.info && conn.info.version ? ` · v${conn.info.version}` : ''}`
     : s === STATUS.OFFLINE ? 'Offline · click to retry' : text;
-  sideConn.title = s === STATUS.ONLINE ? `Connected to ${text} (${agentAddress()})` : text;
+  sideConn.title = s === STATUS.ONLINE ? `Connected to ${text} (${location.host})` : text;
 
   const showBar = s === STATUS.OFFLINE;
   offlineBar.hidden = !showBar;
@@ -241,8 +231,6 @@ conn.on('unauthorized', ({ reason }) => {
 });
 
 function openPairing(error) {
-  // Desktop app: pairing happens in the launcher (the token is stored per PC in the OS keychain).
-  if (DESKTOP_APP) { leaveForLauncher(error || 'This PC needs a new pairing link or token.'); return; }
   if (isPairScreenOpen()) return;
   showPairScreen({
     error,
@@ -254,18 +242,8 @@ function openPairing(error) {
   });
 }
 
-let leavingForLauncher = false;
-/** Desktop app: back to the PC chooser (an error, if any, is shown there). */
-function leaveForLauncher(error) {
-  conn.stop();
-  leavingForLauncher = true; // on purpose: no beforeunload prompt (Switch PC asks about dirty editors first)
-  goToLauncher(error);
-}
-
 renderStatus();
-if (DESKTOP_APP) {
-  if (desktopSession) conn.start(); // without a session the launcher is already loading
-} else if (getToken()) {
+if (getToken()) {
   conn.start();
 } else {
   openPairing();
@@ -284,10 +262,10 @@ function showMenu() {
   const info = conn.info || {};
   const online = conn.online;
   const rows = [
-    ['PC', online ? info.hostname : desktopSession ? desktopSession.name : '—'],
+    ['PC', online ? info.hostname : '—'],
     ['User', online ? info.user : '—'],
     ['Agent', info.version ? `v${info.version} · ${info.platform || ''}` : '—'],
-    ['Address', agentAddress()],
+    ['Address', location.host],
     ['App', `v${APP_VERSION}`],
   ];
   const s = sheet({
@@ -308,11 +286,7 @@ function showMenu() {
           iconName: 'refresh',
           onClick: () => { s.close(); if (conn.status === STATUS.UNAUTHORIZED) openPairing(); else { conn.stop(); conn.start(); } },
         }),
-        DESKTOP_APP ? btn('Switch PC…', {
-          iconName: 'swap', variant: 'primary',
-          onClick: () => { s.close(); switchPc(); },
-        }) : null,
-        !DESKTOP_APP && installPrompt ? btn('Install app', {
+        installPrompt ? btn('Install app', {
           iconName: 'download', variant: 'primary',
           onClick: async () => {
             s.close();
@@ -320,7 +294,7 @@ function showMenu() {
             installPrompt = null;
           },
         }) : null,
-        DESKTOP_APP ? null : btn('Check for app update', {
+        btn('Check for app update', {
           iconName: 'upload', variant: 'ghost',
           onClick: async () => {
             s.close();
@@ -331,7 +305,7 @@ function showMenu() {
             } catch { location.reload(); }
           },
         }),
-        DESKTOP_APP ? null : btn('Forget this device', {
+        btn('Forget this device', {
           iconName: 'unlink', variant: 'danger',
           onClick: async () => {
             const ok = await confirmDialog({
@@ -347,23 +321,8 @@ function showMenu() {
             openPairing();
           },
         })),
-      h('p', { class: 'menu-foot' }, DESKTOP_APP
-        ? 'TermPocket Desktop · the pairing token of each PC is kept in the system keychain.'
-        : 'Your PC is reached over Tailscale; nothing passes through third-party servers.')),
+      h('p', { class: 'menu-foot' }, 'Your PC is reached over Tailscale; nothing passes through third-party servers.')),
   });
-}
-
-/** Desktop app: back to the PC chooser, after asking about unsaved editor changes. */
-async function switchPc() {
-  if (anyEditorDirty()) {
-    const ok = await confirmDialog({
-      title: 'Switch PC and lose unsaved edits?',
-      message: 'Some open files have changes that are not saved to the PC yet. Save them first, or switch anyway.',
-      confirmText: 'Switch anyway', cancelText: 'Cancel', danger: true, iconName: 'swap',
-    });
-    if (!ok) return;
-  }
-  leaveForLauncher();
 }
 
 /**
@@ -412,7 +371,7 @@ function settingsCard() {
   const clip = toggleSwitch(store.get('rdpClipSync', true) !== false, (v) => store.set('rdpClipSync', v), { label: 'Clipboard sync in Remote Desktop' });
   const cursor = toggleSwitch(store.get('rdpHideCursor', false) === true, (v) => store.set('rdpHideCursor', v), { label: 'Hide local cursor in Remote Desktop' });
   return h('div', { class: 'menu-card settings-card' },
-    DESKTOP_APP ? null : h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Layout'), layoutSeg.el,
+    h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Layout'), layoutSeg.el,
       h('div', { class: 'field-hint' }, 'Auto: sidebar & split views on a wide window with a mouse, tab bar on phones.')),
     mirrorDefaultField(),
     h('div', { class: 'field row-field' },
@@ -430,7 +389,7 @@ function settingsCard() {
 // Desktop keeps several editor tabs alive: Ctrl+W (VS Code habit), F5 or closing the window must not
 // drop their unsaved edits silently.
 window.addEventListener('beforeunload', (e) => {
-  if (reloadingAnyway || leavingForLauncher || !anyEditorDirty()) return;
+  if (reloadingAnyway || !anyEditorDirty()) return;
   e.preventDefault();
   e.returnValue = '';
 });
@@ -451,8 +410,7 @@ let reloadingAnyway = false;
 
 /* --------------------------------------------------------- service worker */
 
-// Not in TermPocket Desktop: its files ship inside the app, and its origin is not the agent's.
-if (!DESKTOP_APP && 'serviceWorker' in navigator && window.isSecureContext) {
+if ('serviceWorker' in navigator && window.isSecureContext) {
   // Only announce updates when an older worker was already controlling this page.
   const hadController = !!navigator.serviceWorker.controller;
   window.addEventListener('load', () => {

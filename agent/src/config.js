@@ -1,7 +1,10 @@
 // Config loading / creation (PROTOCOL.md §1).
 //
-// The config lives in %APPDATA%\TermPocket\config.json (override the directory with TERMPOCKET_HOME).
-// It is created on first run with a fresh random token and pretty-printed. Missing keys in an existing
+// The config lives in %APPDATA%\TermPocket\config.json (override the directory with TERMPOCKET_HOME; the
+// TermPocket desktop app always sets it for its engine). Without TERMPOCKET_HOME on macOS the default is
+// ~/Library/Application Support/TermPocket (the desktop app's folder), unless an older run already created
+// ~/AppData/Roaming/TermPocket/config.json. It is created on first run with a fresh random token and a
+// machineId (PROTOCOL.md §10), and pretty-printed. Missing keys in an existing
 // file are filled with defaults (and the file is rewritten) but user values are never discarded.
 // Env overrides (TERMPOCKET_PORT, TERMPOCKET_HOST, TERMPOCKET_PUBLIC_URL) apply at runtime only and are
 // never written back to disk.
@@ -53,10 +56,24 @@ function appDataDir(env) {
   return env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
 }
 
-/** Directory holding config.json (and the autostart launcher / log). */
-export function getConfigDir(env = process.env) {
+/** The desktop app's config folder on macOS (apps/desktop paths.rs uses the same one). */
+export function macConfigDir() {
+  return path.join(os.homedir(), 'Library', 'Application Support', 'TermPocket');
+}
+
+/**
+ * Directory holding config.json (and the autostart launcher / log). TERMPOCKET_HOME wins on every OS and is
+ * used as given (only resolved; no Windows-only assumptions). Otherwise %APPDATA%\TermPocket; on macOS
+ * without APPDATA, ~/Library/Application Support/TermPocket unless the folder used before
+ * (~/AppData/Roaming/TermPocket) already holds a config.json.
+ */
+export function getConfigDir(env = process.env, platform = process.platform) {
   const home = envValue(env, 'HOME');
   if (home) return path.resolve(home);
+  if (platform === 'darwin' && !env.APPDATA) {
+    const old = path.join(appDataDir(env), 'TermPocket');
+    return fs.existsSync(path.join(old, 'config.json')) ? old : macConfigDir();
+  }
   return path.join(appDataDir(env), 'TermPocket');
 }
 
@@ -99,6 +116,30 @@ export function migrateLegacyConfigDir(env = process.env) {
 
 export function getConfigPath(env = process.env) {
   return path.join(getConfigDir(env), 'config.json');
+}
+
+/** Crockford base32 alphabet (no I, L, O, U), as used by ULIDs. */
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+/** The shape generateMachineId produces (case-insensitive, like ULIDs). */
+export const MACHINE_ID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/i;
+/** Any id kept from config.json as is (also one set by hand); other values are replaced. */
+const MACHINE_ID_OK = /^[0-9A-Za-z_-]{8,64}$/;
+
+/**
+ * A ULID-shaped id for this PC (PROTOCOL.md §10): 26 Crockford base32 chars; the first 10 encode the
+ * creation time in ms (48 bits), the other 16 are 80 random bits. Created once and kept in config.json.
+ */
+export function generateMachineId(now = Date.now()) {
+  let t = Math.max(0, Math.floor(Number(now) || 0));
+  let time = '';
+  for (let i = 0; i < 10; i++) {
+    time = CROCKFORD[t % 32] + time;
+    t = Math.floor(t / 32);
+  }
+  const bytes = crypto.randomBytes(16);
+  let rand = '';
+  for (let i = 0; i < 16; i++) rand += CROCKFORD[bytes[i] & 31];
+  return time + rand;
 }
 
 /** 32 random bytes, base64url (43 chars, no padding). */
@@ -171,6 +212,11 @@ export function loadConfig({ env = process.env, migrate = true } = {}) {
     base.token = generateToken();
     dirty = true;
   }
+  // A stable id for this PC (the desktop app's machine list, multi-PC routing on the relay).
+  if (typeof base.machineId !== 'string' || !MACHINE_ID_OK.test(base.machineId)) {
+    base.machineId = generateMachineId();
+    dirty = true;
+  }
 
   if (dirty) {
     // Keep a stable, readable key order for freshly created files.
@@ -178,6 +224,7 @@ export function loadConfig({ env = process.env, migrate = true } = {}) {
       port: base.port,
       host: base.host,
       token: base.token,
+      machineId: base.machineId,
       defaultShell: base.defaultShell,
       scrollbackBytes: base.scrollbackBytes,
       screen: base.screen,

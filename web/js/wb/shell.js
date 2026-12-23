@@ -1,12 +1,15 @@
-// Desktop Code tab = a VS Code workbench (Dark Modern) for one VS Code window at a time.
+// A VS Code-like workbench (Dark Modern): the PWA's desktop Code tab (one VS Code window at a time)
+// and the TermPocket desktop app's editor windows (apps/desktop/ui/workbench.js).
 //
 //   title bar   app icon · menu bar · window switcher | ← → · command center | layout toggles
 //   activity bar (Explorer + registered views) · side bar host · editor part (tabs, breadcrumbs,
 //   Monaco) · panel (registered views: Problems, Terminal …) · status bar (registered items)
 //
-// createWorkbench(rootEl, app) → wb (the shared workbench API, see web/js/wb/README in the
-// structured notes / web/README.md). Builder C's modules (palette, status bar, problems, terminal,
-// SCM, search, panel helpers) are loaded at the hook point below; each exports register(wb) and
+// createWorkbench(rootEl, app, opts?) → wb (the shared workbench API, see web/js/wb/README in the
+// structured notes / web/README.md). opts.source is the source factory (source.js; default: a VS
+// Code window, source-vscode.js), opts.defaultView the side view shown first (default 'explorer'),
+// opts.onSettings what Manage › TermPocket Settings opens. wb.source / wb.can(cap) expose the source.
+// Builder C's modules (palette, status bar, problems, terminal, SCM, search, panel helpers) are loaded at the hook point below; each exports register(wb) and
 // is optional: the shell works without any of them.
 //
 // Remote strings are rendered with textContent only (h() children).
@@ -18,7 +21,8 @@ import {
 } from './base.js';
 import { createExplorer } from './explorer.js';
 import { createEditorService } from './editor-monaco.js';
-import { DESKTOP_APP } from '../desktop.js';
+import { resolveSource, CAPS } from './source.js';
+import { createVscodeSource } from './source-vscode.js';
 
 /* ======================================================================================
  * HOOK POINT (builder C): optional workbench modules, loaded in this order. Each module is
@@ -31,15 +35,13 @@ const PANEL_MIN = 80;
 const S = (k, d) => store.get(`wb.${k}`, d);
 const W = (k, v) => store.set(`wb.${k}`, v);
 
-export function createWorkbench(rootEl, app) {
+export function createWorkbench(rootEl, app, opts = {}) {
   linkCss('./wb.css');
   linkMonacoCss();
   const { conn, vs } = app;
 
   /* ------------------------------------------------------------------------------ state */
-  let windowId = null;
   let visible = false;
-  let workspace = { name: '', folders: [] };
   const winListeners = new Set();
   const wsListeners = new Set();
   const visListeners = new Set();
@@ -49,7 +51,7 @@ export function createWorkbench(rootEl, app) {
   setOverlayRoot(overlay);
 
   // Title bar
-  const winBtn = h('button', { type: 'button', class: 'wb-tb-window', title: 'Switch VS Code Window', onClick: () => switchWindow() });
+  const winBtn = h('button', { type: 'button', class: 'wb-tb-window', title: 'Switch VS Code Window', onClick: () => { if (source.switchWindow) source.switchWindow(); } });
   const menubar = h('div', { class: 'wb-menubar', role: 'menubar' });
   const ccLabel = h('span', { class: 'wb-cc-label' });
   const commandCenter = h('button', { type: 'button', class: 'wb-cc', title: 'Search files by name (append : to go to line or @ to go to symbol)', onClick: () => quickOpen('') },
@@ -95,29 +97,37 @@ export function createWorkbench(rootEl, app) {
   const root = h('div', { class: 'wb', tabindex: '-1' }, titlebar, body, statusbar, overlay);
   rootEl.replaceChildren(root);
 
+  /* ----------------------------------------------------------------------------- source */
+  // Windows / folders, files, git and terminals come from the source (source.js). wb.windowId,
+  // wb.window, wb.windowKey and wb.workspace stay aliases of the source's, so every module's
+  // `if (!wb.windowId)` check keeps working.
+  const source = resolveSource(opts.source || createVscodeSource, {
+    conn, vs, app, S, W, notify, quickPick,
+    renderTitle: () => renderTitle(),
+    emitWindow: (id) => { for (const fn of [...winListeners]) { try { fn(id); } catch (err) { console.error('[wb] window listener failed', err); } } },
+    emitWorkspace: () => emitWorkspace(),
+  });
+  const defaultView = opts.defaultView || 'explorer';
+
   /* ------------------------------------------------------------------------- the wb API */
   const wb = {
     app,
-    get windowId() { return windowId; },
-    get window() { return windowId ? vs.get(windowId) : null; },
-    get windowKey() { return windowKeyOf(windowId ? vs.get(windowId) : null); },
-    get workspace() { return workspace; },
+    source,
+    /** Capability of the source (source.js CAPS): wb.can('vscode'), wb.can('fs') … */
+    can: (cap) => source.can(cap),
+    get windowId() { return source.windowId; },
+    get window() { return source.window; },
+    get windowKey() { return source.windowKey; },
+    get workspace() { return source.workspace; },
     get visible() { return visible; },
     get root() { return root; },
     get overlay() { return overlay; },
+    get editorPart() { return editorPart; },
     onWindowChange(fn) { winListeners.add(fn); return () => winListeners.delete(fn); },
     onWorkspaceChange(fn) { wsListeners.add(fn); return () => wsListeners.delete(fn); },
     onVisibilityChange(fn) { visListeners.add(fn); return () => visListeners.delete(fn); },
-    call(m, p) {
-      if (!windowId) return Promise.reject(new Error('No VS Code window is connected'));
-      return conn.vsc(windowId, m, p || {});
-    },
-    onVsc(ev, fn) {
-      return conn.on('vsc.event', (msg) => {
-        if (!msg || msg.ev !== ev || msg.windowId !== windowId) return;
-        try { fn(msg.p || {}, msg.windowId); } catch (err) { console.error('[wb] vsc handler failed', ev, err); }
-      });
-    },
+    call: (m, p) => source.call(m, p || {}),
+    onVsc: (ev, fn) => source.onEvent(ev, fn),
     activity: null,
     panel: null,
     status: null,
@@ -242,7 +252,7 @@ export function createWorkbench(rootEl, app) {
       if (it && it.value) wb.editors.revealLine(it.value.line, it.value.column);
       return it;
     }
-    const roots = workspace.folders.map((f) => f.path);
+    const roots = source.workspace.folders.map((f) => f.path);
     const recent = wb.editors.recent().map((p) => ({ label: p.split(/[\\/]/).pop(), description: rel(p, roots), icon: fileIcon(p), value: p }));
     const it = await quickPick(async (q) => {
       const query = q.trim();
@@ -267,8 +277,7 @@ export function createWorkbench(rootEl, app) {
 
   /* -------------------------------------------------------------- activity bar + sidebar */
   const views = new Map(); // id → {spec, btn, container, handle, actions}
-  // TermPocket Desktop opens on Source Control until the user picks another view.
-  let activeView = S('activeView', DESKTOP_APP ? 'scm' : 'explorer');
+  let activeView = S('activeView', defaultView);
   let sidebarVisible = S('sidebarVisible', true) !== false;
   root.style.setProperty('--wb-side-w', `${clamp(Number(S('sideW', 300)) || 300, SIDEBAR_MIN, 900)}px`);
 
@@ -367,7 +376,7 @@ export function createWorkbench(rootEl, app) {
     onClick: (e) => contextMenu({ x: e.currentTarget.getBoundingClientRect().right + 2, y: e.currentTarget.getBoundingClientRect().top - 120 }, [
       { label: 'Command Palette...', kb: 'ctrl+shift+p', onSelect: () => quickOpen('>') },
       'sep',
-      { label: 'TermPocket Settings', onSelect: () => { const b = document.querySelector('.side-menu'); if (b) b.click(); } },
+      { label: 'TermPocket Settings', onSelect: () => { if (typeof opts.onSettings === 'function') { opts.onSettings(); return; } const b = document.querySelector('.side-menu'); if (b) b.click(); } },
       { label: 'Keyboard Shortcuts', onSelect: () => quickOpen('>') },
     ]),
   }, h('span', { class: 'wb-act-icon' }, ci('settings-gear'))));
@@ -533,109 +542,52 @@ export function createWorkbench(rootEl, app) {
     for (const x of list) side.append(x.el);
   }
 
-  /* ---------------------------------------------------------------- windows + workspace */
-  function windowKeyOf(w) {
-    if (!w) return '';
-    return String((w.folders && w.folders[0]) || w.name || w.windowId || '').toLowerCase();
-  }
-
-  function pickWindow(wins) {
-    if (!wins.length) return null;
-    const cur = windowId && wins.find((w) => w.windowId === windowId);
-    if (cur) return cur;
-    const prefKey = S('windowKey', '');
-    return wins.find((w) => windowKeyOf(w) === prefKey) || wins.find((w) => w.focused) || wins[0];
-  }
-
-  function setWindow(id) {
-    if (id === windowId) { renderWindowBtn(); return; }
-    windowId = id;
-    const w = id ? vs.get(id) : null;
-    if (w) W('windowKey', windowKeyOf(w));
-    workspace = w ? { name: w.name || '', folders: (w.folders || []).map((p) => ({ name: p.split(/[\\/]/).filter(Boolean).pop() || p, path: p })) } : { name: '', folders: [] };
-    renderWindowBtn();
-    for (const fn of [...winListeners]) { try { fn(windowId); } catch (err) { console.error('[wb] window listener failed', err); } }
-    emitWorkspace();
-    loadWorkspaceInfo();
-  }
-
-  let wsSeq = 0;
-  async function loadWorkspaceInfo() {
-    if (!windowId || !conn.online) return;
-    const my = ++wsSeq;
-    const wid = windowId;
-    try {
-      const info = await conn.vsc(wid, 'workspace.info', {});
-      if (my !== wsSeq || wid !== windowId || !info) return;
-      const folders = Array.isArray(info.folders) ? info.folders.map((f) => ({ name: f.name || f.path, path: f.path })) : [];
-      const changed = JSON.stringify(folders) !== JSON.stringify(workspace.folders) || info.name !== workspace.name;
-      workspace = { name: info.name || workspace.name, folders, activeFile: info.activeFile || null };
-      if (changed) emitWorkspace();
-      renderWindowBtn();
-    } catch (err) {
-      console.warn('[wb] workspace.info failed', err && err.message);
-    }
-  }
+  /* ------------------------------------------------------------- title bar + workspace */
   function emitWorkspace() {
     renderTitle();
-    for (const fn of [...wsListeners]) { try { fn(workspace); } catch (err) { console.error('[wb] workspace listener failed', err); } }
+    const ws = source.workspace;
+    for (const fn of [...wsListeners]) { try { fn(ws); } catch (err) { console.error('[wb] workspace listener failed', err); } }
   }
 
-  function renderWindowBtn() {
-    const w = windowId ? vs.get(windowId) : null;
-    setChildren(winBtn,
-      ci('window'),
-      h('span', { class: 'wb-tb-window-name' }, w ? vs.label(w) : conn.online ? 'No VS Code window' : 'Offline'),
-      vs.windows.length > 1 ? h('span', { class: 'wb-tb-window-count' }, String(vs.windows.length)) : null,
-      ci('chevron-down'));
-    winBtn.classList.toggle('none', !w);
-    renderTitle();
-  }
+  /** Window switcher (sources with several windows) and command center label, from source.title(). */
   function renderTitle() {
-    const w = windowId ? vs.get(windowId) : null;
-    ccLabel.textContent = w ? (workspace.name || vs.label(w)) : conn.online ? 'No VS Code window' : 'Offline';
+    let t;
+    try { t = source.title() || {}; } catch (err) { console.error('[wb] source.title failed', err); t = {}; }
+    winBtn.hidden = !t.windows;
+    if (t.windows) {
+      setChildren(winBtn,
+        ci('window'),
+        h('span', { class: 'wb-tb-window-name' }, t.windowLabel || ''),
+        t.windowCount > 1 ? h('span', { class: 'wb-tb-window-count' }, String(t.windowCount)) : null,
+        ci('chevron-down'));
+      winBtn.classList.toggle('none', !t.hasWindow);
+    }
+    ccLabel.textContent = t.center || '';
   }
-
-  async function switchWindow() {
-    const wins = vs.windows;
-    if (!wins.length) { notify('No VS Code window is connected. Open VS Code with the TermPocket extension on the PC.', { severity: 'info' }); vs.refresh(); return; }
-    const it = await quickPick(wins.map((w) => ({
-      label: vs.label(w),
-      description: w.windowId === windowId ? 'current window' : (w.focused ? 'focused on the PC' : ''),
-      detail: (w.folders || []).join('  ·  ') || `VS Code ${w.vscodeVersion || ''}`,
-      icon: w.windowId === windowId ? 'check' : 'window',
-      value: w.windowId,
-    })), { placeholder: 'Select a VS Code window to switch to' });
-    if (it) setWindow(it.value);
-  }
-
-  vs.on('windows', (wins) => {
-    const w = pickWindow(wins);
-    if ((w && w.windowId) !== windowId) setWindow(w ? w.windowId : null);
-    else { renderWindowBtn(); if (w) syncFoldersFromWindow(w); }
-  });
-  function syncFoldersFromWindow(w) {
-    const f = (w.folders || []).map((p) => pathKey(p)).join('|');
-    const cur = workspace.folders.map((x) => pathKey(x.path)).join('|');
-    if (f !== cur) loadWorkspaceInfo();
-  }
-  conn.on('ready', () => { renderWindowBtn(); if (windowId) loadWorkspaceInfo(); });
-  conn.on('status', () => renderWindowBtn());
+  conn.on('status', () => renderTitle());
 
   /* -------------------------------------------------------------------- editor + explorer */
   wb.editors = createEditorService(wb, editorPart);
   wb.explorer = createExplorer(wb);
-  wb.activity.register({
-    id: 'explorer', title: 'Explorer', icon: 'files', order: 0, kb: 'ctrl+shift+e',
-    mount: (container, ctx) => wb.explorer.mount(container, ctx),
-  });
+  // A source may bring its own side views (e.g. "No Folder Opened" while it has no folder): they
+  // replace the built-in ones of the same id.
+  const sourceViews = Array.isArray(source.views) ? source.views.filter((v) => v && v.id) : [];
+  if (!sourceViews.some((v) => v.id === 'explorer')) {
+    wb.activity.register({
+      id: 'explorer', title: 'Explorer', icon: 'files', order: 0, kb: 'ctrl+shift+e',
+      mount: (container, ctx) => wb.explorer.mount(container, ctx),
+    });
+  }
+  for (const v of sourceViews) {
+    try { wb.activity.register(v); } catch (err) { console.error('[wb] source view failed', v.id, err); }
+  }
 
   /* ------------------------------------------------------------------- built-in commands */
   const reg = wb.commands.register;
   reg('workbench.action.showCommands', 'Show All Commands', () => quickOpen('>'), { keybinding: ['ctrl+shift+p', 'f1'], terminal: true });
   reg('workbench.action.quickOpen', 'Go to File...', () => quickOpen(''), { keybinding: 'ctrl+p', terminal: true });
   reg('workbench.action.gotoLine', 'Go to Line/Column...', () => quickOpen(':'), { keybinding: 'ctrl+g', category: 'Go' });
-  reg('workbench.action.switchWindow', 'Switch Window...', () => switchWindow(), { category: 'View' });
+  if (source.can(CAPS.WINDOWS) && source.switchWindow) reg('workbench.action.switchWindow', 'Switch Window...', () => source.switchWindow(), { category: 'View' });
   reg('workbench.action.toggleSidebarVisibility', 'Toggle Primary Side Bar Visibility', () => setSidebarVisible(!sidebarVisible), { keybinding: 'ctrl+b', category: 'View', terminal: true });
   reg('workbench.action.togglePanel', 'Toggle Panel Visibility', () => wb.panel.toggle(), { keybinding: 'ctrl+j', category: 'View', terminal: true });
   reg('workbench.action.toggleMaximizedPanel', 'Toggle Maximized Panel', () => togglePanelMax(), { category: 'View' });
@@ -653,11 +605,16 @@ export function createWorkbench(rootEl, app) {
 
   /* --------------------------------------------------------------------------- menu bar */
   const MENUS = [
+    // Entries whose command is not registered are left out (e.g. Switch Window for a source without
+    // windows; Open Folder / New Window / Welcome are registered by the desktop app).
     ['File', [
-      ['explorer.newFile', 'New File...'], ['explorer.newFolder', 'New Folder...'], 'sep',
+      ['explorer.newFile', 'New File...'], ['explorer.newFolder', 'New Folder...'], ['termpocket.newWindow', 'New Window'], 'sep',
+      ['workbench.action.files.openFolder', 'Open Folder...'], ['termpocket.openThroughVscode', 'Open through a VS Code Window...'],
+      ['termpocket.useWorkspaceSource', 'Back to This PC\'s Terminals'], 'sep',
       ['workbench.action.files.save', 'Save'], ['workbench.action.files.saveAll', 'Save All'], 'sep',
       ['workbench.action.files.revert', 'Revert File'], ['workbench.action.closeActiveEditor', 'Close Editor'],
       ['workbench.action.closeAllEditors', 'Close All Editors'], 'sep', ['workbench.action.switchWindow', 'Switch Window...'],
+      'sep', ['termpocket.closeWindow', 'Close Window'], ['termpocket.quit', 'Quit TermPocket'],
     ]],
     ['Edit', [
       ['editor.action.undo', 'Undo'], ['editor.action.redo', 'Redo'], 'sep',
@@ -692,9 +649,12 @@ export function createWorkbench(rootEl, app) {
       ['workbench.action.terminal.toggleTerminal', 'Toggle Terminal'],
     ]],
     ['Help', [
-      ['workbench.action.showCommands', 'Show All Commands'], ['termpocket.openOnPc', 'Open Active File in VS Code on the PC'],
+      ['workbench.action.openWelcome', 'Welcome'], ['workbench.action.showCommands', 'Show All Commands'],
+      ['termpocket.openOnPc', 'Open Active File in VS Code on the PC'],
     ]],
   ];
+  // Menu entries that drive a VS Code window: hidden for a source without one.
+  const VSCODE_ONLY = new Set(['termpocket.toggleFollowPc', 'termpocket.openOnPc']);
   let menuOpenIdx = -1;
   const menuBtns = MENUS.map(([label, items], i) => {
     const b = h('button', { type: 'button', class: 'wb-menubar-item', role: 'menuitem' }, label);
@@ -731,7 +691,7 @@ export function createWorkbench(rootEl, app) {
       if (it === 'sep') return 'sep';
       const [id, label] = it;
       const c = commands.get(id);
-      if (!c) return null;
+      if (!c || (VSCODE_ONLY.has(id) && !source.can(CAPS.VSCODE))) return null;
       const checked = id === 'workbench.action.toggleSidebarVisibility' ? sidebarVisible
         : id === 'workbench.action.togglePanel' ? panelVisible
           : c.checked ? !!c.checked() : undefined;
@@ -748,7 +708,8 @@ export function createWorkbench(rootEl, app) {
   /* ---------------------------------------------------------------------- C module hook */
   const loadedModules = new Set();
   const modulesReady = (async () => {
-    for (const name of C_MODULES) {
+    const names = Array.isArray(source.modules) ? C_MODULES.filter((n) => source.modules.includes(n)) : C_MODULES;
+    for (const name of names) {
       try {
         const mod = await import(new URL(`./${name}.js`, import.meta.url).href);
         if (mod && typeof mod.register === 'function') {
@@ -762,8 +723,8 @@ export function createWorkbench(rootEl, app) {
       }
     }
     if (!loadedModules.has('statusbar')) installFallbackStatus();
-    // Desktop app: the default (or a stored) view whose module did not load falls back to Explorer.
-    if (DESKTOP_APP && !views.has(activeView)) wb.activity.show('explorer', { keepHidden: !sidebarVisible });
+    // A stored (or the default) view whose module did not load / this source does not have: fall back.
+    if (!views.has(activeView)) wb.activity.show(views.has(defaultView) ? defaultView : 'explorer', { keepHidden: !sidebarVisible });
     if (!views.has('problems') && pviews.has('problems')) installProblemsShortcut();
     updatePanelBadges();
   })();
@@ -833,8 +794,7 @@ export function createWorkbench(rootEl, app) {
     const p = pviews.get(activePanel);
     if (p && p.handle && panelVisible) { try { p.handle.show && p.handle.show({}); } catch (err) { console.error(err); } }
     for (const fn of [...visListeners]) { try { fn(true); } catch (err) { console.error(err); } }
-    if (!windowId && vs.windows.length) { const w = pickWindow(vs.windows); if (w) setWindow(w.windowId); }
-    else if (windowId) loadWorkspaceInfo();
+    source.onShow();
   }
   function hide() {
     if (!visible) return;
@@ -852,6 +812,7 @@ export function createWorkbench(rootEl, app) {
     window.removeEventListener('keydown', onKeyDown, true);
     for (const v of views.values()) { try { v.handle && v.handle.dispose && v.handle.dispose(); } catch { /* ignore */ } }
     for (const v of pviews.values()) { try { v.handle && v.handle.dispose && v.handle.dispose(); } catch { /* ignore */ } }
+    try { source.dispose(); } catch { /* ignore */ }
     root.remove();
   }
 
@@ -860,16 +821,19 @@ export function createWorkbench(rootEl, app) {
   setPanelVisible(panelVisible);
   syncPanelEmpty();
   root.classList.toggle('no-panel', !panelVisible);
-  const first = pickWindow(vs.windows);
-  setWindow(first ? first.windowId : null);
-  renderWindowBtn();
+  source.start();
+  renderTitle();
   window.addEventListener('resize', debounce(() => closeContextMenu(), 50));
   return wb;
 }
 
-/** Small VS Code-like app mark for the title bar (static markup). */
+/** The TermPocket mark (the app icon: a pocket with ">_") for the title bar (static markup). */
 function appLogo() {
   const tpl = document.createElement('template');
-  tpl.innerHTML = '<svg viewBox="0 0 100 100" width="16" height="16" aria-hidden="true"><path fill="#0065A9" d="M96.5 10.8 75.9.9a6.2 6.2 0 0 0-7.1 1.2L29.4 38 12.2 25a4.2 4.2 0 0 0-5.3.2l-5.5 5a4.2 4.2 0 0 0 0 6.2L16.3 50 1.4 63.6a4.2 4.2 0 0 0 0 6.2l5.5 5a4.2 4.2 0 0 0 5.3.2l17.2-13L68.8 97.9a6.2 6.2 0 0 0 7.1 1.2l20.6-9.9a6.2 6.2 0 0 0 3.5-5.6V16.4a6.2 6.2 0 0 0-3.5-5.6zM75 72.7 45.1 50 75 27.3z"/><path fill="#007ACC" opacity=".9" d="M75 72.7V27.3L45.1 50z"/></svg>';
+  tpl.innerHTML = '<svg viewBox="0 0 512 512" width="16" height="16" aria-hidden="true">'
+    + '<rect width="512" height="512" rx="115" fill="#121a24"/>'
+    + '<path d="M102.4 169H409.6" stroke="#8bf7d2" stroke-width="34" stroke-linecap="round"/>'
+    + '<g transform="translate(256 291.8) scale(0.62) translate(-256 -256)" fill="none" stroke="#5fdcd8" stroke-width="58" stroke-linecap="round" stroke-linejoin="round">'
+    + '<path d="M130.6 161.3 233 256 130.6 350.7"/><path d="M271.4 350.7H381.4"/></g></svg>';
   return tpl.content.firstElementChild;
 }
