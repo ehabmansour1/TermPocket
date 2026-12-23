@@ -139,7 +139,7 @@ fn scp_like(url: &str) -> bool {
 /// The last part of the address without `.git`: `https://h/o/my-repo.git` → `my-repo`.
 fn name_from_url(url: &str) -> Option<String> {
     let trimmed = url.trim_end_matches('/');
-    let last = trimmed.rsplit(|c: char| c == '/' || c == ':').next()?;
+    let last = trimmed.rsplit(['/', ':']).next()?;
     let base = if last.to_ascii_lowercase().ends_with(".git") {
         last.get(..last.len() - 4)?
     } else {

@@ -259,7 +259,8 @@ fn switch(
             machine_id: machine.to_string(),
             ws: ws.map(str::to_string),
         };
-        app.emit_to(MAIN_LABEL, SWITCH_EVENT, to).map_err(|e| e.to_string())?;
+        app.emit_to(MAIN_LABEL, SWITCH_EVENT, to)
+            .map_err(|e| e.to_string())?;
     }
     focus(window);
     Ok(())

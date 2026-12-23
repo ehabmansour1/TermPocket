@@ -1937,7 +1937,13 @@ mod tests {
         let mac = remote(2, "c2", "d_mac");
         let mac_again = remote(3, "c3", "d_mac");
         let phone = remote(4, "c4", "d_phone");
-        spawned(&core, &meta("p1", 1000), None, None, Some(Creator::of(&mac)));
+        spawned(
+            &core,
+            &meta("p1", 1000),
+            None,
+            None,
+            Some(Creator::of(&mac)),
+        );
         drain(&mut host);
         let (tx, _lines) = unbounded_channel::<String>();
         let out = || Responder::link(json!(1), tx.clone());

@@ -1170,7 +1170,11 @@ mod tests {
         assert_eq!(conpty_of(false, &inbox, true), Some("inbox"));
         let older = json!({"id": "p1"});
         assert_eq!(conpty_of(false, &older, true), Some("inbox"));
-        assert_eq!(conpty_of(false, &older, false), None, "no ConPTY off Windows");
+        assert_eq!(
+            conpty_of(false, &older, false),
+            None,
+            "no ConPTY off Windows"
+        );
         let unknown = json!({"id": "p1", "conpty": null});
         assert_eq!(conpty_of(false, &unknown, true), None);
         let odd = json!({"id": "p1", "conpty": "other"});

@@ -1301,7 +1301,9 @@ fn drop_stale(files: &mut StreamFiles, rt: Option<&Runtime>, marks: &Marks) {
         }
         let theirs = f.oid.as_deref();
         let sent = rt.is_some_and(|r| r.is_mine(&f.rel, theirs));
-        let marked = marks.get(&f.rel).is_some_and(|m| m.oid.as_deref() == theirs);
+        let marked = marks
+            .get(&f.rel)
+            .is_some_and(|m| m.oid.as_deref() == theirs);
         if sent || marked {
             f.state = "have".to_string();
         }
@@ -1796,7 +1798,10 @@ mod tests {
         // The held paths of one repository, as the windows sent them.
         let sent = BTreeSet::from(["/r/A.txt".to_string(), "/other/b.txt".to_string()]);
         set_hold(&mut holds, (2, "c9".to_string(), ws.to_string()), sent);
-        assert_eq!(held_in(&holds, Path::new("/r")), vec!["/r/A.txt".to_string()]);
+        assert_eq!(
+            held_in(&holds, Path::new("/r")),
+            vec!["/r/A.txt".to_string()]
+        );
         assert!(held_in(&holds, Path::new("/r/A")).is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1884,7 +1889,10 @@ mod tests {
         rt.echo.insert("a.txt".to_string(), o("o1"));
         rt.uploaded.insert("b.txt".to_string(), o("o2"));
         assert!(rt.nothing_new(&with_b));
-        assert!(!rt.nothing_new(&oids(&[("a.txt", "o1")])), "b.txt is not a change any more");
+        assert!(
+            !rt.nothing_new(&oids(&[("a.txt", "o1")])),
+            "b.txt is not a change any more"
+        );
         assert!(!rt.nothing_new(&oids(&[("a.txt", "o1"), ("b.txt", "o3")])));
         // The peer's copy of what this computer uploaded is no news.
         for n in 0..10 {
@@ -1919,7 +1927,11 @@ mod tests {
             commits: false,
         };
         assert_eq!(decide(&clean, &none, main), want);
-        let list = [("a.txt", "clean"), ("b.txt", "conflict"), ("c.txt", "check")];
+        let list = [
+            ("a.txt", "clean"),
+            ("b.txt", "conflict"),
+            ("c.txt", "check"),
+        ];
         let mixed = stream("main", &list);
         let paths = vec!["/r/b.txt".to_string()];
         assert_eq!(decide(&mixed, &none, main), Decision::Conflict(paths));
