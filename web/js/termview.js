@@ -31,6 +31,7 @@ import {
 import { createKeyBar, createCmdLine } from './termkeys.js';
 import { createSeqGate, endedText, restoredText, ownerLabel, sessionLabel, sessionTooltip, renamePrefill, canResetName } from './termseq.js';
 import { attachRtl, rtlModeFor, getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL } from './rtlview.js';
+import { createDectcemFix, prepareReplay } from './termfix.js';
 
 const FONT_KEY = 'termFontSize';
 const DESK_FONT_KEY = 'termFontSizeDesk'; // desktop (VS Code look): its own size, default 14 like VS Code
@@ -46,6 +47,7 @@ const CLAIM_FREE_MS = 300;       // the size owner left: visible owner views cla
 const RESTORED_NOTE_MS = 10000;
 const RESTORED_RECENT_MS = 120000;
 const RETRY_MS = 2000;
+const SIZE_ECHO_MS = 2000;       // v1: a pty.changed this soon after this view sent a size may predate it
 /** store key (localStorage termpocket.ptyOwner.<uid>): this phone controls that terminal's size. */
 const ownerKey = (uid) => `ptyOwner.${uid}`;
 
@@ -176,6 +178,15 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   let restoredUntil = 0;
   let restoredTimer = 0;
   let subKey = '';
+  let reclaimKey = '';       // pty2 owner: the PC's size this view last re-claimed over (once per size)
+  // Terminals v1: another client (phone, VS Code, another window) resized the PTY. This view renders at
+  // that size (scaled, like a pty2 viewer) until it is focused or "Fit here" is used, instead of keeping
+  // its own grid while the program draws for another width (wrapped and shifted rows).
+  let elsewhere = false;
+  let sizeSentAt = 0;        // v1: when this view last sent a size (its echo may lag behind other events)
+  let echoTimer = 0;         // v1: look at the PTY's size again once that echo window is over
+  // ConPTY's `CSI 25 l` → `CSI ? 25 l` (termfix.js), so a program's hidden cursor stays hidden.
+  const dectcem = createDectcemFix();
 
   const myClient = () => (conn.info && typeof conn.info.clientId === 'string' ? conn.info.clientId : null);
   let ownerPrefOf = { uid: null, on: false }; // cached: role() runs for every chunk of output
@@ -352,7 +363,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     if (now - lastClaim < 500) return;
     lastClaim = now;
     if (!attached || exited || removed || view.closed || holdFit) return;
-    if (!v2) { if (fitMode) doFit(true); return; }
+    if (!v2) { if (fitMode) reclaimV1(); return; }
     if (role() !== 'owner' || !fit || !paneActive) return;
     const want = fittedSize();
     if (!want) return;
@@ -480,9 +491,10 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
       exited = !!session.exited;
       removed = false;
       if (!v2 && !userChoseFit && fitMode !== !session.mirror) fitMode = !session.mirror;
+      if (!v2) elsewhere = false; // attaching takes the size back (the fit after it), as before
       if (apply === 'delta') write(typeof r.buffer === 'string' ? r.buffer : '');
       else if (apply === 'snapshot') applySnapshot(r.snapshot);
-      else { resetScreen(); if (r.buffer) write(r.buffer); }
+      else applyReplay(typeof r.buffer === 'string' ? r.buffer : '');
       for (const e of queued) write(e && e.d);
       attached = true;
       hostVisible = true;
@@ -573,12 +585,40 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     });
   }
 
+  /**
+   * A raw ring (pre-pty2 `buffer`, or pty2's `buffer` mode): reset, take the terminal's size (the ring
+   * was written for it, not for this pane), then write it repaired (termfix.js prepareReplay: a sequence
+   * cut at its head, the hidden cursor of a Windows host). Fit only after it was parsed.
+   */
+  function applyReplay(buffer) {
+    resetScreen();
+    const fixed = prepareReplay(buffer, { windowsHost: !!ctx.windowsPty });
+    if (!term) { write(fixed); return; } // write() runs it through `dectcem` (once: no carry reordered)
+    const data = dectcem.push(fixed);
+    const sz = shownSize();
+    const cols = sz.cols ? clamp(sz.cols, 2, 1000) : 0;
+    const rows = sz.rows ? clamp(sz.rows, 1, 500) : 0;
+    if (cols && rows && (term.cols !== cols || term.rows !== rows)) term.resize(cols, rows);
+    if (!data) return;
+    holdFit++;
+    term.write(data, () => {
+      holdFit = Math.max(0, holdFit - 1);
+      if (view.closed) return;
+      scheduleFit();
+      scheduleStick(true);
+      if (!holdFit) claimIfFree();
+    });
+  }
+
   function resetScreen() {
+    dectcem.reset();
     if (term) term.reset();
     else { fallbackText = ''; scheduleFallbackRender(); }
   }
 
   function write(d) {
+    if (!d) return;
+    d = dectcem.push(d);
     if (!d) return;
     if (term) { if (shrinks()) term.write(d, scheduleStick); else term.write(d); return; }
     fallbackText += d;
@@ -607,11 +647,13 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     exited = !!s.exited;
     updateTitle();
     if (rtlModeKey() !== rtlKey) refreshRtl(); // Claude started or stopped: 'visual' ↔ 'implicit'
+    if (!v2) noteSizeV1();
     if (isFitting() !== wasFitting) applyLayoutMode();
     else {
       const now = shownSize();
       if (!wasFitting && (now.cols !== prev.cols || now.rows !== prev.rows)) scheduleFit();
     }
+    if (v2) reclaimIfDrifted();
     noteRestored(wasDormant);
     renderState();
     // Restarted (here, in a list, or by another device): attach again, so the stream of the new
@@ -690,10 +732,66 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
       return true;
     } catch (err) {
       claimDims = null;
+      // The terminal kept its size (e.g. its host was reconnecting). Not retried from here (that would
+      // loop while the host is down): the pty.changed that follows the reconnect claims again
+      // (reclaimIfDrifted), or this view renders at the PC's size when it no longer owns it.
+      reclaimKey = '';
       applyLayoutMode();
       console.warn('[termpocket] pty.claimSize failed', err);
       return false;
     }
+  }
+
+  /**
+   * pty2: this view owns the size but the PC reports another one (a claim that failed, a host that came
+   * back with its old size): claim again, once per reported size (no loop with a host that keeps
+   * answering another size).
+   */
+  function reclaimIfDrifted() {
+    if (!term || !attached || exited || removed || view.closed || claimDims || holdFit || !isFitting()) return;
+    const now = shownSize();
+    if (!now.cols || !now.rows) return;
+    if (now.cols === term.cols && now.rows === term.rows) { reclaimKey = ''; return; }
+    const key = `${now.cols}x${now.rows}`;
+    if (reclaimKey === key) return;
+    reclaimKey = key;
+    lastSent = now; // so doFit sends the fitted size
+    scheduleFit();
+  }
+
+  /** Terminals v1: a pty.changed size this view did not send means another client resized the PTY. */
+  function noteSizeV1() {
+    if (!fitMode || !fit || !term || !attached || exited) return;
+    const now = shownSize();
+    if (!now.cols || !now.rows) return;
+    if (now.cols === lastSent.cols && now.rows === lastSent.rows) { elsewhere = false; return; }
+    // A resize of this view is still on its way (debounce, round trip): the old size is not "elsewhere".
+    // Look again once that window is over (another client's resize may have landed inside it, and no
+    // later pty.changed may come).
+    const wait = SIZE_ECHO_MS - (Date.now() - sizeSentAt);
+    if (wait > 0) {
+      if (!echoTimer) {
+        echoTimer = setTimeout(() => {
+          echoTimer = 0;
+          if (view.closed || v2) return;
+          const was = isFitting();
+          noteSizeV1();
+          if (isFitting() !== was) applyLayoutMode();
+          updateSub();
+        }, wait + 50);
+      }
+      return;
+    }
+    if (now.cols !== term.cols || now.rows !== term.rows) elsewhere = true;
+  }
+
+  /** Terminals v1: take the size back (focus, showing the tab again). */
+  function reclaimV1() {
+    if (v2 || !fitMode) return;
+    const was = elsewhere;
+    elsewhere = false;
+    if (was) applyLayoutMode();
+    doFit(true);
   }
 
   /** Nobody owns the size (the owner left): a visible owner view takes it. */
@@ -769,7 +867,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   /** This view fits the terminal to its pane (else: renders at the terminal's size). */
   function isFitting() {
     if (!fit) return false;
-    if (!v2) return fitMode;
+    if (!v2) return fitMode && !elsewhere;
     return role() === 'owner' && (ownsSize() || !!claimDims) && !dormantOf();
   }
   /** Fixed rendering that scales the font down to the pane (desktop look, or any pty2 viewer). */
@@ -802,6 +900,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
       if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
       if (!claimDims && (force || cols !== lastSent.cols || rows !== lastSent.rows)) {
         lastSent = { cols, rows };
+        sizeSentAt = Date.now();
         sendResize(cols, rows);
       }
     } else {
@@ -878,6 +977,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     }
     fitMode = true;
     userChoseFit = true;
+    elsewhere = false;
     applyLayoutMode();
     requestAnimationFrame(() => {
       doFit(true);
@@ -934,7 +1034,8 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
 
   /** "Size set by LAPTOP-B · Fit here" while another device (or nobody, for a viewer) holds the size. */
   function sizeChip() {
-    if (!v2 || !attached || exited || removed || !fit || claimDims || ownsSize()) return null;
+    if (!v2) return elsewhere && attached && !exited && !removed && fit ? { text: 'Size set by another device' } : null;
+    if (!attached || exited || removed || !fit || claimDims || ownsSize()) return null;
     const sz = session.size && typeof session.size === 'object' ? session.size : null;
     if (!sz) return null;
     const who = ownerLabel(sz.owner);
@@ -1209,6 +1310,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     clearTimeout(hideTimer);
     clearTimeout(retryTimer);
     clearTimeout(restoredTimer);
+    clearTimeout(echoTimer);
     if (fitRaf) cancelAnimationFrame(fitRaf);
     if (shrinkRaf) cancelAnimationFrame(shrinkRaf);
     if (stickRaf) cancelAnimationFrame(stickRaf);
@@ -1232,7 +1334,9 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
       if (view.closed) return;
       paneActive = true;
       visibilityChanged();
-      scheduleFit();
+      // Pre-pty2: showing the terminal again takes its size back from another client (as focus does).
+      if (!v2 && elsewhere && attached && !holdFit && document.hasFocus()) reclaimV1();
+      else scheduleFit();
     },
     /** The view's tab or panel was hidden: after 2.5 s the PC stops sending its output (pty2). */
     onDeactivate: () => {

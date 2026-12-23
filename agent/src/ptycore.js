@@ -63,12 +63,202 @@ export function defaultArgs(shell) {
   return [];
 }
 
+// ---------------------------------------------------------------------------------------------------
+// Terminal modes of the output the ring dropped
+// ---------------------------------------------------------------------------------------------------
+
+const P_GROUND = 0;
+const P_ESC = 1;
+const P_ESC_INT = 2;
+const P_CSI = 3;
+const P_STR = 4; // OSC, DCS, SOS, PM, APC: up to BEL (OSC) or ST
+const P_STR_ESC = 5;
+const CSI_PARAMS_MAX = 64;
+/** replay(): look at most this far into the ring for the end of a sequence the trim cut in two. */
+const HEAD_SKIP_MAX = 64 * 1024;
+const MOUSE_TRACKING = new Set([9, 1000, 1002, 1003]);
+const MOUSE_ENCODING = new Set([1005, 1006, 1015]);
+
+const defaultModes = () => ({
+  cursor: null, // 'hide' | 'show' | null (never set)
+  cursorStyle: null, // DECSCUSR parameter
+  alt: false, // ?47 / ?1047 / ?1049
+  appCursor: false, // ?1 DECCKM
+  appKeypad: false, // ESC = / ESC >
+  wrapOff: false, // ?7 l
+  mouse: 0, // ?9 / ?1000 / ?1002 / ?1003
+  mouseEnc: 0, // ?1005 / ?1006 / ?1015
+  focus: false, // ?1004
+  paste: false, // ?2004
+});
+
+/**
+ * The terminal modes set by a stream of output, as far as a replay needs them, and where the parser is
+ * in the escape-sequence grammar. The ring feeds it what it drops, so `preamble()` restores the modes in
+ * force where the ring starts: a program hides its cursor (or enters the alternate screen, or turns on
+ * bracketed paste or the mouse) once, and a ring of the last N bytes no longer holds that sequence.
+ * ConPTY's `CSI 25 l` (Windows 10: no `?`) counts as hiding the cursor.
+ */
+export class ModeTracker {
+  constructor() {
+    this.m = defaultModes();
+    this.st = P_GROUND;
+    this.params = '';
+    this.inter = '';
+  }
+
+  /** At a sequence boundary (not inside an escape sequence or string). */
+  get ground() {
+    return this.st === P_GROUND;
+  }
+
+  clone() {
+    const t = new ModeTracker();
+    t.m = { ...this.m };
+    t.st = this.st;
+    t.params = this.params;
+    t.inter = this.inter;
+    return t;
+  }
+
+  feed(text) {
+    this.scan(String(text ?? ''), Infinity);
+  }
+
+  /**
+   * Feed `text` only until the parser is back at a sequence boundary; returns how many UTF-16 units that
+   * took (0 when already there), or -1 when it is not within `max` units.
+   */
+  feedUntilGround(text, max = HEAD_SKIP_MAX) {
+    if (this.st === P_GROUND) return 0;
+    const n = this.scan(String(text ?? ''), max, true);
+    return this.st === P_GROUND ? n : -1;
+  }
+
+  /** @returns {number} units consumed */
+  scan(s, max, stopAtGround = false) {
+    const end = Math.min(s.length, max);
+    let i = 0;
+    while (i < end) {
+      if (this.st === P_GROUND) {
+        if (stopAtGround) return i;
+        const j = s.indexOf('\x1b', i);
+        if (j < 0 || j >= end) return end;
+        this.st = P_ESC;
+        i = j + 1;
+        continue;
+      }
+      this.step(s.charCodeAt(i), s[i]);
+      i++;
+    }
+    return i;
+  }
+
+  step(c, ch) {
+    switch (this.st) {
+      case P_ESC:
+        if (c === 0x5b) {
+          this.st = P_CSI;
+          this.params = '';
+          this.inter = '';
+        } else if (c === 0x5d || c === 0x50 || c === 0x58 || c === 0x5e || c === 0x5f) this.st = P_STR;
+        else if (c === 0x63) {
+          this.m = defaultModes(); // RIS
+          this.st = P_GROUND;
+        } else if (c === 0x3d || c === 0x3e) {
+          this.m.appKeypad = c === 0x3d;
+          this.st = P_GROUND;
+        } else if (c >= 0x20 && c <= 0x2f) this.st = P_ESC_INT;
+        else if (c === 0x1b) this.st = P_ESC;
+        else if (c === 0x18 || c === 0x1a || c >= 0x20) this.st = P_GROUND;
+        break;
+      case P_ESC_INT:
+        if (c === 0x1b) this.st = P_ESC;
+        else if (c === 0x18 || c === 0x1a || (c >= 0x30 && c <= 0x7e)) this.st = P_GROUND;
+        break;
+      case P_CSI:
+        if (c >= 0x30 && c <= 0x3f) {
+          if (this.params.length < CSI_PARAMS_MAX) this.params += ch;
+        } else if (c >= 0x20 && c <= 0x2f) {
+          if (this.inter.length < 4) this.inter += ch;
+        } else if (c >= 0x40 && c <= 0x7e) {
+          this.st = P_GROUND;
+          this.csi(ch);
+        } else if (c === 0x1b) this.st = P_ESC;
+        else if (c === 0x18 || c === 0x1a) this.st = P_GROUND;
+        break;
+      case P_STR:
+        if (c === 0x07 || c === 0x18 || c === 0x1a) this.st = P_GROUND;
+        else if (c === 0x1b) this.st = P_STR_ESC;
+        break;
+      case P_STR_ESC:
+        if (c === 0x5c) this.st = P_GROUND;
+        else {
+          this.st = P_ESC; // the ESC ended the string and starts a sequence of its own
+          this.step(c, ch);
+        }
+        break;
+      default:
+        this.st = P_GROUND;
+    }
+  }
+
+  csi(final) {
+    const p = this.params;
+    const m = this.m;
+    if ((final === 'h' || final === 'l') && !this.inter) {
+      const on = final === 'h';
+      if (p === '25') m.cursor = on ? 'show' : 'hide'; // ConPTY's CSI 25 l
+      if (p[0] !== '?') return;
+      for (const part of p.slice(1).split(';')) {
+        const n = Number(part);
+        if (n === 25) m.cursor = on ? 'show' : 'hide';
+        else if (n === 1) m.appCursor = on;
+        else if (n === 7) m.wrapOff = !on;
+        else if (n === 47 || n === 1047 || n === 1049) m.alt = on;
+        else if (MOUSE_TRACKING.has(n)) m.mouse = on ? n : 0;
+        else if (MOUSE_ENCODING.has(n)) m.mouseEnc = on ? n : m.mouseEnc === n ? 0 : m.mouseEnc;
+        else if (n === 1004) m.focus = on;
+        else if (n === 2004) m.paste = on;
+      }
+    } else if (final === 'q' && this.inter === ' ') {
+      m.cursorStyle = /^\d{1,2}$/.test(p) && p !== '0' ? p : null; // DECSCUSR
+    } else if (final === 'p' && this.inter === '!') {
+      // DECSTR (soft reset)
+      m.cursor = 'show';
+      m.appCursor = false;
+      m.appKeypad = false;
+      m.wrapOff = false;
+    }
+  }
+
+  /** The sequences that put a fresh terminal into these modes ('' when all are at their defaults). */
+  preamble() {
+    const m = this.m;
+    let out = '';
+    if (m.alt) out += '\x1b[?1049h';
+    if (m.appCursor) out += '\x1b[?1h';
+    if (m.appKeypad) out += '\x1b=';
+    if (m.wrapOff) out += '\x1b[?7l';
+    if (m.mouse) out += `\x1b[?${m.mouse}h`;
+    if (m.mouseEnc) out += `\x1b[?${m.mouseEnc}h`;
+    if (m.focus) out += '\x1b[?1004h';
+    if (m.paste) out += '\x1b[?2004h';
+    if (m.cursorStyle) out += `\x1b[${m.cursorStyle} q`;
+    if (m.cursor === 'hide') out += '\x1b[?25l';
+    else if (m.cursor === 'show') out += '\x1b[?25h';
+    return out;
+  }
+}
+
 /** Scrollback ring: keeps the most recent `limit` UTF-8 bytes of output as a list of chunks. */
 export class Scrollback {
   constructor(limit) {
     this.limit = limit;
     this.chunks = [];
     this.bytes = 0;
+    /** The modes of everything trimmed off the front (replay() restores them). */
+    this.dropped = new ModeTracker();
   }
 
   push(text) {
@@ -86,9 +276,12 @@ export class Scrollback {
       if (first.n <= excess) {
         this.chunks.shift();
         this.bytes -= first.n;
+        this.dropped.feed(first.text);
       } else {
         // Keep only the tail of the first chunk; drop a partial UTF-8 sequence at the cut.
-        const buf = Buffer.from(first.text, 'utf8').subarray(excess);
+        const all = Buffer.from(first.text, 'utf8');
+        this.dropped.feed(all.subarray(0, excess).toString('utf8'));
+        const buf = all.subarray(excess);
         let text = buf.toString('utf8');
         while (text.charCodeAt(0) === 0xfffd) text = text.slice(1);
         const n = Buffer.byteLength(text, 'utf8');
@@ -106,6 +299,26 @@ export class Scrollback {
       this.chunks = [{ text, n: this.bytes }];
     }
     return this.chunks.length ? this.chunks[0].text : '';
+  }
+
+  /**
+   * The ring as a replay for a fresh terminal: the modes in force where it starts (ModeTracker), then
+   * the ring minus the tail of an escape sequence the trim cut in two (its parameters would otherwise
+   * print as text). Equal to toString() while nothing was trimmed.
+   */
+  replay() {
+    const text = this.toString();
+    let t = this.dropped;
+    let head = 0;
+    if (!t.ground) {
+      const c = t.clone();
+      const n = c.feedUntilGround(text);
+      if (n >= 0) {
+        t = c;
+        head = n;
+      }
+    }
+    return t.preamble() + (head ? text.slice(head) : text);
   }
 }
 
@@ -448,10 +661,14 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
       return true;
     },
 
-    /** Scrollback snapshot. Every `data` event sent before this reply is part of `buffer`. */
+    /**
+     * Scrollback snapshot. Every `data` event sent before this reply is part of `buffer`. Once the ring
+     * wrapped, `buffer` starts with the modes in force at its start (cursor hidden, alternate screen,
+     * bracketed paste, mouse...) and never inside an escape sequence (Scrollback.replay).
+     */
     buffer(a) {
       const s = get(a.sid);
-      return { session: meta(s), buffer: s.scrollback.toString() };
+      return { session: meta(s), buffer: s.scrollback.replay() };
     },
 
     /**

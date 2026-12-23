@@ -6,6 +6,20 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 
 ## Unreleased
 
+### Fixed
+
+- Terminals on Windows 10 no longer show a block cursor hopping after the last thing a program redrew
+  (Claude Code's pickers): the built-in ConPTY hides the cursor with `CSI 25 l` instead of `CSI ? 25 l`,
+  which xterm.js and the ptyd terminal model ignored. Both now read it as a cursor hide.
+- Re-opening a terminal whose ring had wrapped keeps the modes the program set before the ring's start
+  (cursor hidden, bracketed paste, mouse, alternate screen) and no longer prints the parameters of an
+  escape sequence cut at the ring's head. The Node terminal host now starts its replay with those modes;
+  for older hosts the app hides the cursor when a Windows ring was painted with it hidden, and ptyd does
+  the same (and skips a cut sequence) when it adopts their sessions.
+- Pre-pty2 terminals: a view that another device resized now shows that size ("Size set by another
+  device · Fit here") instead of drawing the program's output at its own width; focusing it takes the
+  size back. A pty2 size owner whose claim failed (host reconnecting) claims again.
+
 ## 1.0.0 — 2026-11-23
 
 First public release, under the new name **TermPocket** (formerly *VS Control*).

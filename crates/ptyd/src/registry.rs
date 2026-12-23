@@ -281,6 +281,36 @@ impl Inner {
     }
 }
 
+/// The seed of a session adopted from an older Node host is only its ring (the last 256 KiB):
+/// the cursor-hide a program sent once (Claude Code's pickers) may have left it, and the model
+/// would then show a cursor the program hid, in every snapshot, until the program toggles it again.
+/// ConPTY ends every frame it paints with a visible cursor with `CSI ? 25 h`, so on Windows a
+/// non-empty ring with no DECTCEM at all was painted with the cursor hidden. (A newer Node host
+/// starts its ring with the modes of the output it dropped, so its seed has a DECTCEM whenever the
+/// program set one.)
+fn node_seed_hides_cursor(node: bool, seed: &str) -> bool {
+    cfg!(windows) && node && !seed.is_empty() && !crate::vt::has_dectcem(seed.as_bytes())
+}
+
+/// A Node host's ring this long wrapped: it trims to exactly its 256 KiB (less a partial UTF-8
+/// character), so its head was cut at an arbitrary byte.
+const NODE_RING_WRAPPED: usize = 256 * 1024 - 4;
+
+/// Where the model's feed of a Node seed starts: an older host's wrapped ring may begin inside an
+/// escape sequence, whose parameters the model would print as text (`135;255;0m` on the top row).
+/// Up to the first ESC, or past the first line feed, within 4 KiB; 0 when the ring did not wrap,
+/// starts with ESC, or has neither near its head. Always an ASCII byte: the rest stays UTF-8.
+fn node_seed_head(seed: &[u8]) -> usize {
+    if seed.len() < NODE_RING_WRAPPED || seed.first() == Some(&0x1b) {
+        return 0;
+    }
+    match seed.iter().take(4096).position(|&c| c == 0x1b || c == b'\n') {
+        Some(i) if seed.get(i) == Some(&b'\n') => i + 1,
+        Some(i) => i,
+        None => 0,
+    }
+}
+
 /// A loaded (not running) copy of the same session (same `createdAt`) may be replaced.
 fn replaceable(s: &Session, created_at: u64) -> bool {
     let st = s.lock();
@@ -739,7 +769,14 @@ impl Registry {
         let mut vt = Vt::new(m.cols, m.rows, HISTORY_LINES);
         match seed_vt {
             Some(s) => vt.feed(s.vt.as_bytes()),
-            None => vt.feed(seed_ring.as_bytes()),
+            None => {
+                let seed = seed_ring.as_bytes();
+                let head = if node { node_seed_head(seed) } else { 0 };
+                vt.feed(seed.get(head..).unwrap_or_default());
+                if node_seed_hides_cursor(node, seed_ring) {
+                    vt.feed(b"\x1b[?25l");
+                }
+            }
         }
         let _ = vt.take_replies();
         st.vt = Some(vt);
@@ -1449,6 +1486,32 @@ mod tests {
             profile: "shell".to_string(),
             ..SessionMeta::default()
         }
+    }
+
+    #[test]
+    fn node_seed_without_dectcem_hides_the_cursor_on_windows() {
+        let frames = "\x1b[4;10Hword3\x1b[4;10Hword4";
+        assert_eq!(node_seed_hides_cursor(true, frames), cfg!(windows));
+        // A ptyd seed comes with a snapshot; an empty ring painted nothing.
+        assert!(!node_seed_hides_cursor(false, frames));
+        assert!(!node_seed_hides_cursor(true, ""));
+        // ConPTY's hide, a frame painted with a visible cursor, a newer Node host's preamble.
+        assert!(!node_seed_hides_cursor(true, "a\x1b[25lb"));
+        assert!(!node_seed_hides_cursor(true, "a\x1b[?25h"));
+        assert!(!node_seed_hides_cursor(true, "\x1b[?25la"));
+    }
+
+    #[test]
+    fn node_seed_head_skips_a_cut_sequence_of_a_wrapped_ring() {
+        let wrapped = |head: &str| format!("{head}{}", "x".repeat(NODE_RING_WRAPPED));
+        let cut = |head: &str| node_seed_head(wrapped(head).as_bytes());
+        assert_eq!(cut("135;255;0me\x1b[4;28Hx"), 11);
+        assert_eq!(cut("tle\x07rest\r\nnext"), 10);
+        assert_eq!(cut("\x1b[mabc"), 0);
+        // A ring that did not wrap holds the session's first byte: nothing is cut.
+        assert_eq!(node_seed_head(b"Last login: today\r\n\x1b[1m$ "), 0);
+        // Neither ESC nor a line feed near the head: keep it all.
+        assert_eq!(cut(""), 0);
     }
 
     #[test]

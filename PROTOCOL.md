@@ -769,7 +769,7 @@ after a `want:2` hello: §10.18.
   | `input` | `{sid, d}` | `true` (≤ 1 M chars; exited → error) |
   | `resize` | `{sid, cols, rows}` | `true` |
   | `kill` | `{sid}` | `true` — kills the process and removes the session (an `exit` event follows if it was running) |
-  | `buffer` | `{sid}` | `{session: Meta, buffer}` — the scrollback ring (≤ `scrollbackBytes` UTF-8 bytes) |
+  | `buffer` | `{sid}` | `{session: Meta, buffer}` — the scrollback ring (≤ `scrollbackBytes` UTF-8 bytes). Once the ring wrapped, the Node host starts it at a sequence boundary and puts the modes in force there first (cursor hidden, alternate screen, cursor keys, keypad, bracketed paste, mouse, focus, cursor shape), so it is no longer a byte-exact suffix of the output; ptyd answers its raw ring |
   | `meta` | `{sid, title?, mirrorWindowId?: string\|null}` | `true` |
   | `titles` | – | `{sessions: [{sid, titleSet, programTitle}]}` (Node host only, §10.17 "Program titles"): from then on this connection also gets `title` events |
   | `status` | – | `{pid, startedAt, version, protocol, sessions, live, clients}` |

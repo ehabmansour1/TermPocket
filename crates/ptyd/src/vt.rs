@@ -14,6 +14,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+use std::borrow::Cow;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -277,6 +278,66 @@ impl OscGuard {
     }
 }
 
+/// `ESC [ 25`: what Windows 10's built-in ConPTY sends to hide the cursor (`ESC [ 25 l`).
+const PLAIN_25: &[u8] = b"\x1b[25";
+
+/// Windows 10's built-in ConPTY hides the cursor with `CSI 25 l`: ANSI mode 25 (no `?`), which
+/// alacritty ignores (as xterm.js does), so the model would keep showing a cursor the program hid
+/// and every snapshot would say `visible`. This rewrites `ESC [ 25 l|h` to `ESC [ ? 25 l|h`
+/// before the parsers see it (ANSI mode 25 means nothing to either). The ring keeps the bytes as
+/// they came. A chunk that ends in a prefix of `ESC [ 25` keeps that prefix until the next chunk.
+#[derive(Default)]
+pub(crate) struct DectcemFix {
+    held: Vec<u8>,
+}
+
+impl DectcemFix {
+    /// `b` with every complete `ESC [ 25 l|h` rewritten (borrowed when there is nothing to do).
+    pub(crate) fn feed<'a>(&mut self, b: &'a [u8]) -> Cow<'a, [u8]> {
+        if self.held.is_empty() && !Self::touches(b) {
+            return Cow::Borrowed(b);
+        }
+        let mut out = Vec::with_capacity(b.len() + PLAIN_25.len() + 2);
+        for &byte in b {
+            self.push(byte, &mut out);
+        }
+        Cow::Owned(out)
+    }
+
+    /// Could `b` hold the sequence, or end in a prefix of it?
+    fn touches(b: &[u8]) -> bool {
+        b.windows(PLAIN_25.len()).any(|w| w == PLAIN_25)
+            || b.iter().rev().take(PLAIN_25.len()).any(|&c| c == 0x1b)
+    }
+
+    fn push(&mut self, byte: u8, out: &mut Vec<u8>) {
+        if !self.held.is_empty() {
+            if self.held.len() == PLAIN_25.len() {
+                if byte == b'l' || byte == b'h' {
+                    out.extend_from_slice(b"\x1b[?25");
+                    out.push(byte);
+                    self.held.clear();
+                    return;
+                }
+            } else if PLAIN_25.get(self.held.len()) == Some(&byte) {
+                self.held.push(byte);
+                return;
+            }
+            out.append(&mut self.held);
+        }
+        if byte == 0x1b {
+            self.held.push(byte);
+        } else {
+            out.push(byte);
+        }
+    }
+}
+
+/// Does `b` show or hide the cursor anywhere (DECTCEM, also ConPTY's `CSI 25 l`)?
+pub(crate) fn has_dectcem(b: &[u8]) -> bool {
+    b.windows(PLAIN_25.len()).any(|w| w == PLAIN_25) || b.windows(5).any(|w| w == b"\x1b[?25")
+}
+
 /// One session's VT model.
 pub(crate) struct Vt {
     /// `None` while poisoned.
@@ -286,6 +347,8 @@ pub(crate) struct Vt {
     margin_parser: Parser,
     /// Bounds the OSC strings both parsers see.
     guard: OscGuard,
+    /// ConPTY's `CSI 25 l` → `CSI ? 25 l` before both parsers.
+    dectcem: DectcemFix,
     queue: Arc<Mutex<String>>,
     cols: u16,
     rows: u16,
@@ -307,6 +370,7 @@ impl Vt {
             margins: Margins::full(rows),
             margin_parser: Parser::new(),
             guard: OscGuard::default(),
+            dectcem: DectcemFix::default(),
             queue,
             cols,
             rows,
@@ -325,12 +389,13 @@ impl Vt {
         let margin_parser = &mut self.margin_parser;
         let margins = &mut self.margins;
         let guard = &mut self.guard;
+        let b = self.dectcem.feed(b);
         let test_panic = std::mem::take(&mut self.test_panic);
         let fed = catch_unwind(AssertUnwindSafe(|| {
             if test_panic {
                 resume_unwind(Box::new("test-panic-vt"));
             }
-            guard.feed(b, |part| {
+            guard.feed(&b, |part| {
                 parser.advance(term, part);
                 margin_parser.advance(margins, part);
             });
@@ -425,13 +490,15 @@ impl Vt {
         }
         let (cols, rows, history) = (self.cols, self.rows, self.history);
         let queue = Arc::clone(&self.queue);
+        let mut dectcem = DectcemFix::default();
+        let ring = dectcem.feed(ring);
         let built = catch_unwind(AssertUnwindSafe(|| {
             let mut term = make_term(cols, rows, history, &queue);
             let mut parser = Processor::<StdSyncHandler>::new();
             let mut margin_parser = Parser::new();
             let mut margins = Margins::full(rows);
             let mut guard = OscGuard::default();
-            guard.feed(ring, |part| {
+            guard.feed(&ring, |part| {
                 parser.advance(&mut term, part);
                 margin_parser.advance(&mut margins, part);
             });
@@ -445,6 +512,7 @@ impl Vt {
                 self.margin_parser = margin_parser;
                 self.margins = margins;
                 self.guard = guard;
+                self.dectcem = dectcem;
                 true
             }
             Err(_) => {
@@ -615,6 +683,47 @@ mod tests {
         let vt = Vt::new(60_000, 60_000, 10);
         let term = vt.term().unwrap();
         assert_eq!((term.columns(), term.screen_lines()), (1000, 1000));
+    }
+
+    #[test]
+    fn conpty_plain_25l_hides_the_cursor() {
+        use alacritty_terminal::term::TermMode;
+        let shown = |vt: &Vt| vt.term().unwrap().mode().contains(TermMode::SHOW_CURSOR);
+        let mut vt = Vt::new(80, 24, HISTORY_LINES);
+        assert!(shown(&vt));
+        vt.feed(b"\x1b[?25h\x1b[25lframe");
+        assert!(!shown(&vt), "CSI 25 l");
+        vt.feed(b"\x1b[?25h");
+        assert!(shown(&vt));
+        // Split across chunks.
+        vt.feed(b"x\x1b[2");
+        vt.feed(b"5");
+        assert!(shown(&vt));
+        vt.feed(b"ly");
+        assert!(!shown(&vt), "split CSI 25 l");
+        // A rebuilt model reads the ring the same way.
+        vt.set_test_panic();
+        vt.feed(b"x");
+        assert!(vt.rebuild(b"\x1b[?25h\x1b[25l"));
+        assert!(!shown(&vt), "rebuilt");
+    }
+
+    #[test]
+    fn dectcem_fix_rewrites_only_csi_25() {
+        let mut f = DectcemFix::default();
+        assert_eq!(
+            &*f.feed(b"\x1b[2J\x1b[?25l\x1b[250m"),
+            b"\x1b[2J\x1b[?25l\x1b[250m"
+        );
+        assert_eq!(&*f.feed(b"a\x1b["), b"a");
+        assert_eq!(&*f.feed(b"1mb"), b"\x1b[1mb");
+        assert_eq!(&*f.feed(b"\x1b[25h\x1b[25lz"), b"\x1b[?25h\x1b[?25lz");
+        assert_eq!(&*f.feed(b"\x1b\x1b[25"), b"\x1b");
+        assert_eq!(&*f.feed(b"l"), b"\x1b[?25l");
+        assert!(matches!(f.feed(b"plain"), Cow::Borrowed(_)));
+        assert!(has_dectcem(b"a\x1b[25lb"));
+        assert!(has_dectcem(b"a\x1b[?25h"));
+        assert!(!has_dectcem(b"\x1b[4;10Hword"));
     }
 
     #[test]

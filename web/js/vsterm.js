@@ -37,6 +37,7 @@ import { attachRtl, rtlModeFor, getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL 
 import { createKeyBar, createCmdLine } from './termkeys.js';
 import { openExecLog } from './execlog.js';
 import { isDesktop } from './layout.js';
+import { createDectcemFix } from './termfix.js';
 
 export const MIRROR_PROFILE = 'TermPocket (mirrored)';
 
@@ -175,6 +176,7 @@ export function openVsTermView(ctx, t) {
   let followOut = true; // rows taller than the pane: keep the cursor row (prompt / TUI input) in view
   let stickRaf = 0;
   let modes = new Map(); // DEC private modes the stream set (mode → 'h' | 'l'), see CARRY_MODES
+  const dectcem = createDectcemFix(); // CSI 25 l/h → CSI ? 25 l/h across chunks
   let hadOutput = false;
   let noteDismissed = false;
   let dims = null; // { cols, rows } of the VS Code terminal, null = unknown
@@ -464,10 +466,11 @@ export function openVsTermView(ctx, t) {
       };
       cancelSnapshot();
       term.reset();
+      dectcem.reset();
       followOut = true;
       const snap = snapshotOf(r && r.snapshot);
       setDims(r && r.cols != null ? r.cols : snap && snap.cols, r && r.rows != null ? r.rows : snap && snap.rows);
-      const buf = r && typeof r.buffer === 'string' ? r.buffer : '';
+      const buf = dectcem.push(r && typeof r.buffer === 'string' ? r.buffer : '');
       modes = new Map();
       trackModes(buf);
       if (snap && snap.text) {
@@ -558,6 +561,8 @@ export function openVsTermView(ctx, t) {
   function write(d) {
     if (!d || !term) return;
     if (snapQueue) { snapQueue.push(d); return; } // the screen snapshot goes first
+    d = dectcem.push(d); // a Windows ConPTY hides the cursor with CSI 25 l (termfix.js)
+    if (!d) return;
     trackModes(d);
     if (!hadOutput || (info && !info.capturing)) {
       // Output is flowing (a new command started, so shell integration captures again).
