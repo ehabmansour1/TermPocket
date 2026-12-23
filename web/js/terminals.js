@@ -6,18 +6,15 @@ import {
 } from './ui.js';
 import { icon } from './icons.js';
 import { openTermView, confirmTerminalKill, hasFeature } from './termview.js';
-import { endedText, ownerLabel, isRestorable, sessionLabel, sessionTooltip, renamePrefill, canResetName } from './termseq.js';
+import {
+  endedText, ownerLabel, isRestorable, sessionLabel, sessionTooltip, renamePrefill, canResetName, shellChoices, shellChips,
+} from './termseq.js';
 import { openVsTermView, setMirrorDefault, MIRROR_PROFILE } from './vsterm.js';
 import { createDeck } from './deck.js';
 import { isDesktop, onLayoutChange } from './layout.js';
 
-const SHELLS = [
-  { label: 'Default', value: '' },
-  { label: 'PowerShell', value: 'powershell.exe' },
-  { label: 'PowerShell 7', value: 'pwsh.exe' },
-  { label: 'cmd', value: 'cmd.exe' },
-  { label: 'WSL', value: 'wsl.exe' },
-];
+/** pty.shells (the PC's shells, PROTOCOL §10.17) is asked at most this often for the New terminal sheet. */
+const SHELLS_TTL_MS = 60000;
 
 export function createTerminalsTab(panel, app) {
   const { conn, vs } = app;
@@ -27,6 +24,9 @@ export function createTerminalsTab(panel, app) {
   const winTerms = new Map(); // windowId → { terminals, loading, error }
   let openViewRef = null;
   let restoringAll = false;
+  /** The PC's shells (shellChoices of pty.shells; null: not asked yet, or an older PC) and when. */
+  let shellCache = null;
+  let shellCacheAt = 0;
   const pty2 = () => hasFeature(conn, 'pty2');
   /** The host renames with {reset:true} and sends Session.titleSet / programTitle (PROTOCOL §10.17). */
   const ptyTitle = () => hasFeature(conn, 'ptyTitle');
@@ -568,19 +568,68 @@ export function createTerminalsTab(panel, app) {
     return { cols, rows };
   }
 
+  /** The PC's shells (pty.shells), cached for SHELLS_TTL_MS; the cached value (maybe null) when asking fails. */
+  async function loadShellChoices() {
+    if (shellCacheAt && Date.now() - shellCacheAt < SHELLS_TTL_MS) return shellCache;
+    try {
+      shellCache = shellChoices(await conn.request('pty.shells', {}, { timeout: 5000 }));
+      shellCacheAt = Date.now();
+    } catch {
+      /* an older PC (E_NOMETHOD) or offline: the Windows set */
+    }
+    return shellCache;
+  }
+
   function newTerminalSheet() {
     if (!conn.online) { toast('Not connected to the PC', { type: 'warn' }); return; }
     const last = store.get('newTerm', { shell: '', cwd: '', windowId: '' });
     let shell = last.shell || '';
-    const shellChips = h('div', { class: 'chips' });
+    // The chips: "Default (<the PC's default>)", then the PC's own shells (pty.shells: Git Bash, PowerShell 7,
+    // WSL … as installed), the default one marked; the Windows set while they load or on an older PC.
+    let chips = shellChips(shellCache);
+    const shellChipsEl = h('div', { class: 'chips' });
     const customShell = h('input', { class: 'input mono', type: 'text', placeholder: 'or a custom shell / program path', autocomplete: 'off', spellcheck: false, autocapitalize: 'off' });
-    if (shell && !SHELLS.some((x) => x.value === shell)) customShell.value = shell;
-    const renderChips = () => setChildren(shellChips, SHELLS.map((o) => h('button', {
-      type: 'button', class: ['chip', o.value === shell && !customShell.value && 'active'],
-      onClick: () => { shell = o.value; customShell.value = ''; renderChips(); },
-    }, o.label)));
+    if (shell && !chips.some((x) => x.value === shell)) customShell.value = shell;
+    const makeDefault = h('div', { class: 'field-hint' });
+    const chosen = () => customShell.value.trim() || shell;
+    const renderChips = () => {
+      setChildren(shellChipsEl, chips.map((o) => h('button', {
+        type: 'button', class: ['chip', o.value === shell && !customShell.value && 'active'],
+        title: o.value || 'The shell set as default on the PC',
+        onClick: () => { shell = o.value; customShell.value = ''; renderChips(); },
+      }, o.isDefault ? `${o.label} · default` : o.label)));
+      // "Make default": the chosen shell becomes the PC's default for new terminals (pty.setDefaultShell).
+      const pick = chosen();
+      const known = chips.find((o) => o.value && o.value === pick);
+      const canSet = !!shellCache && !!pick && !(known && known.isDefault);
+      setChildren(makeDefault, canSet ? btn(`Make ${known ? known.label : pick} the default shell`, {
+        variant: 'ghost', small: true, onClick: () => setDefaultShell(pick),
+      }) : null);
+    };
+    async function setDefaultShell(path) {
+      try {
+        await conn.request('pty.setDefaultShell', { shell: path });
+        toast('New terminals on this PC now start this shell', { type: 'ok' });
+        shellCacheAt = 0;
+        const c = await loadShellChoices();
+        if (c) { chips = shellChips(c); renderChips(); }
+      } catch (err) {
+        toastError(err, 'Could not set the default shell');
+      }
+    }
     customShell.addEventListener('input', renderChips);
     renderChips();
+    // The last shell went into the custom field while only the Windows set was shown (Git Bash's path):
+    // once the PC's own list has it, its chip is selected instead.
+    const prefilled = customShell.value;
+    loadShellChoices().then((c) => {
+      if (!c) return;
+      chips = shellChips(c);
+      const listed = (v) => chips.some((x) => x.value === v);
+      if (prefilled && customShell.value === prefilled && listed(prefilled)) customShell.value = '';
+      else if (shell && !customShell.value && !listed(shell)) customShell.value = shell;
+      renderChips();
+    });
 
     // pty2: a Claude terminal = the shell plus `claude --session-id <uuid>` typed into it; after a
     // restart it resumes the same conversation.
@@ -612,7 +661,7 @@ export function createTerminalsTab(panel, app) {
       subtitle: 'Runs on the PC; survives disconnects',
       content: h('div', { class: 'form' },
         kindField,
-        h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Shell'), shellChips, customShell),
+        h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Shell'), shellChipsEl, customShell, makeDefault),
         h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Title'), titleIn),
         h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Folder'), cwdIn, cwdChips),
         vs.windows.length ? h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'VS Code'), winSel) : null,

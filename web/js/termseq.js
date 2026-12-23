@@ -5,6 +5,7 @@
 // back a delta, a snapshot or the raw ring, all with the reply's `seq`. Events that arrive while the
 // attach call is in flight are queued and only those after the reply's seq are applied; afterwards
 // every event at or below the last applied seq is dropped (a re-sent or overtaken chunk).
+// Also what the terminal views share: session names, and the shell menus built from pty.shells.
 //
 // Pure: no DOM, no connection (the agent's unit tests import this file in Node).
 
@@ -142,3 +143,75 @@ export function renamePrefill(s) {
  * terminal (Session.titleSet): the name then goes back to the program's title or the shell.
  */
 export const canResetName = (s, hasPtyTitle) => !!hasPtyTitle && !!s && typeof s === 'object' && s.titleSet === true;
+
+/* ------------------------------------------------------------------ shells (pty.shells) */
+
+/**
+ * The shells offered when the PC cannot list its own (no `pty.shells`: an older PC): the Windows set the
+ * phone always offered. `path` is what `pty.create {shell}` takes.
+ */
+export const FALLBACK_SHELLS = Object.freeze([
+  Object.freeze({ id: 'powershell', label: 'PowerShell', path: 'powershell.exe', args: [] }),
+  Object.freeze({ id: 'pwsh', label: 'PowerShell 7', path: 'pwsh.exe', args: [] }),
+  Object.freeze({ id: 'cmd', label: 'Command Prompt', path: 'cmd.exe', args: [] }),
+  Object.freeze({ id: 'wsl', label: 'WSL', path: 'wsl.exe', args: [] }),
+]);
+
+/**
+ * A `pty.shells` reply (PROTOCOL §10.17) → `{shells: [{id, label, path, args}], defaultId, defaultShell}` with
+ * the well-formed entries only (ids unique); null when the reply is not a list of shells (an older PC).
+ * `defaultId` is the entry new terminals start without a chosen shell (null: none of them, e.g. a custom
+ * program), `defaultShell` what config.json names.
+ */
+export function shellChoices(r) {
+  if (!r || typeof r !== 'object' || !Array.isArray(r.shells)) return null;
+  const shells = [];
+  for (const s of r.shells) {
+    if (!s || typeof s !== 'object') continue;
+    const id = trimmed(s.id);
+    const path = trimmed(s.path);
+    if (!id || !path || shells.some((x) => x.id === id)) continue;
+    const args = Array.isArray(s.args) ? s.args.filter((a) => typeof a === 'string') : [];
+    shells.push({ id, label: trimmed(s.label) || path, path, args });
+  }
+  const defaultId = typeof r.default === 'string' && shells.some((s) => s.id === r.default) ? r.default : null;
+  return { shells, defaultId, defaultShell: trimmed(r.defaultShell) || null };
+}
+
+/**
+ * The desktop terminal panel's "New Terminal: <shell>" entries (the "+" dropdown), in the PC's order, the
+ * default one marked: `[{id, path, label, isDefault}]`.
+ */
+export function newTerminalItems(choices) {
+  if (!choices || !Array.isArray(choices.shells)) return [];
+  return choices.shells.map((s) => {
+    const isDefault = s.id === choices.defaultId;
+    return { id: s.id, path: s.path, isDefault, label: `New Terminal: ${s.label}${isDefault ? ' (Default)' : ''}` };
+  });
+}
+
+/** "Set Default Shell…" quick pick items: `{label, description, detail, value}` (value = the path to store). */
+export function defaultShellPicks(choices) {
+  if (!choices || !Array.isArray(choices.shells)) return [];
+  return choices.shells.map((s) => ({
+    label: s.label,
+    description: s.id === choices.defaultId ? 'Default' : '',
+    detail: s.args.length ? `${s.path} ${s.args.join(' ')}` : s.path,
+    value: s.path,
+  }));
+}
+
+/**
+ * The phone's New terminal sheet: its shell chips `[{label, value, isDefault}]`. "Default" (value '': the
+ * PC's default shell, named when known) first, then the PC's shells, or FALLBACK_SHELLS when it cannot
+ * list them.
+ */
+export function shellChips(choices) {
+  const list = choices && Array.isArray(choices.shells) ? choices.shells : FALLBACK_SHELLS;
+  const defaultId = choices ? choices.defaultId : null;
+  const named = defaultId ? list.find((s) => s.id === defaultId) : null;
+  return [
+    { label: named ? `Default (${named.label})` : 'Default', value: '', isDefault: false },
+    ...list.map((s) => ({ label: s.label, value: s.path, isDefault: s.id === defaultId })),
+  ];
+}

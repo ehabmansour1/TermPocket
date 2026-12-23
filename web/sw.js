@@ -61,6 +61,7 @@ const CORE = [
   'js/wb/source-vscode.js',
   'js/wb/backend.js',
   'js/wb/folders.js',
+  'js/wb/newrepo.js',
   'js/wb/base.js',
   'js/wb/explorer.js',
   'js/wb/tabs.js',

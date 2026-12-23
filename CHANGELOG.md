@@ -6,6 +6,24 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 
 ## Unreleased
 
+### Added
+
+- **New Repository…** (Welcome › Start, File menu, the Explorer and Source Control views without a folder,
+  the palette, and the phone's folder picker): choose a folder of the PC and a name, then TermPocket creates
+  the folder, runs `git init` on `main`, writes a README.md (and a .gitignore template if you like), makes
+  the first commit and opens it. It can also create the repository on GitHub, private or public, and push
+  it, through GitHub CLI when it is signed in on the PC, else through a GitHub token kept in the PC's
+  keychain. Source Control offers **Publish to GitHub…** for a branch that is not on GitHub yet (also the
+  retry when GitHub failed). New commands: *Git: New Repository...*, *Git: Publish to GitHub...*,
+  *Git: Add GitHub Token...*, *Git: Remove GitHub Token*. Needs an updated TermPocket on the PC.
+- **Git Bash and the other shells of the PC** for new terminals. The desktop terminal panel's "+" dropdown
+  lists the PC's shells (*New Terminal: PowerShell / PowerShell 7 / Command Prompt / Git Bash / WSL*, zsh, bash
+  and fish on a Mac, as installed; the default one marked) and *Set Default Shell...* (also *Terminal: Select
+  Default Profile*); the phone's New terminal sheet shows the same shells and *Make … the default shell*. The
+  choice is `defaultShell` in config.json; it never changes on its own. Git Bash starts like VS Code starts it,
+  as a login shell (`--login -i`) that stays in the terminal's folder, titled "Git Bash" (its `MINGW64:/path`
+  prompt title is not shown as a program title). New methods `pty.shells` and `pty.setDefaultShell`.
+
 ### Fixed
 
 - Terminals on Windows 10 no longer show a block cursor hopping after the last thing a program redrew

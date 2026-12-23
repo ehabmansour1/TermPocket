@@ -176,4 +176,35 @@ describe('40 git', { skip }, () => {
     assert.equal((await a.call('git.status', { ws: info.ws })).repos.length, 1);
     await rejectsWith(a.call('git.init', { ws: info.ws }), 'E_EXISTS', /already a Git repository/);
   });
+
+  // Local only: conformance never calls git.github.* (no GitHub, no keychain in tp-svc).
+  test('createRepo: a new folder with its first commit, opened as a workspace; E_EXISTS, E_BADPARAM', async () => {
+    const parent = path.join(stack.work, 'new-repos');
+    fs.mkdirSync(parent, { recursive: true });
+    const target = path.join(fs.realpathSync.native(parent), 'demo');
+    const r = await a.call('git.createRepo', { parent, name: 'demo', description: 'A demo', gitignore: 'node' });
+    assert.ok(samePath(r.path, target), `${r.path} vs ${target}`);
+    assert.equal(r.branch, 'main');
+    assert.match(r.commit, /^[0-9a-f]{40}$/);
+    assert.equal(typeof r.ws, 'string');
+    assert.equal(r.info.ws, r.ws);
+    assert.equal(r.info.isGit, true);
+    assert.ok(fs.existsSync(path.join(target, '.git')));
+    assert.equal(fs.readFileSync(path.join(target, 'README.md'), 'utf8'), '# demo\n\nA demo\n');
+    assert.match(fs.readFileSync(path.join(target, '.gitignore'), 'utf8'), /^node_modules\/$/m);
+    assert.equal(git(target, stack.gitEnv, 'rev-parse', 'HEAD'), r.commit);
+    assert.equal(git(target, stack.gitEnv, 'log', '-1', '--format=%s'), 'Initial commit');
+    const st = await a.call('git.status', { ws: r.ws });
+    assert.equal(st.repos.length, 1);
+    assert.equal(st.repos[0].branch, 'main');
+    assert.equal(st.repos[0].commit, r.commit);
+    assert.deepEqual(st.repos[0].changes, []);
+
+    await rejectsWith(a.call('git.createRepo', { parent, name: 'demo' }), 'E_EXISTS', /already exists/);
+    await rejectsWith(a.call('git.createRepo', { parent, name: 'a b' }), 'E_BADPARAM');
+    await rejectsWith(a.call('git.createRepo', { parent, name: 'x.git' }), 'E_BADPARAM');
+    await rejectsWith(a.call('git.createRepo', { parent: 'relative', name: 'demo2' }), 'E_BADPARAM');
+    assert.ok(!fs.existsSync(path.join(parent, 'a b')));
+    assert.ok(!fs.existsSync(path.join(parent, 'x.git')));
+  });
 });

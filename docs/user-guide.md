@@ -93,9 +93,12 @@ The same app adapts to the device. The **desktop layout** turns on by itself whe
 
 ## Terminals
 
-- **New terminal:** Default (`defaultShell` from `config.json`, `powershell.exe` unless you change it),
-  PowerShell, PowerShell 7, cmd or WSL, optionally in a folder and optionally opened in a VS Code window
-  as a mirrored terminal.
+- **New terminal:** Default (`defaultShell` from `config.json`, `powershell.exe` unless you change it)
+  or one of the PC's shells (PowerShell, PowerShell 7, Command Prompt, Git Bash, WSL as installed; zsh,
+  bash, fish on a Mac), optionally in a folder and optionally opened in a VS Code window as a mirrored
+  terminal. "Make … the default shell" under the shells, or "Set Default Shell..." in the desktop terminal
+  panel's "+" dropdown, changes `defaultShell`. Git Bash starts as a login shell (`--login -i`) in the
+  chosen folder.
 - **Phone view:** xterm.js with an extra-keys row (Esc, Tab, sticky Ctrl and Alt, ↑ ↓ ← →, Home, End,
   PgUp, PgDn, `|` `~` `/` `-`, ^C), font size − / +, *Fit* (resizes the PC terminal to the phone) and a
   command box (sends the text plus Enter). Sticky Ctrl / Alt: tap = next key, tap again = lock, third
@@ -264,6 +267,41 @@ the title bar.
   and before answering, so you see current changes.
 - Files that are not valid UTF-8 open read-only; untitled documents can be edited but not saved from the
   phone (that would open a Save As dialog on the PC).
+
+### New Repository (on the PC, and on GitHub if you like)
+
+**New Repository…** makes a new Git repository in a folder of the PC you choose, with the name you choose.
+Find it on the Welcome page (Start), in the File menu, in the Explorer and Source Control views while no
+folder is open, in the Command Palette (*Git: New Repository...*) and, on the phone, in the Code tab's
+folder picker next to *Open Folder…*.
+
+1. **Where:** the folder that will hold the new one (the folder dialog on This PC, else the PC's folders).
+2. **Name:** letters, digits, `.`, `-` and `_` (at most 100 characters). Names Windows reserves (`CON`,
+   `NUL`, `COM1` …), names ending in `.git` or `.`, and folders that already exist are refused.
+3. **Start files:** README.md (recommended), README.md plus a .gitignore for Node.js, Python, Rust, Go,
+   Java or .NET, or no files (an empty first commit).
+4. **GitHub:** also create a **private** or **public** repository on GitHub, or only on this PC.
+5. **Confirm:** the summary names the folder, the files and the GitHub repository; a public one is
+   confirmed with *Create Public Repository*.
+
+TermPocket then creates the folder, runs `git init` on the branch `main`, writes the files, makes the first
+commit ("Initial commit"), creates the GitHub repository and pushes, and opens the new folder.
+
+- **Git's name and email:** if Git on the PC does not know them yet, TermPocket asks once and sets them for
+  the PC (`git config --global`).
+- **Inside another repository:** a folder inside an existing repository is only used after you confirm.
+- **GitHub sign-in:** TermPocket uses **GitHub CLI** when it is installed and signed in on the PC
+  (*Sign in with GitHub CLI…* runs `gh auth login` in a terminal of the PC; choose *Check again* after).
+  Without it, *Add a GitHub token…*: a fine-grained token with Administration and Contents set to Read and
+  write, or a classic token with the `repo` scope. The token is kept in the PC's keychain, is never shown
+  again and is only used to create repositories and push them. *Git: Remove GitHub Token* forgets it.
+- **When GitHub fails** (offline, a name already taken, sign-in expired), the repository stays on the PC:
+  choose *Retry GitHub*, *Choose another GitHub name…*, *Add a GitHub token…*, or open the folder without
+  GitHub. Later, Source Control shows **This branch is not on GitHub yet. Publish to GitHub…** for a branch
+  without an upstream (also *Git: Publish to GitHub...*).
+- Repositories are created on your own GitHub account (not an organisation). Publishing needs Git 2.31 or
+  newer on the PC. A PC with an older TermPocket answers "Update TermPocket on this PC to create
+  repositories."
 
 ## Upload / Get: move changes between your computers
 

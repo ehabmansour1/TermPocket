@@ -333,7 +333,7 @@ another folder). Restart the agent after a change.
 | `port` | `8765` | Agent port (env `TERMPOCKET_PORT`) |
 | `host` | `127.0.0.1` | Bind address (env `TERMPOCKET_HOST`). Keep the loopback default with `tailscale serve` |
 | `token` | random | Pairing token. Delete the key and restart to make a new one — this unpairs every phone |
-| `defaultShell` | `powershell.exe` | Shell for new terminals |
+| `defaultShell` | `powershell.exe` | Shell for new terminals (also set from the app: *Set Default Shell...* in the terminal panel's "+" menu) |
 | `scrollbackBytes` | `262144` | No effect since the TermPocket app hosts the terminals (kept for older agents) |
 | `screen` | `{fps: 2, quality: 50, maxWidth: 1280}` | Default screen-stream settings |
 | `publicUrl` | – | Base URL of the pairing link and QR code (env `TERMPOCKET_PUBLIC_URL`); detected from `tailscale serve` or `relay.json` when not set |

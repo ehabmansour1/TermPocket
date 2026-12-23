@@ -513,9 +513,16 @@ fn start_ticks(ctx: &Arc<Ctx>) {
     // Busy, Claude and cwd scans: every 2 s while active, else every 30 s (§4.8).
     thread(ctx, "tp-ptyd-scan", |ctx| {
         let mut last = Instant::now();
+        let mut checked = Instant::now();
         loop {
             std::thread::sleep(SCAN_FAST);
-            let active = ctx.reg.recently_active(SCAN_FAST);
+            // Activity since the previous check, not only in the last 2 s: the scan itself and
+            // the sleep take longer than 2 s together, so output that came while the previous
+            // scan ran (a `cd` finishing after its cwd read) would otherwise wait for the 30 s
+            // tick.
+            let window = checked.elapsed().max(SCAN_FAST);
+            checked = Instant::now();
+            let active = ctx.reg.recently_active(window);
             if active || last.elapsed() >= SCAN_SLOW {
                 last = Instant::now();
                 ctx.reg.scan(&ctx);

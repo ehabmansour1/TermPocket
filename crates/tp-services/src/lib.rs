@@ -18,6 +18,8 @@ mod buffer;
 mod error;
 mod fs;
 mod git;
+mod github;
+mod gitnew;
 mod gitparse;
 mod params;
 mod pathsafe;
@@ -30,6 +32,7 @@ mod ptysess;
 mod rooms;
 mod rpc;
 mod search;
+mod shells;
 mod state;
 mod svccore;
 mod sync;
@@ -65,6 +68,15 @@ pub use crate::synckey::{code_from_stored, generate_stored, kid_from_stored, sto
 /// Gives the sync key's stored form (`v1.<kid>.<b64url>`), `Ok(None)` when there is none, or
 /// `Err` when it cannot be read now (a locked keychain). Called lazily, never with a lock held.
 pub type SyncKeyFn = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
+
+/// Secrets the host keeps in the OS keychain for the services (the GitHub token, name
+/// `"github"`). Called lazily (a keychain prompt must not appear at start), never with a services
+/// lock held; values are never logged.
+pub trait SecretStore: Send + Sync {
+    fn load(&self, name: &str) -> Result<Option<String>, String>;
+    fn store(&self, name: &str, value: &str) -> Result<(), String>;
+    fn forget(&self, name: &str) -> Result<(), String>;
+}
 
 /// How to start the services.
 pub struct Config {
@@ -213,6 +225,12 @@ impl Services {
     /// at most once a minute while it fails).
     pub fn set_key_provider(&self, f: SyncKeyFn) {
         syncstore::set_provider(&self.inner.core, f);
+    }
+
+    /// Where the GitHub token is kept (`git.github.setToken`): read on its first use, not now.
+    /// Without one (`tp-svc`), `setToken` gives E_GH_NOSTORE.
+    pub fn set_secret_store(&self, store: Arc<dyn SecretStore>) {
+        github::set_store(&self.inner.core, store);
     }
 
     /// A new sync key (stored form), or none. Returns its kid. When the kid changes, what was

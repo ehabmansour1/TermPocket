@@ -61,13 +61,14 @@ export function forgetWorkspace(conn, ws) {
 /* ------------------------------------------------------------------ remote folder picker */
 
 /**
- * pickRemoteFolder({conn, quickPick, notify, title?}) → Promise<string|null>: a folder of the PC
- * the connection goes to, browsed step by step: fs.roots first, then fs.list {path, dirsOnly:true}
- * with "⬆ ..", "✓ Open this folder" and the subfolders. null when cancelled.
+ * pickRemoteFolder({conn, quickPick, notify, title?, chooseLabel?}) → Promise<string|null>: a folder
+ * of the PC the connection goes to, browsed step by step: fs.roots first, then fs.list {path,
+ * dirsOnly:true} with "⬆ ..", "✓ Open this folder" (chooseLabel; the phone's picker keys on its ✓)
+ * and the subfolders. null when cancelled.
  * quickPick(items, {placeholder, title}) → the chosen item or null (items: {label, description?,
  * icon?, value}); notify(message, {severity}) reports errors.
  */
-export async function pickRemoteFolder({ conn, quickPick, notify, title = 'Open Folder' } = {}) {
+export async function pickRemoteFolder({ conn, quickPick, notify, title = 'Open Folder', chooseLabel = '✓ Open this folder' } = {}) {
   const say = (msg) => { try { if (notify) notify(msg, { severity: 'error' }); } catch { /* ignore */ } };
   let path = null; // null: the list of roots
   for (let step = 0; step < 1000; step++) {
@@ -106,7 +107,7 @@ export async function pickRemoteFolder({ conn, quickPick, notify, title = 'Open 
       .filter((e) => e && typeof e.name === 'string' && e.type === 'dir');
     const items = [
       { label: '⬆ ..', description: up || 'All folders of the PC', value: { go: up } },
-      { label: '✓ Open this folder', description: here, value: { open: here } },
+      { label: chooseLabel, description: here, value: { open: here } },
       ...dirs.map((e) => ({ label: e.name, icon: 'folder', value: { go: joinFolder(here, e.name) } })),
     ];
     if (listing && listing.truncated) {
@@ -225,12 +226,12 @@ function ago(ts) {
 }
 
 /**
- * noFolderViews({openFolder, recent, openRecent, clone?, useVscode?}) → the Explorer and Source
- * Control views of the PWA's workbench while no folder is open: an Open Folder button and the
- * PC's Recent folders. recent() → Promise<RecentEntry[]>, openRecent(ws), openFolder(); clone()
- * and useVscode() add their buttons when given.
+ * noFolderViews({openFolder, recent, openRecent, clone?, newRepo?, useVscode?}) → the Explorer and
+ * Source Control views of the PWA's workbench while no folder is open: an Open Folder button and
+ * the PC's Recent folders. recent() → Promise<RecentEntry[]>, openRecent(ws), openFolder(); clone(),
+ * newRepo() and useVscode() add their buttons when given.
  */
-export function noFolderViews({ openFolder, recent, openRecent, clone, useVscode } = {}) {
+export function noFolderViews({ openFolder, recent, openRecent, clone, newRepo, useVscode } = {}) {
   const run = (fn) => { Promise.resolve().then(fn).catch((err) => console.warn('[termpocket] folder action failed', err)); };
   const view = (id, title, icon, order, kb, lines) => ({
     id, title, icon, order, kb,
@@ -265,6 +266,7 @@ export function noFolderViews({ openFolder, recent, openRecent, clone, useVscode
         el('div', { class: 'tpw-view-actions' },
           el('button', { type: 'button', class: 'wb-btn primary', onClick: () => run(() => openFolder && openFolder()) }, 'Open Folder'),
           typeof clone === 'function' ? el('button', { type: 'button', class: 'wb-btn secondary', onClick: () => run(() => clone()) }, 'Clone Repository') : null,
+          typeof newRepo === 'function' ? el('button', { type: 'button', class: 'wb-btn secondary', onClick: () => run(() => newRepo()) }, 'New Repository') : null,
           typeof useVscode === 'function' ? el('button', { type: 'button', class: 'wb-btn secondary', onClick: () => run(() => useVscode()) }, 'Use a VS Code Window Instead') : null),
         recentBox));
       load();

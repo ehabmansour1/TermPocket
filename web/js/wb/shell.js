@@ -620,6 +620,7 @@ export function createWorkbench(rootEl, app, opts = {}) {
     ['File', [
       ['explorer.newFile', 'New File...'], ['explorer.newFolder', 'New Folder...'], ['termpocket.newWindow', 'New Window'], 'sep',
       ['workbench.action.files.openFolder', 'Open Folder...'], ['termpocket.cloneRepository', 'Clone Repository...'],
+      ['termpocket.newRepository', 'New Repository...'],
       ['termpocket.openThroughVscode', 'Open through a VS Code Window...'],
       ['termpocket.useWorkspaceSource', 'Back to This PC (Folders and Terminals)'], 'sep',
       ['workbench.action.files.save', 'Save'], ['workbench.action.files.saveAll', 'Save All'], 'sep',

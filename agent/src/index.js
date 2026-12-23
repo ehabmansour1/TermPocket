@@ -23,6 +23,7 @@ import { createDeviceStore } from './devices.js';
 import { createPairing } from './pairing.js';
 import { createRelayAdmin } from './relayAdmin.js';
 import { createPtyFacade } from './ptyFacade.js';
+import { createShellSettingHandlers } from './shellSetting.js';
 import { createVscodeHub } from './vscodeHub.js';
 import { loadRelayConfig, startRelayClient } from './relayClient.js';
 import { createLogRing, redactSecrets } from './monitor.js';
@@ -515,7 +516,9 @@ async function main() {
     log: log.child('relay'),
   });
 
-  const handlerSets = [pty, hub, system, screen, svc, relayAdmin].filter(Boolean);
+  // pty.setDefaultShell: `defaultShell` in config.json (the engine owns the file; the services read it).
+  const shellSetting = createShellSettingHandlers({ config, log: log.child('pty') });
+  const handlerSets = [pty, shellSetting, hub, system, screen, svc, relayAdmin].filter(Boolean);
   disposables.push(...handlerSets, { dispose: () => stopRelay() }, pairing, devices);
   if (syncNet) disposables.push(syncNet);
 

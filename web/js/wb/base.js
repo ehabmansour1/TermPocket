@@ -51,6 +51,7 @@ const CODICONS = {
   'loading': 0xeb19, 'circle-large-outline': 0xebb5, 'list-tree': 0xeb86, 'list-flat': 0xeb84,
   menu: 0xeb94, 'debug-disconnect': 0xead0, vm: 0xea7a, 'lock': 0xea75, 'go-to-search': 0xec32, 'arrow-up': 0xeaa1,
   'arrow-down': 0xea9a, filter: 0xeaf1, 'run-all': 0xeb9e, 'cloud-upload': 0xeac3, cloud: 0xebaa, 'cloud-download': 0xeac2,
+  repo: 0xea62, github: 0xea84,
 };
 
 /** VS Code codicon as a <span class="codicon"> (needs Monaco's CSS for the font). */
@@ -561,12 +562,13 @@ export function highlight(text, positions = [], cls = 'wb-hl') {
 /**
  * Minimal VS Code quick pick (used for window switching and as the fallback when the palette
  * module is not installed). items: [{label, description?, detail?, kb?, icon?, separator?, value}]
- * or an async function (query) → items. Resolves with the chosen item, or null.
+ * or an async function (query) → items. Resolves with the chosen item, or null. password: the input
+ * hides what is typed (a secret such as a token).
  */
-export function quickPick(items, { placeholder = '', value = '', title, onType, matchOnDescription = true } = {}) {
+export function quickPick(items, { placeholder = '', value = '', title, onType, matchOnDescription = true, password = false } = {}) {
   return new Promise((resolve) => {
     const prevFocus = document.activeElement;
-    const input = h('input', { class: 'wb-qi-input', type: 'text', placeholder, spellcheck: false, autocomplete: 'off', 'aria-label': placeholder || 'Quick input' });
+    const input = h('input', { class: 'wb-qi-input', type: password ? 'password' : 'text', placeholder, spellcheck: false, autocomplete: 'off', 'aria-label': placeholder || 'Quick input' });
     input.value = value;
     const list = h('div', { class: 'wb-qi-list', role: 'listbox' });
     const box = h('div', { class: 'wb-qi', role: 'dialog' },

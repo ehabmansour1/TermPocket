@@ -21,6 +21,10 @@ import { isWsWindow } from './conn.js';
 import { deviceName } from './device.js';
 import { createWorkspaceSource } from './wb/backend.js';
 import { pickRemoteFolder, openWorkspace, loadRecent, noFolderViews, cloneRepository, folderName } from './wb/folders.js';
+import {
+  newRepository, publishRepository, addGitHubToken, removeGitHubToken, desktopRepoUi, remoteParentPicker,
+  startTerminal, isGitHubUrl, repoSupported,
+} from './wb/newrepo.js';
 import { openTermView } from './termview.js';
 import { createDeck } from './deck.js';
 import { isDesktop, onLayoutChange } from './layout.js';
@@ -53,11 +57,15 @@ export function createCodeTab(panel, app) {
   app.machineName = () => (conn.info && conn.info.hostname) || 'the PC';
   app.openFolder = () => openFolderWb().catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
   app.clone = () => cloneWb().catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
+  app.newRepo = () => newRepoWb().catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
+  app.publishRepo = (p) => publishRepoWb(p).catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
   /** The PC can open folders without VS Code (its file services are connected). */
   const hasFolders = () => {
     const f = (conn.info && Array.isArray(conn.info.features)) ? conn.info.features : [];
     return f.includes('fs') && f.includes('workspace');
   };
+  /** … and has Git through them (New Repository, Publish to GitHub). */
+  const hasGit = () => hasFolders() && conn.info.features.includes('git');
   const wsPrefKey = () => `${WS_PREF}${(conn.info && conn.info.machineId) || ''}`;
   let recentFolders = null; // workspace.recent, for the classic view's picker
   let windowId = null;
@@ -189,6 +197,7 @@ export function createCodeTab(panel, app) {
         recent: () => loadRecent(conn),
         openRecent: (id) => switchWbFolder(id),
         clone: () => app.clone(),
+        newRepo: () => app.newRepo(),
         useVscode: () => useVscodeSource(),
       }),
     });
@@ -202,6 +211,19 @@ export function createCodeTab(panel, app) {
     if (wbKind === 'workspace') {
       reg('workbench.action.files.openFolder', 'Open Folder...', () => app.openFolder(), { category: 'File' });
       reg('termpocket.cloneRepository', 'Clone Repository...', () => app.clone(), { category: 'Git' });
+      if (hasGit()) {
+        const repoUi = () => desktopRepoUi(w);
+        const report = (err) => wbNotify(err && err.message ? err.message : String(err), 'error');
+        reg('termpocket.newRepository', 'New Repository...', () => app.newRepo(), { category: 'Git' });
+        if (wbWs) {
+          // Source Control's own command knows the active repository; without it, the folder's.
+          reg('termpocket.publishToGitHub', 'Publish to GitHub...', () => (w.commands.get('termpocket.scm.publish')
+            ? w.commands.run('termpocket.scm.publish')
+            : app.publishRepo({ ws: wbWs })), { category: 'Git' });
+        }
+        reg('termpocket.github.addToken', 'Add GitHub Token...', () => addGitHubToken({ conn, ui: repoUi() }).catch(report), { category: 'Git' });
+        reg('termpocket.github.removeToken', 'Remove GitHub Token', () => removeGitHubToken({ conn, ui: repoUi() }).catch(report), { category: 'Git' });
+      }
       reg('termpocket.openThroughVscode', 'Open through a VS Code Window...', () => useVscodeSource(), { category: 'File' });
       if (wbWs) reg('workbench.action.closeFolder', 'Close Folder', () => switchWbFolder(null), { category: 'File' });
     } else {
@@ -304,6 +326,44 @@ export function createCodeTab(panel, app) {
       pickFolder: () => pickRemoteFolder({ conn, quickPick: (items, o) => w.quickPick(items, o), notify: (m, o) => w.notify(m, o) }),
       ws: wbWs,
       onTerminal: () => { try { w.panel.show('terminal', { focus: true }); } catch { /* no terminal panel */ } },
+    });
+  }
+
+  /* -------------------------------------------------- new repository / GitHub (newrepo.js) */
+
+  /** "Open on GitHub": only https://github.com/ links, in a new browser tab. */
+  function openGitHubUrl(url) {
+    if (isGitHubUrl(url)) window.open(url, '_blank', 'noopener');
+  }
+
+  /** gh auth login (a fixed command) in a new terminal of the PC, shown in the workbench's panel. */
+  async function wbTerminal(w, cmd, { cwd } = {}) {
+    await startTerminal(conn, cmd, { cwd, ws: wbWs });
+    try { w.panel.show('terminal', { focus: true }); } catch { /* no terminal panel */ }
+  }
+
+  /** New Repository… (workbench): then the new folder is shown in the workbench. */
+  async function newRepoWb() {
+    const w = wb;
+    if (!w || !hasGit()) { wbNotify('New Repository needs the desktop layout and a PC that can open folders.'); return null; }
+    return newRepository({
+      conn,
+      ui: desktopRepoUi(w),
+      pickParent: remoteParentPicker({ conn, quickPick: (items, o) => w.quickPick(items, o), notify: (m, o) => w.notify(m, o) }),
+      open: async ({ ws }) => { lsSet(SOURCE_PREF, null); await switchWbFolder(ws); },
+      openTerminal: (cmd, o) => wbTerminal(w, cmd, o),
+      openUrl: openGitHubUrl,
+    });
+  }
+
+  /** Publish to GitHub… (workbench, Source Control) for a repository of the open folder. */
+  async function publishRepoWb({ ws, root = null } = {}) {
+    const w = wb;
+    if (!w || !hasGit()) { wbNotify('Publishing to GitHub needs a PC that can open folders.'); return null; }
+    return publishRepository({
+      conn, ui: desktopRepoUi(w), ws: ws || wbWs, root,
+      openTerminal: (cmd, o) => wbTerminal(w, cmd, o),
+      openUrl: openGitHubUrl,
     });
   }
 
@@ -525,6 +585,9 @@ export function createCodeTab(panel, app) {
             };
           }),
           { label: 'Open Folder…', sub: 'Browse the folders of the PC', iconName: 'plus', onSelect: () => openFolderClassic() },
+          hasGit() && repoSupported(conn)
+            ? { label: 'New Repository…', sub: 'A new folder with Git, also on GitHub', iconName: 'plus', onSelect: () => newRepoClassic() }
+            : null,
         ],
       });
     }
@@ -549,8 +612,9 @@ export function createCodeTab(panel, app) {
   }
 
   /**
-   * A quick pick for the phone (folders.js pickRemoteFolder): a bottom sheet with one row per item.
-   * Resolves with the chosen item, or null when dismissed.
+   * A quick pick for the phone (folders.js pickRemoteFolder, newrepo.js): a bottom sheet with one row
+   * per item; an item whose value is null is an information line, not a choice. Resolves with the
+   * chosen item, or null when dismissed.
    */
   function phonePick(items, { title, placeholder } = {}) {
     return new Promise((resolve) => {
@@ -559,13 +623,14 @@ export function createCodeTab(panel, app) {
         let settled = false;
         const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
         const rows = (Array.isArray(list) ? list : []).filter(Boolean);
-        const iconOf = (it) => (it.icon === 'home' ? 'home' : /^⬆/.test(it.label) ? 'folderUp' : /^✓/.test(it.label) ? 'checkCircle' : 'folder');
+        const iconOf = (it) => (it.value == null ? 'info' : it.icon === 'home' ? 'home' : /^⬆/.test(it.label) ? 'folderUp'
+          : /^✓/.test(it.label) ? 'checkCircle' : it.icon === 'folder' ? 'folder' : 'chevron');
         sheet({
           title: title || 'Select', subtitle: placeholder || null, cls: 'action-sheet',
           onClose: () => { if (!picking) finish(null); },
           content: (api) => h('div', { class: 'action-list' }, rows.map((it) => h('button', {
-            type: 'button', class: 'action-item',
-            onClick: () => { picking = true; api.close().then(() => finish(it)); },
+            type: 'button', class: 'action-item', disabled: it.value == null,
+            onClick: () => { if (it.value == null) return; picking = true; api.close().then(() => finish(it)); },
           },
           icon(iconOf(it), { size: 20 }),
           h('span', { class: 'action-labels' }, h('span', { class: 'action-label' }, it.label),
@@ -573,6 +638,41 @@ export function createCodeTab(panel, app) {
         });
       }, () => resolve(null));
     });
+  }
+
+  /** newrepo.js's `ui` on the phone: sheets, prompt / confirm dialogs and toasts. */
+  function phoneRepoUi() {
+    const lines = (text) => String(text || '').split('\n').filter(Boolean).map((line) => h('div', null, line));
+    return {
+      pick: (items, o) => phonePick(items, o),
+      text: ({ title, placeholder, value, validate, secret } = {}) => promptDialog({ title, message: placeholder, value, validate, secret }),
+      confirm: ({ message, detail, confirmLabel, type } = {}) => confirmDialog({
+        title: message, message: detail ? lines(detail) : null, confirmText: confirmLabel || 'OK',
+        danger: type === 'warning', iconName: type === 'warning' ? 'alert' : undefined,
+      }),
+      notify: (message, { severity = 'info', actions = [], timeout } = {}) => {
+        const a = Array.isArray(actions) && actions[0];
+        const remove = toast(message, {
+          type: severity === 'error' ? 'err' : severity === 'warning' ? 'warn' : 'info', timeout,
+          action: a ? { label: a.label, onClick: () => { try { a.run(); } catch (err) { console.warn('[termpocket]', err); } } } : undefined,
+        });
+        return { close: () => remove() };
+      },
+    };
+  }
+
+  /** New Repository… in the classic view: then the new folder is shown as 'ws:<ws>'. */
+  async function newRepoClassic() {
+    try {
+      const ui = phoneRepoUi();
+      await newRepository({
+        conn,
+        ui,
+        pickParent: remoteParentPicker({ conn, quickPick: phonePick, notify: (m) => toast(m, { type: 'warn' }) }),
+        open: ({ ws }) => { recentFolders = null; selectWindow(`ws:${ws}`); },
+        openUrl: openGitHubUrl,
+      });
+    } catch (err) { toastError(err, 'Could not create the repository'); }
   }
 
   /** Open Folder… in the classic view: the remote picker, workspace.open, then show it as 'ws:<ws>'. */

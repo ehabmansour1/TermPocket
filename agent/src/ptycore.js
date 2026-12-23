@@ -38,8 +38,31 @@ export const clampInt = (v, min, max, dflt) => {
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : dflt;
 };
 
+/** The folders that hold WSL's `bash.exe` launcher (lower case). */
+const WSL_BASH_DIRS = ['\\system32\\', '\\sysnative\\', '\\syswow64\\', '\\windowsapps\\'];
+
+/**
+ * Git for Windows' bash (`…\Git\bin\bash.exe`), as ptyd's `shell::is_git_bash`: Windows only, a path (a bare
+ * `bash.exe` is WSL's launcher, which PATH finds first in System32) to a bash.exe outside WSL's folders.
+ */
+export function isGitBash(shell, platform = process.platform) {
+  if (platform !== 'win32') return false;
+  const t = String(shell ?? '').trim().replace(/^"+|"+$/g, '');
+  if (!/[\\/]/.test(t)) return false;
+  const name = t.split(/[\\/]/).pop().toLowerCase();
+  if (name !== 'bash.exe' && name !== 'bash') return false;
+  const lower = t.toLowerCase().replace(/\//g, '\\');
+  return !WSL_BASH_DIRS.some((dir) => lower.includes(dir));
+}
+
+/** Variables a shell needs on top of the base environment (Git Bash's login profile keeps the folder). */
+export function shellEnv(shell, platform = process.platform) {
+  return isGitBash(shell, platform) ? { CHERE_INVOKING: '1' } : {};
+}
+
 /** Friendly default title for a shell executable. */
 export function shellTitle(shell) {
+  if (isGitBash(shell)) return 'Git Bash';
   const base = path.basename(String(shell)).toLowerCase().replace(/\.(exe|cmd|bat)$/, '');
   switch (base) {
     case 'powershell':
@@ -57,7 +80,9 @@ export function shellTitle(shell) {
   }
 }
 
-export function defaultArgs(shell) {
+/** `-NoLogo` for PowerShell, `--login -i` for Git Bash (a login shell, as VS Code starts it), else none. */
+export function defaultArgs(shell, platform = process.platform) {
+  if (isGitBash(shell, platform)) return ['--login', '-i'];
   const base = path.basename(String(shell)).toLowerCase();
   if (base === 'powershell.exe' || base === 'powershell' || base === 'pwsh.exe' || base === 'pwsh') return ['-NoLogo'];
   return [];
@@ -353,7 +378,13 @@ export function cleanTitle(raw) {
   return t || null;
 }
 
-/** A title the shell or ConPTY sets (a drive path to an executable, or the shell's own name): no program title. */
+/** `$MSYSTEM:$PWD` (`MINGW64:/c/Users/me`), the title Git Bash's prompt sets at every prompt. */
+const MSYS_PROMPT_TITLE = /^(MINGW64|MINGW32|UCRT64|CLANG64|CLANG32|CLANGARM64|MSYS):[/~]/;
+
+/**
+ * A title the shell or ConPTY sets (a drive path to an executable, the shell's own name, or Git Bash's
+ * `$MSYSTEM:$PWD` prompt title): no program title.
+ */
 export function isShellTitle(title, shell) {
   const at = title.indexOf(': ');
   if (at >= 0 && !/[\\/:]/.test(title.slice(0, at)) && EXE_PATH.test(title.slice(at + 2))) return true;
@@ -364,6 +395,7 @@ export function isShellTitle(title, shell) {
       .pop()
       .toLowerCase()
       .replace(/\.exe$/, '');
+  if (!!shell && base(shell) === 'bash' && MSYS_PROMPT_TITLE.test(title)) return true;
   return !!shell && base(title) === base(shell);
 }
 
@@ -576,7 +608,7 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
       const rows = clampInt(a.rows, 1, 500, DEFAULT_ROWS);
       const title = typeof a.title === 'string' && a.title.trim() ? a.title.trim().slice(0, 200) : shellTitle(shell);
       const baseEnv = a.env && typeof a.env === 'object' ? a.env : process.env;
-      const env = { ...baseEnv, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
+      const env = { ...baseEnv, ...shellEnv(shell), TERM: 'xterm-256color', COLORTERM: 'truecolor' };
       let proc;
       try {
         proc = spawn(shell, args, { name: 'xterm-256color', cols, rows, cwd, env });

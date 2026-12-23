@@ -235,7 +235,8 @@ fn cut_units(s: &str, max: usize) -> String {
 
 /// A title the shell or ConPTY sets, which names no program: a drive path to an executable
 /// (`C:\Windows\SYSTEM32\cmd.exe`, also behind a `Administrator: ` style prefix), or the shell's
-/// own name. ConPTY sends these at start-up.
+/// own name. ConPTY sends these at start-up. Git Bash's prompt sets `$MSYSTEM:$PWD`
+/// (`MINGW64:/c/Users/me`) at every prompt: that is the shell too.
 pub(crate) fn is_shell_title(title: &str, shell: &str) -> bool {
     let path = match title.split_once(": ") {
         Some((who, rest)) if !who.contains(['\\', '/', ':']) && exe_path(rest) => rest,
@@ -251,7 +252,29 @@ pub(crate) fn is_shell_title(title: &str, shell: &str) -> bool {
             None => b,
         }
     };
+    if base(shell) == "bash" && msys_prompt_title(title) {
+        return true;
+    }
     !shell.is_empty() && base(path) == base(shell)
+}
+
+/// The MSYS2 environments of Git for Windows (`$MSYSTEM`).
+const MSYSTEMS: [&str; 7] = [
+    "MINGW64",
+    "MINGW32",
+    "UCRT64",
+    "CLANG64",
+    "CLANG32",
+    "CLANGARM64",
+    "MSYS",
+];
+
+/// `$MSYSTEM:$PWD`, the title Git Bash's prompt sets.
+fn msys_prompt_title(title: &str) -> bool {
+    let Some((system, dir)) = title.split_once(':') else {
+        return false;
+    };
+    MSYSTEMS.contains(&system) && dir.starts_with(['/', '~'])
 }
 
 /// `^[A-Za-z]:\\.*\.(exe|com|cmd|bat)$`, the extension in any case.
@@ -466,6 +489,12 @@ mod tests {
         ));
         assert!(!is_shell_title(r"x: C:\a.exe y", "cmd.exe"));
         assert!(!is_shell_title("vim", ""));
+        let git = r"C:\Program Files\Git\bin\bash.exe";
+        assert!(is_shell_title("MINGW64:/c/Users/me", git));
+        assert!(is_shell_title("MSYS:~", "bash"));
+        assert!(!is_shell_title("MINGW64:/c/Users/me", "cmd.exe"));
+        assert!(!is_shell_title("MINGW64: build", git));
+        assert!(!is_shell_title("vim notes.txt", git));
     }
 
     #[test]

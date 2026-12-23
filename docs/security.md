@@ -29,6 +29,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 | **Services secret** (desktop app; 32 random bytes, base64url) | In the app's memory only; handed to the engine on its stdin; new on every start; never on disk or in the environment | Talking to the app's file services (folders, files, git, unsaved buffers) on their pipe |
 | **Sync key** (Upload/Get; 128 random bits, shown as a 28-character **sync code**) | The OS keychain of each of your computers (Windows Credential Manager, macOS login keychain) and the memory of the app's file services; you type it on your other computers. Never sent over the network, never given to the engine, a phone or the relay, never in a log or a plain file | Reading your uploads — together with a copy of the relay's Upload/Get data |
 | **Relay sync credential** (`s_…` id and secret, one per computer) | `%APPDATA%\TermPocket\sync.json` (mode 0600) on that computer, used only by the engine; on the relay only a hash | Storing and fetching **encrypted** objects and records on your relay as that computer, until it is removed — not reading them (that needs the sync key) |
+| **GitHub token** (optional; only when GitHub CLI is not signed in) | The OS keychain of the PC (Windows Credential Manager, macOS login keychain; user `github:token`) and the memory of the app's file services. Never returned by any method, never in a log, an error text, a command line, a file or `.git/config` | Creating repositories on your GitHub account and pushing to them (and whatever else that token's scopes allow on GitHub) |
 
 ## The pieces and who can talk to them
 
@@ -290,6 +291,23 @@ ciphertext.
   submodules and Git LFS files. The first four can be uploaded one by one with **Upload anyway…**.
 - A computer that received the relay key (**Use the same relay on this PC**) can also register sync devices;
   the advice for revoking it (change `RELAY_KEY`) is the same.
+
+## New repositories and GitHub
+
+**New Repository** creates a folder and its first commit on the PC (`git.createRepo`); **Publish to GitHub**
+creates the repository on your GitHub account and pushes it (`git.github.publish`). The PC's own GitHub
+sign-in is used: GitHub CLI (`gh auth login`, its token stays in gh's own store) or, without it, a token you
+add once (**Add GitHub Token…**). That token is checked with GitHub, then kept in the PC's keychain and in the
+memory of the file services; it is read from the keychain on the first GitHub action, never at start. It is
+sent to GitHub over HTTPS only: to `api.github.com` in curl's standard input (`curl -q -K -`, never its
+arguments), and for one `git push` in git's environment (`http.https://github.com/.extraheader`, with credential
+helpers and askpass programs off, so nothing stores or prompts for it; a hook of that push, such as Git LFS's
+`pre-push`, runs with the same environment). It is never written to `.git/config`, a log, a result or an
+error text (git's and curl's messages are redacted). `origin` is GitHub's plain `https://github.com/<owner>/<repo>.git`
+URL; an existing `origin` that is not on your account is never pushed to, nor, when you publish as private,
+one that is public on GitHub. **Remove GitHub Token** deletes it
+from the keychain. Any paired device can start these actions (it already has full shells on the PC), but none
+can read the token.
 
 ## What an attacker with the token can do
 

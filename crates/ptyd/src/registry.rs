@@ -304,7 +304,11 @@ fn node_seed_head(seed: &[u8]) -> usize {
     if seed.len() < NODE_RING_WRAPPED || seed.first() == Some(&0x1b) {
         return 0;
     }
-    match seed.iter().take(4096).position(|&c| c == 0x1b || c == b'\n') {
+    match seed
+        .iter()
+        .take(4096)
+        .position(|&c| c == 0x1b || c == b'\n')
+    {
         Some(i) if seed.get(i) == Some(&b'\n') => i + 1,
         Some(i) => i,
         None => 0,
@@ -465,7 +469,7 @@ impl Registry {
             ArgsSpec::List(list) => Argv::List(list.clone()),
             ArgsSpec::Line(line) => Argv::Line(line.clone()),
         };
-        let pty = PtyReq {
+        let mut pty = PtyReq {
             file: shell.clone(),
             args,
             cwd: req.cwd.clone(),
@@ -473,6 +477,7 @@ impl Registry {
             cols: req.cols,
             rows: req.rows,
         };
+        shell::add_shell_env(&mut pty.env, &shell);
         let parts = match (ctx.spawner)(&pty) {
             Ok(p) => p,
             Err(e) => {
@@ -599,7 +604,7 @@ impl Registry {
             _ => crate::cwd::integration_args(&shell, &sess.dir)
                 .unwrap_or_else(|| shell::default_args(&shell, defaulted)),
         };
-        let pty = PtyReq {
+        let mut pty = PtyReq {
             file: shell.clone(),
             args: Argv::List(args),
             cwd: cwd.to_string_lossy().into_owned(),
@@ -611,6 +616,7 @@ impl Registry {
             cols,
             rows,
         };
+        shell::add_shell_env(&mut pty.env, &shell);
         let parts = (ctx.spawner)(&pty).map_err(|e| format!("failed to start {shell}: {e}"))?;
         let pid = parts.proc.pid();
         let now = now_ms();

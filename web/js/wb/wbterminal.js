@@ -26,10 +26,16 @@
 // terminal once its session has a user name or a program title; pty.changed re-labels the tabs.
 // "Reset name" (feature `ptyTitle`) drops the user's name. "Arabic/RTL Display" toggles the shared
 // RTL setting (rtlview.js).
+// Shells (workspace source): the "+" dropdown lists the PC's shells (pty.shells: "New Terminal: Git Bash",
+// "New Terminal: PowerShell", …, the default one marked) and "Set Default Shell…", a quick pick that stores
+// the choice in config.json (pty.setDefaultShell); "+" itself starts the default shell. An older PC without
+// pty.shells keeps the plain menu.
 
 import { h, store, clamp, resizer, debounce, VSCODE_TERM_THEME, VSCODE_TERM_FONT, VSCODE_TERM_FONT_SIZE, VSCODE_TERM_LOOK } from '../ui.js';
 import { openTermView, hasFeature } from '../termview.js';
-import { endedText, isRestorable, sessionLabel, renamePrefill, canResetName } from '../termseq.js';
+import {
+  endedText, isRestorable, sessionLabel, renamePrefill, canResetName, shellChoices, newTerminalItems, defaultShellPicks,
+} from '../termseq.js';
 import { getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL } from '../rtlview.js';
 import { openVsTermView, setMirrorDefault, getMirrorDefault, MIRROR_PROFILE } from '../vsterm.js';
 import {
@@ -44,6 +50,8 @@ const CALL_TIMEOUT_MS = 15000;
 const CREATE_TIMEOUT_MS = 30000; // terminals.create: pty.create {ws} resolves the workspace first
 const OTHERS_KEY = 'wbTermOthersCollapsed';
 const NARROW_W = 80;
+const SHELLS_TIMEOUT_MS = 5000;
+const SHELLS_TTL_MS = 60000; // the PC's shells are asked again after this long (or after Set Default Shell)
 
 /** VS Code "Dark Modern" terminal colours (panel background #181818) — shared with the Terminals tab. */
 export { VSCODE_TERM_THEME };
@@ -121,6 +129,10 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   /** The user named this terminal (Reset name can drop that name). */
   const userNamed = (t) => (t && t.pty ? t.titleSet === true : !!(mirrorSession(t) && mirrorSession(t).titleSet === true));
   let restoringAll = false;
+  /** pty.shells as shellChoices() made it (null: not loaded, or an older PC), and when it was asked. */
+  let shells = null;
+  let shellsAt = 0;
+  let shellsLoading = null;
 
   const ctx = {
     conn,
@@ -590,8 +602,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     return { cols: clamp(Math.floor((r.width - 20 - 14) / cw), 20, 500), rows: clamp(Math.floor(r.height / ch), 4, 300) };
   }
 
-  async function createTerminal({ mirror = true, cwd = null, profile = null } = {}) {
-    if (!vsc) { createPtyTerminal(cwd, profile); return; }
+  async function createTerminal({ mirror = true, cwd = null, profile = null, shell = null } = {}) {
+    if (!vsc) { createPtyTerminal(cwd, profile, shell); return; }
     if (!wb.windowId) { notify('Choose a VS Code window first (title bar).', 'warning'); return; }
     const folders = windowFolders(wb);
     const p = { mirror };
@@ -619,9 +631,10 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   /**
    * A new durable terminal of the machine (workspace source): pty.create at the panel's size. Before
    * pty2 it is fitted to the panel afterwards; with pty2 the view owns the size from its attach.
-   * profile 'claude' (pty2): the shell starts `claude` in it ("New Claude Terminal").
+   * profile 'claude' (pty2): the shell starts `claude` in it ("New Claude Terminal"). shell: a path from
+   * pty.shells ("New Terminal: Git Bash"); none = the PC's default shell.
    */
-  async function createPtyTerminal(cwd = null, profile = null) {
+  async function createPtyTerminal(cwd = null, profile = null, shell = null) {
     if (!conn.online) { notify('Not connected to the PC.', 'warning'); return; }
     const v2 = pty2();
     if (profile === 'claude' && !v2) { notify('Claude terminals need the TermPocket app on the PC (its terminal host).', 'warning'); return; }
@@ -630,6 +643,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     if (cwd) p.cwd = cwd;
     else if (folders[0]) p.cwd = folders[0];
     if (profile === 'claude') p.profile = 'claude';
+    else if (typeof shell === 'string' && shell) p.shell = shell;
     if (!visible) wb.panel.show('terminal'); // shown first, so that the size below is the panel's
     const size = paneSize();
     if (size) { p.cols = size.cols; p.rows = size.rows; }
@@ -886,13 +900,48 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     contextMenu(x, y, items);
   }
 
+  /** The PC's shells (pty.shells), asked at most every SHELLS_TTL_MS; null on an older PC or an error. */
+  function loadShells({ force = false } = {}) {
+    if (vsc || !conn.online) return Promise.resolve(shells);
+    if (!force && shellsAt && Date.now() - shellsAt < SHELLS_TTL_MS) return Promise.resolve(shells);
+    if (shellsLoading) return shellsLoading;
+    // A failed call is asked again next time; an older PC (no pty.shells) answers E_NOMETHOD at once.
+    shellsLoading = conn.request('pty.shells', {}, { timeout: SHELLS_TIMEOUT_MS })
+      .then((r) => { shells = shellChoices(r); shellsAt = Date.now(); return shells; }, () => shells)
+      .finally(() => { shellsLoading = null; });
+    return shellsLoading;
+  }
+
+  /** "Set Default Shell…": the shell "+" and new terminals start, stored in the PC's config.json. */
+  async function selectDefaultShell() {
+    const choices = await loadShells({ force: true });
+    if (disposed) return;
+    if (!choices || !choices.shells.length) { notify('This PC cannot list its shells. Update TermPocket on the PC.', 'warning'); return; }
+    const it = await wb.quickPick(defaultShellPicks(choices), { placeholder: 'Select the default shell for new terminals', title: 'Set Default Shell' });
+    if (!it || disposed) return;
+    try {
+      await conn.request('pty.setDefaultShell', { shell: it.value });
+      shellsAt = 0;
+      loadShells();
+      notify(`New terminals now start ${it.label}.`, 'info');
+    } catch (err) {
+      reportError(err, 'Could not set the default shell');
+    }
+  }
+
   async function profileMenu(anchor, { policy = null } = {}) {
     const r = anchor.getBoundingClientRect();
     if (!vsc) {
       const n = restorableTerms().length;
+      const choices = await loadShells();
+      if (disposed) return;
+      const shellItems = newTerminalItems(choices).map((s) => ({ label: s.label, onSelect: () => createTerminal({ shell: s.path }) }));
       contextMenu(r.left, r.bottom + 2, [
         { label: 'New Terminal', kbd: 'Ctrl+Shift+`', onSelect: () => createTerminal() },
+        ...shellItems,
         pty2() ? { label: 'New Claude Terminal', onSelect: () => createTerminal({ profile: 'claude' }) } : null,
+        choices ? 'sep' : null,
+        choices ? { label: 'Set Default Shell...', onSelect: () => selectDefaultShell() } : null,
         n ? 'sep' : null,
         n ? { label: `Restart All Terminals (${n})`, disabled: restoringAll, onSelect: () => restartAll() } : null,
         ...policyItems(policy),
@@ -970,6 +1019,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     render();
   }));
   offs.push(conn.on('ready', () => refresh({ quiet: true })));
+  // The PC (or its app) may have changed: its shells are asked again, ahead of the "+" dropdown.
+  if (!vsc) offs.push(conn.on('ready', () => { shellsAt = 0; loadShells(); }));
   try {
     const off = wb.onWindowChange(() => {
       if (windowId && activeTid) lastActive.set(windowId, activeTid);
@@ -989,6 +1040,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   window.addEventListener('resize', onResize);
 
   refresh();
+  if (!vsc) loadShells();
   initTermState().catch((err) => console.warn('[wb] terminals state', err && err.message));
 
   const api = {
@@ -1010,6 +1062,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       else tree.focus();
     },
     createTerminal,
+    selectDefaultShell,
     killActive() { if (activeTid) killTerminal(activeTid); },
     renameActive() { const t = findTerm(activeTid); if (t) renameTerminal(t); },
     showActiveOnPc() { const t = terms.find((x) => x.tid === activeTid); if (t && vsc) showOnPc(t); },
@@ -1072,6 +1125,13 @@ function registerImpl(wb) {
     registerCommand(wb, 'workbench.action.terminal.newOrdinary', 'Create New Ordinary VS Code Terminal', () => {
       show();
       if (view) view.createTerminal({ mirror: false });
+    }, { category: 'Terminal' });
+  }
+  if (!vsc) {
+    // VS Code's "Terminal: Select Default Profile": the shell new terminals start (pty.setDefaultShell).
+    registerCommand(wb, 'workbench.action.terminal.selectDefaultProfile', 'Select Default Profile', () => {
+      show();
+      if (view) view.selectDefaultShell();
     }, { category: 'Terminal' });
   }
   registerCommand(wb, 'workbench.action.terminal.focus', 'Focus Terminal', () => { show(); focusTerminal(); }, { category: 'Terminal' });

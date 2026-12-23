@@ -56,7 +56,7 @@ export function createExplorer(wb) {
   const VSC = typeof wb.can !== 'function' || wb.can('vscode');
   const FILES = !VSC && typeof wb.can === 'function' && wb.can('fs'); // the PC's own file services
 
-  /** "You have not yet opened a folder." with Open Folder / Clone Repository (no VS Code window). */
+  /** "You have not yet opened a folder." with Open Folder / Clone / New Repository (no VS Code window). */
   function noFolderMessage() {
     const app = wb.app || {};
     const buttons = [];
@@ -65,6 +65,9 @@ export function createExplorer(wb) {
     }
     if (typeof app.clone === 'function') {
       buttons.push(h('button', { type: 'button', class: 'wb-btn secondary', onClick: () => runAppAction(() => app.clone()) }, 'Clone Repository'));
+    }
+    if (typeof app.newRepo === 'function') {
+      buttons.push(h('button', { type: 'button', class: 'wb-btn secondary', onClick: () => runAppAction(() => app.newRepo()) }, 'New Repository'));
     }
     return h('div', { class: 'wb-view-message wb-no-folder' },
       h('p', null, wb.app && wb.app.conn && !wb.app.conn.online ? 'Not connected to the PC.' : 'You have not yet opened a folder.'),
@@ -494,6 +497,7 @@ export function createExplorer(wb) {
       const app = wb.app || {};
       const actions = [];
       if (typeof app.clone === 'function') actions.push({ label: 'Clone Repository', run: () => runAppAction(() => app.clone()) });
+      if (typeof app.newRepo === 'function') actions.push({ label: 'New Repository', run: () => runAppAction(() => app.newRepo()) });
       if (typeof app.openFolder === 'function') actions.push({ label: 'Open Folder', run: () => runAppAction(() => app.openFolder()) });
       notify('You have not yet opened a folder.', { severity: 'info', actions });
       return;

@@ -72,7 +72,10 @@ migration: when `TERMPOCKET_HOME` / `VSCONTROL_HOME` is not set, the new dir has
 }
 ```
 
-* Terminal keys (M5): `defaultShell` is read by the app's services (tp-services) for new terminals.
+* Terminal keys (M5): `defaultShell` is read by the app's services (tp-services) for new terminals, again
+  for every `pty.create` (no restart needed). It changes only when the user picks a shell (`pty.setDefaultShell`,
+  §4.1: "Set Default Shell…" on the desktop, "Make … the default shell" on the phone) or edits the file: an
+  installed Git Bash never replaces the factory `powershell.exe` on its own.
   `scrollbackBytes` and `ptyHost` are still accepted but have no effect since M5 (the terminal host keeps
   the last 256 KiB per terminal in memory, and more on disk). Read by the services only:
   `terminalShellIntegration` (default `true`; `false` starts PowerShell without the prompt wrapper that
@@ -279,6 +282,8 @@ Agents without the file services leave it out; clients treat a missing `ws` as `
 |---|---|---|
 | `pty.list` | `{ws?}` | `Session[]` (with `ws`: only that workspace's terminals, §10.11) |
 | `pty.create` | `{shell?, args?, cwd?, cols?, rows?, title?, vscodeWindowId?, ws?}` | `Session` (if `vscodeWindowId` → also opened as a mirrored terminal in that VS Code window, see §5.3; with `ws`, `cwd` defaults to the workspace's first root and a relative `cwd` is resolved against it, §10.11) |
+| `pty.shells` | `{}` | `{shells: [{id, label, path, args}], default, defaultShell}`: the shells of this PC for the New Terminal menus (app services only; an older PC answers "unknown method"). Windows: `powershell` (Windows PowerShell, `powershell.exe`), `pwsh` (PowerShell 7, when installed), `cmd` (Command Prompt), `gitbash` (Git for Windows' `<Git>\bin\bash.exe`, found through the registry's `GitForWindows` `InstallPath`, the Program Files folders or the `git.exe` on PATH), `wsl` (when `wsl.exe` exists). macOS / Linux: `zsh`, `bash`, `fish` from `$SHELL` and `/etc/shells`. `path` is what `pty.create {shell}` takes, `args` what it starts with when `pty.create` gives none (informational: pass only `shell`, so PowerShell keeps its folder integration). `defaultShell`: the shell a `pty.create` without `shell` starts (`config.defaultShell`, else the OS default); `default`: the `id` of that entry, or `null` (a custom program; a bare `bash.exe` is WSL's, never Git Bash) |
+| `pty.setDefaultShell` | `{shell}` (a path or program name, ≤1024 chars, no control characters, one pair of surrounding quotes dropped; `null` or `""` = `powershell.exe`) | `{defaultShell}`: writes `defaultShell` into config.json (the engine's atomic writer; every other key is kept). E_BADPARAM for an unusable `shell` |
 | `pty.assign` | `{id, ws}` (`ws` a workspace id, or `null`) | `Session`: moves the terminal into that workspace ("Move to this Folder") or out of every workspace; needs the file services (§10.11) |
 | `pty.attach` | `{id}` | `{session, buffer}` — `buffer` = scrollback string (the terminal host's raw ring, last 256 KiB, trimmed from the front; §10.17 adds `since` / `viewer`). After this the client receives `pty.data` for that id. |
 | `pty.detach` | `{id}` | `true` |
@@ -294,6 +299,11 @@ killed/removed via `pty.kill`. Defaults: shell `config.defaultShell` (read by th
 `powershell.exe -NoLogo` on Windows and the login shell on macOS), cwd = user home, 120×30. The terminal host
 builds each shell's environment (the user's own, not the engine's) and adds `TERM=xterm-256color`,
 `COLORTERM=truecolor` and `TERMPOCKET_PTY=<uid>` (§10.18).
+Git Bash (Windows: a path to a `bash.exe` outside `System32`, `Sysnative`, `SysWOW64` and `WindowsApps`,
+where WSL's launcher lives; a bare `bash.exe` is WSL's) starts as a login shell like VS Code starts it:
+`--login -i` when `pty.create` gives no `args`, with `CHERE_INVOKING=1` so its profile stays in `cwd`; its
+default title is `Git Bash`. On macOS / Linux a chosen `zsh`, `bash` or `fish` without `args` gets `-l` from
+the services (the defaulted login shell always had it).
 
 **Terminals v2 (feature `pty2`, §10.17).** With the app's terminal host, termpocket-ptyd, a terminal's `id` and
 `createdAt` persist across reboots: after a restart or a crash it comes back **dormant** (its last screen,
@@ -983,7 +993,9 @@ are kept).
 Codes: `E_BADPARAM` `E_NOWS` `E_OUTSIDE` `E_NOTFOUND` `E_EXISTS` `E_ISDIR` `E_NOTDIR` `E_NOTEMPTY` `E_REFUSED`
 `E_CONFLICT` `E_NOTTEXT` `E_TOOBIG` `E_TRASH` `E_NOGIT` `E_NOREPO` `E_NOCHANGES` `E_GIT` `E_TIMEOUT` `E_IO`
 `E_BUSY` `E_NOSVC` `E_NOMETHOD`; M3 adds `E_PAIR` `E_DENIED` `E_FORBIDDEN` `E_NODEVICE` `E_RELAY` `E_RELAY_OLD`
-(§10.13).
+(§10.13). New repositories and GitHub (§10.9) add `E_INREPO` (`data {repo}`), `E_GIT_IDENTITY` (`data {name,
+email}`), `E_GH_NONE`, `E_GH_AUTH`, `E_GH_EXISTS` (`data {login, name}`), `E_GH_OFFLINE`, `E_GH` and
+`E_GH_NOSTORE`.
 
 ### 10.6 auth: device, clientId, dynamic features
 
@@ -1034,6 +1046,34 @@ Result shapes are those of §5.2 (the VS Code extension), plus `hash`.
 
 `git.status` / `show` / `stage` / `unstage` / `discard` / `commit` as in §5.2, plus `ws`, implemented with the
 git CLI; and `git.init {ws}` → `{root}`.
+
+New repositories and GitHub (app services; an older PC answers "unknown method"):
+- `git.createRepo {parent, name, readme?=true, gitignore?="none", description?="", nested?=false}` →
+  `{path, ws, info, branch:"main", commit}`: creates the folder `<parent>/<name>` (`E_EXISTS` when anything is
+  there), runs `git init` with HEAD on `main`, writes the start files (`README.md` with the name and
+  description; a `.gitignore` for `node` `python` `rust` `go` `java` `dotnet`, or `none`), makes one commit
+  "Initial commit" (empty when there are no files) and opens the folder as a workspace (`info` as in
+  `workspace.open`; it is in Recent; the caller joins no room). `name`: `[A-Za-z0-9._-]{1,100}`, not ending
+  with `.` or `.git`, no Windows device name. `parent`: an absolute folder, never under TermPocket's own
+  folders (`E_REFUSED`). Inside a repository it is `E_INREPO` unless `nested:true`; without a git identity it
+  is `E_GIT_IDENTITY` before any file is written. A failure removes the folder the call created, except a
+  commit that timed out (`E_TIMEOUT`: the folder stays).
+- `git.setIdentity {name, email}` → `{name, email}`: `git config --global user.name` / `user.email`.
+- `git.github.status {refresh?}` → `{state: "ready"|"signin"|"none"|"offline"|"error", via: "gh"|"token"|null,
+  login, gh: {installed, signedIn}, token: {stored, canStore}, message}`: GitHub CLI when it is signed in,
+  else the token saved in the PC's keychain (checked with `GET /user`). `message` is "" when ready. Cached
+  60 s when ready, 10 s otherwise; `refresh:true` asks again.
+- `git.github.setToken {token}` → `{login}`: checks the token (`[A-Za-z0-9_]{20,255}`) with GitHub, then
+  saves it in the keychain (`E_GH_NOSTORE` without one, as in `tp-svc`). `git.github.clearToken {}` →
+  `{removed}`. No method returns the token.
+- `git.github.publish {ws, root?, name?, private?=true, description?}` → `{fullName, url, remote, branch,
+  created, pushed:true}`: the repository's top folder, on a branch, with a commit (`E_REFUSED` /
+  `E_NOCHANGES`). Without an `origin`, GitHub creates the repository (`name` defaults to the folder's name)
+  and its clone URL becomes `origin`; an `origin` on the same GitHub account is pushed again
+  (`created:false`; `E_REFUSED` when `private` is true and that repository is public on GitHub); any other
+  `origin` is `E_REFUSED`. Then `push -u origin <branch>` (35 s). A failure
+  after the create is `E_GIT` "Created <fullName> on GitHub, but the push failed: …" with
+  `data {created:true, url, fullName}`. Then `git.changed`. Needs git 2.31.
 
 Event `git.changed {ws, available, repos:[{root, branch, ahead, behind, changes}]}`.
 
@@ -1264,7 +1304,9 @@ create title); the v1 pipe and old clients see `title` exactly as before.
   leading status glyph and its space removed (U+2800–28FF, U+25A0–25FF, U+2722, U+2733, U+2736, U+273B,
   U+273D, `*`, `>`); at most 200 UTF-16 units, never half a surrogate pair. An empty title clears it. A drive
   path to an executable (`^[A-Za-z]:\\.*\.(exe|com|cmd|bat)$`, also after a `Name: ` prefix) or the shell's own
-  name is no program title (ConPTY sets one at start-up). Not persisted; cleared when the program exits, on a
+  name is no program title (ConPTY sets one at start-up), nor, in a bash, Git Bash's prompt title
+  `$MSYSTEM:$PWD` (`MINGW64:/c/Users/me`; also `MINGW32`, `UCRT64`, `CLANG64`, `CLANG32`, `CLANGARM64`,
+  `MSYS`). Not persisted; cleared when the program exits, on a
   restart and on a restore, and when Claude stops if Claude was running when it was set.
 - `titleSet`: bool. True once the user named the terminal (`pty.rename`, or `pty.create` with
   `userTitle:true`). A create title alone is a default (the VS Code mirror's name must not hide program titles).

@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use termpocket_desktop_core::engine::{self, EngineSetup, HostMode, HostStatus, Supervisor};
+use termpocket_desktop_core::ghtoken;
 use termpocket_desktop_core::machines::{self, Machine, LOCAL_ID};
 use termpocket_desktop_core::paths::{self, Paths};
 use termpocket_desktop_core::ptyd;
@@ -517,6 +518,8 @@ fn start_services(paths: &Paths, version: String) -> Option<tp_services::Service
             // (never at start: a keychain prompt must not appear at login).
             let provider: tp_services::SyncKeyFn = Arc::new(synckey::load);
             services.set_key_provider(provider);
+            // The GitHub token (git.github.*): the same rule.
+            services.set_secret_store(Arc::new(ghtoken::KeychainSecrets));
             Some(services)
         }
         Err(e) => {

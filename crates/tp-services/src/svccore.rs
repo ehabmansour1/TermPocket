@@ -118,6 +118,8 @@ pub struct Core {
     pub(crate) stopping: AtomicBool,
     /// Upload / Get (M4): the sync key, the net bridge, the local sync store.
     pub(crate) sync: crate::syncstore::SyncCore,
+    /// GitHub (git.github.*): the host's keychain, the saved token, the last status.
+    pub(crate) github: crate::github::GhState,
 }
 
 impl Core {
@@ -142,6 +144,7 @@ impl Core {
             recent_pending: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             sync: crate::syncstore::SyncCore::new(),
+            github: crate::github::GhState::default(),
         };
         if let Some(line) = warning {
             core.log(&line);

@@ -252,8 +252,39 @@ fn strip_exe_ext(name: &str) -> &str {
     name
 }
 
+/// Git for Windows' bash (`…\Git\bin\bash.exe`, as `ptycore.js` `isGitBash`): on Windows only.
+pub(crate) fn is_git_bash(shell: &str) -> bool {
+    cfg!(windows) && git_bash_path(shell)
+}
+
+/// The folders that hold WSL's `bash.exe` launcher (lower case).
+const WSL_BASH_DIRS: [&str; 4] = [
+    r"\system32\",
+    r"\sysnative\",
+    r"\syswow64\",
+    r"\windowsapps\",
+];
+
+/// A path (not a bare name: PATH finds WSL's `System32\bash.exe` first) to a `bash.exe` outside
+/// the Windows folders that hold WSL's launcher.
+fn git_bash_path(shell: &str) -> bool {
+    let t = shell.trim().trim_matches('"');
+    if !t.contains(['\\', '/']) {
+        return false;
+    }
+    let name = t.rsplit(['\\', '/']).next().unwrap_or(t);
+    if !name.eq_ignore_ascii_case("bash.exe") && !name.eq_ignore_ascii_case("bash") {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase().replace('/', "\\");
+    !WSL_BASH_DIRS.iter().any(|dir| lower.contains(dir))
+}
+
 /// `shellTitle` of `ptycore.js`.
 pub(crate) fn shell_title(shell: &str) -> String {
+    if is_git_bash(shell) {
+        return "Git Bash".to_string();
+    }
     let base = basename(shell);
     let short = strip_exe_ext(base);
     match short.to_lowercase().as_str() {
@@ -306,9 +337,12 @@ fn login_shell() -> Option<String> {
     None
 }
 
-/// `-NoLogo` for powershell/pwsh, `-l` for the macOS login shell (when the shell was defaulted),
-/// nothing else.
+/// `-NoLogo` for powershell/pwsh, `--login -i` for Git Bash (a login shell, as VS Code starts it),
+/// `-l` for the macOS login shell (when the shell was defaulted), nothing else.
 pub(crate) fn default_args(shell: &str, defaulted: bool) -> Vec<String> {
+    if is_git_bash(shell) {
+        return vec!["--login".to_string(), "-i".to_string()];
+    }
     let base = basename(shell).to_lowercase();
     if matches!(
         base.as_str(),
@@ -480,6 +514,15 @@ pub(crate) fn build_env(
     env
 }
 
+/// What a shell needs on top of [`build_env`]: Git Bash's login profile changes to the home folder
+/// unless `CHERE_INVOKING` is set, so the terminal stays in the folder it was started in.
+pub(crate) fn add_shell_env(env: &mut Vec<(String, String)>, shell: &str) {
+    if is_git_bash(shell) {
+        set_var(env, "CHERE_INVOKING", "1");
+        env.sort_by_key(|(k, _)| k.to_uppercase());
+    }
+}
+
 /// The user's environment: `CreateEnvironmentBlock(own token, FALSE)` on Windows (so an adopted
 /// or restored shell gets the same environment whoever launched ptyd), ptyd's own elsewhere.
 fn base_env() -> Vec<(String, String)> {
@@ -636,8 +679,38 @@ mod tests {
         assert_eq!(shell_title("node.CMD"), "node");
         assert_eq!(shell_title(""), "Terminal");
         if cfg!(windows) {
-            assert_eq!(shell_title(r"C:\Program Files\Git\bin\bash.exe"), "Bash");
+            let git = r"C:\Program Files\Git\bin\bash.exe";
+            assert_eq!(shell_title(git), "Git Bash");
+            assert_eq!(shell_title(r"C:\Windows\System32\bash.exe"), "Bash");
         }
+    }
+
+    #[test]
+    fn git_bash_is_a_login_shell_in_its_folder() {
+        assert!(git_bash_path(r"C:\Program Files\Git\bin\bash.exe"));
+        assert!(git_bash_path("D:/tools/Git/usr/bin/BASH.EXE"));
+        assert!(git_bash_path(r#""C:\Program Files\Git\bin\bash.exe""#));
+        assert!(!git_bash_path("bash.exe"));
+        assert!(!git_bash_path("bash"));
+        assert!(!git_bash_path(r"C:\Windows\System32\bash.exe"));
+        assert!(!git_bash_path(r"C:\Windows\Sysnative\bash.exe"));
+        assert!(!git_bash_path(r"C:\Program Files\Git\bin\sh.exe"));
+        let git = r"C:\Program Files\Git\bin\bash.exe";
+        let mut env = vec![("PATH".to_string(), "p".to_string())];
+        add_shell_env(&mut env, git);
+        if cfg!(windows) {
+            assert!(is_git_bash(git));
+            assert_eq!(default_args(git, false), vec!["--login", "-i"]);
+            assert_eq!(get_var(&env, "CHERE_INVOKING"), Some("1"));
+            let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(keys, vec!["CHERE_INVOKING", "PATH"]);
+        } else {
+            assert!(!is_git_bash(git));
+            assert!(get_var(&env, "CHERE_INVOKING").is_none());
+        }
+        let mut env = Vec::new();
+        add_shell_env(&mut env, "powershell.exe");
+        assert!(env.is_empty());
     }
 
     #[test]

@@ -59,6 +59,7 @@ pub(crate) fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> Svc
         "pty.restore" => restore(core, p),
         "pty.procs" => procs(core, p),
         "pty.policy" => policy(core, p),
+        "pty.shells" => Ok(shells(core)),
         _ => waited(core, m, p, caller),
     }
 }
@@ -157,7 +158,13 @@ fn create(core: &Arc<Core>, p: &Value) -> SvcResult {
         Some(Value::String(line)) if !line.trim().is_empty() => {
             spawn.insert("args".to_string(), Value::from(line.as_str()));
         }
-        _ => {}
+        _ => {
+            // macOS / Linux: a chosen zsh, bash or fish starts as a login shell, like the default.
+            let shell = spawn.get("shell").and_then(Value::as_str);
+            if !claude && shell.is_some_and(crate::shells::wants_login_flag) {
+                spawn.insert("args".to_string(), json!(["-l"]));
+            }
+        }
     }
     spawn.insert("cwd".to_string(), Value::from(shown.as_str()));
     let cols = clamp_js(p.get("cols"), 2, 1000).unwrap_or(DEFAULT_COLS);
@@ -211,6 +218,16 @@ fn shell_for(core: &Core, p: &Value) -> Option<String> {
         return None;
     }
     Some(os_shell())
+}
+
+/// `pty.shells` → `{shells: [{id, label, path, args}], default, defaultShell}` (PROTOCOL §10.17):
+/// the shells of this PC and the one a new terminal without `shell` starts.
+fn shells(core: &Core) -> Value {
+    let list = crate::shells::detected();
+    let configured = config_text(core, "defaultShell");
+    let usable = |s: &String| !cfg!(target_os = "macos") || !is_powershell(s);
+    let default = configured.filter(usable).unwrap_or_else(os_shell);
+    crate::shells::list_json(&list, &default, cfg!(windows))
 }
 
 /// Both separators on every OS (like Node's `path.win32.basename`): a config.json written on
@@ -433,6 +450,28 @@ mod tests {
         assert_eq!(e.code, "E_UNSUPPORTED");
         // The pre-M5 resize still works.
         assert_eq!(call(&core, "pty.resize", &size, &me).unwrap(), json!(true));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shells_of_this_pc_and_the_default() {
+        let (core, base) = crate::svccore::test_core("ptyrpc-shells");
+        let me = Caller::test(1, "c1");
+        let v = call(&core, "pty.shells", &json!({}), &me).unwrap();
+        let list = v["shells"].as_array().unwrap();
+        for s in list {
+            assert!(s["path"].is_string() && s["args"].is_array(), "{s}");
+        }
+        if cfg!(windows) {
+            assert_eq!(v["default"], "powershell");
+            assert_eq!(v["defaultShell"], "powershell.exe");
+            assert!(list.iter().any(|s| s["id"] == "cmd"));
+        }
+        let config = core.config_dir.join("config.json");
+        std::fs::write(&config, r#"{"defaultShell": "nu"}"#).unwrap();
+        let v = call(&core, "pty.shells", &json!({}), &me).unwrap();
+        assert_eq!(v["defaultShell"], "nu");
+        assert_eq!(v["default"], Value::Null);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

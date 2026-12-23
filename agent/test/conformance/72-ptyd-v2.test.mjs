@@ -44,7 +44,21 @@ after(cleanup);
 const META1_KEYS = ['id', 'title', 'shell', 'cwd', 'cols', 'rows', 'pid', 'createdAt', 'exited', 'exitCode', 'mirrorWindowId'];
 const META2_KEYS = [...META1_KEYS, 'uid', 'startedAt', 'seq', 'dormant', 'restored', 'profile', 'cwdNow', 'attention', 'busy', 'claude', 'proxied', 'signal', 'titleSet', 'programTitle'];
 const HOST_KEYS = ['kind', 'bootId', 'primary', 'draining', 'upstreams', 'legacy', 'features'];
-const SAME_PATH = (a, b) => typeof a === 'string' && typeof b === 'string' && (IS_WIN ? a.toLowerCase().replace(/[\\/]+$/, '') === b.toLowerCase().replace(/[\\/]+$/, '') : a.replace(/\/+$/, '') === b.replace(/\/+$/, ''));
+/** The real path of an existing folder (macOS: /var → /private/var), else the text as given. */
+const realOr = (p) => {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return p;
+  }
+};
+/** Same folder: Windows case-insensitively; elsewhere by string, else with both sides resolved (realpath). */
+const SAME_PATH = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  if (IS_WIN) return a.toLowerCase().replace(/[\\/]+$/, '') === b.toLowerCase().replace(/[\\/]+$/, '');
+  const trim = (p) => p.replace(/\/+$/, '');
+  return trim(a) === trim(b) || trim(realOr(a)) === trim(realOr(b));
+};
 
 const uuid = () => crypto.randomUUID();
 const v2 = (host) => host.connect({ want: 2 });
@@ -117,6 +131,7 @@ const pwdLine = (shell) => (/powershell|pwsh/i.test(shell) ? '(Get-Location).Pat
 
 /** The folder from the cwd sources a restore uses (Windows: the PowerShell `cwd` file; else cwdNow). */
 async function waitCwd(c, data, s, dir) {
+  let seen = null;
   await waitFor(async () => {
     try {
       if (SAME_PATH(fs.readFileSync(path.join(sessionDir(data, s.uid), 'cwd'), 'utf8'), dir)) return true;
@@ -124,8 +139,11 @@ async function waitCwd(c, data, s, dir) {
       /* no cwd file */
     }
     const m = await find(c, s.id);
+    seen = m?.cwdNow ?? null;
     return m && SAME_PATH(m.cwdNow, dir);
-  }, 30_000, `cwd ${dir}`);
+  }, 30_000, `cwd ${dir}`).catch((e) => {
+    throw new Error(`${e.message} (cwdNow ${JSON.stringify(seen)})`);
+  });
 }
 
 describe('ptyd v2', { skip: SKIP_PTYD }, () => {
@@ -296,9 +314,10 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
     const host = await startPtyd({ args: ['--test-log-cap', '65536', '--test-total-cap', String(400 * 1024)] });
     const c = await v2(host);
     // Random lines: the caps count the deflated files (§4.3), and repeated text would shrink to
-    // nothing (108 bytes a line, as before).
+    // nothing (108 bytes a line, as before). `stay` keeps the program running after its output
+    // (with nothing left on the event loop Node would exit, and an exited session may be evicted).
     const print = (kb, stay) =>
-      nodeProgram(`const r=require('crypto');let n=0;const t=setInterval(()=>{for(let i=0;i<40;i++)process.stdout.write(String(n++).padStart(8,'0')+r.randomBytes(75).toString('base64').slice(0,99)+'\\n');if(n*108>${kb}*1024){clearInterval(t);${stay ? '' : 'process.exit(0)'}}},5)`);
+      nodeProgram(`const r=require('crypto');let n=0;const t=setInterval(()=>{for(let i=0;i<40;i++)process.stdout.write(String(n++).padStart(8,'0')+r.randomBytes(75).toString('base64').slice(0,99)+'\\n');if(n*108>${kb}*1024){clearInterval(t);${stay ? 'setInterval(()=>{},1<<30)' : 'process.exit(0)'}}},5)`);
     const cwd = newDir('cwd');
     // An exited session with output on disk.
     const gone = await c.request('spawn', { ...print(150, false), cwd, cols: 120, rows: 30 });
@@ -373,7 +392,12 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
     await waitScreen(c, r.s1.id, /Ended by restart \d\d:\d\d \u00b7 restarted \d\d:\d\d/);
     const from = c.msgs.length;
     await c.request('input', { sid: r.s1.id, d: pwdLine(r.s1.shell) });
-    await waitFor(() => dataAfter(c, r.s1.id, from).map((e) => e.d).join('').toLowerCase().includes(IS_WIN ? r.sub.toLowerCase() : r.sub), 20_000, 'S1 in work/sub');
+    // Case-insensitive on Windows only: the temp folder names have upper-case letters.
+    const s1Out = () => dataAfter(c, r.s1.id, from).map((e) => e.d).join('');
+    const inSub = () => (IS_WIN ? s1Out().toLowerCase().includes(r.sub.toLowerCase()) : s1Out().includes(r.sub) || s1Out().includes(realOr(r.sub)));
+    await waitFor(inSub, 20_000, 'S1 in work/sub').catch((e) => {
+      throw new Error(`${e.message}; S1 printed ${JSON.stringify(s1Out().slice(-600))}`);
+    });
     await waitScreen(c, r.s2.id, new RegExp(`FAKE CLAUDE --resume ${r.claudeId}`), 40_000);
     c.close();
   });
@@ -596,6 +620,10 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
     assert.equal(hook.sessionId, second);
     assert.ok(SAME_PATH(hook.cwd, work));
     assert.equal(typeof hook.at, 'number');
+    // The hook file is read by the next scan (§4.8): every 2 s after input or output, else every
+    // 30 s. The fake Claude is quiet now, so a keypress starts the fast ticks; waiting out the idle
+    // tick would race this 30 s timeout.
+    await c.request('input', { sid: s.id, d: ' ' });
     const m = await waitMeta(c, s.id, (x) => x.claude?.source === 'hook', 30_000, 'claude.source hook');
     assert.equal(m.claude.sessionId, second);
     // Not a TermPocket session folder → still exit 0, nothing written.

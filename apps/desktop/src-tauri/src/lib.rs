@@ -1,11 +1,13 @@
 //! TermPocket's logic that needs no window.
 //!
 //! Folders, saved PCs, the engine (staging, supervision, status lines), the terminal host's
-//! staging (ptyd), start at login, the legacy-agent migration, the Upload/Get sync key in the
-//! keychain and the command line. Kept apart from main.rs so `cargo test` never links the webview.
+//! staging (ptyd), start at login, the legacy-agent migration, the Upload/Get sync key and the
+//! GitHub token in the keychain, and the command line. Kept apart from main.rs so `cargo test`
+//! never links the webview.
 
 pub mod autostart;
 pub mod engine;
+pub mod ghtoken;
 pub mod machines;
 pub mod migrate;
 pub mod paths;

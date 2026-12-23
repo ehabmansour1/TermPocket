@@ -26,7 +26,7 @@ use crate::text;
 use crate::util::{display, hex, lock, path_starts_with, same_path, sha256};
 
 const OP_TIMEOUT: Duration = Duration::from_secs(20);
-const COMMIT_TIMEOUT: Duration = Duration::from_secs(25);
+pub(crate) const COMMIT_TIMEOUT: Duration = Duration::from_secs(25);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TTL: Duration = Duration::from_secs(10);
 const GIT_PATH_TTL: Duration = Duration::from_secs(60);
@@ -181,7 +181,7 @@ pub(crate) fn git_path() -> Result<PathBuf, String> {
 }
 
 /// The absolute folders on PATH (a relative entry would depend on the current folder).
-fn path_dirs() -> Vec<PathBuf> {
+pub(crate) fn path_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
@@ -285,7 +285,8 @@ pub(crate) fn run_git(
 }
 
 /// [`run_git`] with extra environment, applied after the location variables are removed (so a
-/// temporary `GIT_INDEX_FILE` reaches git).
+/// temporary `GIT_INDEX_FILE` reaches git) and after the unit tests' environment (so a test can
+/// point git at a global config of its own).
 pub(crate) fn run_git_env(
     cwd: &Path,
     args: &[&str],
@@ -308,13 +309,80 @@ pub(crate) fn run_git_env(
     for var in GIT_LOCATION_VARS {
         cmd.env_remove(var);
     }
+    apply_test_env(&mut cmd);
     for &(key, value) in env {
         cmd.env(key, value);
     }
     if args.contains(&"status") {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
     }
-    apply_test_env(&mut cmd);
+    match run_command(cmd, stdin, timeout, on_timeout) {
+        Ok(out) => Ok(out),
+        Err(RunFail::Start(e)) => Err(git_err(format!("git could not be started: {e}"))),
+        Err(RunFail::Timeout) => Err(SvcError::timeout(timeout_message(args, timeout))),
+        Err(RunFail::Wait(e)) => Err(git_err(format!("waiting for git failed: {e}"))),
+    }
+}
+
+/// What another program (gh, curl) printed: the same shape as git's.
+pub(crate) type ToolOut = GitOut;
+
+/// Runs another program (`exe`, an absolute path) the way git runs: argv only (no shell), stdin
+/// given or null, no window, in the temp folder, killed at `timeout`. `remove_env` is removed,
+/// then `env` is added.
+pub(crate) fn run_tool(
+    exe: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    env: &[(&str, &OsStr)],
+    remove_env: &[&str],
+) -> Result<ToolOut, SvcError> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    cmd.current_dir(std::env::temp_dir());
+    for &var in remove_env {
+        cmd.env_remove(var);
+    }
+    for &(key, value) in env {
+        cmd.env(key, value);
+    }
+    let name = match exe.file_stem() {
+        Some(stem) => stem.to_string_lossy().into_owned(),
+        None => "the program".to_string(),
+    };
+    match run_command(cmd, stdin, timeout, OnTimeout::Kill) {
+        Ok(out) => Ok(out),
+        Err(RunFail::Start(e)) => {
+            let msg = format!("{name} could not be started: {e}");
+            Err(SvcError::new("E_IO", msg))
+        }
+        Err(RunFail::Timeout) => {
+            let secs = timeout.as_secs();
+            Err(SvcError::timeout(format!("{name} took longer than {secs} s")))
+        }
+        Err(RunFail::Wait(e)) => {
+            let msg = format!("waiting for {name} failed: {e}");
+            Err(SvcError::new("E_IO", msg))
+        }
+    }
+}
+
+/// Why a program gave no exit code.
+enum RunFail {
+    Start(std::io::Error),
+    Timeout,
+    Wait(std::io::Error),
+}
+
+/// Spawns `cmd` (no window, stdout and stderr piped), feeds `stdin` on its own thread and waits
+/// up to `timeout`; past it, `on_timeout` decides what happens to the program.
+fn run_command(
+    mut cmd: Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    on_timeout: OnTimeout,
+) -> Result<GitOut, RunFail> {
     hide_window(&mut cmd);
     let input_mode = match stdin {
         Some(_) => Stdio::piped(),
@@ -323,8 +391,7 @@ pub(crate) fn run_git_env(
     cmd.stdin(input_mode);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    let spawned = cmd.spawn();
-    let mut child = spawned.map_err(|e| git_err(format!("git could not be started: {e}")))?;
+    let mut child = cmd.spawn().map_err(RunFail::Start)?;
     if let Some(data) = stdin {
         feed_stdin(&mut child, data);
     }
@@ -342,14 +409,13 @@ pub(crate) fn run_git_env(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= timeout => {
-                let msg = timeout_message(args, timeout);
                 stop_child(child, on_timeout);
-                return Err(SvcError::timeout(msg));
+                return Err(RunFail::Timeout);
             }
             Ok(None) => std::thread::sleep(POLL),
             Err(e) => {
                 stop_child(child, OnTimeout::Kill);
-                return Err(git_err(format!("waiting for git failed: {e}")));
+                return Err(RunFail::Wait(e));
             }
         }
     };
@@ -382,14 +448,14 @@ fn apply_test_env(cmd: &mut Command) {
 fn apply_test_env(_cmd: &mut Command) {}
 
 #[cfg(windows)]
-fn hide_window(cmd: &mut Command) {
+pub(crate) fn hide_window(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(not(windows))]
-fn hide_window(_cmd: &mut Command) {}
+pub(crate) fn hide_window(_cmd: &mut Command) {}
 
 /// Writes stdin on its own thread (a large input must not block the timeout loop), then closes it.
 fn feed_stdin(child: &mut Child, data: &[u8]) {
@@ -1170,7 +1236,7 @@ fn has_changes(loc: &RepoLoc, all: bool) -> Result<bool, SvcError> {
 }
 
 /// The repository to commit in: `root` when given; the only one; or the only one with changes.
-fn pick_repo(w: &Workspace, p: &Value, all: bool) -> Result<RepoLoc, SvcError> {
+pub(crate) fn pick_repo(w: &Workspace, p: &Value, all: bool) -> Result<RepoLoc, SvcError> {
     let mut repos: Vec<(PathBuf, RepoLoc)> = Vec::new();
     let mut refused: Option<String> = None;
     for root in &w.roots {
@@ -1554,6 +1620,25 @@ mod tests {
         let staged = git(&dir, &["ls-files"]);
         assert_eq!(staged, "a.txt");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_tool_passes_arguments_stdin_and_environment() {
+        let Ok(git) = git_path() else {
+            return;
+        };
+        let timeout = Duration::from_secs(20);
+        let out = run_tool(&git, &["--version"], None, timeout, &[], &["GIT_DIR"]).unwrap();
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("git version"));
+        let args = ["hash-object", "--stdin"];
+        let out = run_tool(&git, &args, Some(b"x\n"), timeout, &[], &[]).unwrap();
+        let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_eq!(oid.len(), 40, "{oid} {}", out.stderr);
+        // The environment reaches it: a malformed GIT_CONFIG_PARAMETERS makes git fail.
+        let env = [("GIT_CONFIG_PARAMETERS", OsStr::new("'no-equals-sign"))];
+        let out = run_tool(&git, &["config", "--list"], None, timeout, &env, &[]).unwrap();
+        assert_ne!(out.code, 0);
     }
 
     #[test]

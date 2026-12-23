@@ -1,7 +1,8 @@
 // Welcome page of the TermPocket desktop app's editor windows (blueprint §3), shown in the editor
 // area while no editor is open (Help › Welcome brings it back):
 //
-//   Start      New Terminal · Open Folder… · Clone Repository… · Open through a VS Code Window… /
+//   Start      New Terminal · Open Folder… · Clone Repository… · New Repository… ·
+//              Open through a VS Code Window… /
 //              Back to This PC's Terminals · New Window
 //   Continue where you left off
 //              folders of every PC (this window's PC live, the others probed or cached, pcs.js):
@@ -24,8 +25,9 @@
 // textContent only (h() children).
 
 import { h, setChildren, copyText } from '../ui.js';
-import { ci, linkCss } from './base.js';
+import { ci, linkCss, hasCodicon } from './base.js';
 import { cloneRepository, folderName } from './folders.js';
+import { desktopRepoUi, repoSupported } from './newrepo.js';
 import { createPcs } from './pcs.js';
 import { renderDevicesCard, installDeviceNotices } from './devices.js';
 import { offlineText, othersOpenOn, routeLabel } from '../routes.js';
@@ -110,9 +112,10 @@ function button(label, { primary = false, small = true, disabled = false, title,
  * Side views for a workbench without a folder (workspace source): Explorer and Source Control
  * explain how to get one. canOpenFolder: a boolean, or a function read on every render (the file
  * services can connect after the window opened; the views re-render on features.changed).
- * onUseVscode: switch this window to "through a VS Code window"; onClone: Clone Repository.
+ * onUseVscode: switch this window to "through a VS Code window"; onClone: Clone Repository;
+ * onNewRepo: New Repository.
  */
-export function noFolderViews({ onOpenFolder, onUseVscode, onClone, canOpenFolder = false } = {}) {
+export function noFolderViews({ onOpenFolder, onUseVscode, onClone, onNewRepo, canOpenFolder = false } = {}) {
   const can = () => { try { return !!(typeof canOpenFolder === 'function' ? canOpenFolder() : canOpenFolder); } catch { return false; } };
   const content = (lines) => {
     const ok = can();
@@ -121,6 +124,7 @@ export function noFolderViews({ onOpenFolder, onUseVscode, onClone, canOpenFolde
       h('div', { class: 'tpw-view-actions' },
         button('Open Folder', { primary: true, small: false, disabled: !ok, title: ok ? null : `${FOLDER_SOON} ${FOLDER_SOON_DETAIL}`, onClick: () => onOpenFolder && onOpenFolder() }),
         ok && onClone ? button('Clone Repository', { small: false, onClick: () => onClone() }) : null,
+        ok && onNewRepo ? button('New Repository', { small: false, onClick: () => onNewRepo() }) : null,
         onUseVscode ? button('Open through a VS Code Window', { small: false, onClick: () => onUseVscode() }) : null));
   };
   const view = (id, title, icon, order, kb, lines) => ({
@@ -164,6 +168,11 @@ export function cloneInTerminal(wb, { pickFolder, ws = null } = {}) {
     onTerminal: () => { try { wb.panel.show('terminal', { focus: true }); } catch { /* no terminal panel */ } },
   });
 }
+
+/* ------------------------------------------------------------------ new repository */
+
+/** The `ui` of newrepo.js for this workbench (quick pick, dialog, notifications). */
+export { desktopRepoUi };
 
 /* ------------------------------------------------------------------ status bar */
 
@@ -237,7 +246,7 @@ export function installMachineStatus(wb, bridge) {
  *   routeKind?: string, machineState?(), onMachineState?(fn), repair?(id), repaired?(id),
  *   relayShare(id), relaySet(p), relayMakeDefault(), forgetRemote(id),
  *   recent?() → RecentEntry[], forget?(ws),    folders of the PC (workspace.recent / .forget)
- *   openWorkspace?(ws), clone?()
+ *   openWorkspace?(ws), clone?(), newRepo?()
  * }  (every call may reject; errors are shown on the page). canOpenFolder may be a getter: the page
  * re-renders on features.changed.
  */
@@ -311,6 +320,9 @@ export function installWelcome(wb, bridge) {
         entry('folder-opened', 'Open Folder…', can ? null : FOLDER_SOON, () => run(bridge.openFolder && bridge.openFolder()),
           { disabled: !can || !bridge.openFolder, title: can ? null : `${FOLDER_SOON} ${FOLDER_SOON_DETAIL}` }),
         can && bridge.clone ? entry('source-control', 'Clone Repository…', 'git clone in a terminal of the PC', () => run(bridge.clone())) : null,
+        can && bridge.newRepo && repoSupported(conn)
+          ? entry(hasCodicon('repo') ? 'repo' : 'source-control', 'New Repository…', 'A new folder with Git, also on GitHub if you like', () => run(bridge.newRepo()))
+          : null,
         vscodeSource
           ? (bridge.backToTerminals ? entry('vm', 'Back to This PC\'s Terminals', 'Leave the VS Code window and show all terminals of the PC', () => bridge.backToTerminals()) : null)
           : (bridge.openThroughVscode ? entry('window', 'Open through a VS Code Window…', 'Folders, files and Source Control of a VS Code window on the PC (needs the TermPocket extension)', () => bridge.openThroughVscode()) : null),

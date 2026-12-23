@@ -240,6 +240,13 @@ test('wb-backend: terminals.restore / procs / policy and create {profile} map on
     const ws = extra.info === null ? {} : { ws: WS };
     assert.deepEqual(creates[0], { ...ws, cwd: 'sub', cols: 132, rows: 40, profile: 'claude' });
     assert.deepEqual(creates[1], { ...ws }, 'only "claude" is passed on');
+
+    // A shell from the "+" dropdown (pty.shells path) is passed on, trimmed; an empty one is not.
+    await source.call('terminals.create', { shell: ' C:\\Program Files\\Git\\bin\\bash.exe ' });
+    await source.call('terminals.create', { shell: '  ' });
+    const more = conn.calls.filter((c) => c.m === 'pty.create').map((c) => c.p);
+    assert.deepEqual(more[2], { ...ws, shell: 'C:\\Program Files\\Git\\bin\\bash.exe' });
+    assert.deepEqual(more[3], { ...ws });
   }
 });
 

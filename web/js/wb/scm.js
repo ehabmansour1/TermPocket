@@ -4,7 +4,9 @@
 // Discard Changes, Stage / Unstage), group actions (Stage All, Unstage All, Discard All), click →
 // diff editor against HEAD (wb.editors.open(path, {diffWith:'HEAD'})). Refreshes on git.changed.
 // On the PC's own file services (no VS Code window): "Initialize Repository" (git.init), a repo's
-// `error` (e.g. dubious ownership) shown instead of its changes, and longer timeouts.
+// `error` (e.g. dubious ownership) shown instead of its changes, and longer timeouts. A branch without
+// an upstream gets "This branch is not on GitHub yet. Publish to GitHub…" (wb.app.publishRepo,
+// newrepo.js) and the command termpocket.scm.publish.
 // Upload / Get (M4 §12.2, desktop app on a PC with the `sync` feature): per-file Upload, Upload All
 // (with commits), uploaded / skipped decorations, the uploads of the other PCs as "From LAPTOP-A …"
 // streams with chips and Compare / Get / Get All / Dismiss / Undo Get, the conflict dialog, the
@@ -16,6 +18,7 @@ import {
   ensureCss, useShell, cicon, fileIcon, countBadge, createTree, contextMenu, onVsc, registerCommand, actionBtn,
   activityIcon, relativeTo, splitDirBase, errText, local, notify, reportError, confirm, once, appOn, loadSyncLib,
 } from './c-common.js';
+import { repoSupported } from './newrepo.js';
 
 const CALL_TIMEOUT_MS = 20000;
 // The PC's file services stage in chunks and discard through the trash: they may take longer.
@@ -28,6 +31,21 @@ const STATUS_TITLE = {
 
 /** A VS Code window (source-vscode.js), not the PC's own file services (backend.js). */
 const isVsc = (wb) => typeof wb.can !== 'function' || wb.can('vscode');
+
+const PUBLISH_HIDDEN_KEY = 'scmPublishHidden'; // repo roots whose "not on GitHub yet" line was hidden
+/** Publish to GitHub… is offered: the PC's own services with git, a host that publishes, a PC that knows how. */
+function canPublish(wb) {
+  try {
+    return !isVsc(wb) && wb.can('git') && !!wb.windowId && !!wb.app && typeof wb.app.publishRepo === 'function' && repoSupported(wb.app.conn);
+  } catch { return false; }
+}
+/** Publish the repository at `root` of the open folder (newrepo.js through the host). */
+function publishRepo(wb, root) {
+  if (!canPublish(wb)) { notify('Publishing to GitHub needs a folder of the PC open here.', 'info'); return undefined; }
+  return Promise.resolve()
+    .then(() => wb.app.publishRepo({ ws: wb.windowId, root: root || null }))
+    .catch((err) => reportError(err, 'Publish to GitHub'));
+}
 
 /** Timeout of a mutating git call: 60 s on the PC's file services, else the 20 s default. */
 const opTimeout = (wb) => (isVsc(wb) ? CALL_TIMEOUT_MS : SVC_OP_TIMEOUT_MS);
@@ -665,6 +683,7 @@ function mountScm(wb, container, model, ctx, sx) {
   const msg = h('div', { class: 'wbc-message', hidden: true });
   const syncMsg = h('div', { class: 'wbc-scm-sync-msg', hidden: true });
   const banner = h('div', { class: 'wbc-scm-banner', hidden: true, role: 'status' });
+  const pubMsg = h('div', { class: 'wbc-scm-sync-msg wbc-scm-publish', hidden: true });
   const scroller = h('div', { class: 'wbc-scroll' });
   const titleUpload = actionBtn('cloud-upload', 'Upload All', () => ops.upload({ all: true }));
   titleUpload.hidden = true;
@@ -677,7 +696,7 @@ function mountScm(wb, container, model, ctx, sx) {
   const inTitle = !!(ctx && ctx.actions instanceof Element);
   if (inTitle) ctx.actions.append(titleActions);
   const root = h('div', { class: 'wbc-view wbc-side wbc-scm', 'aria-label': 'Source Control' },
-    inTitle ? null : h('div', { class: 'wbc-side-toolbar' }, titleActions), top, msg, syncMsg, banner, scroller);
+    inTitle ? null : h('div', { class: 'wbc-side-toolbar' }, titleActions), top, msg, syncMsg, pubMsg, banner, scroller);
   container.append(root);
 
   let nodes = [];
@@ -1131,6 +1150,7 @@ function mountScm(wb, container, model, ctx, sx) {
     const show = !!(model.status && model.status.available && r && !repoError(r));
     top.hidden = !show;
     titleActions.hidden = !show;
+    renderPublish(show ? r : null);
     if (!show) return;
     const branch = r.branch || (r.commit ? r.commit.slice(0, 8) : '');
     input.placeholder = `Message (Ctrl+Enter to commit on '${branch || 'HEAD'}')`;
@@ -1138,6 +1158,24 @@ function mountScm(wb, container, model, ctx, sx) {
     const changes = Array.isArray(r.changes) ? r.changes : [];
     commitBtn.title = changes.some((c) => c.staged) ? 'Commit Changes' : 'Commit Changes (stages all tracked changes first)';
     commitBtn.disabled = busy > 0 || !changes.length;
+  }
+
+  /** "This branch is not on GitHub yet." under the commit box: a branch with commits and no upstream. */
+  function renderPublish(r) {
+    const hidden = new Set(local.get(PUBLISH_HIDDEN_KEY, []) || []);
+    const on = !!r && canPublish(wb) && !r.detached && !!r.branch && !!r.commit
+      && r.ahead == null && r.behind == null && !r.upstream && !hidden.has(r.root);
+    if (!on) { pubMsg.hidden = true; pubMsg.replaceChildren(); return; }
+    const link = (label, fn, title) => h('button', { type: 'button', class: 'wbc-link', title: title || null, onClick: () => fn() }, label);
+    pubMsg.replaceChildren(h('div', { class: 'wbc-scm-sync-line dim' },
+      'This branch is not on GitHub yet. ',
+      link('Publish to GitHub…', () => publishRepo(wb, r.root), 'Create the repository on GitHub and push this branch'),
+      ' · ',
+      link('Hide', () => {
+        local.set(PUBLISH_HIDDEN_KEY, [...hidden, r.root].slice(-50));
+        renderPublish(r);
+      }, 'Do not show this line for this repository')));
+    pubMsg.hidden = false;
   }
 
   function renderMessage() {
@@ -1518,6 +1556,15 @@ function registerImpl(wb) {
     wb.activity.show('scm', { focus: true });
   }, { keybinding: 'ctrl+shift+g', category: 'View', terminal: true });
   registerCommand(wb, 'termpocket.scm.refreshView', 'Refresh Source Control View', () => model.refresh(), { category: 'Source Control' });
+  if (!isVsc(wb) && wb.can('git')) {
+    // Hidden: the hosts' "Git: Publish to GitHub..." runs it (it knows the active repository).
+    registerCommand(wb, 'termpocket.scm.publish', 'Publish to GitHub…', () => {
+      let a = null;
+      try { a = wb.editors && wb.editors.active ? wb.editors.active() : null; } catch { a = null; }
+      const r = (a && a.path ? model.repoFor(a.path) : null) || model.repos[0] || null;
+      return publishRepo(wb, r ? r.root : null);
+    }, { category: 'Git', hidden: true });
+  }
 
   loadSyncLib(wb).then((lib) => {
     if (!lib) return null;

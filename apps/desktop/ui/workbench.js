@@ -30,8 +30,11 @@ import { anyEditorDirty } from './js/editor.js';
 import { createWorkbench } from './js/wb/shell.js';
 import { createVscodeSource } from './js/wb/source-vscode.js';
 import { createWorkspaceSource } from './js/wb/backend.js';
-import { installWelcome, installMachineStatus, noFolderViews, cloneInTerminal } from './js/wb/welcome.js';
+import { installWelcome, installMachineStatus, noFolderViews, cloneInTerminal, desktopRepoUi } from './js/wb/welcome.js';
 import { pickRemoteFolder, openWorkspace, loadRecent, forgetWorkspace } from './js/wb/folders.js';
+import {
+  newRepository, publishRepository, addGitHubToken, removeGitHubToken, remoteParentPicker, startTerminal, isGitHubUrl,
+} from './js/wb/newrepo.js';
 import {
   MACHINE_RE, pickRoute, tryRoute, routeVerdict, relayHealth, filterRoutes, sameRoutes, httpOrigin,
   isVerifiedRoute, routeLabel, cacheGet, cachePut,
@@ -672,6 +675,8 @@ async function boot() {
     openFolder: () => openFolder().catch(report),
     reveal: undefined,
     clone: () => cloneRepo().catch(report),
+    newRepo: () => newRepo().catch(report),
+    publishRepo: (p) => publishRepo(p).catch(report),
   };
   Object.defineProperty(app, 'deviceName', { get: deviceLabel, enumerable: true });
   // Upload / Get (M4 §12.0): the key API in every window (the UI manages keys only in windows of this
@@ -741,6 +746,49 @@ async function boot() {
     return cloneInTerminal(wb, { pickFolder, ws: info ? bootWs : null });
   }
 
+  /* ------------------------------------------------------------ new repository / GitHub (newrepo.js) */
+  const canGit = () => canOpenFolder() && features().includes('git');
+  function noGit() {
+    if (wb) wb.notify(NO_SERVICES, { severity: 'info' });
+    return Promise.resolve(null);
+  }
+  /** gh auth login (a fixed command) in a new terminal of the PC, shown in the panel. */
+  async function openRepoTerminal(cmd, { cwd } = {}) {
+    await startTerminal(conn, cmd, { cwd, ws: info ? bootWs : null });
+    try { wb.panel.show('terminal', { focus: true }); } catch { /* no terminal panel */ }
+  }
+  /** "Open on GitHub": only https://github.com/ links, in the default browser. */
+  function openGitHubUrl(url) {
+    if (!isGitHubUrl(url)) return Promise.resolve();
+    return invoke('plugin:opener|open_url', { url });
+  }
+  /** The new repository's folder: in its own window (this window goes when it has no folder). */
+  async function openNewRepo({ ws, path }) {
+    if (machine.local) {
+      const opened = await invoke('folder_open', { path: String(path) });
+      if (!info && !(opened && opened.ws && opened.ws === bootWs)) closeThisWindow();
+      return;
+    }
+    await invoke('window_open', { machineId, ws: String(ws) });
+  }
+  /** New Repository…: a folder of the PC with git init, start files, a first commit, maybe GitHub. */
+  function newRepo() {
+    if (!canGit()) return noGit();
+    return newRepository({
+      conn,
+      ui: desktopRepoUi(wb),
+      pickParent: machine.local ? pickFolder : remoteParentPicker({ conn, quickPick: (items, o) => wb.quickPick(items, o), notify: (m, o) => wb.notify(m, o) }),
+      open: openNewRepo,
+      openTerminal: openRepoTerminal,
+      openUrl: openGitHubUrl,
+    });
+  }
+  /** Publish to GitHub… for a repository of this window's folder ({ws, root}). */
+  function publishRepo({ ws, root = null } = {}) {
+    if (!canGit()) return noGit();
+    return publishRepository({ conn, ui: desktopRepoUi(wb), ws: ws || bootWs, root, openTerminal: openRepoTerminal, openUrl: openGitHubUrl });
+  }
+
   /* ------------------------------------------------------------ bridge for welcome.js */
   const bridge = {
     machine,
@@ -781,6 +829,7 @@ async function boot() {
     forget: (ws) => forgetWorkspace(conn, ws),
     pickFolder,
     clone: cloneRepo,
+    newRepo,
     reveal: app.reveal,
     openThroughVscode: sourceKind === 'workspace' ? () => switchSource('vscode') : null,
     backToTerminals: sourceKind === 'vscode' ? () => switchSource('workspace') : null,
@@ -798,6 +847,7 @@ async function boot() {
         canOpenFolder: () => canOpenFolder(),
         onOpenFolder: () => run(openFolder()),
         onClone: () => run(cloneRepo()),
+        onNewRepo: () => run(newRepo()),
         onUseVscode: () => switchSource('vscode'),
       }),
     });
@@ -929,6 +979,15 @@ async function boot() {
   reg('workbench.action.files.openFolder', 'Open Folder...', () => run(openFolder()), { category: 'File' });
   installOpenFolderChord();
   reg('termpocket.cloneRepository', 'Clone Repository...', () => run(cloneRepo()), { category: 'Git' });
+  reg('termpocket.newRepository', 'New Repository...', () => run(newRepo()), { category: 'Git' });
+  if (info && sourceKind === 'workspace') {
+    // Source Control's own command knows the active repository; without it, the folder's.
+    reg('termpocket.publishToGitHub', 'Publish to GitHub...', () => run(wb.commands.get('termpocket.scm.publish')
+      ? wb.commands.run('termpocket.scm.publish')
+      : publishRepo({ ws: bootWs })), { category: 'Git' });
+  }
+  reg('termpocket.github.addToken', 'Add GitHub Token...', () => run(canGit() ? addGitHubToken({ conn, ui: desktopRepoUi(wb) }) : noGit()), { category: 'Git' });
+  reg('termpocket.github.removeToken', 'Remove GitHub Token', () => run(canGit() ? removeGitHubToken({ conn, ui: desktopRepoUi(wb) }) : noGit()), { category: 'Git' });
   if (sourceKind === 'workspace') reg('termpocket.openThroughVscode', 'Open through a VS Code Window...', () => switchSource('vscode'), { category: 'File' });
   else reg('termpocket.useWorkspaceSource', 'Back to This PC (Folders and Terminals)', () => switchSource('workspace'), { category: 'File' });
   if (info) {

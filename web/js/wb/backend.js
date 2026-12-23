@@ -4,7 +4,7 @@
 //
 // Without a folder (info null): the terminal shim on the existing pty.* RPC:
 //   terminals.list            → pty.list            (every terminal of the machine)
-//   terminals.create {cwd?, cols?, rows?, profile?} → pty.create {cwd, cols, rows, profile:"claude"}
+//   terminals.create {cwd?, cols?, rows?, profile?, shell?} → pty.create {cwd, cols, rows, profile:"claude", shell}
 //   terminals.dispose {tid}   → pty.kill {id}        (a dormant terminal is removed)
 //   terminals.rename {tid,…}  → pty.rename {id, title}; {tid, reset:true} → pty.rename {id, reset:true}
 //                               ("Reset name", hosts with the feature `ptyTitle`)
@@ -18,7 +18,7 @@
 // With a folder (info = its WorkspaceInfo, PROTOCOL §10.7), every call carries its `ws`:
 //   fs.* · git.* · buffer.* · sync.* · workspace.info → the same method with {...p, ws}
 //   terminals.list            → pty.list {ws}                (this folder's terminals)
-//   terminals.create          → pty.create {ws, cwd?, title?, cols?, rows?, profile?}
+//   terminals.create          → pty.create {ws, cwd?, title?, cols?, rows?, profile?, shell?}
 //   terminals.restore / procs / policy, dispose, rename → as without a folder
 //   terminals.others          → pty.list {} minus this folder's, + {ws, wsName}
 //   terminals.assign {tid}    → pty.assign {id, ws}          ("Move to this Folder")
@@ -152,6 +152,8 @@ export function createWorkspaceSource({ name, views, info = null, device = '', o
         if (p && p.name) params.title = String(p.name);
         if (p && p.cols && p.rows) { params.cols = p.cols | 0; params.rows = p.rows | 0; }
         if (p && p.profile === 'claude') params.profile = 'claude';
+        // A shell from the New Terminal menu (pty.shells path); none = the PC's default shell.
+        if (p && typeof p.shell === 'string' && p.shell.trim()) params.shell = p.shell.trim();
         const s = await conn.request('pty.create', params, { timeout: 25000 });
         return { tid: s && s.id, ptyId: s && s.id, session: s };
       },

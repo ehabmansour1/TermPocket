@@ -385,15 +385,15 @@ export async function confirmDialog({ title, message, confirmText = 'Confirm', c
   return v === true;
 }
 
-/** Text prompt dialog → Promise<string|null> (null when cancelled). */
+/** Text prompt dialog → Promise<string|null> (null when cancelled). secret: a password input. */
 export async function promptDialog({
   title, message, value = '', placeholder = '', confirmText = 'OK', multiline = false,
-  inputMode, mono = false, validate,
+  inputMode, mono = false, validate, secret = false,
 } = {}) {
   const v = await openDialog((close) => {
     const input = multiline
       ? h('textarea', { class: ['input', 'textarea', mono && 'mono'], rows: 6, placeholder, spellcheck: false, 'data-autofocus': true })
-      : h('input', { class: ['input', mono && 'mono'], type: 'text', placeholder, spellcheck: false, autocomplete: 'off', inputMode, enterKeyHint: 'done', 'data-autofocus': true, autocapitalize: 'off' });
+      : h('input', { class: ['input', mono && 'mono'], type: secret ? 'password' : 'text', placeholder, spellcheck: false, autocomplete: 'off', inputMode, enterKeyHint: 'done', 'data-autofocus': true, autocapitalize: 'off' });
     input.value = value;
     const err = h('div', { class: 'field-error', hidden: true });
     const submit = () => {
