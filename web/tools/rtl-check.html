@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<!--
+  Local-only check of the Arabic/RTL overlay (web/js/rtlview.js + bidi.js) on the vendored xterm.js.
+  Serve web/ from localhost (for example the agent at http://127.0.0.1:8765/tools/rtl-check.html, or
+  any static server started in web/) and open this page: ES modules do not load from file://.
+  It uses no network beyond its own origin and no remote sites.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RTL check</title>
+<link rel="stylesheet" href="../vendor/xterm.css">
+<style>
+  body { margin: 0; padding: 12px; background: #111; color: #ddd; font: 14px system-ui, sans-serif; }
+  #term { width: 900px; height: 420px; }
+  .bar { margin: 8px 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button { font: inherit; padding: 4px 10px; }
+  input { font: inherit; padding: 4px 8px; width: 320px; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <button id="implicit">implicit</button>
+  <button id="visual">visual</button>
+  <button id="off">off</button>
+  <button id="toggle">toggle setting</button>
+  <span id="state"></span>
+</div>
+<div id="term"></div>
+<div class="bar"><input id="line" dir="auto" placeholder="Type Arabic, Enter writes it"></div>
+<script src="../vendor/xterm.js"></script>
+<script type="module">
+  import { attachRtl, rtlModeFor, toggleRtlSetting, getRtlSetting } from '../js/rtlview.js';
+
+  const term = new window.Terminal({
+    cols: 90, rows: 22, fontSize: 15, lineHeight: 1.12, cursorBlink: false,
+    fontFamily: "'Cascadia Mono', Consolas, monospace",
+    theme: { background: '#181818', foreground: '#cccccc', cursor: '#aeafad', cursorAccent: '#181818' },
+  });
+  term.open(document.getElementById('term'));
+  let forced = 'implicit';
+  const rtl = attachRtl(term, { getMode: () => (rtlModeFor({}) === 'off' ? 'off' : forced) });
+  const state = () => { document.getElementById('state').textContent = `mode ${rtl.mode} · setting ${getRtlSetting()} · BDSM explicit ${rtl.bdsmExplicit}`; };
+  for (const m of ['implicit', 'visual', 'off']) {
+    document.getElementById(m).onclick = () => { forced = m; rtl.refresh(); state(); };
+  }
+  document.getElementById('toggle').onclick = () => { toggleRtlSetting(); state(); };
+
+  const rows = [
+    'ls -la 123 (no RTL: no overlay)',
+    'hello مرحبا world',
+    'عدد 123 ملفات',
+    '(مرحبا) and مرحبا (عالم) يا',
+    'سلام · لا · مُحَمَّد · پیگیری',
+    '中文 مرحبا 日本',
+    '\x1b[1;31mأحمر عريض\x1b[0m \x1b[7mمعكوس\x1b[0m \x1b[4;38;5;45mمسطر\x1b[0m \x1b[38;2;255;160;0mبرتقالي\x1b[0m',
+    '╭──────────────────╮',
+    '│ مرحبا بالعالم    │',
+    '╰──────────────────╯',
+    'שלום עולם 2025',
+    'ملاس (already visual: compare with the "visual" button)',
+  ];
+  term.write(rows.join('\r\n') + '\r\n$ مرحبا');
+  document.getElementById('line').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    term.write('\r\n$ ' + e.target.value);
+    e.target.value = '';
+  });
+  setTimeout(state, 100);
+</script>
+</body>
+</html>

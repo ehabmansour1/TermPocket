@@ -207,6 +207,14 @@ keyboard lock are off, and anyone on that network can try the token. Prefer Tail
   shell visible and usable in VS Code and on the phone, from the first line.
 - One switch, **Phone-visible VS Code terminals**, makes every new VS Code terminal mirrored.
 
+#### Arabic and right-to-left text
+
+Arabic, Persian and Hebrew are reordered and joined for display. Each terminal row is laid out on its
+own and is left-aligned. Letters use one cell each, so words may show small gaps, and lam-alef is drawn
+as two letters. Selecting text, and clicks in full-screen programs, use the original (logical) order.
+Copied text is exactly what the program printed. Claude Code on Windows reorders its own text, and
+TermPocket detects this. Turn it off in ⋯ → Arabic/RTL display.
+
 ### Code — your VS Code windows, from anywhere
 
 <p align="center">
@@ -326,11 +334,11 @@ another folder). Restart the agent after a change.
 | `host` | `127.0.0.1` | Bind address (env `TERMPOCKET_HOST`). Keep the loopback default with `tailscale serve` |
 | `token` | random | Pairing token. Delete the key and restart to make a new one — this unpairs every phone |
 | `defaultShell` | `powershell.exe` | Shell for new terminals |
-| `scrollbackBytes` | `262144` | Scrollback kept per terminal |
+| `scrollbackBytes` | `262144` | No effect since the TermPocket app hosts the terminals (kept for older agents) |
 | `screen` | `{fps: 2, quality: 50, maxWidth: 1280}` | Default screen-stream settings |
 | `publicUrl` | – | Base URL of the pairing link and QR code (env `TERMPOCKET_PUBLIC_URL`); detected from `tailscale serve` or `relay.json` when not set |
 | `allowedHosts` | – | Extra host names you open the agent by, e.g. `["mypc.lan"]` (DNS-rebinding protection, see [Security](docs/security.md)) |
-| `ptyHost` | `true` | `false` keeps terminals inside the agent (they then end with it); env `TERMPOCKET_PTYHOST=inprocess` |
+| `ptyHost` | `true` | No effect since the TermPocket app hosts the terminals (`termpocket-ptyd`); older agents: `false` kept terminals inside the agent |
 
 **Relay** (optional) — `%APPDATA%\TermPocket\relay.json`: `{ "url": "wss://…", "key": "…" }`.
 
@@ -345,7 +353,7 @@ can't redirect the extension):
 | `termpocket.terminalSnapshot` | `true` | Show what an already-running terminal shows right now when the phone opens it |
 
 **Environment:** `TERMPOCKET_HOME`, `TERMPOCKET_PORT`, `TERMPOCKET_HOST`, `TERMPOCKET_PUBLIC_URL`,
-`TERMPOCKET_PTYHOST`, `TERMPOCKET_DEBUG=1` (verbose log), `TERMPOCKET_DRYRUN_INPUT=1` (input and power
+`TERMPOCKET_DEBUG=1` (verbose log), `TERMPOCKET_DRYRUN_INPUT=1` (input and power
 actions are only logged), `TERMPOCKET_DEMO=1` ([demo mode](CONTRIBUTING.md#demo-mode-screenshots-and-videos)).
 The pre-1.0 `VSCONTROL_*` names still work.
 

@@ -176,6 +176,7 @@ export function createCmdLine({ submit, placeholder = 'Type a command…', hidde
   const input = h('input', {
     class: 'input mono cmd-input', type: 'text', placeholder,
     autocomplete: 'off', spellcheck: false, autocapitalize: 'off', enterKeyHint: 'send',
+    dir: 'auto', // Arabic typed here shows right to left; it is still sent in logical order
     'aria-label': 'Command line',
   });
   const form = h('form', { class: 'cmdline', hidden, onSubmit: (e) => { e.preventDefault(); go(); } },
