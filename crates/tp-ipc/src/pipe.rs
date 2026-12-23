@@ -303,11 +303,17 @@ mod tests {
             let second = bind(&pipe);
             assert!(second.err().unwrap().contains("in use"));
             let server = tokio::spawn(async move {
-                let mut s = listener.accept().await.unwrap();
-                let mut buf = [0u8; 5];
-                s.read_exact(&mut buf).await.unwrap();
-                s.write_all(&buf).await.unwrap();
-                s.flush().await.unwrap();
+                // The second bind's "in use" probe may have connected and closed: skip it.
+                loop {
+                    let mut s = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 5];
+                    if s.read_exact(&mut buf).await.is_err() {
+                        continue;
+                    }
+                    s.write_all(&buf).await.unwrap();
+                    s.flush().await.unwrap();
+                    break;
+                }
                 listener
             });
             let mut c = connect(&pipe, 2000).await.unwrap();

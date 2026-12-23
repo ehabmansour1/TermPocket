@@ -449,12 +449,21 @@ mod tests {
     fn shell_titles_are_not_program_titles() {
         let cmd = r"C:\Windows\SYSTEM32\cmd.exe";
         assert!(is_shell_title(cmd, "cmd.exe"));
-        assert!(is_shell_title(r"Administrator: C:\Windows\SYSTEM32\cmd.exe", "cmd.exe"));
+        assert!(is_shell_title(
+            r"Administrator: C:\Windows\SYSTEM32\cmd.exe",
+            "cmd.exe"
+        ));
         assert!(is_shell_title(r"c:\tools\Run.BAT", "powershell.exe"));
-        assert!(is_shell_title("pwsh", r"C:\Program Files\PowerShell\7\pwsh.exe"));
+        assert!(is_shell_title(
+            "pwsh",
+            r"C:\Program Files\PowerShell\7\pwsh.exe"
+        ));
         assert!(is_shell_title("zsh", "/bin/zsh"));
         assert!(!is_shell_title("Fix Arabic", "cmd.exe"));
-        assert!(!is_shell_title(r"C:\Windows\SYSTEM32\cmd.exe - ping", "cmd.exe"));
+        assert!(!is_shell_title(
+            r"C:\Windows\SYSTEM32\cmd.exe - ping",
+            "cmd.exe"
+        ));
         assert!(!is_shell_title(r"x: C:\a.exe y", "cmd.exe"));
         assert!(!is_shell_title("vim", ""));
     }

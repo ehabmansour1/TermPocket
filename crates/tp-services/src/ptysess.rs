@@ -659,7 +659,11 @@ where
 /// One `pty.changed {sessions}` for a burst of changes; `slow`: the burst changes program
 /// titles only and waits `TITLE_COALESCE` (any other change brings it forward to 50 ms).
 fn changed(core: &Arc<Core>, slow: bool) {
-    let delay = if slow { TITLE_COALESCE } else { CHANGED_COALESCE };
+    let delay = if slow {
+        TITLE_COALESCE
+    } else {
+        CHANGED_COALESCE
+    };
     let due = Instant::now() + delay;
     {
         let mut st = lock(&core.pty);

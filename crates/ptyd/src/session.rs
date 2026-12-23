@@ -881,6 +881,11 @@ impl Session {
     /// A `meta` event. `v1` also tells v1 connections (the v1 triggers: the `meta` op, a size
     /// change, a restore); otherwise only v2 connections hear it, coalesced to one per 250 ms.
     pub(crate) fn meta_event(self: &Arc<Self>, ctx: &Arc<Ctx>, st: &mut State, v1: bool) {
+        // pipe v1: a hidden pid is announced before any v1 `meta` event, as the Node host's
+        // `pid` event always comes before the first resize or rename.
+        if v1 {
+            self.announce_v1_pid(ctx, st, true);
+        }
         // I7: never reordered against this session's data.
         self.flush_pending(ctx, st);
         let now = Instant::now();
