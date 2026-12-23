@@ -145,8 +145,7 @@ fn create_console(
         }
     }
     // SAFETY: as above.
-    let hpc = unsafe { CreatePseudoConsole(size, input, output, 0) }
-        .map_err(|e| e.message())?;
+    let hpc = unsafe { CreatePseudoConsole(size, input, output, 0) }.map_err(|e| e.message())?;
     Ok((hpc, None))
 }
 

@@ -67,7 +67,10 @@ pub(crate) fn repo_of(w: &Workspace, p: &Value) -> Result<RepoLoc, SvcError> {
     }
     match refused {
         Some(msg) => Err(git::git_err(msg)),
-        None => Err(SvcError::new("E_NOREPO", "no Git repository is open in this folder")),
+        None => Err(SvcError::new(
+            "E_NOREPO",
+            "no Git repository is open in this folder",
+        )),
     }
 }
 

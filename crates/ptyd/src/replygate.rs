@@ -244,7 +244,9 @@ fn f3_key(params: &[u8]) -> bool {
     let Some(m) = params.strip_prefix(b"1;") else {
         return false;
     };
-    let m = std::str::from_utf8(m).ok().and_then(|m| m.parse::<u8>().ok());
+    let m = std::str::from_utf8(m)
+        .ok()
+        .and_then(|m| m.parse::<u8>().ok());
     m.is_some_and(|m| (2..=16).contains(&m))
 }
 
