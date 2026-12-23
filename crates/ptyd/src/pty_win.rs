@@ -558,7 +558,7 @@ mod tests {
             let Some(c) = self.0.first_mut() else {
                 return Ok(0);
             };
-            let all: &'static [u8] = *c;
+            let all: &'static [u8] = std::mem::take(c);
             let n = all.len().min(buf.len());
             buf[..n].copy_from_slice(&all[..n]);
             *c = &all[n..];
