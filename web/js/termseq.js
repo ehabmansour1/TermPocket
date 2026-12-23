@@ -104,3 +104,41 @@ export function ownerLabel(owner) {
   if (owner.kind === 'vscode') return device ? `VS Code on ${device}` : 'VS Code';
   return device || 'another device';
 }
+
+/* ------------------------------------------------------------------ session names */
+
+const trimmed = (v) => (typeof v === 'string' ? v.trim() : '');
+
+/**
+ * The name a terminal is shown under, everywhere (tabs, lists, the view's header):
+ *   the user's own name (Session.titleSet) > the running program's title (OSC 0/2, Session.programTitle)
+ *   > the title (the shell name or the create title) > the shell > 'Terminal'.
+ * A host without the PROTOCOL §10.17 title fields (no titleSet / programTitle) gives `title`, as before.
+ */
+export function sessionLabel(s) {
+  if (!s || typeof s !== 'object') return 'Terminal';
+  const title = trimmed(s.title);
+  if (s.titleSet === true && title) return title;
+  return trimmed(s.programTitle) || title || trimmed(s.shell) || 'Terminal';
+}
+
+/** "label · shell · cwd" for a tooltip, without empty or repeated parts. */
+export function sessionTooltip(s) {
+  const parts = [sessionLabel(s)];
+  if (s && typeof s === 'object') {
+    for (const p of [trimmed(s.shell), trimmed(s.cwd)]) if (p && !parts.includes(p)) parts.push(p);
+  }
+  return parts.join(' · ');
+}
+
+/** The text a Rename dialog starts with: the user's name, else what the terminal is shown as. */
+export function renamePrefill(s) {
+  if (s && typeof s === 'object' && s.titleSet === true && trimmed(s.title)) return trimmed(s.title);
+  return sessionLabel(s);
+}
+
+/**
+ * "Reset name" is offered when the host implements it (feature `ptyTitle`) and the user named the
+ * terminal (Session.titleSet): the name then goes back to the program's title or the shell.
+ */
+export const canResetName = (s, hasPtyTitle) => !!hasPtyTitle && !!s && typeof s === 'object' && s.titleSet === true;

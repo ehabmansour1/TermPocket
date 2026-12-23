@@ -6,7 +6,8 @@
 //   terminals.list            → pty.list            (every terminal of the machine)
 //   terminals.create {cwd?, cols?, rows?, profile?} → pty.create {cwd, cols, rows, profile:"claude"}
 //   terminals.dispose {tid}   → pty.kill {id}        (a dormant terminal is removed)
-//   terminals.rename {tid,…}  → pty.rename {id, title}
+//   terminals.rename {tid,…}  → pty.rename {id, title}; {tid, reset:true} → pty.rename {id, reset:true}
+//                               ("Reset name", hosts with the feature `ptyTitle`)
 //   terminals.restore {tid}   → pty.restore {id}     (pty2: restart a terminal ended by a reboot)
 //   terminals.procs {tid}     → pty.procs {id}       (pty2: {busy, programs, claude})
 //   terminals.policy {restoreAfterRestart?} → pty.policy (pty2: read or set "all" | "ask")
@@ -32,10 +33,14 @@
 
 import { CAPS, unsupported } from './source.js';
 import { loadRecent, folderName } from './folders.js';
+import { sessionLabel, sessionTooltip } from '../termseq.js';
 
 /**
  * pty.list session → the terminal shape of terminals.list (tid = the pty id). The pty2 fields
  * (PROTOCOL §10.17) are null / false on an older PC.
+ * name = sessionLabel(s): the user's name, else the running program's title (OSC 0/2), else the
+ * title or shell. userTitle is the user's own name ('' when none). A host without the title fields
+ * gives name = title, as before.
  */
 export function terminalOfSession(s) {
   const obj = (v) => (v && typeof v === 'object' ? v : null);
@@ -44,7 +49,11 @@ export function terminalOfSession(s) {
     ptyId: s.id,
     pty: true,              // a durable terminal of the machine (shown with the agent PTY view)
     isMirror: false,
-    name: s.title || s.id,
+    name: sessionLabel(s),
+    userTitle: s.titleSet === true && typeof s.title === 'string' ? s.title : '',
+    titleSet: s.titleSet === true,
+    programTitle: typeof s.programTitle === 'string' && s.programTitle ? s.programTitle : null,
+    tooltip: sessionTooltip(s),
     pid: s.pid || null,
     cwd: s.cwd || '',
     shell: s.shell || '',
@@ -158,7 +167,10 @@ export function createWorkspaceSource({ name, views, info = null, device = '', o
         return true;
       },
       'terminals.rename': async (p) => {
-        await conn.request('pty.rename', { id: String(p && p.tid), title: String((p && p.name) || '') });
+        const id = String(p && p.tid);
+        // "Reset name": the host gives the terminal back its shell name (older hosts ignore `reset`).
+        if (p && p.reset === true) await conn.request('pty.rename', { id, reset: true });
+        else await conn.request('pty.rename', { id, title: String((p && p.name) || '') });
         return true;
       },
       'terminals.show': async () => null,

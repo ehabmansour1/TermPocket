@@ -21,6 +21,11 @@
 // Desktop (embedded, ctx.look 'vscode'): the terminal looks like VS Code's integrated terminal —
 // Dark Modern colours, Consolas 14 px, steady block cursor, no extra keys / command box (toggles in
 // the menus). Phones keep the app theme, the extra-keys row and the command box.
+//
+// Arabic / RTL (rtlview.js): rows with RTL text are reordered and joined for display (⋯ → Arabic/RTL
+// display turns it off; shared setting). An ordinary VS Code terminal has no session telling whether
+// Claude Code runs in it: on a Windows host a terminal named like Claude ("claude", "Claude Code") is
+// shown in visual order, as Claude Code there reorders its own output.
 
 import {
   h, iconBtn, btn, store, toast, toastError, openView, actionSheet, sheet, segmented, promptDialog,
@@ -28,6 +33,7 @@ import {
   confirmDialog, VSCODE_TERM_THEME, VSCODE_TERM_FONT, VSCODE_TERM_LOOK,
 } from './ui.js';
 import { icon } from './icons.js';
+import { attachRtl, rtlModeFor, getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL } from './rtlview.js';
 import { createKeyBar, createCmdLine } from './termkeys.js';
 import { openExecLog } from './execlog.js';
 import { isDesktop } from './layout.js';
@@ -191,7 +197,7 @@ export function openVsTermView(ctx, t) {
 
   /* ---------------------------------------------------------------- DOM */
 
-  const titleEl = h('div', { class: 'view-title' }, name);
+  const titleEl = h('div', { class: 'view-title', dir: 'auto' }, name);
   const subEl = h('div', { class: 'view-sub mono' });
   const statusEl = h('button', {
     type: 'button', class: 'term-status', hidden: true,
@@ -252,6 +258,11 @@ export function openVsTermView(ctx, t) {
   /* --------------------------------------------------------------- xterm */
 
   let term = null;
+  let rtl = null; // the Arabic / RTL overlay (rtlview.js)
+  /** Claude Code on a Windows host sends visual order: only join its letters (spec B.4). */
+  const rtlMode = () => rtlModeFor({ windowsHost: !!ctx.windowsPty, claudeRunning: /\bclaude\b/i.test(name) });
+  let rtlName = name;
+  const refreshRtl = () => { rtlName = name; if (rtl) { try { rtl.refresh(); } catch { /* ignore */ } } };
   if (typeof window.Terminal === 'function') {
     try {
       term = new window.Terminal({
@@ -271,12 +282,20 @@ export function openVsTermView(ctx, t) {
         ...(ctx.windowsPty ? { windowsPty: ctx.windowsPty } : {}),
       });
       term.open(host);
+      try {
+        rtl = attachRtl(term, { getMode: rtlMode, screenEl: host.querySelector('.xterm-screen') || undefined });
+      } catch (err) {
+        console.warn('[termpocket] RTL display unavailable', err);
+        rtl = null;
+      }
       term.onData((d) => sendInput(keyBar.applyMods(d)));
       term.onBinary((d) => sendInput(d));
       term.onCursorMove(() => scheduleFollow());
       if (embedded) term.attachCustomKeyEventHandler(desktopKeys);
     } catch (err) {
       console.error('[termpocket] xterm init failed', err);
+      try { rtl && rtl.dispose(); } catch { /* ignore */ }
+      rtl = null;
       term = null;
     }
   }
@@ -741,6 +760,7 @@ export function openVsTermView(ctx, t) {
     if (!term || fs === fontSize) return;
     fontSize = fs;
     term.options.fontSize = fs;
+    refreshRtl();
   }
 
   function setManualFont(fs, { quiet = false } = {}) {
@@ -894,6 +914,7 @@ export function openVsTermView(ctx, t) {
 
   function updateTitle() {
     titleEl.textContent = name;
+    if (name !== rtlName) refreshRtl(); // the mode may follow the name (rtlMode)
     if (t.onTitle) t.onTitle(name, `${name} · ${vs.label(windowId)} (VS Code terminal)`);
   }
 
@@ -1133,6 +1154,12 @@ export function openVsTermView(ctx, t) {
         : { label: 'Reload live view', sub: 'Show what the VS Code terminal shows now', iconName: 'refresh', onSelect: () => refreshScreen(), disabled: !conn.online },
       { label: 'Show command history', sub: 'Each command with its output and exit code', iconName: 'history', onSelect: () => selectTab('history') },
       { label: 'Clear screen (this device only)', iconName: 'x', onSelect: () => { if (term) term.clear(); } },
+      term && {
+        label: `${RTL_MENU_LABEL}: ${getRtlSetting() !== 'off' ? 'on' : 'off'}`,
+        sub: getRtlSetting() !== 'off' ? 'Arabic, Persian and Hebrew rows are reordered and joined. Tap to show text as the program wrote it'
+          : 'Text is shown as the program wrote it. Tap to reorder and join Arabic, Persian and Hebrew',
+        iconName: 'globe', onSelect: () => toggleRtlSetting(),
+      },
     ] : (history ? history.menuActions() : []);
     actionSheet({
       title: name,
@@ -1162,6 +1189,8 @@ export function openVsTermView(ctx, t) {
     if (inTimer) { clearTimeout(inTimer); flushInput(); }
     detach();
     if (history) { try { history.close(); } catch { /* ignore */ } history = null; }
+    try { rtl && rtl.dispose(); } catch { /* ignore */ }
+    rtl = null;
     try { term && term.dispose(); } catch { /* ignore */ }
   }
 

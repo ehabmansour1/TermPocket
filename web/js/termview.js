@@ -14,6 +14,14 @@
 //  * a terminal ended by a reboot is dormant: a banner with Restart (pty.restore) / Remove / Close;
 //  * the kill confirmation is shown only when something runs (pty.procs).
 // Without `pty2` everything behaves as before.
+//
+// Names (PROTOCOL §10.17): the header and the deck tab show sessionLabel() — the user's name, else the
+// title the running program sets (OSC 0/2, Session.programTitle), else the shell. The server is the
+// only source of the program title (xterm's onTitleChange is not used: a view built from a snapshot
+// never sees the OSC bytes). "Reset name" (feature `ptyTitle`) drops the user's name.
+// Arabic / RTL (rtlview.js): rows with RTL text are reordered and joined for display; ⋯ → Arabic/RTL
+// display turns it off (shared setting). Claude Code on a Windows host reorders its own output, so
+// its rows are only joined ('visual').
 
 import {
   h, iconBtn, btn, store, toast, toastError, openView, actionSheet, promptDialog, confirmDialog,
@@ -21,7 +29,8 @@ import {
   TERM_THEME, MONO_FONT, renderAnsi, edgeFade, VSCODE_TERM_THEME, VSCODE_TERM_FONT, VSCODE_TERM_FONT_SIZE, VSCODE_TERM_LOOK,
 } from './ui.js';
 import { createKeyBar, createCmdLine } from './termkeys.js';
-import { createSeqGate, endedText, restoredText, ownerLabel } from './termseq.js';
+import { createSeqGate, endedText, restoredText, ownerLabel, sessionLabel, sessionTooltip, renamePrefill, canResetName } from './termseq.js';
+import { attachRtl, rtlModeFor, getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL } from './rtlview.js';
 
 const FONT_KEY = 'termFontSize';
 const DESK_FONT_KEY = 'termFontSizeDesk'; // desktop (VS Code look): its own size, default 14 like VS Code
@@ -90,7 +99,7 @@ export async function confirmTerminalKill(conn, s, extra = '') {
   const running = programs.length ? ` (running ${programs.join(', ')})` : '';
   return confirmDialog({
     title: 'Kill this terminal?',
-    message: `“${s.title || s.id}”${running} and anything running in it will be terminated${extra}.`,
+    message: `“${sessionLabel(s)}”${running} and anything running in it will be terminated${extra}.`,
     confirmText: 'Kill', danger: true, iconName: 'trash',
   });
 }
@@ -206,7 +215,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
 
   /* ---------------------------------------------------------------- DOM */
 
-  const titleEl = h('div', { class: 'view-title' });
+  const titleEl = h('div', { class: 'view-title', dir: 'auto' });
   const subEl = h('div', { class: 'view-sub mono' });
   // Connection state chip next to the title. The full-screen view hides the app's offline bar, so
   // tapping the chip is the way to retry right away instead of waiting for the backoff timer.
@@ -265,6 +274,8 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
 
   let term = null;
   let fit = null;
+  let rtl = null;            // the Arabic / RTL overlay (rtlview.js)
+  let rtlKey = '';           // the inputs of its mode last time (refresh when they change)
   let fallbackEl = null;
   let fallbackText = '';
   let fallbackRaf = 0;
@@ -290,11 +301,20 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
         term.loadAddon(fit);
       }
       term.open(host);
+      try {
+        rtl = attachRtl(term, { getMode: rtlMode, screenEl: host.querySelector('.xterm-screen') || undefined });
+      } catch (err) {
+        console.warn('[termpocket] RTL display unavailable', err);
+        rtl = null;
+      }
+      rtlKey = rtlModeKey();
       term.onData((d) => sendInput(applyMods(d)));
       term.onBinary((d) => sendInput(d));
       if (embedded) term.attachCustomKeyEventHandler(desktopKeys);
     } catch (err) {
       console.error('[termpocket] xterm init failed', err);
+      try { rtl && rtl.dispose(); } catch { /* ignore */ }
+      rtl = null;
       term = null;
     }
   }
@@ -308,6 +328,17 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
 
   updateTitle();
   applyLayoutMode();
+
+  /** Display mode of the RTL overlay (spec B.4): 'off', 'visual' (Claude on a Windows host), else 'implicit'. */
+  function rtlMode() {
+    return rtlModeFor({ windowsHost: !!ctx.windowsPty, claudeRunning: !!(session.claude && session.claude.running) });
+  }
+  function rtlModeKey() { return `${!!ctx.windowsPty}|${!!(session.claude && session.claude.running)}`; }
+  /** Re-lay the RTL rows (font, fit, or a change of what rtlMode() answers). */
+  function refreshRtl() {
+    rtlKey = rtlModeKey();
+    if (rtl) { try { rtl.refresh(); } catch { /* ignore */ } }
+  }
 
   const ro = new ResizeObserver(() => scheduleFit());
   ro.observe(wrap);
@@ -460,6 +491,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
       setOverlay(null);
       setStatus(null);
       updateTitle();
+      if (rtlModeKey() !== rtlKey) refreshRtl();
       noteRestored(wasDormant);
       renderState();
       applyLayoutMode();
@@ -574,6 +606,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     if (s.createdAt) identity.createdAt = s.createdAt;
     exited = !!s.exited;
     updateTitle();
+    if (rtlModeKey() !== rtlKey) refreshRtl(); // Claude started or stopped: 'visual' ↔ 'implicit'
     if (isFitting() !== wasFitting) applyLayoutMode();
     else {
       const now = shownSize();
@@ -632,7 +665,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   /** The size that fits this pane at the chosen font, or null when it has no size (hidden). */
   function fittedSize() {
     if (!term || !fit || !wrap.clientWidth || !wrap.clientHeight) return null;
-    if (term.options.fontSize !== fontSize) term.options.fontSize = fontSize; // fit at the chosen font
+    if (term.options.fontSize !== fontSize) { term.options.fontSize = fontSize; refreshRtl(); } // fit at the chosen font
     let dims;
     try { dims = fit.proposeDimensions(); } catch { dims = null; }
     if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) return null;
@@ -802,6 +835,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     const next = Math.floor(clamp(Math.min(byW, byH, fontSize), minFont, fontSize) * 4) / 4;
     if (Math.abs(next - cur) >= 0.25) {
       term.options.fontSize = next;
+      refreshRtl();
       if (pass < 4) scheduleShrink(pass + 1);
     }
     scheduleStick(pass === 0);
@@ -861,7 +895,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     if (next === fontSize) return;
     fontSize = next;
     store.set(fontKey, fontSize);
-    if (term) term.options.fontSize = fontSize;
+    if (term) { term.options.fontSize = fontSize; refreshRtl(); }
     else if (fallbackEl) fallbackEl.style.fontSize = `${fontSize}px`;
     scheduleFit();
   }
@@ -890,11 +924,12 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   /* --------------------------------------------------------- chrome */
 
   function updateTitle() {
-    const t = session.title || session.shell || 'Terminal';
+    const t = sessionLabel(session);
     titleEl.textContent = t;
+    titleEl.title = t;
     updateSub();
     const d = dormantOf();
-    if (onTitle) onTitle(t, [t, session.shell, session.cwd, d ? endedText(d) : ''].filter(Boolean).join(' · '));
+    if (onTitle) onTitle(t, [sessionTooltip(session), d ? endedText(d) : ''].filter(Boolean).join(' · '));
   }
 
   /** "Size set by LAPTOP-B · Fit here" while another device (or nobody, for a viewer) holds the size. */
@@ -1033,13 +1068,35 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   }
 
   async function rename() {
-    const name = await promptDialog({ title: 'Rename terminal', value: session.title || '', confirmText: 'Rename', validate: (v) => (v.trim() ? null : 'Name can’t be empty') });
+    const name = await promptDialog({ title: 'Rename terminal', value: renamePrefill(session), confirmText: 'Rename', validate: (v) => (v.trim() ? null : 'Name can’t be empty') });
     if (name == null) return;
     try {
       await conn.request('pty.rename', { id, title: name.trim() });
-      session = { ...session, title: name.trim() };
+      session = { ...session, title: name.trim(), titleSet: true };
       updateTitle();
     } catch (err) { toastError(err, 'Rename failed'); }
+  }
+
+  /** "Reset name" (feature ptyTitle): the host drops the user's name; pty.changed brings the new label. */
+  async function resetName() {
+    try {
+      await conn.request('pty.rename', { id, reset: true });
+      session = { ...session, titleSet: false };
+      updateTitle();
+    } catch (err) { toastError(err, 'Reset name failed'); }
+  }
+
+  /** ⋯ → Arabic/RTL display: the shared setting (every terminal in the app follows it). */
+  function rtlAction() {
+    if (!term) return null;
+    const on = getRtlSetting() !== 'off';
+    return {
+      label: `${RTL_MENU_LABEL}: ${on ? 'on' : 'off'}`,
+      sub: on ? 'Arabic, Persian and Hebrew rows are reordered and joined. Tap to show text as the program wrote it'
+        : 'Text is shown as the program wrote it. Tap to reorder and join Arabic, Persian and Hebrew',
+      iconName: 'globe',
+      onSelect: () => toggleRtlSetting(),
+    };
   }
 
   function bufferText(maxLines = 3000) {
@@ -1118,7 +1175,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     const dormant = dormantOf();
     const restorable = !!dormant && dormant.restorable !== false;
     actionSheet({
-      title: session.title || 'Terminal',
+      title: sessionLabel(session),
       subtitle: dormant ? endedText(dormant) : [session.shell, session.cwd, session.pid ? `pid ${session.pid}` : ''].filter(Boolean).join(' · '),
       actions: [
         restorable && { label: 'Restart', sub: dormant.claude ? 'Start the shell again and resume Claude' : 'Start the shell again in its last folder', iconName: 'restart', onSelect: restart },
@@ -1129,7 +1186,10 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
         { label: 'Copy text', sub: term && term.hasSelection() ? 'Copy the current selection' : 'Open the scrollback as text', iconName: 'copy', onSelect: copyOut },
         { label: 'Paste', iconName: 'paste', onSelect: paste },
         { label: 'Clear screen (phone only)', iconName: 'x', onSelect: () => { if (term) term.clear(); else { fallbackText = ''; scheduleFallbackRender(); } } },
+        rtlAction(),
         { label: 'Rename…', iconName: 'edit', onSelect: rename, disabled: removed },
+        canResetName(session, has('ptyTitle')) && !removed
+          && { label: 'Reset name', sub: 'Show the running program’s title, or the shell name', iconName: 'restart', onSelect: resetName },
         dormant
           ? { label: 'Remove', sub: 'Forget this terminal and its output', iconName: 'trash', danger: true, onSelect: () => killSession(false) }
           : exited
@@ -1157,6 +1217,8 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     attached = false;
     dropPeer(conn, id, peer);
     gate.reset();
+    try { rtl && rtl.dispose(); } catch { /* ignore */ }
+    rtl = null;
     try { term && term.dispose(); } catch { /* ignore */ }
   }
 

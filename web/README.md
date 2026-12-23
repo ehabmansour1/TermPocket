@@ -47,7 +47,6 @@ js/wb/wb.css          workbench styles (VS Code Dark Modern), loaded with the wo
 js/wb/c-common.js     helpers of the modules below: codicons, fuzzy scoring with match positions, tree, menus, keys
 js/wb/palette.js      quick input: Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P / F1, commands.list {withTitles}),
                       Go to Line (:), help (?), generic pickers / input boxes for the other parts
-js/wb/problems.js     PROBLEMS panel view (grouped by file, filter, click = open at line) + shared diagnostics model
 js/wb/wbterminal.js   TERMINAL panel view: the window's terminals as tabs (right), mirrored → termview.js, ordinary →
                       vsterm.js Live view (both embedded, Dark Modern colours / Consolas), "+" = terminals.create, trash = dispose
 js/wb/devices.js      Devices card of the desktop app's Welcome page (rename / disconnect / revoke, legacy
@@ -178,7 +177,7 @@ reload). The phone layout keeps the classic Code tab; switching layouts live swa
   problems and Git decorations, auto-reveal of the active file, VS Code's default `files.exclude`.
 * **Shell API** (`createWorkbench(rootEl, app, opts?)` → `wb`): `activity`, `panel`, `status`, `commands`, `keys`,
   `editors`, `quickInput` / `setQuickInput`, `call`, `onVsc`, `onWindowChange`, `source`, `can`. Optional modules
-  `js/wb/<name>.js` (`C_MODULES` in shell.js: palette, statusbar, problems, panel, wbterminal, scm, search)
+  `js/wb/<name>.js` (`C_MODULES` in shell.js: palette, statusbar, panel, wbterminal, scm, search)
   export `register(wb)` (idempotent) and are loaded at start-up; a missing or failing one is skipped and the
   shell falls back to a minimal palette / status bar. `tools/check-refs.mjs` follows `C_MODULES` like imports.
 * **Sources** (`createWorkbench(rootEl, app, {source, defaultView, onSettings})`): where windows, files,

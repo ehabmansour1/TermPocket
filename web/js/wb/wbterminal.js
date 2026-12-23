@@ -21,10 +21,16 @@
 // Restart Terminal / Restart All Terminals / Remove Terminal), killing asks only when something runs
 // (terminals.procs), "New Claude Terminal", the "After a Restart" setting (terminals.policy), and new
 // terminals are created at the panel's size (no fit afterwards).
+// Names (PROTOCOL §10.17): a durable terminal's tab shows its sessionLabel() (backend.js `name`: the
+// user's name, else the running program's OSC 0/2 title, else the shell), and so does a mirrored VS Code
+// terminal once its session has a user name or a program title; pty.changed re-labels the tabs.
+// "Reset name" (feature `ptyTitle`) drops the user's name. "Arabic/RTL Display" toggles the shared
+// RTL setting (rtlview.js).
 
 import { h, store, clamp, resizer, debounce, VSCODE_TERM_THEME, VSCODE_TERM_FONT, VSCODE_TERM_FONT_SIZE, VSCODE_TERM_LOOK } from '../ui.js';
 import { openTermView, hasFeature } from '../termview.js';
-import { endedText, isRestorable } from '../termseq.js';
+import { endedText, isRestorable, sessionLabel, renamePrefill, canResetName } from '../termseq.js';
+import { getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL } from '../rtlview.js';
 import { openVsTermView, setMirrorDefault, getMirrorDefault, MIRROR_PROFILE } from '../vsterm.js';
 import {
   ensureCss, useShell, cicon, createTree, contextMenu, onVsc, registerCommand, actionBtn, windowFolders, errText,
@@ -98,6 +104,22 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   const offs = [];
   /** The PC's terminal host speaks terminals v2 (dormant / restore / procs / policy / Claude). */
   const pty2 = () => !vsc && hasFeature(conn, 'pty2');
+  /** The host names terminals by the program's title and resets user names (PROTOCOL §10.17). */
+  const ptyTitle = () => hasFeature(conn, 'ptyTitle');
+  /** The pty session behind a mirrored VS Code terminal (pty.list / pty.changed), or null. */
+  const mirrorSession = (t) => (t && t.isMirror && t.ptyId ? sessions.find((s) => s.id === t.ptyId) || null : null);
+  /**
+   * The name a tab shows: a durable terminal's sessionLabel (backend.js), a mirrored terminal's session
+   * label once the host names it (a user name or a program title), else VS Code's own name.
+   */
+  function labelOf(t) {
+    if (!t) return 'Terminal';
+    const ms = mirrorSession(t);
+    if (ms && (ms.titleSet === true || (typeof ms.programTitle === 'string' && ms.programTitle))) return sessionLabel(ms);
+    return t.name || 'Terminal';
+  }
+  /** The user named this terminal (Reset name can drop that name). */
+  const userNamed = (t) => (t && t.pty ? t.titleSet === true : !!(mirrorSession(t) && mirrorSession(t).titleSet === true));
   let restoringAll = false;
 
   const ctx = {
@@ -158,7 +180,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       row.title = tabTooltip(t);
       row.append(
         h('span', { class: 'wbc-term-ico' }, cicon(t.isMirror ? 'remote' : 'terminal', { size: 16 })),
-        h('span', { class: 'wbc-label' }, t.name || 'Terminal'),
+        h('span', { class: 'wbc-label', dir: 'auto' }, labelOf(t)),
         termDesc(t) ? h('span', { class: ['wbc-term-desc', t.dormant && 'dormant'] }, termDesc(t)) : null,
         v && v.state ? h('span', { class: ['wbc-term-dot', v.state === 'err' ? 'err' : 'warn'], title: v.state === 'err' ? 'Disconnected' : 'Needs attention' }) : null,
         h('span', { class: 'wbc-row-end wbc-hover-actions' },
@@ -196,7 +218,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       row.title = tabTooltip(t);
       row.append(
         h('span', { class: 'wbc-term-ico' }, cicon('terminal', { size: 16 })),
-        h('span', { class: 'wbc-label' }, t.name || 'Terminal'),
+        h('span', { class: 'wbc-label', dir: 'auto' }, labelOf(t)),
         h('span', { class: 'wbc-term-desc' }, ` — ${folderLabel(t)}`),
         termDesc(t) ? h('span', { class: ['wbc-term-desc', t.dormant && 'dormant'] }, termDesc(t)) : null,
         v && v.state ? h('span', { class: ['wbc-term-dot', v.state === 'err' ? 'err' : 'warn'], title: v.state === 'err' ? 'Disconnected' : 'Needs attention' }) : null);
@@ -222,7 +244,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     const t = others.find((x) => x.ptyId === id || x.tid === id);
     if (!t) return null;
     return {
-      id: t.ptyId || t.tid, title: t.name, cwd: t.cwd, shell: t.shell, pid: t.pid, exited: t.exited,
+      id: t.ptyId || t.tid, title: t.userTitle || t.name, titleSet: t.titleSet === true, programTitle: t.programTitle || null, cwd: t.cwd, shell: t.shell, pid: t.pid, exited: t.exited,
       exitCode: t.exitCode, createdAt: t.createdAt, mirror: !!t.inVscode,
       uid: t.uid || undefined, dormant: t.dormant || null, restored: t.restored || null, size: t.size || undefined,
       profile: t.profile, startedAt: t.startedAt || undefined,
@@ -237,7 +259,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   const narrow = () => tabs.getBoundingClientRect().width < NARROW_W && tabs.getBoundingClientRect().width > 0;
 
   function tabTooltip(t) {
-    const lines = [t.name || 'Terminal'];
+    const lines = [labelOf(t)];
+    const ms = t.pty ? t : mirrorSession(t);
+    if (ms && ms.titleSet !== true && typeof ms.programTitle === 'string' && ms.programTitle) lines.push('Title set by the running program');
     if (t.pty) {
       if (t.dormant) lines.push(dormantTip(t.dormant));
       else lines.push(t.exited ? `Exited${t.exitCode != null ? ` with code ${t.exitCode}` : ''}` : 'Runs on the PC: closing this window or the app does not end it');
@@ -421,7 +445,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     try {
       if (v.kind === 'pty') {
         v.api = openTermView(ctx, {
-          id: t.ptyId, title: t.name,
+          id: t.ptyId, title: labelOf(t),
           embed: { host: pane, onClosed: () => { if (views.get(t.tid) === v) { views.delete(t.tid); pane.remove(); } } },
           onState,
         });
@@ -647,7 +671,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       if (!busy) return true;
     }
     return confirm({
-      message: `Kill the terminal “${t.name || t.tid}”?`,
+      message: `Kill the terminal “${labelOf(t)}”?`,
       detail: `The shell${programs.length ? ` and ${programs.join(', ')}` : ' and any program running in it'} end${t.inVscode ? ', also in VS Code' : ''} and on your phone.`,
       primary: 'Kill Terminal',
     });
@@ -667,7 +691,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       if (activeTid === tid) activeTid = (terms[Math.min(Math.max(idx, 0), terms.length - 1)] || {}).tid || null;
       render();
     } catch (err) {
-      reportError(err, `Could not ${t.dormant ? 'remove' : 'kill'} ${t.name || 'the terminal'}`);
+      reportError(err, `Could not ${t.dormant ? 'remove' : 'kill'} ${labelOf(t)}`);
     }
   }
 
@@ -683,7 +707,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       if (!quiet) { setTimeout(() => refresh({ quiet: true }), 200); select(tid, { focus: true }); }
       return true;
     } catch (err) {
-      if (!quiet) reportError(err, `Could not restart ${t.name || 'the terminal'}`);
+      if (!quiet) reportError(err, `Could not restart ${labelOf(t)}`);
       throw err;
     }
   }
@@ -745,12 +769,20 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   }
 
   async function renameTerminal(t) {
-    const name = await wb.quickInput({ input: true, value: t.name || '', prompt: 'Enter a new name for the terminal', placeholder: 'Terminal name', validate: (v) => (v.trim() ? null : 'A name is required') });
-    if (typeof name !== 'string' || !name.trim() || name.trim() === t.name) return;
+    const ms = mirrorSession(t);
+    // Starts from the user's name, else from what the tab shows (the program's title, the shell).
+    const prefill = t.pty ? (t.titleSet === true && t.userTitle ? t.userTitle : (t.name || '')) : (ms && (ms.titleSet === true || ms.programTitle) ? renamePrefill(ms) : (t.name || ''));
+    // The tab shows the program's title: keeping that text still makes it the user's own name (pinned).
+    const shownByProgram = ptyTitle() && !userNamed(t)
+      && !!(t.pty ? t.programTitle : (ms && typeof ms.programTitle === 'string' && ms.programTitle.trim()));
+    const name = await wb.quickInput({ input: true, value: prefill, prompt: 'Enter a new name for the terminal', placeholder: 'Terminal name', validate: (v) => (v.trim() ? null : 'A name is required') });
+    if (typeof name !== 'string' || !name.trim() || (name.trim() === prefill && !shownByProgram)) return;
     try {
       if (t.pty) {
         await callT(wb, 'terminals.rename', { tid: t.tid, name: name.trim() });
         t.name = name.trim();
+        t.userTitle = name.trim();
+        t.titleSet = true;
         renderTabs();
         setTimeout(() => refresh({ quiet: true }), 200);
         return;
@@ -769,6 +801,17 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     }
   }
 
+  /** "Reset name" (feature ptyTitle): the host drops the user's name; pty.changed re-labels the tab. */
+  async function resetName(t) {
+    try {
+      if (t.pty) await callT(wb, 'terminals.rename', { tid: t.tid, reset: true });
+      else if (t.isMirror && t.ptyId) await conn.request('pty.rename', { id: t.ptyId, reset: true });
+      setTimeout(() => refresh({ quiet: true }), 200);
+    } catch (err) {
+      reportError(err, 'Could not reset the name of the terminal');
+    }
+  }
+
   async function showOnPc(t) {
     try { await callT(wb, 'terminals.show', { tid: t.tid }); } catch (err) { reportError(err, 'Could not show it in VS Code'); }
   }
@@ -780,6 +823,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       ...restartItems(t),
       'sep',
       { label: 'Rename...', kbd: 'F2', onSelect: () => renameTerminal(t) },
+      (t.pty || t.isMirror) && canResetName({ titleSet: userNamed(t) }, ptyTitle()) ? { label: 'Reset Name', onSelect: () => resetName(t) } : null,
     ];
     if (!t.isMirror && v && v.api && v.api.needsReload) {
       items.push({ label: 'Reload VS Code Window (update TermPocket)', onSelect: () => { select(t.tid); v.api.reloadWindow(); } });
@@ -802,6 +846,10 @@ function mountTerminal(wb, container, hooks, panelCtx) {
           { label: 'Decrease Font Size', onSelect: () => v.api.setFont(v.api.fontSize - 1) });
       }
     }
+    if (v && v.api) {
+      // Shared with the phone and every other terminal view (rtlview.js).
+      items.push('sep', { label: RTL_MENU_LABEL.replace('display', 'Display'), checked: getRtlSetting() !== 'off', onSelect: () => { toggleRtlSetting(); } });
+    }
     if (keys && v && v.api && v.api.toggleKeys) {
       // Desktop: no extra-keys row by default (a physical keyboard is there); this brings it back.
       items.push('sep', { label: 'Show Extra Keys', checked: !!v.api.keysShown, onSelect: () => { v.api.toggleKeys(); } });
@@ -819,7 +867,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       await refresh({ quiet: true });
       select(t.tid, { focus: true });
     } catch (err) {
-      reportError(err, `Could not move ${t.name || 'the terminal'} to this folder`);
+      reportError(err, `Could not move ${labelOf(t)} to this folder`);
     }
   }
 
@@ -831,6 +879,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       ...restartItems(t),
     ];
     if (v && v.api && v.api.fit) items.push('sep', { label: 'Fit Terminal to Panel', onSelect: () => { select(t.tid); v.api.fit(); } });
+    // ⋯ on another folder's open terminal: the same shared Arabic/RTL setting as tabMenu.
+    if (v && v.api) items.push('sep', { label: RTL_MENU_LABEL.replace('display', 'Display'), checked: getRtlSetting() !== 'off', onSelect: () => { toggleRtlSetting(); } });
     items.push(...policyItems(policy));
     items.push('sep', { label: t.dormant ? 'Remove Terminal' : 'Kill Terminal', kbd: 'Delete', onSelect: () => killTerminal(t.tid) });
     contextMenu(x, y, items);
@@ -907,6 +957,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   // listeners run in subscription order): a view created for a new terminal finds its session.
   offs.push(conn.on('pty.changed', (p) => {
     if (p && Array.isArray(p.sessions)) sessions = p.sessions;
+    // VS Code mode: mirrored terminals take their session's name (no terminals.changed follows).
+    if (vsc && !disposed && terms.some((t) => t.isMirror)) renderTabs();
   }));
   offs.push(onVsc(wb, 'terminals.changed', (p) => {
     if (!p || !Array.isArray(p.terminals)) { refresh({ quiet: true }); return; }

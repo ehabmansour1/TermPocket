@@ -4,7 +4,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createSeqGate, hhmm, endedText, restoredText, isRestorable, ownerLabel } from '../../web/js/termseq.js';
+import {
+  createSeqGate, hhmm, endedText, restoredText, isRestorable, ownerLabel,
+  sessionLabel, sessionTooltip, renamePrefill, canResetName,
+} from '../../web/js/termseq.js';
 
 const S = (uid = 'u1') => ({ id: 'p1', uid, createdAt: 1 });
 const ev = (seq, d = 'x') => ({ id: 'p1', d, seq });
@@ -148,4 +151,43 @@ test('termseq: labels', () => {
   assert.equal(ownerLabel({ kind: 'vscode', windowId: 'w1', device: 'DESKTOP-PC' }), 'VS Code on DESKTOP-PC');
   assert.equal(ownerLabel({ kind: 'client', clientId: 'c1' }), 'another device');
   assert.equal(ownerLabel(null), '');
+});
+
+test('termseq: sessionLabel — the user\'s name, then the program title, then the shell', () => {
+  // The user renamed it: the program's title does not replace that name.
+  assert.equal(sessionLabel({ title: 'build', titleSet: true, programTitle: 'Fix Arabic', shell: 'pwsh.exe' }), 'build');
+  // A default title (the shell name, or a create title such as "(VS Code)"): the program title wins.
+  assert.equal(sessionLabel({ title: 'PowerShell', titleSet: false, programTitle: 'Fix Arabic', shell: 'powershell.exe' }), 'Fix Arabic');
+  assert.equal(sessionLabel({ title: 'proj (VS Code)', titleSet: false, programTitle: 'Claude Code' }), 'Claude Code');
+  // No program title (null, absent, blank): the title, then the shell, then 'Terminal'.
+  assert.equal(sessionLabel({ title: 'PowerShell', titleSet: false, programTitle: null }), 'PowerShell');
+  assert.equal(sessionLabel({ title: 'PowerShell', titleSet: false, programTitle: '  ' }), 'PowerShell');
+  assert.equal(sessionLabel({ title: '', shell: 'cmd.exe' }), 'cmd.exe');
+  assert.equal(sessionLabel({ id: 'p1' }), 'Terminal');
+  assert.equal(sessionLabel(null), 'Terminal');
+  // titleSet with an empty title is not a name.
+  assert.equal(sessionLabel({ title: '', titleSet: true, programTitle: 'vim', shell: 'bash' }), 'vim');
+  // Arabic titles pass through untouched.
+  assert.equal(sessionLabel({ title: 'bash', programTitle: 'إصلاح العربية' }), 'إصلاح العربية');
+});
+
+test('termseq: an old host without titleSet / programTitle behaves as before (the title)', () => {
+  const old = { id: 'p1', title: 'my build', shell: 'powershell.exe', cwd: 'C:\\proj' };
+  assert.equal(sessionLabel(old), 'my build');
+  assert.equal(renamePrefill(old), 'my build');
+  assert.equal(canResetName(old, true), false, 'no titleSet: nothing to reset');
+  assert.equal(sessionLabel({ id: 'p1', shell: 'pwsh.exe' }), 'pwsh.exe');
+});
+
+test('termseq: sessionTooltip, renamePrefill, canResetName', () => {
+  assert.equal(sessionTooltip({ title: 'PowerShell', programTitle: 'Fix Arabic', shell: 'powershell.exe', cwd: 'C:\\proj' }),
+    'Fix Arabic · powershell.exe · C:\\proj');
+  assert.equal(sessionTooltip({ title: 'cmd.exe', shell: 'cmd.exe', cwd: '' }), 'cmd.exe', 'no repeats, no empty parts');
+  assert.equal(sessionTooltip(null), 'Terminal');
+  assert.equal(renamePrefill({ title: 'build', titleSet: true, programTitle: 'vim' }), 'build');
+  assert.equal(renamePrefill({ title: 'PowerShell', titleSet: false, programTitle: 'vim' }), 'vim', 'starts from what is shown');
+  assert.equal(canResetName({ titleSet: true }, true), true);
+  assert.equal(canResetName({ titleSet: true }, false), false, 'the host does not have ptyTitle');
+  assert.equal(canResetName({ titleSet: false }, true), false);
+  assert.equal(canResetName(null, true), false);
 });

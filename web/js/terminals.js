@@ -6,7 +6,7 @@ import {
 } from './ui.js';
 import { icon } from './icons.js';
 import { openTermView, confirmTerminalKill, hasFeature } from './termview.js';
-import { endedText, ownerLabel, isRestorable } from './termseq.js';
+import { endedText, ownerLabel, isRestorable, sessionLabel, sessionTooltip, renamePrefill, canResetName } from './termseq.js';
 import { openVsTermView, setMirrorDefault, MIRROR_PROFILE } from './vsterm.js';
 import { createDeck } from './deck.js';
 import { isDesktop, onLayoutChange } from './layout.js';
@@ -28,6 +28,21 @@ export function createTerminalsTab(panel, app) {
   let openViewRef = null;
   let restoringAll = false;
   const pty2 = () => hasFeature(conn, 'pty2');
+  /** The host renames with {reset:true} and sends Session.titleSet / programTitle (PROTOCOL §10.17). */
+  const ptyTitle = () => hasFeature(conn, 'ptyTitle');
+  /**
+   * A mirrored VS Code terminal's name: its session's label once the host names it (the user's name or
+   * the program's title), else VS Code's own name.
+   */
+  const mirrorLabel = (t) => {
+    const ms = t && t.isMirror && t.ptyId ? sessions.find((x) => x.id === t.ptyId) : null;
+    return ms && (ms.titleSet === true || (typeof ms.programTitle === 'string' && ms.programTitle)) ? sessionLabel(ms) : (t.name || 'Terminal');
+  };
+  /** Deck tab titles can be Arabic: let the browser pick the direction. */
+  const autoDir = (d, key) => {
+    const it = d && d.get(key);
+    if (it && it.titleEl) it.titleEl.setAttribute('dir', 'auto');
+  };
 
   const viewCtx = {
     conn, vs,
@@ -90,6 +105,8 @@ export function createTerminalsTab(panel, app) {
     sessions = Array.isArray(p.sessions) ? p.sessions : [];
     sessionsLoaded = true;
     renderSessions();
+    // Mirrored VS Code terminals take their session's name (mirrorLabel).
+    if ([...winTerms.values()].some((st) => st && Array.isArray(st.terminals) && st.terminals.some((t) => t && t.isMirror))) renderVs();
     app.setBadge('terminals', sessions.filter((s) => !s.exited).length || '');
   });
   conn.on('pty.exit', (p) => {
@@ -202,7 +219,7 @@ export function createTerminalsTab(panel, app) {
       h('button', { type: 'button', class: 'row-main', onClick: () => openSession(s) },
         h('span', { class: ['row-ico', s.exited ? 'muted' : 'accent'] }, icon('terminal', { size: 18 })),
         h('span', { class: 'row-text' },
-          h('span', { class: 'row-title' }, s.title || s.shell || s.id),
+          h('span', { class: 'row-title', dir: 'auto', title: sessionTooltip(s) }, sessionLabel(s)),
           h('span', { class: 'row-sub mono', title: s.cwd || '' }, [s.shell, s.cwd && shortPath(s.cwd, 28)].filter(Boolean).join(' · ')),
           h('span', { class: 'row-meta' }, meta.join(' · '), badges))),
       iconBtn('more', 'Terminal actions', () => sessionMenu(s), { cls: 'row-more' }));
@@ -248,7 +265,7 @@ export function createTerminalsTab(panel, app) {
       h('button', { type: 'button', class: 'row-main', onClick: () => openVsTerminal(w, t) },
         h('span', { class: ['row-ico', t.isMirror ? 'accent' : 'info'] }, icon(t.isMirror ? 'link' : 'terminal', { size: 18 })),
         h('span', { class: 'row-text' },
-          h('span', { class: 'row-title' }, t.name || 'Terminal'),
+          h('span', { class: 'row-title', dir: 'auto' }, mirrorLabel(t)),
           sub ? h('span', { class: 'row-sub mono' }, sub) : null,
           h('span', { class: 'row-meta' }, badges))),
       iconBtn('more', 'Terminal actions', () => vsMenu(w, t), { cls: 'row-more' }));
@@ -259,7 +276,7 @@ export function createTerminalsTab(panel, app) {
   async function openSession(s) {
     if (isDesktop()) { await openInDeck(s); return; }
     if (openViewRef && !openViewRef.closed) await openViewRef.close();
-    openViewRef = openTermView(viewCtx, { id: s.id, title: s.title });
+    openViewRef = openTermView(viewCtx, { id: s.id, title: sessionLabel(s) });
   }
 
   /**
@@ -286,6 +303,7 @@ export function createTerminalsTab(panel, app) {
         title: t.name || 'Terminal', iconName: 'terminal', tooltip: `${t.name || 'Terminal'} · ${vs.label(windowId)} (VS Code terminal)`,
         build: (pane, hooks) => openVsTermView(viewCtx, { ...opts, embed: { host: pane, onClosed: hooks.onClosed }, onTitle: hooks.setTitle, onState: hooks.setState }),
       });
+      autoDir(d, key);
       return;
     }
     if (openViewRef && !openViewRef.closed) await openViewRef.close();
@@ -323,13 +341,14 @@ export function createTerminalsTab(panel, app) {
     // Same id but a different (restarted) shell: replace the dead tab instead of focusing it.
     if (existing && existing.api && existing.api.gone && s.createdAt) { d.remove(key); existing.api.close(); }
     d.open(key, {
-      title: s.title || s.shell || s.id, iconName: 'terminal',
+      title: sessionLabel(s), iconName: 'terminal', tooltip: sessionTooltip(s),
       build: (pane, hooks) => openTermView(viewCtx, {
-        id: s.id, title: s.title,
+        id: s.id, title: sessionLabel(s),
         embed: { host: pane, onClosed: hooks.onClosed },
         onTitle: hooks.setTitle, onState: hooks.setState,
       }),
     });
+    autoDir(d, key);
   }
 
   /** Ctrl+Shift+T / "+": a new terminal with the last used shell & folder, straight into a tab. */
@@ -404,7 +423,7 @@ export function createTerminalsTab(panel, app) {
   function sessionMenu(s) {
     const dormant = s.dormant && typeof s.dormant === 'object' ? s.dormant : null;
     actionSheet({
-      title: s.title || s.id,
+      title: sessionLabel(s),
       subtitle: dormant ? endedText(dormant) : [s.shell, s.cwd].filter(Boolean).join(' · '),
       actions: [
         { label: 'Open', iconName: 'terminal', onSelect: () => openSession(s) },
@@ -413,6 +432,7 @@ export function createTerminalsTab(panel, app) {
           sub: `Start it again in ${dormant.lastCwd || 'its folder'}${dormant.claude ? ' and resume Claude' : ''}`,
         },
         { label: 'Rename…', iconName: 'edit', onSelect: () => renameSession(s) },
+        canResetName(s, ptyTitle()) && { label: 'Reset name', sub: 'Show the running program’s title, or the shell name', iconName: 'restart', onSelect: () => resetName(s) },
         dormant
           ? { label: 'Remove', sub: 'Forget this terminal and its output', iconName: 'trash', danger: true, onSelect: () => killSession(s, false) }
           : s.exited
@@ -427,7 +447,7 @@ export function createTerminalsTab(panel, app) {
     if (!conn.online) { toast('Not connected to the PC', { type: 'warn' }); return; }
     try {
       await conn.request('pty.restore', { id: s.id }, { timeout: 30000 });
-      toast(`Restarted “${s.title || s.id}”`, { type: 'ok' });
+      toast(`Restarted “${sessionLabel(s)}”`, { type: 'ok' });
     } catch (err) { toastError(err, 'Restart failed'); }
   }
 
@@ -479,10 +499,16 @@ export function createTerminalsTab(panel, app) {
   }
 
   async function renameSession(s) {
-    const title = await promptDialog({ title: 'Rename terminal', value: s.title || '', confirmText: 'Rename', validate: (v) => (v.trim() ? null : 'Name can’t be empty') });
+    const title = await promptDialog({ title: 'Rename terminal', value: renamePrefill(s), confirmText: 'Rename', validate: (v) => (v.trim() ? null : 'Name can’t be empty') });
     if (title == null) return;
     try { await conn.request('pty.rename', { id: s.id, title: title.trim() }); }
     catch (err) { toastError(err, 'Rename failed'); }
+  }
+
+  /** "Reset name" (feature ptyTitle): the host drops the user's name; pty.changed brings the new one. */
+  async function resetName(s) {
+    try { await conn.request('pty.rename', { id: s.id, reset: true }); }
+    catch (err) { toastError(err, 'Reset name failed'); }
   }
 
   async function killSession(s, ask) {
@@ -494,7 +520,7 @@ export function createTerminalsTab(panel, app) {
 
   function vsMenu(w, t) {
     actionSheet({
-      title: t.name || 'Terminal',
+      title: mirrorLabel(t),
       subtitle: vs.label(w),
       actions: [
         { label: t.isMirror ? 'Open terminal' : 'Open live terminal', sub: t.isMirror ? null : 'See and type into it as in VS Code', iconName: 'terminal', onSelect: () => openVsTerminal(w, t, 'live') },
@@ -506,7 +532,7 @@ export function createTerminalsTab(panel, app) {
         } },
         t.isMirror ? null : { label: 'Make new terminals phone-visible', sub: `New VS Code terminals use the “${MIRROR_PROFILE}” profile`, iconName: 'link', onSelect: () => setMirrorDefault(conn, vs, true, w.windowId) },
         { label: 'Close terminal', iconName: 'trash', danger: true, onSelect: async () => {
-          const ok = await confirmDialog({ title: 'Close this VS Code terminal?', message: `“${t.name}” will be closed in ${vs.label(w)}.`, confirmText: 'Close', danger: true });
+          const ok = await confirmDialog({ title: 'Close this VS Code terminal?', message: `“${mirrorLabel(t)}” will be closed in ${vs.label(w)}.`, confirmText: 'Close', danger: true });
           if (!ok) return;
           try { await conn.vsc(w.windowId, 'terminals.dispose', { tid: t.tid }); loadWindowTerminals(w.windowId); }
           catch (err) { toastError(err, 'Close failed'); }
@@ -516,7 +542,7 @@ export function createTerminalsTab(panel, app) {
   }
 
   async function sendTextTo(w, t) {
-    const text = await promptDialog({ title: `Send to “${t.name}”`, message: 'Text is typed into the terminal followed by Enter.', mono: true, multiline: true, confirmText: 'Send' });
+    const text = await promptDialog({ title: `Send to “${mirrorLabel(t)}”`, message: 'Text is typed into the terminal followed by Enter.', mono: true, multiline: true, confirmText: 'Send' });
     if (text == null || text === '') return;
     try { await conn.vsc(w.windowId, 'terminals.sendText', { tid: t.tid, text, addNewLine: true }); toast('Sent', { type: 'ok' }); }
     catch (err) { toastError(err, 'Send failed'); }
@@ -568,7 +594,7 @@ export function createTerminalsTab(panel, app) {
     const kindField = pty2() ? h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Start'), kindChips,
       h('div', { class: 'field-hint' }, 'Claude starts Claude Code in the shell; after a restart it resumes the conversation.')) : null;
 
-    const titleIn = h('input', { class: 'input', type: 'text', placeholder: 'Title (optional)', autocomplete: 'off' });
+    const titleIn = h('input', { class: 'input', type: 'text', placeholder: 'Title (optional)', autocomplete: 'off', dir: 'auto' });
     const cwdIn = h('input', { class: 'input mono', type: 'text', placeholder: 'Working directory (default: home)', autocomplete: 'off', spellcheck: false, autocapitalize: 'off' });
     cwdIn.value = last.cwd || '';
     const folders = [...new Set(vs.windows.flatMap((w) => w.folders || []))];
@@ -596,7 +622,8 @@ export function createTerminalsTab(panel, app) {
       const chosenShell = customShell.value.trim() || shell;
       const params = { ...estimateSize() };
       if (chosenShell) params.shell = chosenShell;
-      if (titleIn.value.trim()) params.title = titleIn.value.trim();
+      // A typed title is the user's own name: program titles (OSC 0/2) do not replace it.
+      if (titleIn.value.trim()) { params.title = titleIn.value.trim(); params.userTitle = true; }
       if (cwdIn.value.trim()) params.cwd = cwdIn.value.trim();
       if (winSel.value) params.vscodeWindowId = winSel.value;
       if (profile === 'claude' && pty2()) params.profile = 'claude';

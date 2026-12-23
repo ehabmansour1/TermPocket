@@ -154,6 +154,34 @@ test('wb-backend: terminalOfSession keeps the session\'s ws', () => {
   assert.equal(terminalOfSession({ id: 'a', title: 'T' }).name, 'T');
 });
 
+test('wb-backend: terminalOfSession names a terminal by sessionLabel (user name > program title > shell)', () => {
+  const prog = terminalOfSession({ id: 'p1', title: 'PowerShell', titleSet: false, programTitle: 'Fix Arabic', shell: 'powershell.exe', cwd: ROOT });
+  assert.equal(prog.name, 'Fix Arabic');
+  assert.equal(prog.userTitle, '');
+  assert.equal(prog.titleSet, false);
+  assert.equal(prog.programTitle, 'Fix Arabic');
+  assert.equal(prog.tooltip, `Fix Arabic · powershell.exe · ${ROOT}`);
+  const user = terminalOfSession({ id: 'p2', title: 'build', titleSet: true, programTitle: 'vim', shell: 'bash' });
+  assert.equal(user.name, 'build', 'the user\'s name wins');
+  assert.equal(user.userTitle, 'build');
+  assert.equal(user.titleSet, true);
+  // A host without the title fields: as before.
+  const old = terminalOfSession({ id: 'p3', title: 'PowerShell', shell: 'powershell.exe' });
+  assert.deepEqual([old.name, old.userTitle, old.titleSet, old.programTitle], ['PowerShell', '', false, null]);
+  assert.equal(terminalOfSession({ id: 'p4', shell: 'cmd.exe' }).name, 'cmd.exe');
+});
+
+test('wb-backend: terminals.rename {reset:true} → pty.rename {id, reset:true}', async () => {
+  for (const extra of [{}, { info: null }]) {
+    const conn = fakeConn({ 'pty.rename': () => true });
+    const source = resolveSource(createWorkspaceSource({ name: 'PC', info: INFO, device: 'PC', ...extra }), fakeHost(conn));
+    await source.call('terminals.rename', { tid: 'p1', name: 'mine' });
+    await source.call('terminals.rename', { tid: 'p1', reset: true });
+    assert.deepEqual(conn.calls.filter((c) => c.m === 'pty.rename').map((c) => c.p),
+      [{ id: 'p1', title: 'mine' }, { id: 'p1', reset: true }]);
+  }
+});
+
 test('wb-backend: terminalOfSession carries the terminals v2 fields (PROTOCOL §10.17)', () => {
   const dormant = { endedAt: 1766400000000, reason: 'restart', restorable: true, lastCwd: ROOT, claude: true };
   const restored = { endedAt: 1766400000000, at: 1766400060000, reason: 'restart' };

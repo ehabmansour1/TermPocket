@@ -22,6 +22,12 @@
  * buffer (reset + buffer), so the VS Code terminal shows exactly what the PTY shows. A PTY that is gone
  * shows "[process ended]". Against an agent without `mirror.rebind` the old behaviour applies
  * ("[TermPocket agent disconnected]", terminal dead).
+ *
+ * Names (PROTOCOL §10.17): the Pseudoterminal implements `onDidChangeName`. When its session has a user
+ * name (Session.titleSet) or a program title (OSC 0/2, Session.programTitle) the VS Code terminal takes
+ * it (mirrorLabel, the rule of web/js/termseq.js sessionLabel); otherwise it keeps its own VS Code name.
+ * Sessions update from `mirror.open`, `mirror.rebind` and `pty.changed` (when the host sends it to the
+ * window). A host without those fields changes nothing.
  */
 
 const vscode = require('vscode');
@@ -51,6 +57,19 @@ const CLOSE_DECIDE_MS = 150;
 const ABANDONED_TTL_MS = 30000;
 
 let ptySeq = 0;
+
+const trimmed = (v) => (typeof v === 'string' ? v.trim() : '');
+
+/**
+ * The name a mirrored terminal shows (web/js/termseq.js sessionLabel, local copy): the user's own name,
+ * else the running program's title, else `fallback` (the VS Code terminal's own name).
+ */
+function mirrorLabel(session, fallback) {
+  const s = session && typeof session === 'object' ? session : {};
+  const title = trimmed(s.title);
+  if (s.titleSet === true && title) return title;
+  return trimmed(s.programTitle) || fallback;
+}
 
 /**
  * One VS Code side of a mirrored terminal.
@@ -82,10 +101,25 @@ class MirrorPty {
     this.lastSentSize = null; // "cols x rows" last forwarded to the agent
     this.rebindHeld = []; // PTY output that arrived while mirror.rebind was in flight
 
+    this.label = name; // the name VS Code shows (onDidChangeName)
+    this.namePending = false; // a new label before open(): fired on open
+
     this._writeEmitter = new vscode.EventEmitter();
     this._closeEmitter = new vscode.EventEmitter();
+    this._nameEmitter = new vscode.EventEmitter();
     this.onDidWrite = this._writeEmitter.event;
     this.onDidClose = this._closeEmitter.event;
+    this.onDidChangeName = this._nameEmitter.event;
+  }
+
+  /** Show the session's user name or program title, else the terminal's own name (PROTOCOL §10.17). */
+  relabel() {
+    if (this.state === 'closed') return;
+    const label = mirrorLabel(this.session, this.name || 'TermPocket');
+    if (!label || label === this.label) return;
+    this.label = label;
+    if (this.opened) this._nameEmitter.fire(label);
+    else this.namePending = true;
   }
 
   /** Write to the VS Code terminal (buffered until VS Code has opened the pty). */
@@ -102,6 +136,7 @@ class MirrorPty {
     const queued = this.preOpenWrites;
     this.preOpenWrites = [];
     for (const d of queued) this._writeEmitter.fire(d);
+    if (this.namePending) { this.namePending = false; this._nameEmitter.fire(this.label); }
     if (initialDimensions) this.dims = { columns: initialDimensions.columns, rows: initialDimensions.rows };
     if (this.lazy && this.state === 'pending') {
       this.manager._startLazy(this);
@@ -133,6 +168,7 @@ class MirrorPty {
     clearTimeout(this.openTimer);
     this._writeEmitter.dispose();
     this._closeEmitter.dispose();
+    this._nameEmitter.dispose();
   }
 }
 
@@ -167,6 +203,7 @@ class MirrorManager {
     this._subs = [
       connection.onEvent('mirror.data', (p) => this._onData(p)),
       connection.onEvent('mirror.exit', (p) => this._onExit(p)),
+      connection.onEvent('pty.changed', (p) => this._onSessions(p)),
     ];
     this._onDisconnected = () => this._handleDisconnect();
     connection.on('disconnected', this._onDisconnected);
@@ -392,6 +429,7 @@ class MirrorManager {
   _bind(pty, session) {
     pty.ptyId = session.id;
     pty.session = session;
+    pty.relabel();
     pty.state = session.exited ? 'exited' : 'alive';
     pty.lastSentSize = Number.isInteger(session.cols) && Number.isInteger(session.rows) ? `${session.cols}x${session.rows}` : null;
     this.byPty.set(session.id, pty);
@@ -472,6 +510,7 @@ class MirrorManager {
     // sends before mirror.open, §5.3). An unknown session here is someone else's → its own terminal.
     if (pty) {
       pty.session = Object.assign({}, pty.session, session);
+      pty.relabel();
       if (pty.awaitingOpen) {
         this._finishAwaitingOpen(pty, buffer);
         if (session.exited) {
@@ -495,6 +534,21 @@ class MirrorManager {
     this._resolveOpenWaiters(session.id);
     this.onChange();
     return { tid: this._tidFor(pty) };
+  }
+
+  /** `pty.changed {sessions}`: a mirrored terminal follows its session's name. */
+  _onSessions(p) {
+    const list = p && Array.isArray(p.sessions) ? p.sessions : null;
+    if (!list) return;
+    for (const s of list) {
+      if (!s || typeof s.id !== 'string') continue;
+      const pty = this.byPty.get(s.id);
+      if (!pty || pty.state === 'closed') continue;
+      // Same id, another shell (the host numbered its sessions again): not this terminal.
+      if (pty.session && pty.session.uid && s.uid && pty.session.uid !== s.uid) continue;
+      pty.session = Object.assign({}, pty.session, s);
+      pty.relabel();
+    }
   }
 
   _onData(p) {
@@ -593,6 +647,7 @@ class MirrorManager {
       if (r && r.ok && r.session) {
         bound++;
         p.session = Object.assign({}, p.session, r.session);
+        p.relabel();
         if (wasExited) continue; // already shows its final output and exit line
         p.write(RESET_ALL + (typeof r.buffer === 'string' ? r.buffer : '') + held.join(''));
         if (r.session.exited) {

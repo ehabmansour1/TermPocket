@@ -18,7 +18,7 @@
  * Monaco files in the old Monaco cache are moved into the new one first (no second 4.6 MB download).
  */
 
-const VERSION = 'v15'; // + js/termseq.js; terminals v2 (seq, dormant, Restart, size owner)
+const VERSION = 'v16'; // + js/bidi.js, js/rtlview.js (Arabic/RTL display), program titles on tabs; - js/wb/problems.js
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
@@ -43,6 +43,8 @@ const CORE = [
   'js/terminals.js',
   'js/termview.js',
   'js/termseq.js',
+  'js/bidi.js',
+  'js/rtlview.js',
   'js/termkeys.js',
   'js/vsterm.js',
   'js/execlog.js',
@@ -66,7 +68,6 @@ const CORE = [
   'js/wb/c-common.js',
   'js/wb/palette.js',
   'js/wb/statusbar.js',
-  'js/wb/problems.js',
   'js/wb/panel.js',
   'js/wb/wbterminal.js',
   'js/wb/scm.js',
