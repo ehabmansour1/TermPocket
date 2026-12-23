@@ -359,7 +359,9 @@ pub(crate) fn run_tool(
         }
         Err(RunFail::Timeout) => {
             let secs = timeout.as_secs();
-            Err(SvcError::timeout(format!("{name} took longer than {secs} s")))
+            Err(SvcError::timeout(format!(
+                "{name} took longer than {secs} s"
+            )))
         }
         Err(RunFail::Wait(e)) => {
             let msg = format!("waiting for {name} failed: {e}");

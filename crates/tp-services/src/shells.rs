@@ -142,14 +142,11 @@ pub(crate) fn default_of<'a>(
     }
     let name = file_name(&wanted, windows);
     let bare = name.len() == wanted.len();
-    shells
-        .iter()
-        .filter(|s| s.id != GIT_BASH_ID)
-        .find(|s| {
-            let path = normalized(&s.path, windows);
-            let own = file_name(&path, windows);
-            own == name && (bare || own.len() == path.len())
-        })
+    shells.iter().filter(|s| s.id != GIT_BASH_ID).find(|s| {
+        let path = normalized(&s.path, windows);
+        let own = file_name(&path, windows);
+        own == name && (bare || own.len() == path.len())
+    })
 }
 
 /// macOS / Linux: zsh, bash and fish start as login shells (`-l`), as a terminal app starts them.

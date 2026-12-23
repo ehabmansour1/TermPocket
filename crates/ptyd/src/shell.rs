@@ -673,7 +673,9 @@ mod tests {
         assert_eq!(shell_title("powershell.exe"), "PowerShell");
         assert_eq!(shell_title("PWSH.EXE"), "PowerShell 7");
         assert_eq!(shell_title("cmd.exe"), "Command Prompt");
-        assert_eq!(shell_title("/bin/bash"), "Bash");
+        // A bash path outside System32 is Git Bash's on Windows.
+        let bash = if cfg!(windows) { "Git Bash" } else { "Bash" };
+        assert_eq!(shell_title("/bin/bash"), bash);
         assert_eq!(shell_title("wsl"), "WSL");
         assert_eq!(shell_title("/usr/bin/zsh"), "zsh");
         assert_eq!(shell_title("node.CMD"), "node");

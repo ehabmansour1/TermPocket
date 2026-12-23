@@ -265,7 +265,9 @@ fn make_folder(parent: &Path, name: &str) -> Result<PathBuf, SvcError> {
 fn remove_new(core: &Core, target: &Path) {
     if let Err(why) = std::fs::remove_dir_all(target) {
         let shown = display(target);
-        core.log(&format!("could not remove {shown} after a failed create: {why}"));
+        core.log(&format!(
+            "could not remove {shown} after a failed create: {why}"
+        ));
     }
 }
 

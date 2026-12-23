@@ -445,7 +445,10 @@ fn exec(
     remove_env: &[&str],
 ) -> Result<ToolOut, SvcError> {
     if cfg!(test) {
-        return Err(SvcError::new("E_GH_NONE", "the unit tests never run gh or curl"));
+        return Err(SvcError::new(
+            "E_GH_NONE",
+            "the unit tests never run gh or curl",
+        ));
     }
     git::run_tool(exe, args, stdin, timeout, env, remove_env)
 }
@@ -587,7 +590,9 @@ impl GhBackend for GhCli {
 
     fn is_private(&self, full_name: &str) -> Result<bool, SvcError> {
         if !valid_full_name(full_name) {
-            return Err(gh_error(format!("{full_name} is not a GitHub repository name")));
+            return Err(gh_error(format!(
+                "{full_name} is not a GitHub repository name"
+            )));
         }
         let endpoint = format!("repos/{full_name}");
         let args = ["api", "--hostname", "github.com", endpoint.as_str()];
@@ -732,7 +737,9 @@ impl GhBackend for RestToken {
 
     fn is_private(&self, full_name: &str) -> Result<bool, SvcError> {
         if !valid_full_name(full_name) {
-            return Err(gh_error(format!("{full_name} is not a GitHub repository name")));
+            return Err(gh_error(format!(
+                "{full_name} is not a GitHub repository name"
+            )));
         }
         let (status, body) = self.call(Api::Repo(full_name), None)?;
         if !(200..300).contains(&status) {
@@ -1601,9 +1608,17 @@ mod tests {
         let errors = json!([{"message": "name already exists on this account"}]);
         let body = json!({"message": "Repository creation failed.", "errors": errors});
         let text = body.to_string();
-        let e = gh_failure(&tool(1, &text, "gh: Repository creation failed. (HTTP 422)"));
+        let e = gh_failure(&tool(
+            1,
+            &text,
+            "gh: Repository creation failed. (HTTP 422)",
+        ));
         assert_eq!(e.code, "E_GH_EXISTS");
-        let e = gh_failure(&tool(1, "{\"message\":\"Bad credentials\"}", "gh: (HTTP 401)"));
+        let e = gh_failure(&tool(
+            1,
+            "{\"message\":\"Bad credentials\"}",
+            "gh: (HTTP 401)",
+        ));
         assert_eq!((e.code, e.message.as_str()), ("E_GH_AUTH", GH_AUTH_TEXT));
         let e = gh_failure(&tool(1, "", "gh: Not Found (HTTP 404)"));
         assert_eq!(e.message, "GitHub refused the request (HTTP 404)");
