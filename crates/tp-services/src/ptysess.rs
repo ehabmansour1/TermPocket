@@ -21,6 +21,12 @@ use crate::util::{lock, str_of};
 
 /// Bursts of changes become one `pty.changed`.
 const CHANGED_COALESCE: Duration = Duration::from_millis(50);
+/// A batch that only changes program titles waits this long: every `pty.changed` carries the
+/// whole list to every phone over the relay, and a spinner in a title changes every second.
+const TITLE_COALESCE: Duration = Duration::from_secs(1);
+/// The title keys of a pty2 Session (PROTOCOL §10.17), kept from the last value when a v1 `meta`
+/// (the Node host's Meta1) has none.
+const TITLE_KEYS: [&str; 2] = ["titleSet", "programTitle"];
 /// A session nobody shows any more stays subscribed this long.
 const UNSUB_LINGER: Duration = Duration::from_secs(5);
 /// A killed terminal's `pty.exit` goes out after this time when the host never reports it.
@@ -142,6 +148,8 @@ impl Sess {
         let profile = m.get("profile").cloned().unwrap_or_else(|| json!("shell"));
         let busy = m.get("busy").and_then(Value::as_bool) == Some(true);
         let claude = m.get("claude").filter(|c| c.is_object()).map(claude_json);
+        let title_set = m.get("titleSet").and_then(Value::as_bool) == Some(true);
+        let program_title = m.get("programTitle").filter(|t| t.is_string()).cloned();
         json!({
             "id": get("id"),
             "title": get("title"),
@@ -167,6 +175,8 @@ impl Sess {
             "cwdNow": get("cwdNow"),
             "busy": busy,
             "claude": claude,
+            "titleSet": title_set,
+            "programTitle": program_title,
         })
     }
 }
@@ -227,7 +237,8 @@ pub(crate) struct State {
     /// A host is connected (else the list is the last one known).
     up: bool,
     host_pid: u64,
-    changed_due: bool,
+    /// When the pending `pty.changed` goes out (None: none pending).
+    changed_due: Option<Instant>,
     /// Removed with `pty.kill`; their `pty.exit` is still to be reported.
     killed: HashSet<String>,
     epoch: u64,
@@ -239,6 +250,8 @@ pub(crate) struct State {
 #[derive(Default)]
 struct Fx {
     changed: bool,
+    /// The change is a program title only (`pty.changed` may wait `TITLE_COALESCE`).
+    title_only: bool,
     exits: Vec<Value>,
     link: Option<(String, String, u64)>,
     unlink: Option<String>,
@@ -349,7 +362,15 @@ impl State {
     /// Replaces a session's meta; a different `createdAt` is another terminal under the same id.
     fn put_meta(&mut self, id: &str, meta: &Map<String, Value>) {
         match self.sess.get_mut(id) {
-            Some(s) if s.created_at() == created_at_of(meta) => s.meta = meta.clone(),
+            Some(s) if s.created_at() == created_at_of(meta) => {
+                let mut next = meta.clone();
+                for k in TITLE_KEYS {
+                    if let (false, Some(v)) = (next.contains_key(k), s.meta.get(k)) {
+                        next.insert(k.to_string(), v.clone());
+                    }
+                }
+                s.meta = next;
+            }
             _ => {
                 self.sess.insert(id.to_string(), Sess::new(meta.clone()));
                 self.atts.retain(|a| a.id != id);
@@ -435,9 +456,25 @@ impl State {
             }
             fx.found.push((sid.to_string(), created_at_of(meta)));
         }
+        let before = self.sess.get(sid).map(|s| s.meta.clone());
         self.put_meta(sid, meta);
+        let after = self.sess.get(sid).map(|s| &s.meta);
+        fx.title_only = match (before, after) {
+            (Some(b), Some(a)) => only_program_title(&b, a),
+            _ => false,
+        };
         fx.changed = true;
         fx.sync = self.sync();
+        fx
+    }
+
+    /// The Node host's `title` event (PROTOCOL §10.17; it sends it only after `titles`).
+    fn on_title(&mut self, sid: &str, msg: &Value) -> Fx {
+        let mut fx = Fx::default();
+        if let Some(s) = self.sess.get_mut(sid) {
+            fx.title_only = set_titles(&mut s.meta, msg);
+            fx.changed = true;
+        }
         fx
     }
 
@@ -551,8 +588,31 @@ fn apply(core: &Arc<Core>, fx: Fx) {
         refresh(core);
     }
     if fx.changed || presence {
-        changed(core);
+        changed(core, fx.title_only && !presence);
     }
+}
+
+/// `a` and `b` differ in `programTitle` at most (and in `seq`, which moves with every output: a
+/// ptyd `meta` that changes the program title always carries a newer one).
+fn only_program_title(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    let rest = |m: &Map<String, Value>| {
+        let mut m = m.clone();
+        m.remove("programTitle");
+        m.remove("seq");
+        m
+    };
+    rest(a) == rest(b)
+}
+
+/// Takes `titleSet` / `programTitle` of a Node host's `title` event or `titles` reply into
+/// `meta`; true when only the program title could have changed.
+fn set_titles(meta: &mut Map<String, Value>, from: &Value) -> bool {
+    let title_set = from.get("titleSet").and_then(Value::as_bool) == Some(true);
+    let program = from.get("programTitle").filter(|t| t.is_string()).cloned();
+    let was_set = meta.get("titleSet").and_then(Value::as_bool) == Some(true);
+    meta.insert("titleSet".to_string(), Value::Bool(title_set));
+    meta.insert("programTitle".to_string(), program.unwrap_or(Value::Null));
+    was_set == title_set
 }
 
 /// Sessions that appeared without a spawn of ours take the workspace their link names.
@@ -596,24 +656,32 @@ where
     true
 }
 
-/// One `pty.changed {sessions}` for a burst of changes.
-fn changed(core: &Arc<Core>) {
+/// One `pty.changed {sessions}` for a burst of changes; `slow`: the burst changes program
+/// titles only and waits `TITLE_COALESCE` (any other change brings it forward to 50 ms).
+fn changed(core: &Arc<Core>, slow: bool) {
+    let delay = if slow { TITLE_COALESCE } else { CHANGED_COALESCE };
+    let due = Instant::now() + delay;
     {
         let mut st = lock(&core.pty);
-        if st.changed_due {
+        if st.changed_due.is_some_and(|at| at <= due) {
             return;
         }
-        st.changed_due = true;
+        st.changed_due = Some(due);
     }
-    if !later(core, CHANGED_COALESCE, flush_changed) {
-        flush_changed(core);
+    if !later(core, delay, move |core| flush_changed(core, Some(due))) {
+        flush_changed(core, None);
     }
 }
 
-fn flush_changed(core: &Arc<Core>) {
+/// Sends the pending `pty.changed`: the one due at `due` (a timer that an earlier flush
+/// replaced does nothing), or with `None` whatever is pending.
+fn flush_changed(core: &Arc<Core>, due: Option<Instant>) {
     let sessions = {
         let mut st = lock(&core.pty);
-        st.changed_due = false;
+        if due.is_some() && st.changed_due != due {
+            return;
+        }
+        st.changed_due = None;
         st.list(None)
     };
     core.emit_all("pty.changed", json!({"sessions": sessions}));
@@ -693,6 +761,7 @@ pub(crate) fn on_host_event(core: &Arc<Core>, msg: &Value) {
             "exit" => st.on_exit(sid, msg),
             "pid" => st.on_pid(sid, msg),
             "meta" => st.on_meta(sid, msg),
+            "title" => st.on_title(sid, msg),
             "removed" => st.on_removed(sid),
             _ => Fx::default(),
         }
@@ -777,6 +846,34 @@ pub(crate) fn on_host_ready(core: &Arc<Core>, v2: bool, ready: &Value) {
         resubscribe(core, id, since);
     }
     apply(core, fx);
+    if !v2 {
+        ask_titles(core);
+    }
+}
+
+/// The Node host (pipe v1) sends program titles only to a client that asks (`titles`, PROTOCOL
+/// §10.17): its v1 output stays as it was for everyone else. An older host has no such op.
+fn ask_titles(core: &Arc<Core>) {
+    let cb: Pending = Box::new(|core: &Arc<Core>, reply: Reply| {
+        let Some(r) = reply.ok() else {
+            return;
+        };
+        let mut fx = Fx::default();
+        {
+            let mut st = lock(&core.pty);
+            let list = r.get("sessions").and_then(Value::as_array);
+            for t in list.into_iter().flatten() {
+                if let Some(s) = st.sess.get_mut(str_of(t, "sid")) {
+                    set_titles(&mut s.meta, t);
+                    fx.changed = true;
+                }
+            }
+        }
+        core.host.set_titles(true);
+        crate::pipe::announce(core);
+        apply(core, fx);
+    });
+    ask(core, "titles", Map::new(), cb);
 }
 
 /// Subscribes again after a reconnect: a delta is forwarded as ordinary data, anything else
@@ -1402,15 +1499,25 @@ pub(crate) fn rename(core: &Arc<Core>, p: &Value) -> SvcResult {
         let Some(s) = st.sess.get_mut(&id) else {
             return Err(no_such(&id));
         };
-        let title = p.get("title").and_then(Value::as_str).map(str::trim);
-        let Some(title) = title.filter(|t| !t.is_empty()) else {
-            return Err(pty_error("title must be a non-empty string"));
-        };
-        let title = cut_utf16(title, TITLE_MAX);
-        let hint = args(json!({"sid": id, "title": title}));
-        s.meta.insert("title".to_string(), Value::from(title));
-        let _ = core.host.send("meta", hint);
-        fx.changed = true;
+        // `reset:true` ("Reset name", feature ptyTitle): the host names the session after its
+        // shell again and the program title shows; the new title comes with its `meta`.
+        if p.get("reset") == Some(&Value::Bool(true)) {
+            s.meta.insert("titleSet".to_string(), Value::Bool(false));
+            let hint = args(json!({"sid": id, "resetTitle": true}));
+            let _ = core.host.send("meta", hint);
+            fx.changed = true;
+        } else {
+            let title = p.get("title").and_then(Value::as_str).map(str::trim);
+            let Some(title) = title.filter(|t| !t.is_empty()) else {
+                return Err(pty_error("title must be a non-empty string"));
+            };
+            let title = cut_utf16(title, TITLE_MAX);
+            let hint = args(json!({"sid": id, "title": title}));
+            s.meta.insert("title".to_string(), Value::from(title));
+            s.meta.insert("titleSet".to_string(), Value::Bool(true));
+            let _ = core.host.send("meta", hint);
+            fx.changed = true;
+        }
     }
     apply(core, fx);
     Ok(Value::Bool(true))
@@ -1794,6 +1901,69 @@ mod tests {
         let late = json!({"t": "evt", "ev": "meta", "sid": "p2", "session": ended});
         on_line(&core, gen, &late);
         assert!(session(&core, "p2").is_none());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn program_titles_are_listed_and_batched_slowly() {
+        let (core, base) = test_core("ptysess-titles");
+        let mut m = meta("p1", 1000);
+        m["titleSet"] = json!(false);
+        m["programTitle"] = json!("vim");
+        let (mut host, gen) = fake_host(&core, true, json!([m.clone()]));
+        drain(&mut host);
+        let s = session(&core, "p1").unwrap();
+        assert_eq!(s["titleSet"], false);
+        assert_eq!(s["programTitle"], "vim");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // A batch of program titles only waits a second; another change brings it forward.
+            let meta_ev = |m: &Value| json!({"t": "evt", "ev": "meta", "sid": "p1", "session": m});
+            m["programTitle"] = json!("htop");
+            m["seq"] = json!(10);
+            on_line(&core, gen, &meta_ev(&m));
+            let due = lock(&core.pty).changed_due.unwrap();
+            assert!(due >= Instant::now() + Duration::from_millis(900));
+            m["cwd"] = json!("/tmp");
+            on_line(&core, gen, &meta_ev(&m));
+            let due = lock(&core.pty).changed_due.unwrap();
+            assert!(due <= Instant::now() + CHANGED_COALESCE);
+        });
+        assert_eq!(session(&core, "p1").unwrap()["programTitle"], "htop");
+        // A rename sets titleSet here at once; a reset asks the host and clears it.
+        rename(&core, &json!({"id": "p1", "title": "Build"})).unwrap();
+        assert_eq!(session(&core, "p1").unwrap()["titleSet"], true);
+        rename(&core, &json!({"id": "p1", "reset": true})).unwrap();
+        let sent = drain(&mut host);
+        let reset = |f: &Value| f["op"] == "meta" && f["resetTitle"] == true;
+        assert!(sent.iter().any(reset));
+        assert_eq!(session(&core, "p1").unwrap()["titleSet"], false);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn the_node_host_sends_titles_when_asked() {
+        let (core, base) = test_core("ptysess-node-titles");
+        let (mut host, gen) = fake_host(&core, false, json!([meta("p1", 1000)]));
+        assert!(!core.host.titles());
+        let id = request_id(&drain(&mut host), "titles");
+        let titles = json!({"sessions": [{"sid": "p1", "titleSet": false, "programTitle": "vim"}]});
+        on_line(&core, gen, &res(id, titles));
+        assert!(core.host.titles());
+        assert_eq!(session(&core, "p1").unwrap()["programTitle"], "vim");
+        // A Meta1 `meta` (no title keys) keeps them; a `title` event changes them.
+        let late = json!({"t": "evt", "ev": "meta", "sid": "p1", "session": meta("p1", 1000)});
+        on_line(&core, gen, &late);
+        assert_eq!(session(&core, "p1").unwrap()["programTitle"], "vim");
+        let mut ev = json!({"t": "evt", "ev": "title", "sid": "p1", "titleSet": true});
+        ev["programTitle"] = Value::Null;
+        on_line(&core, gen, &ev);
+        let s = session(&core, "p1").unwrap();
+        assert_eq!(s["titleSet"], true);
+        assert_eq!(s["programTitle"], Value::Null);
         let _ = std::fs::remove_dir_all(base);
     }
 

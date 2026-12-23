@@ -17,6 +17,8 @@
 //        replies   {"t":"res","id":n,"ok":true,"r":…} | {"t":"res","id":n,"ok":false,"e":"…"}
 //        (a request without "id" gets no reply — used for input / resize)
 //        events    {"t":"evt","ev":"data|exit|pid|meta","sid":"p1",…}
+//   op "titles" (PROTOCOL §10.17) answers {sessions:[{sid,titleSet,programTitle}]} and from then on this
+//   connection also gets {"t":"evt","ev":"title","sid","titleSet","programTitle"}; other clients never do.
 //
 // The host exits when it has had no running sessions AND no authenticated client for `idleMs` (10 min), or on
 // the `shutdown` op (used by uninstall and tests), which also ends every session.
@@ -196,6 +198,8 @@ export async function startPtyHost({ pipe, configDir, spawn, scrollbackBytes, id
     let cn = null;
     let sn = null;
     let unsubscribe = null;
+    /** The client asked for program titles (op `titles`, PROTOCOL §10.17): it also gets `title` events. */
+    let wantsTitles = false;
     const authTimer = setTimeout(() => sock.destroy(), AUTH_TIMEOUT_MS);
     authTimer.unref?.();
 
@@ -260,7 +264,10 @@ export async function startPtyHost({ pipe, configDir, spawn, scrollbackBytes, id
         clients.add(sock);
         idleSince = null;
         // Subscribe before taking the list so no event can fall between the two.
-        unsubscribe = core.subscribe((evt) => send({ t: 'evt', ...evt }));
+        unsubscribe = core.subscribe((evt) => {
+          if (evt.ev === 'title' && !wantsTitles) return;
+          send({ t: 'evt', ...evt });
+        });
         const { sessions, nextId } = core.handle('list');
         logger.info(`agent connected (${clients.size} client(s), ${sessions.length} session(s))`);
         return send({ t: 'ready', pid: process.pid, version: PTYHOST_VERSION, protocol: PTYHOST_PROTOCOL, startedAt, sessions, nextId });
@@ -271,7 +278,10 @@ export async function startPtyHost({ pipe, configDir, spawn, scrollbackBytes, id
       try {
         let r;
         if (op === 'status') r = status();
-        else if (op === 'shutdown') {
+        else if (op === 'titles') {
+          wantsTitles = true;
+          r = core.handle(op, msg);
+        } else if (op === 'shutdown') {
           r = true;
           if (reply) send({ t: 'res', id, ok: true, r });
           setImmediate(() => close('shutdown requested'));

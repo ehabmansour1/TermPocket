@@ -577,6 +577,7 @@ export async function startStack({ ptyd = undefined, ptyHost = false, machineId 
         console.log(`# the stack runs without pty2 (termpocket-ptyd did not connect): ${err.message.split('\n')[0]}`);
       }
     }
+    if (ptyMode === 'node') await waitNodeHost(stack, 60_000);
   }
 
   stack.startSvc = startSvc;
@@ -773,6 +774,29 @@ export class ManagedAgent {
   close() {
     this.log?.end();
   }
+}
+
+/**
+ * Wait until tp-svc is connected to the Node fallback host. Until then every `pty.*` call is E_PTYHOST
+ * ("reconnecting", PROTOCOL §6.7); once connected, a pipe-v2-only call is E_UNSUPPORTED.
+ */
+export async function waitNodeHost(stack, timeoutMs = 30_000) {
+  await waitFor(
+    async () => {
+      let c = null;
+      try {
+        c = await rpc(stack.port, stack.token, { track: false });
+        await c.call('pty.claimSize', { id: 'p0', cols: 80, rows: 24 });
+        return false;
+      } catch (err) {
+        return err?.code === 'E_UNSUPPORTED';
+      } finally {
+        c?.close();
+      }
+    },
+    timeoutMs,
+    `the Node terminal host\n--- tp-svc ---\n${stack.svcLog.slice(-3000)}`,
+  );
 }
 
 /** Wait until a fresh auth on the engine lists `feature` (e.g. `pty2`: tp-svc's terminal host is ptyd). */

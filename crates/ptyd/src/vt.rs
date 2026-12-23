@@ -186,11 +186,7 @@ impl Perform for Margins {
         match (action, intermediates) {
             ('r', []) => self.set_region(params),
             // DECCOLM (`?3h`/`?3l`) clears the scroll region in alacritty.
-            ('h' | 'l', [b'?']) => {
-                if params.iter().any(|p| p.first() == Some(&3)) {
-                    self.reset();
-                }
-            }
+            ('h' | 'l', [b'?']) if params.iter().any(|p| p.first() == Some(&3)) => self.reset(),
             _ => {}
         }
     }

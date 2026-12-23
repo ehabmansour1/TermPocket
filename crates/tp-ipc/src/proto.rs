@@ -75,6 +75,11 @@ pub struct Meta2 {
     pub claude: Option<ClaudeMeta>,
     pub proxied: Option<String>,
     pub signal: Option<i32>,
+    /// The title is the user's (a rename, or `userTitle` at create): the program title is not
+    /// shown instead (title spec P1).
+    pub title_set: bool,
+    /// The running program's last OSC 0/2 title, cleaned; never persisted.
+    pub program_title: Option<String>,
 }
 
 /// Why and when a session stopped, for one that can be restarted (`exited:true, exitCode:null`).
@@ -198,7 +203,7 @@ mod tests {
         let v1 = serde_json::to_string(&meta1_of(&sample())).unwrap();
         let head = v1.strip_suffix('}').unwrap();
         assert!(text.starts_with(head));
-        let tail = r#","uid":"u","startedAt":2,"seq":3,"dormant":null,"restored":null,"profile":"shell","cwdNow":null,"attention":false,"busy":false,"claude":null,"proxied":null,"signal":null}"#;
+        let tail = r#","uid":"u","startedAt":2,"seq":3,"dormant":null,"restored":null,"profile":"shell","cwdNow":null,"attention":false,"busy":false,"claude":null,"proxied":null,"signal":null,"titleSet":false,"programTitle":null}"#;
         assert_eq!(text.strip_prefix(head).unwrap(), tail);
     }
 

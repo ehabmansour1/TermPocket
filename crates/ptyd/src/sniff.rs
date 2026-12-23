@@ -14,20 +14,21 @@ use alacritty_terminal::vte::{Params, Parser, Perform};
 
 use crate::vt::OscGuard;
 
-/// The longest title kept (bytes, cut at a character boundary).
-const MAX_TITLE: usize = 1024;
+/// The longest title kept, in UTF-16 units (cut between characters).
+const MAX_TITLE_UNITS: usize = 200;
 /// The longest folder accepted (bytes); Windows paths stop at 32 767 UTF-16 units.
 const MAX_CWD: usize = 32 * 1024;
 /// How long a DEC 2026 block stays open without its end: the VT model (vte's processor) releases
 /// the held bytes after the same 150 ms.
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 
-/// What one `feed` saw. `title` / `cwd`: the last ones in the bytes. `bell`: a BEL outside an OSC
-/// string. `sync_open`: a DEC 2026 block is open at the end of the bytes (the VT model holds its
-/// bytes until it ends or times out). `sync_end`: a block ended (`CSI ? 2026 l`).
+/// What one `feed` saw. `title` / `cwd`: the last ones in the bytes; `title` is `Some(None)` for
+/// an empty OSC 0/2 (a clear) and holds the cleaned text ([`clean_title`]). `bell`: a BEL outside
+/// an OSC string. `sync_open`: a DEC 2026 block is open at the end of the bytes (the VT model
+/// holds its bytes until it ends or times out). `sync_end`: a block ended (`CSI ? 2026 l`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct SniffOut {
-    pub title: Option<String>,
+    pub title: Option<Option<String>>,
     pub cwd: Option<String>,
     pub bell: bool,
     pub sync_open: bool,
@@ -94,11 +95,7 @@ impl Perform for Scan {
         };
         let rest = |from: usize| join(params.get(from..).unwrap_or(&[]));
         match kind {
-            b"0" | b"2" => {
-                if let Some(t) = title(&rest(1)) {
-                    self.out.title = Some(t);
-                }
-            }
+            b"0" | b"2" => self.out.title = Some(clean_title(&rest(1))),
             b"7" => {
                 if let Some(cwd) = file_url_path(&rest(1)) {
                     self.out.cwd = Some(cwd);
@@ -160,22 +157,113 @@ fn join(parts: &[&[u8]]) -> Vec<u8> {
     v
 }
 
-/// A title as shown: trimmed and capped. An empty one (a reset to the default) is not reported:
-/// the session keeps its last title.
-fn title(raw: &[u8]) -> Option<String> {
+/// A title as shown (OSC 0/2), cleaned (title spec A.3): lossy UTF-8; C0/C1 controls and DEL
+/// removed; BiDi controls removed (U+200D kept); whitespace collapsed and trimmed; one leading
+/// status glyph and the space after it removed (a spinner such as `⠋` or `✳`); at most 200 UTF-16
+/// units, never half a surrogate pair. None when nothing is left (a clear).
+pub(crate) fn clean_title(raw: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(raw);
-    let mut t = text.trim().to_owned();
-    if t.is_empty() {
-        return None;
-    }
-    if t.len() > MAX_TITLE {
-        let mut end = MAX_TITLE;
-        while !t.is_char_boundary(end) {
-            end -= 1;
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_control() || is_bidi_control(c) {
+            continue;
         }
-        t.truncate(end);
+        // U+FEFF too, as JavaScript's `\s` (the Node host's cleanTitle).
+        if c.is_whitespace() || c == '\u{FEFF}' {
+            space = true;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
     }
-    Some(t)
+    let stripped = {
+        let mut it = out.chars();
+        match (it.next(), it.next()) {
+            (Some(glyph), Some(' ')) if is_status_glyph(glyph) => Some(it.as_str().to_string()),
+            _ => None,
+        }
+    };
+    if let Some(rest) = stripped {
+        out = rest;
+    }
+    let cut = cut_units(&out, MAX_TITLE_UNITS);
+    (!cut.is_empty()).then_some(cut)
+}
+
+/// U+200E/F, U+202A–202E, U+2066–2069 and U+061C (U+200D, the joiner, stays).
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}'
+    )
+}
+
+/// What programs put in front of a title to show progress: Braille spinners, `✳` and the
+/// `✢✶✻✽` family, geometric shapes, `*` and `>`.
+fn is_status_glyph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2800}'..='\u{28FF}'
+            | '\u{25A0}'..='\u{25FF}'
+            | '\u{2722}'
+            | '\u{2733}'
+            | '\u{2736}'
+            | '\u{273B}'
+            | '\u{273D}'
+            | '*'
+            | '>'
+    )
+}
+
+/// The longest prefix of `s` of at most `max` UTF-16 units (whole characters), trimmed.
+fn cut_units(s: &str, max: usize) -> String {
+    let mut units = 0;
+    let mut end = 0;
+    for (i, c) in s.char_indices() {
+        units += c.len_utf16();
+        if units > max {
+            break;
+        }
+        end = i + c.len_utf8();
+    }
+    s[..end].trim_end().to_string()
+}
+
+/// A title the shell or ConPTY sets, which names no program: a drive path to an executable
+/// (`C:\Windows\SYSTEM32\cmd.exe`, also behind a `Administrator: ` style prefix), or the shell's
+/// own name. ConPTY sends these at start-up.
+pub(crate) fn is_shell_title(title: &str, shell: &str) -> bool {
+    let path = match title.split_once(": ") {
+        Some((who, rest)) if !who.contains(['\\', '/', ':']) && exe_path(rest) => rest,
+        _ => title,
+    };
+    if exe_path(path) {
+        return true;
+    }
+    let base = |s: &str| {
+        let b = s.rsplit(['/', '\\']).next().unwrap_or(s).to_lowercase();
+        match b.strip_suffix(".exe") {
+            Some(stem) => stem.to_string(),
+            None => b,
+        }
+    };
+    !shell.is_empty() && base(path) == base(shell)
+}
+
+/// `^[A-Za-z]:\\.*\.(exe|com|cmd|bat)$`, the extension in any case.
+fn exe_path(t: &str) -> bool {
+    let b = t.as_bytes();
+    if !(drive_at(b, 0) && b.get(2) == Some(&b'\\')) {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    [".exe", ".com", ".cmd", ".bat"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 fn hex(b: u8) -> Option<u8> {
@@ -310,16 +398,65 @@ mod tests {
         one(seq.as_bytes()).cwd
     }
 
+    /// A title as the sniffer reports a set one.
+    fn set(t: &str) -> Option<Option<String>> {
+        Some(Some(t.to_string()))
+    }
+
     #[test]
     fn titles() {
+        // BEL and ST terminators; the last title in the bytes wins.
         let out = one(b"\x1b]0;first\x07x\x1b]2; last; one \x1b\\");
-        assert_eq!(out.title.as_deref(), Some("last; one"));
+        assert_eq!(out.title, set("last; one"));
         assert_eq!(one(b"\x1b]1;icon only\x07").title, None);
-        assert_eq!(one(b"\x1b]2;  \x07").title, None);
         assert_eq!(one(b"plain text").title, None);
+        // An empty (or blank) OSC 0/2 is a clear.
+        assert_eq!(one(b"\x1b]2;\x07").title, Some(None));
+        assert_eq!(one(b"\x1b]0;  \x1b\\").title, Some(None));
         let long = format!("\x1b]2;{}\x07", "é".repeat(1000));
-        let t = one(long.as_bytes()).title.unwrap();
-        assert!(t.len() <= MAX_TITLE && t.chars().all(|c| c == 'é'));
+        let t = one(long.as_bytes()).title.flatten().unwrap();
+        assert_eq!(t.encode_utf16().count(), MAX_TITLE_UNITS);
+        assert!(t.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn titles_are_cleaned() {
+        let clean = |s: &str| clean_title(s.as_bytes());
+        // Status glyphs: one, with the space after it.
+        assert_eq!(clean("\u{2733} Fix Arabic").as_deref(), Some("Fix Arabic"));
+        assert_eq!(clean("\u{280B} Fix Arabic").as_deref(), Some("Fix Arabic"));
+        assert_eq!(clean("\u{273B} \u{273D} x").as_deref(), Some("\u{273D} x"));
+        assert_eq!(clean("*scratch*").as_deref(), Some("*scratch*"));
+        assert_eq!(clean("\u{2733}").as_deref(), Some("\u{2733}"));
+        // Controls and BiDi controls go; the joiner stays; whitespace collapses.
+        let messy = "  a\u{1}\u{7f}\u{9b}b \u{202E}c\u{2066}  \u{200D}d\u{061C}  ";
+        assert_eq!(clean(messy).as_deref(), Some("ab c \u{200D}d"));
+        assert_eq!(clean("a\tb").as_deref(), Some("ab"));
+        assert_eq!(clean(" \u{200E} "), None);
+        // 200 UTF-16 units, never half a surrogate pair.
+        let emoji = format!("a{}", "\u{1F600}".repeat(100));
+        let cut = clean(&emoji).unwrap();
+        assert_eq!(cut.encode_utf16().count(), 199);
+        assert!(cut.ends_with('\u{1F600}'));
+        // Arabic text is kept as sent (logical order).
+        let arabic = "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}";
+        assert_eq!(clean(arabic).as_deref(), Some(arabic));
+        // Invalid UTF-8 becomes U+FFFD.
+        assert_eq!(clean_title(b"x\xffy").as_deref(), Some("x\u{FFFD}y"));
+    }
+
+    #[test]
+    fn shell_titles_are_not_program_titles() {
+        let cmd = r"C:\Windows\SYSTEM32\cmd.exe";
+        assert!(is_shell_title(cmd, "cmd.exe"));
+        assert!(is_shell_title(r"Administrator: C:\Windows\SYSTEM32\cmd.exe", "cmd.exe"));
+        assert!(is_shell_title(r"c:\tools\Run.BAT", "powershell.exe"));
+        assert!(is_shell_title("pwsh", r"C:\Program Files\PowerShell\7\pwsh.exe"));
+        assert!(is_shell_title("zsh", "/bin/zsh"));
+        assert!(!is_shell_title("Fix Arabic", "cmd.exe"));
+        assert!(!is_shell_title(r"C:\Windows\SYSTEM32\cmd.exe - ping", "cmd.exe"));
+        assert!(!is_shell_title(r"x: C:\a.exe y", "cmd.exe"));
+        assert!(!is_shell_title("vim", ""));
     }
 
     #[test]
@@ -327,7 +464,7 @@ mod tests {
         assert!(one(b"done\x07").bell);
         let out = one(b"\x1b]0;title\x07");
         assert!(!out.bell);
-        assert_eq!(out.title.as_deref(), Some("title"));
+        assert_eq!(out.title, set("title"));
         assert!(!one(b"\x1b]7;file:///tmp\x07").bell);
     }
 
@@ -416,9 +553,10 @@ mod tests {
         let mut s = Sniffer::new();
         s.feed(b"\x1b]2;");
         let long = s.feed(&vec![b'y'; OSC_CAP + 1]);
-        assert!(long.title.is_some_and(|t| t.len() <= MAX_TITLE));
+        let units = long.title.flatten().map(|t| t.encode_utf16().count());
+        assert!(units.is_some_and(|n| n <= MAX_TITLE_UNITS));
         let out = s.feed(b"zz\x07\x1b]2;next\x07");
-        assert_eq!(out.title.as_deref(), Some("next"));
+        assert_eq!(out.title, set("next"));
         assert!(!out.bell, "the BEL ended the dropped string");
     }
 
@@ -432,7 +570,7 @@ mod tests {
             b"\\",
         ]);
         assert_eq!(outs[0].title, None);
-        assert_eq!(outs[1].title.as_deref(), Some("split"));
+        assert_eq!(outs[1].title, set("split"));
         assert_eq!(outs[2].cwd, None);
         // vte ends an OSC string at the ESC of its ST.
         assert_eq!(outs[3].cwd.as_deref(), Some("/x"));

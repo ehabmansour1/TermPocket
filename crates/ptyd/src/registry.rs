@@ -212,6 +212,8 @@ pub(crate) struct SpawnReq {
     pub cols: u16,
     pub rows: u16,
     pub title: Option<String>,
+    /// v2 `userTitle`: the create title is a name the user typed (`titleSet`), not a default.
+    pub user_title: bool,
     pub env: EnvSpec,
     pub profile: Profile,
     pub integration: bool,
@@ -462,7 +464,7 @@ impl Registry {
                 .title
                 .clone()
                 .unwrap_or_else(|| shell::shell_title(&shell)),
-            title_set: false,
+            title_set: req.user_title && req.title.is_some(),
             shell: shell.clone(),
             args: req.args.to_value(),
             cwd: req.cwd.clone(),
@@ -483,6 +485,10 @@ impl Registry {
         st.vt = Some(vt);
         let sess = Session::new(dir.clone(), st);
         lock(&self.inner).sessions.push(Arc::clone(&sess));
+        // Before the reader starts: its first output announces the pid on pipe v1.
+        if cfg!(windows) {
+            sess.hide_v1_pid(ctx);
+        }
         sess.attach_pty(ctx, parts)?;
         {
             let mut g = sess.lock();
@@ -605,6 +611,7 @@ impl Registry {
             st.exited_at = None;
             st.removed = false;
             st.persist = true;
+            st.clear_program_title();
             if st.vt.is_none() {
                 st.vt = Some(Vt::new(cols, rows, HISTORY_LINES));
             }
@@ -829,6 +836,7 @@ impl Registry {
                 write = true;
             }
         }
+        st.claude_stopped();
         if let Some(c) = u.cwd_now {
             if st.meta.cwd_now.as_deref() != Some(c.as_str()) {
                 st.meta.cwd_now = Some(c);
@@ -968,10 +976,7 @@ impl Registry {
         let sess = {
             let mut g = lock(&self.inner);
             let found = g.sessions.iter().position(|s| s.sid == sid);
-            match found {
-                Some(i) => Some(g.sessions.remove(i)),
-                None => None,
-            }
+            found.map(|i| g.sessions.remove(i))
         };
         let Some(sess) = sess else {
             return;
@@ -1128,6 +1133,9 @@ impl Registry {
                 st.meta.claude = next.as_ref().map(|c| crate::claude::to_json(c, now));
                 changed = true;
                 write = true;
+            }
+            if st.claude_stopped() {
+                changed = true;
             }
             if let Some((dir, at)) = cwd {
                 if at > st.cwd_now_at && st.meta.cwd_now.as_deref() != Some(dir.as_str()) {
@@ -1415,11 +1423,10 @@ pub(crate) fn sessions_json(ctx: &Ctx, v2: bool) -> String {
         .all()
         .iter()
         .map(|s| {
-            let m2 = s.meta2();
             if v2 {
-                serde_json::to_string(&m2)
+                serde_json::to_string(&s.meta2())
             } else {
-                serde_json::to_string(&proto::meta1_of(&m2))
+                serde_json::to_string(&s.meta1())
             }
             .unwrap_or_else(|_| "null".to_string())
         })

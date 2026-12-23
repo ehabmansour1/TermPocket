@@ -168,6 +168,10 @@ fn create(core: &Arc<Core>, p: &Value) -> SvcResult {
     if let Some(title) = title.filter(|t| !t.is_empty()) {
         let title = cut_utf16(title, TITLE_MAX);
         spawn.insert("title".to_string(), Value::from(title));
+        // A name the user typed ("New terminal → Title") counts as a rename (PROTOCOL §10.17).
+        if p.get("userTitle") == Some(&Value::Bool(true)) {
+            spawn.insert("userTitle".to_string(), Value::Bool(true));
+        }
     }
     let mirror = window.clone().map_or(Value::Null, Value::from);
     spawn.insert("mirrorWindowId".to_string(), mirror);
@@ -209,9 +213,11 @@ fn shell_for(core: &Core, p: &Value) -> Option<String> {
     Some(os_shell())
 }
 
+/// Both separators on every OS (like Node's `path.win32.basename`): a config.json written on
+/// Windows can name `C:\...\powershell.exe` on macOS too.
 fn is_powershell(shell: &str) -> bool {
-    let name = Path::new(shell).file_name().map(|n| n.to_string_lossy());
-    name.is_some_and(|n| n.eq_ignore_ascii_case("powershell.exe"))
+    let name = shell.rsplit(['/', '\\']).next().unwrap_or(shell);
+    name.eq_ignore_ascii_case("powershell.exe")
 }
 
 /// The shell a terminal gets when nobody chose one (for the Node host).

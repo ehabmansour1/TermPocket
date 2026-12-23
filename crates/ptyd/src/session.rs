@@ -57,6 +57,16 @@ const INPUT_CAP: usize = 4 * 1024 * 1024;
 const CTRL_C_DROP: usize = 64 * 1024;
 /// v2 `meta` events for sniffed changes are coalesced to one per this long.
 const META_EVENT_GAP: Duration = Duration::from_millis(250);
+/// A change of the program title alone is announced at most once per this long (the latest
+/// value, on the trailing edge).
+const TITLE_EVENT_GAP: Duration = Duration::from_secs(1);
+/// pipe v1 on Windows: the `pid` event comes with the first output after `V1_PID_QUIET`, or
+/// this long after the spawn (the Node host learns a ConPTY shell's pid only after its spawn
+/// reply, which says `pid:null`).
+const V1_PID_DELAY: Duration = Duration::from_millis(100);
+/// Output this soon after a spawn (ConPTY's own set-up sequences) does not announce the pid
+/// yet: as from the Node host, the `pid` event follows the reply to the client's next request.
+const V1_PID_QUIET: Duration = Duration::from_millis(30);
 /// The VT of a dormant session is dropped this long after its last viewer left.
 const UNLOAD_AFTER: Duration = Duration::from_secs(60);
 /// After an unclean end, seq jumps this far past what was persisted (D7).
@@ -310,6 +320,15 @@ pub(crate) struct State {
     pub meta_event_due: bool,
     pub last_viewer: Instant,
     pub poison_logged: bool,
+    /// The last cleaned OSC 0/2 title of the running program (never persisted; `meta.title`
+    /// stays the user's or the default name).
+    pub program_title: Option<String>,
+    /// `program_title` was set while Claude ran: it goes when Claude stops.
+    pub title_claude: bool,
+    pub title_event_at: Option<Instant>,
+    pub title_event_due: bool,
+    /// pipe v1 shows `pid:null` since this instant (Windows, until the `pid` event).
+    pub v1_pid_hidden: Option<Instant>,
 }
 
 pub(crate) struct Session {
@@ -355,11 +374,45 @@ impl State {
             meta_event_due: false,
             last_viewer: now,
             poison_logged: false,
+            program_title: None,
+            title_claude: false,
+            title_event_at: None,
+            title_event_due: false,
+            v1_pid_hidden: None,
         }
     }
 
     pub(crate) fn live(&self) -> bool {
         !self.meta.exited && !matches!(self.backend, Backend::None)
+    }
+
+    /// Claude runs in the session (as `meta.claude` says).
+    pub(crate) fn claude_running(&self) -> bool {
+        let claude = self.meta.claude.as_ref();
+        claude
+            .and_then(crate::claude::from_json)
+            .is_some_and(|c| c.running)
+    }
+
+    /// Forgets the program title (exit, restart, restore). True when there was one.
+    pub(crate) fn clear_program_title(&mut self) -> bool {
+        self.title_claude = false;
+        self.title_event_due = false;
+        self.program_title.take().is_some()
+    }
+
+    /// Claude stopped: a title it set goes with it. True when the title was cleared.
+    pub(crate) fn claude_stopped(&mut self) -> bool {
+        self.title_claude && !self.claude_running() && self.clear_program_title()
+    }
+
+    /// The v1 view (Meta1), with `pid` still null while `v1_pid_hidden`.
+    pub(crate) fn meta1(&self) -> Meta1 {
+        let mut m = proto::meta1_of(&self.meta2());
+        if self.v1_pid_hidden.is_some() {
+            m.pid = None;
+        }
+        m
     }
 
     pub(crate) fn meta2(&self) -> Meta2 {
@@ -394,6 +447,8 @@ impl State {
             }),
             proxied: self.backend.proxied(),
             signal: m.signal,
+            title_set: m.title_set,
+            program_title: self.program_title.clone(),
         }
     }
 
@@ -433,6 +488,10 @@ impl Session {
 
     pub(crate) fn meta2(&self) -> Meta2 {
         self.lock().meta2()
+    }
+
+    pub(crate) fn meta1(&self) -> Meta1 {
+        self.lock().meta1()
     }
 
     // --------------------------------------------------------------------------------------------
@@ -560,6 +619,8 @@ impl Session {
         self.ensure_loaded(ctx);
         let mut g = self.lock();
         let st = &mut *g;
+        // pipe v1: the pid comes before the first output after the spawn's first moment.
+        self.announce_v1_pid(ctx, st, false);
         let now = Instant::now();
         let seq_start = st.ring.end();
         st.ring.push(text);
@@ -594,14 +655,20 @@ impl Session {
                 self.sid
             ));
         }
-        // Sniffer: title, cwd, bell, synchronized output.
+        // Sniffer: program title, cwd, bell, synchronized output. A title never replaces
+        // `meta.title` (the user's or the default name, which v1 shows as before); the shell's
+        // own path titles (ConPTY at start-up) are no program title.
         let out = st.sniff.feed(text.as_bytes());
         let mut meta_changed = false;
+        let mut title_changed = false;
         if let Some(title) = out.title {
-            let title = crate::shell::slice_utf16(crate::shell::js_trim(&title), 200);
-            if !st.meta.title_set && !title.is_empty() && title != st.meta.title {
-                st.meta.title = title;
-                meta_changed = true;
+            let shell = st.meta.shell.as_str();
+            let title = title.filter(|t| !crate::sniff::is_shell_title(t, shell));
+            if title != st.program_title {
+                st.title_claude = title.is_some() && st.claude_running();
+                st.program_title = title;
+                // A renamed session shows its name: the title is kept for a reset, unannounced.
+                title_changed = !st.meta.title_set;
             }
         }
         if let Some(cwd) = out.cwd {
@@ -649,6 +716,73 @@ impl Session {
         }
         if meta_changed {
             self.meta_event(ctx, st, false);
+        } else if title_changed {
+            self.title_event(ctx, st);
+        }
+    }
+
+    /// A change of the program title alone: a v2 `meta` at most once per second, the latest
+    /// value on the trailing edge (a spinner in the title must not flood every phone).
+    fn title_event(self: &Arc<Self>, ctx: &Arc<Ctx>, st: &mut State) {
+        let now = Instant::now();
+        if let Some(at) = st.title_event_at {
+            if now.duration_since(at) < TITLE_EVENT_GAP {
+                if !st.title_event_due {
+                    st.title_event_due = true;
+                    let me = Arc::clone(self);
+                    let ctx2 = Arc::clone(ctx);
+                    let wait = (at + TITLE_EVENT_GAP).saturating_duration_since(now);
+                    ctx.rt.spawn(async move {
+                        tokio::time::sleep(wait).await;
+                        let mut g = me.lock();
+                        let st = &mut *g;
+                        if st.title_event_due {
+                            st.title_event_due = false;
+                            me.title_event(&ctx2, st);
+                        }
+                    });
+                }
+                return;
+            }
+        }
+        st.title_event_at = Some(now);
+        st.title_event_due = false;
+        self.meta_event(ctx, st, false);
+    }
+
+    /// pipe v1 on Windows (§3.1-5, as the Node host): the spawn reply says `pid:null` and a
+    /// `pid` event follows, before the first output or a moment later.
+    pub(crate) fn hide_v1_pid(self: &Arc<Self>, ctx: &Arc<Ctx>) {
+        {
+            let mut st = self.lock();
+            if st.meta.pid.is_none() {
+                return;
+            }
+            st.v1_pid_hidden = Some(Instant::now());
+        }
+        let me = Arc::clone(self);
+        let ctx2 = Arc::clone(ctx);
+        ctx.rt.spawn(async move {
+            tokio::time::sleep(V1_PID_DELAY).await;
+            let mut g = me.lock();
+            let st = &mut *g;
+            me.announce_v1_pid(&ctx2, st, true);
+        });
+    }
+
+    /// The v1 `pid` event of a hidden pid (once); `now`: also within `V1_PID_QUIET`.
+    fn announce_v1_pid(&self, ctx: &Ctx, st: &mut State, now: bool) {
+        let Some(since) = st.v1_pid_hidden else {
+            return;
+        };
+        if !now && since.elapsed() < V1_PID_QUIET {
+            return;
+        }
+        st.v1_pid_hidden = None;
+        if let Some(pid) = st.meta.pid {
+            self.flush_pending(ctx, st);
+            let line = pid_line(&self.sid, pid);
+            ctx.hub.emit(Some(&line), None::<&str>, None);
         }
     }
 
@@ -774,9 +908,10 @@ impl Session {
         }
         st.meta_event_at = Some(now);
         st.meta_event_due = false;
-        let m2 = st.meta2();
-        let v2_line = meta_line(&self.sid, &to_json(&m2));
-        let v1_line = v1.then(|| meta_line(&self.sid, &to_json(&proto::meta1_of(&m2))));
+        // This event carries the current program title too.
+        st.title_event_due = false;
+        let v2_line = meta_line(&self.sid, &to_json(&st.meta2()));
+        let v1_line = v1.then(|| meta_line(&self.sid, &to_json(&st.meta1())));
         ctx.hub.emit(v1_line.as_deref(), Some(&v2_line), None);
     }
 
@@ -793,7 +928,7 @@ impl Session {
         if let Some(id) = id {
             let text = st.ring.last_bytes(ctx.opts.scrollback);
             let r = BufferR {
-                session: proto::meta1_of(&st.meta2()),
+                session: st.meta1(),
                 buffer: &text,
             };
             conn.send(&crate::ops::res_ok(id, &to_json(&r)));
@@ -907,24 +1042,34 @@ impl Session {
         self.meta_event(ctx, st, true);
     }
 
-    /// v1 `meta`: title (sets `titleSet`) and mirrorWindowId; always emits `meta`.
+    /// v1 `meta`: title (sets `titleSet`) and mirrorWindowId; always emits `meta`. `reset`
+    /// (v2 `resetTitle`) gives the session its shell's name back and clears `titleSet`, so
+    /// the program title shows again.
     pub(crate) fn set_meta(
         self: &Arc<Self>,
         ctx: &Arc<Ctx>,
         title: Option<String>,
         mirror: Option<Option<String>>,
+        reset: bool,
     ) {
         let mut g = self.lock();
         let st = &mut *g;
+        let title = if reset {
+            Some(crate::shell::shell_title(&st.meta.shell))
+        } else {
+            title
+        };
         if let Some(t) = &title {
             st.meta.title = t.clone();
-            st.meta.title_set = true;
+            st.meta.title_set = !reset;
         }
         if let Some(m) = &mirror {
             st.meta.mirror_window_id = m.clone();
         }
         if let Backend::Proxy(up) = &st.backend {
-            up.set_meta(title.as_deref(), mirror.as_ref().map(|m| m.as_deref()));
+            // Only a user's title goes to an adopted host (a reset is this host's own).
+            let user_title = title.as_deref().filter(|_| !reset);
+            up.set_meta(user_title, mirror.as_ref().map(|m| m.as_deref()));
         }
         if title.is_some() {
             self.write_meta(ctx, st);
@@ -1026,6 +1171,8 @@ impl Session {
         } else {
             st.dormant = crate::dormant::dormant_of(&st.meta, &self.dir);
         }
+        st.clear_program_title();
+        self.announce_v1_pid(ctx, st, true);
         let (v1, v2) = exit_lines(&self.sid, st.meta.exit_code, st.meta.signal);
         ctx.hub.emit(Some(&v1), Some(&v2), None);
         if !real && !ending {

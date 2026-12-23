@@ -19,7 +19,9 @@ pub(crate) struct EndHooks {
     pub query: Box<dyn Fn() + Send + Sync>,
     /// `WM_ENDSESSION(TRUE)` / SIGTERM: `on_end_session` (scan, mark, snapshot, fsync).
     pub end: Box<dyn Fn() + Send + Sync>,
-    /// `WM_ENDSESSION(FALSE)`: the shutdown was cancelled; undo the marks.
+    /// `WM_ENDSESSION(FALSE)`: the shutdown was cancelled; undo the marks (Windows only: a
+    /// SIGTERM cannot be taken back).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub cancel: Box<dyn Fn() + Send + Sync>,
 }
 

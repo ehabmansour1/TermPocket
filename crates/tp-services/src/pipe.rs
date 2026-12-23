@@ -216,6 +216,9 @@ fn features(core: &Core) -> Vec<&'static str> {
     if core.host.pty2() {
         all.push("pty2");
     }
+    if core.host.titles() {
+        all.push("ptyTitle");
+    }
     all
 }
 

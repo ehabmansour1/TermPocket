@@ -395,15 +395,10 @@ fn connect_host(
     let host2 = Arc::clone(&host);
     ctx.rt.spawn(async move {
         let mut reader = BufReader::new(rd);
-        loop {
-            match frame::read_line(&mut reader, frame::LINE_CAP).await {
-                Ok(Some(line)) => {
-                    let line = frame::scrub_lone_surrogates(&line).into_owned();
-                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                        on_message(&ctx2, &host2, &v);
-                    }
-                }
-                Ok(None) | Err(_) => break,
+        while let Ok(Some(line)) = frame::read_line(&mut reader, frame::LINE_CAP).await {
+            let line = frame::scrub_lone_surrogates(&line).into_owned();
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                on_message(&ctx2, &host2, &v);
             }
         }
         on_lost(&ctx2, &host2).await;

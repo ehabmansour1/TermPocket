@@ -25,7 +25,7 @@ const LINES_MIN: i64 = 100;
 const LINES_MAX: i64 = 3000;
 /// `envAdd` entries kept.
 const ENV_ADD_MAX: usize = 32;
-const FEATURES: &str = r#"["seq","snapshot","dormant","claude","procs","adopt"]"#;
+const FEATURES: &str = r#"["seq","snapshot","dormant","claude","procs","adopt","ptyTitle"]"#;
 
 /// `{"t":"res","id":X,"ok":true,"r":R}` (`r` is JSON text).
 pub(crate) fn res_ok(id: &Value, r: &str) -> String {
@@ -167,6 +167,7 @@ fn spawn_req(a: &Value, v2: bool) -> SpawnReq {
         cols: clamp_u16(a.get("cols"), 2, 1000).unwrap_or(DEFAULT_COLS),
         rows: clamp_u16(a.get("rows"), 1, 500).unwrap_or(DEFAULT_ROWS),
         title: shell::clean_title(a.get("title")),
+        user_title: v2 && a.get("userTitle") == Some(&Value::Bool(true)),
         env,
         profile,
         integration: a.get("shellIntegration") != Some(&Value::Bool(false)),
@@ -174,13 +175,8 @@ fn spawn_req(a: &Value, v2: bool) -> SpawnReq {
     }
 }
 
-fn meta_json(m: &proto::Meta2, v2: bool) -> String {
-    if v2 {
-        serde_json::to_string(m)
-    } else {
-        serde_json::to_string(&proto::meta1_of(m))
-    }
-    .unwrap_or_else(|_| "null".to_string())
+fn json_of<T: Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "null".to_string())
 }
 
 /// `procs` result.
@@ -233,7 +229,7 @@ pub(crate) async fn dispatch(ctx: &Arc<Ctx>, conn: &Arc<Conn>, msg: Value) {
         "status" => Ok(Done::R(status_json(ctx, v2))),
         "input" => op_input(ctx, &msg),
         "resize" => op_resize(ctx, &msg),
-        "meta" => op_meta(ctx, &msg),
+        "meta" => op_meta(ctx, v2, &msg),
         "spawn" | "restore" if !(op == "restore" && !v2) => {
             // I1/I6: the reply precedes every event of the new process on this connection.
             conn.pause();
@@ -260,9 +256,18 @@ pub(crate) async fn dispatch(ctx: &Arc<Ctx>, conn: &Arc<Conn>, msg: Value) {
                 }
             }
             reply(ctx, conn, id.as_ref(), &op, ok_true(), false);
+            // The quit is requested by the blocking task itself: this future runs on the
+            // connection's reader task, which is aborted when a write to a client that already
+            // closed fails (an `exit` of a killed session), and the host must still go.
             let ctx2 = Arc::clone(ctx);
-            let _ = tokio::task::spawn_blocking(move || ctx2.reg.shutdown_all(&ctx2, !keep)).await;
-            ctx.request_quit("shutdown requested");
+            let ended = tokio::task::spawn_blocking(move || {
+                ctx2.reg.shutdown_all(&ctx2, !keep);
+                ctx2.request_quit("shutdown requested");
+            })
+            .await;
+            if ended.is_err() {
+                ctx.request_quit("shutdown requested");
+            }
             return;
         }
         "unsub" if v2 => {
@@ -310,7 +315,20 @@ fn run_blocking(ctx: &Arc<Ctx>, conn: &Arc<Conn>, op: &str, a: &Value) -> OpResu
     match op {
         "spawn" => {
             let m = ctx.reg.spawn(ctx, spawn_req(a, conn.v2))?;
-            Ok(Done::R(meta_json(&m, conn.v2)))
+            if conn.v2 {
+                return Ok(Done::R(json_of(&m)));
+            }
+            // v1: the session's own view (a pid not announced yet is null, §3.1-5). On Windows
+            // the reply always says null, as the Node host's: a `pid` event announced already
+            // is held behind this reply (the connection is paused).
+            let mut m1 = ctx
+                .reg
+                .find(&m.id)
+                .map_or_else(|| proto::meta1_of(&m), |s| s.meta1());
+            if cfg!(windows) {
+                m1.pid = None;
+            }
+            Ok(Done::R(json_of(&m1)))
         }
         "restore" => {
             let sess = session(ctx, a)?;
@@ -321,7 +339,7 @@ fn run_blocking(ctx: &Arc<Ctx>, conn: &Arc<Conn>, op: &str, a: &Value) -> OpResu
                 sess.resize(ctx, c, r);
             }
             let m = crate::dormant::restore(ctx, &sess.sid)?;
-            Ok(Done::R(meta_json(&m, true)))
+            Ok(Done::R(json_of(&m)))
         }
         "kill" => {
             let sid = shell::js_string(a.get("sid"));
@@ -419,7 +437,7 @@ fn op_resize(ctx: &Arc<Ctx>, a: &Value) -> OpResult {
     ok_true()
 }
 
-fn op_meta(ctx: &Arc<Ctx>, a: &Value) -> OpResult {
+fn op_meta(ctx: &Arc<Ctx>, v2: bool, a: &Value) -> OpResult {
     let sess = session(ctx, a)?;
     let title = shell::clean_title(a.get("title"));
     let mirror = match a.get("mirrorWindowId") {
@@ -427,7 +445,9 @@ fn op_meta(ctx: &Arc<Ctx>, a: &Value) -> OpResult {
         Some(Value::String(s)) => Some((!s.is_empty()).then(|| shell::slice_utf16(s, 200))),
         _ => None,
     };
-    sess.set_meta(ctx, title, mirror);
+    // `resetTitle` (v2 only: the v1 op is exactly the Node host's).
+    let reset = v2 && a.get("resetTitle") == Some(&Value::Bool(true));
+    sess.set_meta(ctx, title, mirror, reset);
     ok_true()
 }
 
@@ -497,9 +517,42 @@ mod tests {
         }
     }
 
+    /// Program titles: ConPTY's start-up path, a status glyph, then two quick changes.
+    struct TitledOut(usize);
+
+    impl Read for TitledOut {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let steps: [(u64, &[u8]); 4] = [
+                (0, b"\x1b]0;C:\\Windows\\SYSTEM32\\cmd.exe\x07"),
+                (20, b"\x1b]2;\xe2\x9c\xb3 Fix Arabic\x07"),
+                (300, b"\x1b]2;one\x07"),
+                (50, b"\x1b]2;two\x07"),
+            ];
+            let Some(&(wait, bytes)) = steps.get(self.0) else {
+                std::thread::sleep(Duration::from_millis(2500));
+                return Ok(0);
+            };
+            self.0 += 1;
+            std::thread::sleep(Duration::from_millis(wait));
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
     fn fake_spawn(req: &PtyReq) -> Result<PtyParts, String> {
         if req.file == "missing" {
             return Err("not found".to_string());
+        }
+        if req.file == "titled" {
+            return Ok(PtyParts {
+                proc: Box::new(FakeProc),
+                reader: Box::new(TitledOut(0)),
+                writer: Box::new(std::io::sink()),
+                wait: Box::new(|| {
+                    std::thread::sleep(Duration::from_millis(2500));
+                    (Some(0), None)
+                }),
+            });
         }
         Ok(PtyParts {
             proc: Box::new(FakeProc),
@@ -619,6 +672,52 @@ mod tests {
                 "unknown op: sub",
             ]
         );
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn program_titles_never_replace_the_title() {
+        let (rt, ctx, root) = test_ctx("titles");
+        let conn = Conn::new(1, true, Log::none());
+        ctx.hub.add(Arc::clone(&conn));
+        let msg = json!({"id": 1, "op": "spawn", "shell": "titled"});
+        rt.block_on(dispatch(&ctx, &conn, msg));
+        std::thread::sleep(Duration::from_millis(150));
+        let sess = ctx.reg.find("p1").unwrap();
+        let m = sess.meta2();
+        // The shell's path is no program title; the status glyph goes.
+        assert_eq!(m.program_title.as_deref(), Some("Fix Arabic"));
+        assert_eq!((m.title.as_str(), m.title_set), ("titled", false));
+        // Two changes within a second: one trailing event with the latest.
+        std::thread::sleep(Duration::from_millis(1500));
+        let out = lines(&conn.take_output());
+        let shown: Vec<&str> = out
+            .iter()
+            .filter(|l| l["ev"] == "meta")
+            .filter_map(|l| l["session"]["programTitle"].as_str())
+            .collect();
+        assert_eq!(shown.first(), Some(&"Fix Arabic"), "{out:?}");
+        assert_eq!(shown.last(), Some(&"two"), "{out:?}");
+        assert!(!shown.contains(&"one"), "{out:?}");
+        assert!(out.iter().all(|l| l["session"]["title"] != "Fix Arabic"));
+        // A rename wins over the program title; a reset (v2 only) gives the shell name back.
+        let rename = json!({"id": 2, "op": "meta", "sid": "p1", "title": "Build"});
+        rt.block_on(dispatch(&ctx, &conn, rename));
+        let m = sess.meta2();
+        assert_eq!((m.title.as_str(), m.title_set), ("Build", true));
+        assert_eq!(m.program_title.as_deref(), Some("two"));
+        let reset = json!({"id": 3, "op": "meta", "sid": "p1", "resetTitle": true});
+        rt.block_on(dispatch(&ctx, &conn, reset));
+        let m = sess.meta2();
+        assert_eq!((m.title.as_str(), m.title_set), ("titled", false));
+        // v1 sees the title alone, never the program title.
+        let v1 = serde_json::to_value(sess.meta1()).unwrap();
+        assert!(v1.get("programTitle").is_none());
+        assert!(v1.get("titleSet").is_none());
+        ctx.reg.kill(&ctx, "p1").unwrap();
+        // The fake process ends 2.5 s after its start.
+        std::thread::sleep(Duration::from_millis(1200));
         drop(rt);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -32,6 +32,8 @@ const CHECKPOINT_EVERY: Duration = Duration::from_secs(30);
 const GC_EVERY: Duration = Duration::from_secs(600);
 const SCAN_FAST: Duration = Duration::from_secs(2);
 const SCAN_SLOW: Duration = Duration::from_secs(30);
+/// After a quit was requested, the process exits within this long even if a step hangs.
+const EXIT_DEADLINE: Duration = Duration::from_secs(8);
 
 // ------------------------------------------------------------------------------------------------
 // Connections
@@ -714,6 +716,17 @@ pub(crate) fn run(args: &[String]) -> i32 {
         std::process::id()
     ));
     rt.block_on(ctx.quit.notified());
+    // Whatever a step below waits on (a pipe instance, a console closing), the process ends:
+    // the orderly part has this long, then the exit is forced.
+    let forced = std::thread::Builder::new()
+        .name("tp-ptyd-exit".into())
+        .spawn(|| {
+            std::thread::sleep(EXIT_DEADLINE);
+            std::process::exit(0);
+        });
+    if forced.is_err() {
+        ctx.log.warn("cannot start the exit watchdog");
+    }
     let reason = lock(&ctx.quit_reason).clone().unwrap_or_default();
     ctx.log.info(&format!("pty host shutting down ({reason})"));
     main.abort();

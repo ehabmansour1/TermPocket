@@ -34,6 +34,10 @@ use crate::shell::{args_to_command_line, env_block};
 
 /// `IMAGE_SUBSYSTEM_WINDOWS_GUI`.
 const SUBSYSTEM_GUI: u16 = 2;
+/// The exit code a killed console process reports: `STATUS_CONTROL_C_EXIT`, what node-pty's
+/// kill (closing the console) gives a shell, so a v1 `exit` after `kill` is the same
+/// `-1073741510` as from the Node host.
+const KILLED_EXIT_CODE: u32 = 0xC000_013A;
 
 /// An owned handle (stored as an integer: `HANDLE` is not `Send`).
 struct Owned(usize);
@@ -135,7 +139,7 @@ impl PtyProc for WinPty {
         }
         // SAFETY: our process handle, open while `self` lives.
         unsafe {
-            let _ = TerminateProcess(self.process.get(), 1);
+            let _ = TerminateProcess(self.process.get(), KILLED_EXIT_CODE);
         }
     }
 }
@@ -144,7 +148,7 @@ fn terminate(pid: u32) {
     // SAFETY: OpenProcess/TerminateProcess/CloseHandle on a handle we open and close here.
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-            let _ = TerminateProcess(h, 1);
+            let _ = TerminateProcess(h, KILLED_EXIT_CODE);
             let _ = CloseHandle(h);
         }
     }

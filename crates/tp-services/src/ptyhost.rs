@@ -160,6 +160,8 @@ struct LinkState {
     wake: Option<UnboundedSender<u64>>,
     /// The last `{"t":"features"}` line sent to the engines.
     announced: String,
+    /// The host sends program titles and takes `resetTitle` (feature `ptyTitle`).
+    titles: bool,
 }
 
 /// The connection to the terminal host. Its lock is a leaf: nothing else is locked while it is
@@ -185,6 +187,16 @@ impl HostLink {
         lock(&self.state).status.mode == "ptyd"
     }
 
+    /// The host has program titles (PROTOCOL §10.17): the engine advertises `ptyTitle`. Like
+    /// [`HostLink::pty2`] it stays set while a lost connection is being restored.
+    pub(crate) fn titles(&self) -> bool {
+        lock(&self.state).titles
+    }
+
+    pub(crate) fn set_titles(&self, on: bool) {
+        lock(&self.state).titles = on;
+    }
+
     /// A new connection; returns its generation.
     pub(crate) fn connect(&self, tx: UnboundedSender<String>, status: Status) -> u64 {
         let mut st = lock(&self.state);
@@ -198,12 +210,15 @@ impl HostLink {
         };
         st.conn = Some(conn);
         st.status = status;
+        st.titles = false;
         gen
     }
 
     /// No host at all.
     fn set_none(&self) {
-        lock(&self.state).status = Status::default();
+        let mut st = lock(&self.state);
+        st.status = Status::default();
+        st.titles = false;
     }
 
     /// `line` differs from the last one announced (and is now the last one).
@@ -797,6 +812,10 @@ impl Supervisor {
             started_at: started_at.unwrap_or(0),
         };
         let gen = core.host.connect(tx, status);
+        // ptyd says so in its features; the Node host when asked (ptysess::ask_titles).
+        let features = ready.pointer("/host/features").and_then(Value::as_array);
+        let titled = features.is_some_and(|f| f.iter().any(|x| x == "ptyTitle"));
+        core.host.set_titles(v2 && titled);
         self.connected = true;
         tokio::spawn(write_task(writer, rx));
         crate::ptysess::on_host_ready(core, v2, &ready);

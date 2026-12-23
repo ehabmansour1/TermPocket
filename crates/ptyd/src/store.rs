@@ -134,10 +134,7 @@ pub(crate) fn decode_log(bytes: &[u8]) -> Decoded {
     }
     let mut at = HEADER.len();
     out.good_end = at as u64;
-    loop {
-        let Some(head) = bytes.get(at..at + SEG_HEAD) else {
-            break;
-        };
+    while let Some(head) = bytes.get(at..at + SEG_HEAD) {
         let codec = head[0];
         let (Some(start), Some(raw_len), Some(comp_len), Some(crc)) = (
             le_u64(head, 4),

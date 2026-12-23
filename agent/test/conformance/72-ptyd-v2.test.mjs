@@ -42,7 +42,7 @@ import {
 after(cleanup);
 
 const META1_KEYS = ['id', 'title', 'shell', 'cwd', 'cols', 'rows', 'pid', 'createdAt', 'exited', 'exitCode', 'mirrorWindowId'];
-const META2_KEYS = [...META1_KEYS, 'uid', 'startedAt', 'seq', 'dormant', 'restored', 'profile', 'cwdNow', 'attention', 'busy', 'claude', 'proxied', 'signal'];
+const META2_KEYS = [...META1_KEYS, 'uid', 'startedAt', 'seq', 'dormant', 'restored', 'profile', 'cwdNow', 'attention', 'busy', 'claude', 'proxied', 'signal', 'titleSet', 'programTitle'];
 const HOST_KEYS = ['kind', 'bootId', 'primary', 'draining', 'upstreams', 'legacy', 'features'];
 const SAME_PATH = (a, b) => typeof a === 'string' && typeof b === 'string' && (IS_WIN ? a.toLowerCase().replace(/[\\/]+$/, '') === b.toLowerCase().replace(/[\\/]+$/, '') : a.replace(/\/+$/, '') === b.replace(/\/+$/, ''));
 
@@ -295,8 +295,10 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
   test('storage: --test-log-cap rotates (snapshot first); --test-total-cap evicts exited sessions first', { timeout: 180_000 }, async () => {
     const host = await startPtyd({ args: ['--test-log-cap', '65536', '--test-total-cap', String(400 * 1024)] });
     const c = await v2(host);
+    // Random lines: the caps count the deflated files (§4.3), and repeated text would shrink to
+    // nothing (108 bytes a line, as before).
     const print = (kb, stay) =>
-      nodeProgram(`let n=0;const l='x'.repeat(99)+'\\n';const t=setInterval(()=>{for(let i=0;i<40;i++)process.stdout.write(String(n++).padStart(8,'0')+l);if(n*108>${kb}*1024){clearInterval(t);${stay ? '' : 'process.exit(0)'}}},5)`);
+      nodeProgram(`const r=require('crypto');let n=0;const t=setInterval(()=>{for(let i=0;i<40;i++)process.stdout.write(String(n++).padStart(8,'0')+r.randomBytes(75).toString('base64').slice(0,99)+'\\n');if(n*108>${kb}*1024){clearInterval(t);${stay ? '' : 'process.exit(0)'}}},5)`);
     const cwd = newDir('cwd');
     // An exited session with output on disk.
     const gone = await c.request('spawn', { ...print(150, false), cwd, cols: 120, rows: 30 });
@@ -739,7 +741,9 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
     assert.equal(back.restored.reason, 'restart');
     const from = c.msgs.length;
     await c.request('sub', { sid: cmdShell.id });
-    await c.request('input', { sid: cmdShell.id, d: echoLine('plain-shell') });
+    // The shell that comes back is the profile's shell itself (PowerShell on Windows, so not cmd's echo).
+    const plain = IS_WIN ? "Write-Output ('plain'+'-shell')\r" : echoLine('plain-shell');
+    await c.request('input', { sid: cmdShell.id, d: plain });
     await waitFor(() => /plain-shell/.test(dataAfter(c, cmdShell.id, from).map((e) => e.d).join('')), 30_000, 'an interactive shell');
     await delay(4000);
     const p = await find(c, prog.id);

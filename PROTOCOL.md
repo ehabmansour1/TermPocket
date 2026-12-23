@@ -285,7 +285,7 @@ Agents without the file services leave it out; clients treat a missing `ws` as `
 | `pty.input` | `{id, d}` | `true` |
 | `pty.resize` | `{id, cols, rows}` | `true` |
 | `pty.kill` | `{id}` | `true` |
-| `pty.rename` | `{id, title}` | `true` |
+| `pty.rename` | `{id, title}` (or `{id, reset:true}`, feature `ptyTitle`, §10.17) | `true` |
 
 Events: `pty.data {id, d}` (only to attached clients and the mirroring VS Code window; batch output
 every ≤16 ms per session), `pty.exit {id, exitCode}` (to all phones), `pty.changed {sessions: Session[]}`
@@ -771,6 +771,7 @@ after a `want:2` hello: §10.18.
   | `kill` | `{sid}` | `true` — kills the process and removes the session (an `exit` event follows if it was running) |
   | `buffer` | `{sid}` | `{session: Meta, buffer}` — the scrollback ring (≤ `scrollbackBytes` UTF-8 bytes) |
   | `meta` | `{sid, title?, mirrorWindowId?: string\|null}` | `true` |
+  | `titles` | – | `{sessions: [{sid, titleSet, programTitle}]}` (Node host only, §10.17 "Program titles"): from then on this connection also gets `title` events |
   | `status` | – | `{pid, startedAt, version, protocol, sessions, live, clients}` |
   | `shutdown` | – | `true`, then every session is killed and the host exits |
 
@@ -778,7 +779,9 @@ after a `want:2` hello: §10.18.
   (`mirrorWindowId` = the window that last showed it — a hint only).
 * **Events** `{"t":"evt","ev":…,"sid":…}`: `data {d}`, `exit {exitCode}`, `pid {pid}` (ConPTY reports the pid
   asynchronously), `meta {session: Meta}` (resize / rename), `removed {}` (an old exited session was pruned).
-  Sent to every authenticated connection.
+  Sent to every authenticated connection. The Node host also has `title {titleSet, programTitle}` (at most one
+  per second per session, the latest value), sent only to connections that sent `titles`. `meta` never
+  changes `title` because of output: the title is the user's name or the default.
 * **Lifetime.** The host exits after 10 min with no running sessions and no authenticated connection, or on
   `shutdown`. Exited sessions stay until `kill`ed (like §4.1), but at most the 32 most recent ones: older
   exited sessions are pruned (`removed` event; the agent drops them and broadcasts `pty.changed`).
@@ -1215,7 +1218,8 @@ Session (additive; old clients ignore the new keys):
    size: {cols, rows, owner: null | {kind:"client", clientId, device, deviceId} | {kind:"vscode", windowId, device}},
    dormant: null | {endedAt, reason:"restart"|"crash", restorable, lastCwd, claude},
    restored: null | {endedAt, at, reason},
-   profile: "shell"|"claude", cwdNow, busy, claude: null | {running, sessionId}}
+   profile: "shell"|"claude", cwdNow, busy, claude: null | {running, sessionId},
+   titleSet, programTitle}
   createdAt and uid never change, not even when a terminal is restarted after a reboot; startedAt does.
   A dormant terminal is sent as exited:true, exitCode:null.
 
@@ -1241,12 +1245,35 @@ pty.restore {id} → Session                         restart a dormant terminal:
 pty.procs {id} → {busy, programs:[…], claude:null|{running, sessionId}}
 pty.policy {restoreAfterRestart?:"all"|"ask"} → {restoreAfterRestart}   read, or set, what happens after a reboot
 pty.create {…, profile?:"claude"}                  a shell that starts claude --session-id <uuid>
+pty.create {…, title, userTitle:true}              the title is a name the user typed: titleSet is true
+pty.rename {id, reset:true} → true                 "Reset name" (feature ptyTitle): title = the shell's
+                                                   name, titleSet false; the new title comes with pty.changed
 pty.kill on a dormant terminal removes it. pty.input on it fails with "session has exited".
 Event pty.resync {id}: re-attach (with since) — the host reconnected and could not send a delta.
 Errors: E_PTYHOST "terminal host is reconnecting; try again in a moment"; E_UNSUPPORTED (pty2 call
 while the basic terminal host runs).
 workspace.recent entries: terminals {live, attention, dormant}.
 ```
+
+**Program titles (feature `ptyTitle`).** A program can name its terminal with OSC 0/2 (`ESC ] 0;… BEL`).
+The host never puts that into `title`, which stays the user's name or the default (the shell's name, or the
+create title); the v1 pipe and old clients see `title` exactly as before.
+
+- `programTitle`: string | null. The last OSC 0/2 title, cleaned: C0/C1 controls, DEL and the BiDi controls
+  U+200E/F, U+202A–202E, U+2066–2069, U+061C removed (U+200D stays); whitespace collapsed and trimmed; one
+  leading status glyph and its space removed (U+2800–28FF, U+25A0–25FF, U+2722, U+2733, U+2736, U+273B,
+  U+273D, `*`, `>`); at most 200 UTF-16 units, never half a surrogate pair. An empty title clears it. A drive
+  path to an executable (`^[A-Za-z]:\\.*\.(exe|com|cmd|bat)$`, also after a `Name: ` prefix) or the shell's own
+  name is no program title (ConPTY sets one at start-up). Not persisted; cleared when the program exits, on a
+  restart and on a restore, and when Claude stops if Claude was running when it was set.
+- `titleSet`: bool. True once the user named the terminal (`pty.rename`, or `pty.create` with
+  `userTitle:true`). A create title alone is a default (the VS Code mirror's name must not hide program titles).
+- What a client shows: `titleSet ? title : (programTitle || title || shell || "Terminal")`.
+- A change of `programTitle` alone reaches the phones at most once per second per terminal (the latest
+  value): the host throttles its events, and the services send such a `pty.changed` after 1 s instead of
+  50 ms. A host without the keys gives `programTitle` undefined, and clients fall back to `title`.
+- The engine advertises `ptyTitle` while the terminal host has program titles: termpocket-ptyd (its
+  `host.features`), or the Node host once it answered `titles` (§7.1). "Reset name" is offered only then.
 
 ### 10.18 Terminal host pipe v2 (termpocket-ptyd)
 
@@ -1267,7 +1294,7 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
    "host":{"kind":"ptyd","bootId":"w1766390000","primary":true,"draining":false,
            "upstreams":[{"kind":"node","pid":13080,"live":3},{"kind":"ptyd","version":"1.9.0","pid":5120,"live":1}],
            "legacy":{"pipe":"\\\\.\\pipe\\termpocket-ptyhost-…","on":true},
-           "features":["seq","snapshot","dormant","claude","procs","adopt"]}}
+           "features":["seq","snapshot","dormant","claude","procs","adopt","ptyTitle"]}}
   ```
 - **Data events:** on a v2 connection, `data` events are sent **only for sessions the connection subscribed to** (`sub`). Every other event (`exit`, `pid`, `meta`, `removed`) still goes to all connections.
 
@@ -1287,6 +1314,8 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
 | `claude` | null \| `{running:bool, sessionId:string\|null, source:"hook"\|"pidfile"\|"argv"\|"profile"}` | the Claude Code session running in the terminal, if any |
 | `proxied` | null \| `"node"` \| `"ptyd:<V>"` | adopted session |
 | `signal` | int \| null | Unix signal that ended the process |
+| `titleSet` | bool | the title is the user's (`meta` with a title, or `spawn` with `userTitle`) |
+| `programTitle` | string \| null | the running program's cleaned OSC 0/2 title (§10.17 "Program titles"); never persisted |
 
 #### 10.18.3 v2 operations (in addition to every v1 op, which keeps its v1 semantics)
 
@@ -1301,7 +1330,8 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
 | `checkpoint` | `{}` | `true` | flushes logs and meta (fsync) and writes snapshots; used by "Quit" and by tests |
 | `adoptedBy` | `{pid, version}` | `{released:[sid…]}` | the receiver enters **drain** (a newer ptyd took its sessions over) and unloads its dormant and exited sessions, whose sids it returns |
 | `shutdown` | `{keepStore?:bool, ifIdle?:bool}` | `true` | v1 semantics: kills every live session. Without `keepStore`, it also deletes every session directory (`end all terminals`). With `keepStore`, used for a drained upstream, the directories stay. With `ifIdle`, the check and the shutdown are atomic: if any session is live or another client is connected, it fails with `pty host is busy` and nothing happens. |
-| `spawn` (v2 extras) | `{…v1 args, profile?:"shell"\|"claude", envAdd?:{K:V}}` | Meta2 | **No `env` on v2** (ptyd builds each shell's environment): `env` is ignored on a v2 connection. `envAdd` overlays at most 32 entries, and keys matching `^TERMPOCKET_` are refused. |
+| `meta` (v2 extras) | `{…v1 args, resetTitle?:true}` | `true` | `resetTitle`: `title` = the shell's name, `titleSet` false (written to `meta.json`); `meta` follows |
+| `spawn` (v2 extras) | `{…v1 args, profile?:"shell"\|"claude", envAdd?:{K:V}, userTitle?:bool}` | Meta2 | **No `env` on v2** (ptyd builds each shell's environment): `env` is ignored on a v2 connection. `envAdd` overlays at most 32 entries, and keys matching `^TERMPOCKET_` are refused. |
 | `status` (v2 extras) | | v1 fields + `primary, draining, dormant:<count>, upstreams, legacy, vt:{poisoned:<count>}` | |
 
 **`AttachR`** (the same shape for `sub`, `snapshot` and `restore`-then-`sub`):
@@ -1327,7 +1357,7 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
 
 - `{"t":"evt","ev":"data","sid":"p3","d":"…","seq":81234}`: `seq` is the offset **after** `d`. Sent to subscribed v2 connections only.
 - `{"t":"evt","ev":"exit","sid":"p3","exitCode":0,"signal":null}`
-- `meta` carries Meta2. It is also emitted when `dormant`, `restored`, `attention`, `busy`, `claude`, `cwdNow` or `title` change (coalesced to 1 per 250 ms per session), and on restore.
+- `meta` carries Meta2. It is also emitted when `dormant`, `restored`, `attention`, `busy`, `claude` or `cwdNow` change (coalesced to 1 per 250 ms per session), and on restore. A change of `programTitle` alone emits at most one per second per session (the latest value), and none while `titleSet` is true. Output never changes `title`, on v1 or v2.
 - `pid` and `removed`: as in v1.
 
 #### 10.18.5 Ordering on v2

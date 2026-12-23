@@ -153,16 +153,13 @@ pub(crate) fn busy_in(t: &ProcTable, shell_pid: u32) -> (bool, Vec<String>) {
     (os::foreground_busy(shell_pid, !kids.is_empty()), programs)
 }
 
+/// Program names as a person reads them: the base name, lowercased, without `.exe`
+/// (`PING.EXE` → `ping`, as `sleep` on macOS).
 fn program_names(kids: &[ProcInfo]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for k in kids {
-        let name = k
-            .name
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&k.name)
-            .to_string();
-        if !name.is_empty() && !out.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+        let name = base_name(&k.name);
+        if !name.is_empty() && !out.contains(&name) {
             out.push(name);
         }
         if out.len() >= MAX_PROGRAMS {
@@ -763,7 +760,7 @@ mod tests {
         let d: Vec<u32> = t.descendants(10).iter().map(|x| x.pid).collect();
         assert_eq!(d, vec![11, 13, 12]);
         let (busy, programs) = busy_in(&t, 10);
-        assert_eq!(programs, vec!["node.exe".to_string(), "claude".to_string()]);
+        assert_eq!(programs, vec!["node".to_string(), "claude".to_string()]);
         if cfg!(windows) {
             assert!(busy);
         }

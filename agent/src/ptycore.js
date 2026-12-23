@@ -9,6 +9,8 @@
 // The core is transport-agnostic: `handle(op, args)` runs one operation synchronously and returns its
 // result (or throws); `subscribe(listener)` delivers events `{ev, sid, ...}`:
 //   data {sid, d} · exit {sid, exitCode} · pid {sid, pid} · meta {session} · removed {sid} (pruned)
+//   title {sid, titleSet, programTitle} (PROTOCOL §10.17; ptyhost.js passes it only to a client that sent
+//   the `titles` op, so the v1 exchange of everyone else stays as it was)
 
 import path from 'node:path';
 
@@ -25,6 +27,11 @@ export const MAX_INPUT_CHARS = 1024 * 1024;
  * many, the oldest exited ones are dropped (event `removed`).
  */
 export const MAX_EXITED_DEFAULT = 32;
+/** A program title (OSC 0/2) is announced at most once per this long per session (the latest wins). */
+export const TITLE_EVENT_GAP_MS = 1000;
+/** An unfinished OSC sequence kept between output chunks is at most this long (UTF-16 units). */
+const TITLE_CARRY_MAX = 4096;
+const TITLE_MAX_UNITS = 200;
 
 export const clampInt = (v, min, max, dflt) => {
   const n = Math.floor(Number(v));
@@ -100,6 +107,93 @@ export class Scrollback {
     }
     return this.chunks.length ? this.chunks[0].text : '';
   }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Program titles (OSC 0/2), as crates/ptyd/src/sniff.rs
+// ---------------------------------------------------------------------------------------------------
+
+// eslint-disable-next-line no-control-regex
+const TITLE_CONTROLS = /[\u0000-\u001f\u007f-\u009f]/g;
+const TITLE_BIDI = /[\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c]/g;
+const STATUS_GLYPH = /^[\u2800-\u28ff\u25a0-\u25ff\u2722\u2733\u2736\u273b\u273d*>] /;
+const EXE_PATH = /^[A-Za-z]:\\.*\.(exe|com|cmd|bat)$/i;
+
+/**
+ * A title as shown: C0/C1 controls and DEL removed; BiDi controls removed (U+200D kept); whitespace collapsed
+ * and trimmed; one leading status glyph and its space removed (`⠋ `, `✳ `); at most 200 UTF-16 units, never
+ * half a surrogate pair. null when nothing is left (a clear).
+ */
+export function cleanTitle(raw) {
+  let t = String(raw ?? '')
+    .replace(TITLE_CONTROLS, '')
+    .replace(TITLE_BIDI, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  t = t.replace(STATUS_GLYPH, '');
+  if (t.length > TITLE_MAX_UNITS) {
+    let end = TITLE_MAX_UNITS;
+    const last = t.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+    t = t.slice(0, end).trimEnd();
+  }
+  return t || null;
+}
+
+/** A title the shell or ConPTY sets (a drive path to an executable, or the shell's own name): no program title. */
+export function isShellTitle(title, shell) {
+  const at = title.indexOf(': ');
+  if (at >= 0 && !/[\\/:]/.test(title.slice(0, at)) && EXE_PATH.test(title.slice(at + 2))) return true;
+  if (EXE_PATH.test(title)) return true;
+  const base = (s) =>
+    String(s)
+      .split(/[\\/]/)
+      .pop()
+      .toLowerCase()
+      .replace(/\.exe$/, '');
+  return !!shell && base(title) === base(shell);
+}
+
+/**
+ * Finds OSC 0/2 titles (`ESC ] 0|2 ; … BEL|ESC \`) in output chunks; an unfinished sequence is carried to the
+ * next chunk (at most 4 KiB, else dropped). `feed(text)` returns the last title in it: a string, null (an
+ * empty title: a clear) or undefined (none).
+ */
+export function createTitleScanner() {
+  let carry = '';
+  return {
+    feed(text) {
+      let s = carry + String(text);
+      carry = '';
+      let found;
+      let i = 0;
+      for (;;) {
+        const start = s.indexOf('\x1b]', i);
+        if (start < 0) break;
+        // An OSC string ends at BEL or at the ESC of its ST (as vte does).
+        let end = -1;
+        for (let j = start + 2; j < s.length; j++) {
+          const c = s.charCodeAt(j);
+          if (c === 0x07 || c === 0x1b) {
+            end = j;
+            break;
+          }
+        }
+        if (end < 0) {
+          const rest = s.slice(start);
+          if (rest.length <= TITLE_CARRY_MAX) carry = rest;
+          break;
+        }
+        const body = s.slice(start + 2, end);
+        const m = /^([02]);([^]*)$/.exec(body);
+        if (m) found = cleanTitle(m[2]);
+        i = end;
+      }
+      // A chunk that ends in ESC may be cut inside `ESC ]`.
+      if (!carry && s.endsWith('\x1b')) carry = '\x1b';
+      return found;
+    },
+  };
 }
 
 /** Largest numeric part of session ids like "p12" (0 when none). */
@@ -189,10 +283,43 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
     tick();
   }
 
+  const titleKey = (s) => `${s.titleSet}\u0000${s.programTitle ?? ''}`;
+
+  /** The `title` event, when the titles changed since the last one; `now`: skip the 1 s throttle. */
+  function announceTitle(s, now = false) {
+    if (s.titleTimer) {
+      if (!now) return;
+      clearTimeout(s.titleTimer);
+      s.titleTimer = null;
+    }
+    const wait = s.titleAt + TITLE_EVENT_GAP_MS - Date.now();
+    if (!now && wait > 0) {
+      s.titleTimer = setTimeout(() => {
+        s.titleTimer = null;
+        announceTitle(s, true);
+      }, wait);
+      s.titleTimer.unref?.();
+      return;
+    }
+    const key = titleKey(s);
+    if (key === s.titleSent) return;
+    s.titleSent = key;
+    s.titleAt = Date.now();
+    emit({ ev: 'title', sid: s.id, titleSet: s.titleSet, programTitle: s.programTitle });
+  }
+
+  function onTitle(s, raw) {
+    const title = raw && !isShellTitle(raw, s.shell) ? raw : null;
+    if (title === s.programTitle) return;
+    s.programTitle = title;
+    announceTitle(s);
+  }
+
   function onExit(s, exitCode) {
     if (s.exited) return;
     s.exited = true;
     s.exitCode = Number.isInteger(exitCode) ? exitCode : null;
+    s.programTitle = null;
     // ConPTY keeps its output pipe and worker thread alive after a natural exit until kill() is
     // called; release them shortly after (leaving time for the last output to drain).
     const t = setTimeout(() => release(s), RELEASE_DELAY_MS);
@@ -200,6 +327,7 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
     s.exitedAt = Date.now();
     logger.info(`pty ${s.id} exited (${s.exitCode})`);
     emit({ ev: 'exit', sid: s.id, exitCode: s.exitCode });
+    announceTitle(s, true);
     pruneExited();
   }
 
@@ -219,6 +347,11 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
   const ops = {
     list() {
       return { sessions: [...sessions.values()].map(meta), nextId };
+    },
+
+    /** The program titles (PROTOCOL §10.17): `{sessions: [{sid, titleSet, programTitle}]}`. */
+    titles() {
+      return { sessions: [...sessions.values()].map((s) => ({ sid: s.id, titleSet: s.titleSet, programTitle: s.programTitle })) };
     },
 
     spawn(a = {}) {
@@ -252,6 +385,13 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
         proc,
         scrollback: new Scrollback(limit),
         released: false,
+        // A create title the user typed counts as a rename (`userTitle`, §10.17).
+        titleSet: a.userTitle === true && typeof a.title === 'string' && !!a.title.trim(),
+        programTitle: null,
+        titles: createTitleScanner(),
+        titleAt: 0,
+        titleTimer: null,
+        titleSent: 'false\u0000',
       };
       sessions.set(s.id, s);
       proc.onData((d) => {
@@ -259,10 +399,14 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
         refreshPid(s);
         s.scrollback.push(d);
         emit({ ev: 'data', sid: s.id, d });
+        const t = s.titles.feed(d);
+        if (t !== undefined) onTitle(s, t);
       });
       proc.onExit(({ exitCode }) => onExit(s, exitCode));
       watchPid(s);
       logger.info(`pty ${s.id} started: ${shell}${s.pid ? ` (pid ${s.pid})` : ''} in ${cwd}`);
+      // After the reply (ptyhost.js sends it when handle() returns).
+      if (s.titleSet) queueMicrotask(() => announceTitle(s, true));
       return meta(s);
     },
 
@@ -298,6 +442,7 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
     kill(a) {
       const s = get(a.sid);
       sessions.delete(s.id);
+      if (s.titleTimer) clearTimeout(s.titleTimer);
       release(s);
       logger.info(`pty ${s.id} removed`);
       return true;
@@ -309,11 +454,21 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
       return { session: meta(s), buffer: s.scrollback.toString() };
     },
 
-    /** Change metadata: {sid, title?, mirrorWindowId? (string | null)}. */
+    /**
+     * Change metadata: {sid, title?, mirrorWindowId? (string | null), resetTitle?}. A title is the user's
+     * (titleSet); `resetTitle` names the session after its shell again and clears titleSet (§10.17).
+     */
     meta(a) {
       const s = get(a.sid);
-      if (typeof a.title === 'string' && a.title.trim()) s.title = a.title.trim().slice(0, 200);
+      if (a.resetTitle === true) {
+        s.title = shellTitle(s.shell);
+        s.titleSet = false;
+      } else if (typeof a.title === 'string' && a.title.trim()) {
+        s.title = a.title.trim().slice(0, 200);
+        s.titleSet = true;
+      }
       if (a.mirrorWindowId === null || typeof a.mirrorWindowId === 'string') s.mirrorWindowId = a.mirrorWindowId ? a.mirrorWindowId.slice(0, 200) : null;
+      announceTitle(s, true);
       emit({ ev: 'meta', sid: s.id, session: meta(s) });
       return true;
     },
@@ -340,7 +495,10 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
     },
     dispose() {
       disposed = true;
-      for (const s of sessions.values()) release(s);
+      for (const s of sessions.values()) {
+        if (s.titleTimer) clearTimeout(s.titleTimer);
+        release(s);
+      }
       sessions.clear();
       listeners.clear();
     },

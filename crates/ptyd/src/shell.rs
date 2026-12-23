@@ -391,7 +391,7 @@ fn quote_arg(arg: &str, out: &mut String) {
 }
 
 /// A string `args` as a list (macOS, which has no command-line form): split on whitespace.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn split_line(line: &str) -> Vec<String> {
     line.split_whitespace().map(str::to_string).collect()
 }

@@ -124,7 +124,10 @@ describe('73 terminals v2 (pty2)', { skip: SKIP_PTYD }, () => {
 
   test('features contain pty2; Sessions carry the v2 keys', async () => {
     assert.ok(a.info.features.includes('pty2'));
-    for (const k of ['uid', 'startedAt', 'seq', 'size', 'dormant', 'restored', 'profile']) assert.ok(k in term, `Session.${k}`);
+    for (const k of ['uid', 'startedAt', 'seq', 'size', 'dormant', 'restored', 'profile', 'titleSet', 'programTitle']) assert.ok(k in term, `Session.${k}`);
+    // Program titles (§10.17): termpocket-ptyd has them, so "Reset name" is offered.
+    assert.ok(a.info.features.includes('ptyTitle'));
+    assert.equal(term.titleSet, false);
     assert.equal(term.dormant, null);
     assert.equal(term.profile, 'shell');
   });
@@ -275,7 +278,9 @@ describe('73 terminals v2 (pty2)', { skip: SKIP_PTYD }, () => {
     await a.call('pty.attach', { id: s.id });
     await a.call('pty.input', { id: s.id, d: echoCmd('before', '-crash') });
     await waitFor(() => textOf(a, s.id).includes('before-crash'), 15_000, 'output before the crash');
-    await delay(1500); // let ptyd persist the output
+    // Let ptyd persist the output: a log segment is closed by the 1 s maintenance tick once it is
+    // 2 s old (§4.3), then written; a hard kill before that loses it, as a crash would.
+    await delay(4500);
 
     // policy "all" (the default): the crashed session comes back by itself.
     assert.deepEqual(await a.call('pty.policy', {}), { restoreAfterRestart: 'all' });

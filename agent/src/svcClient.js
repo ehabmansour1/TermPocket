@@ -40,13 +40,14 @@ export const SVC_NS = new Set(['workspace', 'fs', 'git', 'state', 'buffer', 'syn
 /** Methods of a forwarded namespace that the engine answers itself. */
 const SVC_LOCAL = new Set(['pty.list']);
 /**
- * Features the auth result adds while the services pipe is connected. `sync` (M4) and `pty2` (M5: the app's
- * terminal host is termpocket-ptyd) are added on top only while the connected host advertises them, in its
+ * Features the auth result adds while the services pipe is connected. `sync` (M4), `pty2` (M5: the app's
+ * terminal host is termpocket-ptyd) and `ptyTitle` (the terminal host sends program titles and takes
+ * `pty.rename {reset}`, §10.17) are added on top only while the connected host advertises them, in its
  * `ready.features` or a later `{"t":"features"}` line (an older host never does).
  */
 export const SVC_FEATURES = ['fs', 'git', 'workspace', 'state', 'buffer'];
 /** Host features passed on to the clients. */
-const SVC_DYNAMIC = ['sync', 'pty2'];
+const SVC_DYNAMIC = ['sync', 'pty2', 'ptyTitle'];
 
 /** Proof the HOST returns for the engine's hello: label "termpocket-svc", engine nonce then host nonce. */
 export const svcProof = (s, cn, sn) => handshakeProof(s, 'termpocket-svc', cn, sn);
