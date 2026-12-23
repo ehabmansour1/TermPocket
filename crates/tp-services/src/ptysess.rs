@@ -150,6 +150,7 @@ impl Sess {
         let claude = m.get("claude").filter(|c| c.is_object()).map(claude_json);
         let title_set = m.get("titleSet").and_then(Value::as_bool) == Some(true);
         let program_title = m.get("programTitle").filter(|t| t.is_string()).cloned();
+        let conpty = m.get("conpty").filter(|t| t.is_string()).cloned();
         json!({
             "id": get("id"),
             "title": get("title"),
@@ -177,6 +178,7 @@ impl Sess {
             "claude": claude,
             "titleSet": title_set,
             "programTitle": program_title,
+            "conpty": conpty,
         })
     }
 }

@@ -37,6 +37,14 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 - Pre-pty2 terminals: a view that another device resized now shows that size ("Size set by another
   device · Fit here") instead of drawing the program's output at its own width; focusing it takes the
   size back. A pty2 size owner whose claim failed (host reconnecting) claims again.
+- Faint text (SGR 2) in Windows 10 terminals: Claude Code's grey prompt placeholder and hints showed bright
+  white, because the ConPTY built into Windows 10 drops SGR 2. Terminals now run on the ConPTY of Windows
+  Terminal that node-pty ships (`conpty.dll` + `OpenConsole.exe`, as VS Code uses), in termpocket-ptyd (the
+  files are staged next to it) and in the Node terminal host; it also hides the cursor with `CSI ? 25 l`.
+  Terminals started before the update keep Windows' own ConPTY and its repairs. `TERMPOCKET_CONPTY=inbox`
+  goes back to Windows' own. The host answers this ConPTY's start-up query itself, and lets only one
+  terminal reply per query reach it (with two devices on a terminal, a resize no longer types
+  `^[[3;1R` at the prompt). Sessions report `conpty: "bundled" | "inbox"`.
 
 ## 1.0.0 — 2026-11-23
 

@@ -19,6 +19,8 @@ mod error;
 mod fs;
 mod git;
 mod github;
+mod gitlog;
+mod gitnet;
 mod gitnew;
 mod gitparse;
 mod params;

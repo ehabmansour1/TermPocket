@@ -1322,6 +1322,51 @@ fn run_push(
     Err(SvcError { message, ..failed })
 }
 
+/// git's environment for one network command to a github.com HTTPS remote, with the token of
+/// GitHub CLI or the saved one (as [`push`] passes it), and the texts to take out of its errors.
+#[derive(Clone)]
+pub(crate) struct TokenAuth {
+    pub env: Vec<(&'static str, String)>,
+    pub secrets: Vec<String>,
+}
+
+impl std::fmt::Debug for TokenAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenAuth(***)")
+    }
+}
+
+/// The token environment for `url` when it is an HTTPS github.com remote and GitHub CLI or a
+/// saved token is ready; `None` otherwise (git then uses the user's credential helper or SSH
+/// setup). Never a token in the unit tests.
+pub(crate) fn token_auth(core: &Core, url: &str) -> Option<TokenAuth> {
+    let remote = github_remote(url)?;
+    if remote.ssh {
+        return None;
+    }
+    let (gh, login) = backend(core).ok()?;
+    let token = gh.push_token().ok()?;
+    Some(token_env(&login, &token))
+}
+
+fn token_env(login: &str, token: &Secret) -> TokenAuth {
+    let pair = format!("{login}:{}", token.expose());
+    let basic = STANDARD.encode(pair.as_bytes());
+    let header = format!("AUTHORIZATION: basic {basic}");
+    let env = vec![
+        ("GIT_CONFIG_COUNT", "3".to_string()),
+        ("GIT_CONFIG_KEY_0", "credential.helper".to_string()),
+        ("GIT_CONFIG_VALUE_0", String::new()),
+        ("GIT_CONFIG_KEY_1", EXTRA_HEADER.to_string()),
+        ("GIT_CONFIG_VALUE_1", String::new()),
+        ("GIT_CONFIG_KEY_2", EXTRA_HEADER.to_string()),
+        ("GIT_CONFIG_VALUE_2", header),
+        ("GIT_ASKPASS", String::new()),
+    ];
+    let secrets = vec![token.expose().to_string(), basic];
+    TokenAuth { env, secrets }
+}
+
 fn push_failed(e: SvcError, target: &Target) -> SvcError {
     if target.created {
         return after_create(target, "the push", &e);
@@ -1537,6 +1582,27 @@ mod tests {
         let text = format!("fatal: {FAKE_TOKEN} and dGVzdA== again {FAKE_TOKEN}");
         let clean = redact(&text, &[FAKE_TOKEN, "dGVzdA==", ""]);
         assert_eq!(clean, "fatal: *** and *** again ***");
+    }
+
+    #[test]
+    fn token_auth_is_only_for_github_https_and_hides_the_token() {
+        let token = Secret::new(FAKE_TOKEN).unwrap();
+        let auth = token_env("octo", &token);
+        assert_eq!(auth.env.len(), 8);
+        assert_eq!(auth.env[0], ("GIT_CONFIG_COUNT", "3".to_string()));
+        let header = &auth.env[6];
+        assert_eq!(header.0, "GIT_CONFIG_VALUE_2");
+        assert!(header.1.starts_with("AUTHORIZATION: basic "));
+        assert!(auth.secrets.iter().any(|s| s == FAKE_TOKEN));
+        assert_eq!(format!("{auth:?}"), "TokenAuth(***)");
+        // No token in the tests, and never for SSH or other hosts.
+        let (core, base) = test_core("gh-token-auth");
+        let https = "https://github.com/octo/demo.git";
+        assert!(token_auth(&core, https).is_none());
+        let ssh = "git@github.com:octo/demo.git";
+        assert!(token_auth(&core, ssh).is_none());
+        assert!(token_auth(&core, FOREIGN).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

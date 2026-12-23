@@ -30,6 +30,7 @@ mod pty_unix;
 #[cfg(windows)]
 mod pty_win;
 mod registry;
+mod replygate;
 mod ring;
 mod server;
 mod session;

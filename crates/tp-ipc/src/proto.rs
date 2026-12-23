@@ -80,6 +80,9 @@ pub struct Meta2 {
     pub title_set: bool,
     /// The running program's last OSC 0/2 title, cleaned; never persisted.
     pub program_title: Option<String>,
+    /// Windows: the session's ConPTY, `"bundled"` (conpty.dll + OpenConsole.exe shipped with
+    /// ptyd) or `"inbox"` (the one built into Windows: no SGR 2, `CSI 25 l`); null when unknown.
+    pub conpty: Option<String>,
 }
 
 /// Why and when a session stopped, for one that can be restarted (`exited:true, exitCode:null`).
@@ -203,7 +206,7 @@ mod tests {
         let v1 = serde_json::to_string(&meta1_of(&sample())).unwrap();
         let head = v1.strip_suffix('}').unwrap();
         assert!(text.starts_with(head));
-        let tail = r#","uid":"u","startedAt":2,"seq":3,"dormant":null,"restored":null,"profile":"shell","cwdNow":null,"attention":false,"busy":false,"claude":null,"proxied":null,"signal":null,"titleSet":false,"programTitle":null}"#;
+        let tail = r#","uid":"u","startedAt":2,"seq":3,"dormant":null,"restored":null,"profile":"shell","cwdNow":null,"attention":false,"busy":false,"claude":null,"proxied":null,"signal":null,"titleSet":false,"programTitle":null,"conpty":null}"#;
         assert_eq!(text.strip_prefix(head).unwrap(), tail);
     }
 

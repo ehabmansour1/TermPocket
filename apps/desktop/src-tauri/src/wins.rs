@@ -3,9 +3,15 @@
 //! One editor window shows one machine and, optionally, one workspace `ws` (a folder). A folder's
 //! window has the fixed label `wb-<machine>-<ws>`, so the window-state plugin keeps its bounds per
 //! folder; a window without a folder is `wb-<n>`. Opening one that is already open focuses it.
-//! Each gets `window.__TP_BOOT__ = {machineId, ws, device}` before its scripts run. The pairing
-//! window ("pair") loads the engine's loopback `/pair` page; no capability names it, so it can call
-//! no command.
+//! Each gets `window.__TP_BOOT__ = {machineId, ws, device, titleBar}` before its scripts run. The
+//! pairing window ("pair") loads the engine's loopback `/pair` page; no capability names it, so it
+//! can call no command.
+//!
+//! Title bar (`titleBar`, like VS Code's single title row): on Windows an editor window has no
+//! native frame ("custom": the page draws minimize / maximize / close at the right end of its own
+//! title bar, which is the drag region); on macOS the native title bar is transparent and its title
+//! hidden ("overlay": the traffic lights sit in the page's title bar, which leaves room for them);
+//! elsewhere the native title bar stays ("native"). The pairing window keeps its native frame.
 
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -24,6 +30,19 @@ const WORKBENCH: &str = "workbench.html";
 /// reopens the last folder (Welcome opens instead when the decision takes longer).
 const DECIDE_WAIT: Duration = Duration::from_secs(5);
 const DECIDE_POLL: Duration = Duration::from_millis(100);
+
+/// How an editor window's title bar is drawn (see the module docs); sent to the page in
+/// `__TP_BOOT__.titleBar`.
+#[cfg(windows)]
+const TITLE_BAR: &str = "custom";
+#[cfg(target_os = "macos")]
+const TITLE_BAR: &str = "overlay";
+#[cfg(not(any(windows, target_os = "macos")))]
+const TITLE_BAR: &str = "native";
+/// macOS: where the traffic lights sit (logical px from the top left), centred in the page's 35 px
+/// title bar.
+#[cfg(target_os = "macos")]
+const TRAFFIC_LIGHTS: tauri::LogicalPosition<f64> = tauri::LogicalPosition { x: 12.0, y: 11.0 };
 
 /// An editor window and what it shows.
 pub struct Entry {
@@ -95,7 +114,12 @@ pub fn is_local_window(app: &AppHandle, label: &str) -> bool {
 
 /// The boot script of an editor window. `device` is this PC's name (what other devices see).
 fn boot_script(machine: &str, ws: Option<&str>, device: &str) -> String {
-    let boot = serde_json::json!({ "machineId": machine, "ws": ws, "device": device });
+    let boot = serde_json::json!({
+        "machineId": machine,
+        "ws": ws,
+        "device": device,
+        "titleBar": TITLE_BAR,
+    });
     format!("window.__TP_BOOT__ = Object.freeze({boot});")
 }
 
@@ -125,6 +149,16 @@ pub fn open(app: &AppHandle, machine: &str, ws: Option<&str>) -> Result<(), Stri
         .min_inner_size(720.0, 480.0)
         .browser_accelerator_keys(false)
         .initialization_script(boot_script(machine, ws, host.pc_name()));
+    // Windows: no native frame (the page draws the window controls); the shadow keeps the border,
+    // and the window stays resizable from its edges.
+    #[cfg(windows)]
+    let builder = builder.decorations(false).shadow(true);
+    // macOS: the traffic lights over the page's own title bar.
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(TRAFFIC_LIGHTS);
     let window = match builder.build() {
         Ok(window) => window,
         Err(e) => {

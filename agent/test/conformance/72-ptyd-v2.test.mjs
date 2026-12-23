@@ -42,7 +42,7 @@ import {
 after(cleanup);
 
 const META1_KEYS = ['id', 'title', 'shell', 'cwd', 'cols', 'rows', 'pid', 'createdAt', 'exited', 'exitCode', 'mirrorWindowId'];
-const META2_KEYS = [...META1_KEYS, 'uid', 'startedAt', 'seq', 'dormant', 'restored', 'profile', 'cwdNow', 'attention', 'busy', 'claude', 'proxied', 'signal', 'titleSet', 'programTitle'];
+const META2_KEYS = [...META1_KEYS, 'uid', 'startedAt', 'seq', 'dormant', 'restored', 'profile', 'cwdNow', 'attention', 'busy', 'claude', 'proxied', 'signal', 'titleSet', 'programTitle', 'conpty'];
 const HOST_KEYS = ['kind', 'bootId', 'primary', 'draining', 'upstreams', 'legacy', 'features'];
 /** The real path of an existing folder (macOS: /var → /private/var), else the text as given. */
 const realOr = (p) => {
@@ -168,6 +168,9 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
     assert.equal(s.profile, 'shell');
     assert.equal(s.dormant, null);
     assert.equal(s.proxied, null);
+    // Windows: which ConPTY runs it (a debug build has no conpty.dll next to it: inbox).
+    if (IS_WIN) assert.ok(['bundled', 'inbox'].includes(s.conpty), String(s.conpty));
+    else assert.equal(s.conpty, null);
     // A v1 connection on the same host gets every data event.
     const v1 = await host.connect();
     assert.equal(v1.protocol, 1);

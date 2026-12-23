@@ -30,6 +30,7 @@
   --wbc-btn-fg: #ffffff;
   --wbc-btn2-bg: #313131;
   --wbc-btn2-hover: #3c3c3c;
+  --wbc-btn2-fg: #cccccc;
   --wbc-toolbar-hover: rgba(90, 93, 94, 0.31);
   --wbc-err: #f14c4c;
   --wbc-warn: #cca700;
@@ -119,6 +120,12 @@
 .wbc-button:hover { background: var(--wbc-btn-hover); }
 .wbc-button:focus-visible { outline: 1px solid var(--wbc-focus); outline-offset: 2px; }
 .wbc-button[disabled] { opacity: 0.4; cursor: default; background: var(--wbc-btn-bg); }
+/* The reset above (.wbc-view button { color: inherit; font: inherit }) and wb.css's
+   `.wb button:focus-visible` are more specific than .wbc-button: without this the label and icon took
+   the parent's colour (the terminal panel's dim empty-state text: pale on blue, looking disabled) and
+   the focus ring sat inside the button. VS Code's button: button.foreground, 18 px line, ring 2 px out. */
+.wbc-view button.wbc-button, .wbc-qi button.wbc-button { color: var(--wbc-btn-fg); font: 13px var(--wbc-font); line-height: 18px; }
+.wbc-view button.wbc-button:focus-visible, .wbc-qi button.wbc-button:focus-visible { outline: 1px solid var(--wbc-focus); outline-offset: 2px; }
 
 /* keybinding keycaps (quick input) */
 .wbc-kb { display: inline-flex; align-items: center; flex: none; gap: 0; color: var(--wbc-fg); font-size: 11px; }
@@ -426,6 +433,7 @@
 .wbc-scm-split { display: flex; flex: 0 1 auto; min-width: 0; }
 .wbc-scm-split[hidden] { display: none; }
 .wbc-scm-split .wbc-button { width: auto; background: var(--wbc-btn2-bg); }
+.wbc-view .wbc-scm-split button.wbc-button { color: var(--wbc-btn2-fg); } /* button.secondaryForeground */
 .wbc-scm-split .wbc-button:hover { background: var(--wbc-btn2-hover); }
 .wbc-scm-split .wbc-button[disabled] { background: var(--wbc-btn2-bg); }
 .wbc-scm-up { border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important; min-width: 0; }

@@ -10,7 +10,9 @@ use crate::params::{opt_bool, req_str};
 use crate::svccore::{touch_recent, Caller, Core};
 use crate::util::lock;
 use crate::workspace::valid_ws;
-use crate::{buffer, git, github, gitnew, search, state, sync, synclive, watch, workspace};
+use crate::{
+    buffer, git, github, gitlog, gitnet, gitnew, search, state, sync, synclive, watch, workspace,
+};
 
 /// Methods after which the caller does not join the room (`sync.export`: the caller is another
 /// PC and names no workspace).
@@ -62,6 +64,11 @@ fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
         "git.discard" => git::discard(core, p, caller),
         "git.commit" => git::commit(core, p, caller),
         "git.init" => git::init(core, p, caller),
+        "git.log" => gitlog::log(core, p, caller),
+        "git.fetch" => gitnet::fetch(core, p, caller),
+        "git.pull" => gitnet::pull(core, p, caller),
+        "git.push" => gitnet::push(core, p, caller),
+        "git.sync" => gitnet::sync(core, p, caller),
         "git.createRepo" => gitnew::create_repo(core, p, caller),
         "git.setIdentity" => gitnew::set_identity(core, p, caller),
         "git.github.status" => github::status(core, p, caller),

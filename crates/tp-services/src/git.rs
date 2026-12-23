@@ -47,6 +47,7 @@ const MAX_PATHS: usize = 1000;
 const NO_STAGED: &str =
     "there are no staged changes to commit: stage changes first (or pass all:true)";
 const NO_CHANGES: &str = "there are no changes to commit";
+const NO_AMEND: &str = "there is no commit to amend yet";
 const SLOW_COMMIT: &str = "the commit is taking longer than 25 s (git hooks or signing?); \
                            it may still complete: refresh in a moment";
 
@@ -999,7 +1000,7 @@ pub fn discard(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     result
 }
 
-/// `git.commit {ws, message, all?, root?}` → `{root, commit}`.
+/// `git.commit {ws, message, all?, amend?, root?}` → `{root, commit}`.
 pub fn commit(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     let w = core.workspace(p)?;
     let result = commit_in(&w, p);
@@ -1184,13 +1185,23 @@ fn commit_in(w: &Workspace, p: &Value) -> SvcResult {
         return Err(SvcError::bad_param("message"));
     }
     let all = opt_bool(p, "all", false);
+    let amend = opt_bool(p, "amend", false);
     require_git()?;
     let loc = pick_repo(w, p, all)?;
-    if !has_changes(&loc, all)? {
+    if amend {
+        // Amend may only change the message: no staged changes needed, but a commit.
+        let head = git_op(&loc.top, &["rev-parse", "-q", "--verify", "HEAD"])?;
+        if head.code != 0 {
+            return Err(SvcError::new("E_NOCHANGES", NO_AMEND));
+        }
+    } else if !has_changes(&loc, all)? {
         let msg = if all { NO_CHANGES } else { NO_STAGED };
         return Err(SvcError::new("E_NOCHANGES", msg));
     }
     let mut args = vec!["commit", "-q"];
+    if amend {
+        args.push("--amend");
+    }
     if loc.sub.is_empty() {
         if all {
             args.push("-a");
@@ -1572,7 +1583,22 @@ mod tests {
         let p = json!({"message": "add it", "root": display(&dir)});
         commit_in(&w, &p).unwrap();
         assert!(rows_of(&w, &dir).is_empty());
+
+        // Amend: a new message with nothing staged; the number of commits stays.
+        let before = git(&dir, &["rev-list", "--count", "HEAD"]);
+        let p = json!({"message": "added it", "amend": true});
+        let r = commit_in(&w, &p).unwrap();
+        assert_eq!(r["commit"], git(&dir, &["rev-parse", "HEAD"]));
+        assert_eq!(git(&dir, &["log", "-1", "--format=%s"]), "added it");
+        assert_eq!(git(&dir, &["rev-list", "--count", "HEAD"]), before);
         let _ = std::fs::remove_dir_all(&dir);
+
+        let Some((empty, we)) = repo("git-amend-empty", &[]) else {
+            return;
+        };
+        let p = json!({"message": "x", "amend": true});
+        assert_eq!(code(commit_in(&we, &p)), "E_NOCHANGES");
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     #[test]

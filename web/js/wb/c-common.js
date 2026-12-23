@@ -49,6 +49,8 @@ const CODICON = {
   // Upload / Get (M4 §12.8)
   'cloud-download': 0xeac2, cloud: 0xebaa, 'git-merge': 0xeafe, 'arrow-swap': 0xebcb, 'check-all': 0xebb1, lock: 0xea75,
   'git-compare': 0xeafd,
+  // Source Control › Graph (scm.js)
+  'repo-fetch': 0xec1d, 'repo-pull': 0xeb40, 'repo-push': 0xeb41, target: 0xebf8, tag: 0xea66,
 };
 // Older camelCase names used across these modules → codicon ids.
 const ALIAS = {

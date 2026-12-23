@@ -2,7 +2,9 @@
 // copied into the same folder), so the web modules are imported as ./js/...
 //
 // Boot (blueprint §3, M2 spec §6.1):
-//   1. window.__TP_BOOT__ = {machineId: 'local'|<id>, ws: null|<ws>, device}, injected by the Rust side;
+//   1. window.__TP_BOOT__ = {machineId: 'local'|<id>, ws: null|<ws>, device, titleBar}, injected by the
+//      Rust side; titleBar 'custom' (Windows) / 'overlay' (macOS): one title row with the window
+//      controls (winframe.js) instead of a native title bar above the workbench's;
 //   2. invoke('machine_connect', {id}) → {wsUrl, routes, token, name, machineId}: the token stays in
 //      this page's memory. Another PC (M3 spec §8.1): its routes are raced in the window (routes.js:
 //      Tailscale first, the relay with ?m= a second later, a typed address) and the first one that
@@ -39,6 +41,7 @@ import {
   MACHINE_RE, pickRoute, tryRoute, routeVerdict, relayHealth, filterRoutes, sameRoutes, httpOrigin,
   isVerifiedRoute, routeLabel, cacheGet, cachePut,
 } from './js/routes.js';
+import { installWindowFrame } from './winframe.js';
 
 const APP_VERSION = '0.2.0';
 const SOURCE_KEY = 'termpocket.desktop.source'; // sessionStorage (per window): 'workspace' | 'vscode'
@@ -133,6 +136,7 @@ async function boot() {
   try { if (sessionStorage.getItem(SOURCE_KEY) === 'vscode') sourceKind = 'vscode'; } catch { /* storage unavailable */ }
 
   installBrowserKeyGuard();
+  try { installWindowFrame({ root: rootEl, getWindow: currentWindow, titleBar: BOOT.titleBar }); } catch (err) { console.warn('[termpocket] window frame', err); }
 
   let wb = null;          // the workbench, once built (handlers below may run before that)
   let welcomeApi = null;  // installWelcome's {show, repair, …}, once installed

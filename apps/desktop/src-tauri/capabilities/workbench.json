@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "workbench",
-  "description": "The editor windows, which load the app's own workbench.html: wb-<n> (no folder: Welcome, or a remote PC's VS Code) and wb-<machine>-<ws> (one window per folder). Core APIs and events, closing and destroying the window (the hot-exit close handler), window state, the folder dialog, the opener, and the app's own commands (opening a folder of this PC and revealing its files included). The six sync_key_* commands (Upload/Get sync key) are granted to every wb-* window, but the host answers them only for windows of this PC (wins::is_local_window); a window of another PC gets only the key's state. The pairing window (label \"pair\") loads the engine's loopback /pair page and matches no capability, so it can call nothing.",
+  "description": "The editor windows, which load the app's own workbench.html: wb-<n> (no folder: Welcome, or a remote PC's VS Code) and wb-<machine>-<ws> (one window per folder). Core APIs and events, closing and destroying the window (the hot-exit close handler), the title bar's window controls (minimize, maximize / restore, dragging and double-click to maximize: the editor windows draw their own title bar on Windows), window state, the folder dialog, the opener, and the app's own commands (opening a folder of this PC and revealing its files included). The six sync_key_* commands (Upload/Get sync key) are granted to every wb-* window, but the host answers them only for windows of this PC (wins::is_local_window); a window of another PC gets only the key's state. The pairing window (label \"pair\") loads the engine's loopback /pair page and matches no capability, so it can call nothing.",
   "windows": ["wb-*"],
   "permissions": [
     "core:default",
@@ -9,6 +9,12 @@
     "core:event:allow-unlisten",
     "core:window:allow-set-title",
     "core:window:allow-close",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-is-fullscreen",
+    "core:window:allow-start-dragging",
     "core:window:allow-destroy",
     "window-state:default",
     "dialog:allow-open",

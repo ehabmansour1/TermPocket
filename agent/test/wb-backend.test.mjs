@@ -103,6 +103,8 @@ test('wb-backend: fs.* / git.* / buffer.* / workspace.info carry the ws, with pe
   assert.equal(got[3].opts.timeout, 45000);
   assert.equal(callTimeout('git.discard'), 65000);
   assert.equal(callTimeout('git.unstage'), 65000);
+  for (const m of ['git.fetch', 'git.pull', 'git.push', 'git.sync']) assert.equal(callTimeout(m), 75000, m);
+  assert.equal(callTimeout('git.log'), 40000);
 });
 
 test('wb-backend: a ws in the params never overrides the folder\'s own', async () => {

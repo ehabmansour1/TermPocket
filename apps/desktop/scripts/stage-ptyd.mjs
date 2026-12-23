@@ -4,11 +4,20 @@
 // <data>/runtime/ptyd-<PTYD_VERSION>/ and runs it from there (m5 spec D25).
 //
 //   node apps/desktop/scripts/stage-ptyd.mjs --arch x64|arm64 --bin <built termpocket-ptyd(.exe)> [--out <dir>]
+//                                            [--conpty <dir> | --no-conpty]
 //
 //   resources/ptyd/
 //     termpocket-ptyd(.exe)   the binary, built with `cargo build -p termpocket-ptyd --profile release-ptyd`
+//     conpty.dll              Windows: the ConPTY ptyd loads instead of Windows' own (crates/ptyd/src/pty_win.rs),
+//     OpenConsole.exe           from node-pty's prebuild for --arch (agent/node_modules/@lydell/node-pty-win32-<arch>/
+//                               prebuilds/win32-<arch>/conpty/, or --conpty <dir>): Windows Terminal's, as VS Code
+//                               uses; the ConPTY of Windows 10 drops SGR 2 (faint) and writes `CSI 25 l`
+//     CONPTY-LICENSE.txt      node-pty's LICENSE (it covers both files)
 //     VERSION                 PTYD_VERSION (crates/ptyd/Cargo.toml "version"), no newline
 //     MANIFEST.sha256         engine-manifest.mjs format: "<sha256>  <path>\n" per file
+//
+// A Windows build without the ConPTY files is refused unless --no-conpty (ptyd then uses Windows' own);
+// for arm64 a missing prebuild is a warning (node-pty may not ship one).
 //
 // Checks: the binary's CPU matches --arch (PE machine on Windows, Mach-O CPU type on macOS); when it
 // can run here, `--version` prints VERSION. macOS: ad-hoc signature (`codesign --force -s -`, then
@@ -27,6 +36,9 @@ const DESKTOP = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ROOT = resolve(DESKTOP, '..', '..');
 const ARCHES = new Set(['x64', 'arm64']);
 const PTYD_CARGO = join(ROOT, 'crates', 'ptyd', 'Cargo.toml');
+/** node-pty's package for Windows on `arch`, as `npm ci` in agent/ installs it. */
+const nodePtyDir = (arch) => join(ROOT, 'agent', 'node_modules', '@lydell', `node-pty-win32-${arch}`);
+const CONPTY_FILES = ['conpty.dll', 'OpenConsole.exe'];
 /** Source trees whose changes must bump PTYD_VERSION (D28). */
 const VERSIONED_TREES = ['crates/ptyd', 'crates/tp-ipc'];
 
@@ -38,7 +50,7 @@ const log = (message) => console.log(`stage-ptyd: ${message}`);
 const warn = (message) => console.log(process.env.GITHUB_ACTIONS ? `::warning::stage-ptyd: ${message}` : `stage-ptyd: WARNING: ${message}`);
 
 function parseArgs(argv) {
-  const opts = { arch: null, bin: null, out: join(DESKTOP, 'resources', 'ptyd') };
+  const opts = { arch: null, bin: null, out: join(DESKTOP, 'resources', 'ptyd'), conpty: undefined };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const value = () => {
@@ -48,8 +60,10 @@ function parseArgs(argv) {
     if (a === '--arch') opts.arch = value();
     else if (a === '--bin') opts.bin = resolve(value());
     else if (a === '--out') opts.out = resolve(value());
+    else if (a === '--conpty') opts.conpty = resolve(value());
+    else if (a === '--no-conpty') opts.conpty = null;
     else if (a === '-h' || a === '--help') {
-      console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 19).join('\n'));
+      console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 30).join('\n'));
       process.exit(0);
     } else fail(`unknown option ${a}`);
   }
@@ -89,6 +103,37 @@ function peArch(file) {
   const at = b.readUInt32LE(0x3c);
   if (at + 6 > b.length || b.readUInt32LE(at) !== 0x00004550) return null;
   return { 0x8664: 'x64', 0xaa64: 'arm64' }[b.readUInt16LE(at + 4)] ?? null;
+}
+
+/**
+ * Windows: copies conpty.dll and OpenConsole.exe (and node-pty's LICENSE) next to the binary in `dir`.
+ * Returns what was staged, for the log.
+ */
+function stageConpty(opts, dir) {
+  if (opts.conpty === null) {
+    warn('--no-conpty: ptyd will run every terminal on the ConPTY built into Windows (no SGR 2 on Windows 10)');
+    return 'none';
+  }
+  const pkg = nodePtyDir(opts.arch);
+  const src = opts.conpty ?? join(pkg, 'prebuilds', `win32-${opts.arch}`, 'conpty');
+  const missing = CONPTY_FILES.filter((f) => !existsSync(join(src, f)));
+  if (missing.length) {
+    const msg = `no ${missing.join(' / ')} in ${src} (npm ci in agent/ installs node-pty's prebuild; or --conpty <dir>, or --no-conpty)`;
+    if (opts.arch === 'arm64' && opts.conpty === undefined) {
+      warn(`${msg}; ptyd will use the ConPTY built into Windows`);
+      return 'none';
+    }
+    fail(msg);
+  }
+  for (const f of CONPTY_FILES) {
+    const arch = peArch(join(src, f));
+    if (arch !== opts.arch) fail(`${join(src, f)} is ${arch ?? 'not a 64-bit PE image'}, not ${opts.arch}`);
+    copyFileSync(join(src, f), join(dir, f));
+  }
+  const license = join(opts.conpty ? join(src, '..', '..', '..') : pkg, 'LICENSE');
+  if (existsSync(license)) copyFileSync(license, join(dir, 'CONPTY-LICENSE.txt'));
+  else warn(`no LICENSE at ${license}: CONPTY-LICENSE.txt is not staged`);
+  return rel(ROOT, src) || src;
 }
 
 function run(cmd, args) {
@@ -155,6 +200,8 @@ function main() {
     const exe = join(tmp, name);
     copyFileSync(opts.bin, exe);
     if (!isPe) chmodSync(exe, 0o755);
+    const conpty = isPe ? stageConpty(opts, tmp) : null;
+    if (conpty) log(`ConPTY: ${conpty === 'none' ? "Windows' own" : `conpty.dll + OpenConsole.exe from ${conpty}`}`);
 
     if (isMacho && process.platform === 'darwin') {
       run('codesign', ['--force', '-s', '-', exe]);

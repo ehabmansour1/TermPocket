@@ -30,6 +30,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createPtyCore } from './ptycore.js';
 import { getConfigDir } from './config.js';
@@ -134,11 +135,29 @@ function restrictToUser(file, log) {
 }
 
 /**
+ * Windows: node-pty's prebuild for this CPU ships the ConPTY of Windows Terminal (`conpty/conpty.dll` and
+ * `conpty/OpenConsole.exe`, loaded with `useConptyDll`), which keeps SGR 2 (faint) and `CSI ? 25 l`
+ * that the ConPTY of Windows 10 drops or mangles (ptycore.js). `TERMPOCKET_CONPTY=inbox` turns it off.
+ */
+export function bundledConptyAvailable({ platform = process.platform, arch = process.arch, env = process.env } = {}) {
+  if (platform !== 'win32') return false;
+  if (/^inbox$/i.test(String(env.TERMPOCKET_CONPTY ?? '').trim())) return false;
+  try {
+    const main = createRequire(import.meta.url).resolve(`@lydell/node-pty-win32-${arch}`);
+    const dir = path.join(path.dirname(main), '..', 'prebuilds', `win32-${arch}`, 'conpty');
+    return fs.existsSync(path.join(dir, 'conpty.dll')) && fs.existsSync(path.join(dir, 'OpenConsole.exe'));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Start a PTY host server.
  * @param {object} opts
  * @param {string} opts.pipe            named pipe path
  * @param {string} opts.configDir       where ptyhost.json goes
- * @param {Function} [opts.spawn]       pty spawn implementation (default: @lydell/node-pty)
+ * @param {Function} [opts.spawn]       pty spawn implementation (default: @lydell/node-pty, on its bundled
+ *                                      ConPTY when bundledConptyAvailable())
  * @param {number} [opts.scrollbackBytes]
  * @param {number} [opts.idleMs]        exit after this long without sessions and clients
  * @param {number} [opts.firstId]       first session number
@@ -151,8 +170,12 @@ export async function startPtyHost({ pipe, configDir, spawn, scrollbackBytes, id
   if (!pipe) throw new Error('pipe required');
   if (!configDir) throw new Error('configDir required');
   assertInfoFileFree(configDir, pipe);
-  if (!spawn) spawn = (await import('@lydell/node-pty')).default.spawn;
-  const core = createPtyCore({ spawn, scrollbackBytes, log: logger, firstId });
+  let conptyDll = false;
+  if (!spawn) {
+    spawn = (await import('@lydell/node-pty')).default.spawn;
+    conptyDll = bundledConptyAvailable();
+  }
+  const core = createPtyCore({ spawn, scrollbackBytes, log: logger, firstId, conptyDll });
   const secret = crypto.randomBytes(32).toString('base64url');
   const startedAt = Date.now();
   const clients = new Set(); // authenticated sockets

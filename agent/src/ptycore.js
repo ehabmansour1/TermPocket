@@ -18,6 +18,12 @@ export const BUFFER_LIMIT_MIN = 1024;
 const DEFAULT_COLS = 120;
 const DEFAULT_ROWS = 30;
 const RELEASE_DELAY_MS = 250;
+/**
+ * The exit code of a terminal ended by `kill` on Windows: STATUS_CONTROL_C_EXIT, what closing the console
+ * gives a shell on Windows' own ConPTY and what crates/ptyd (pty_win.rs KILLED_EXIT_CODE) reports. node-pty
+ * kills a bundled-ConPTY terminal by closing its input first, so cmd.exe ends with 1 (end of input) instead.
+ */
+export const KILLED_EXIT_CODE_WIN = -1073741510;
 /** ConPTY reports the shell's pid only once its output pipe is connected (asynchronously). */
 const PID_WAIT_MS = 3000;
 export const MAX_INPUT_CHARS = 1024 * 1024;
@@ -53,6 +59,230 @@ export function isGitBash(shell, platform = process.platform) {
   if (name !== 'bash.exe' && name !== 'bash') return false;
   const lower = t.toLowerCase().replace(/\//g, '\\');
   return !WSL_BASH_DIRS.some((dir) => lower.includes(dir));
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The bundled ConPTY (node-pty's conpty.dll + OpenConsole.exe, `useConptyDll`)
+// ---------------------------------------------------------------------------------------------------
+//
+// The ConPTY built into Windows 10 drops SGR 2 (faint) and hides the cursor with `CSI 25 l`; the one
+// node-pty ships (Windows Terminal's, as VS Code uses) does neither. It differs in two ways that matter
+// here, as crates/ptyd (pty_win.rs, replygate.rs):
+//  * before any output it asks the terminal for its attributes (`CSI c`) and holds the output until the
+//    answer (or 3 s). The host answers that query itself and puts `CSI ? 25 h` (the cursor is visible, as
+//    in any fresh terminal) in its place (createConptyHandshake), so nothing else answers it again (ConPTY
+//    would hand a second answer to the shell as typed text), and a replay of the session's output always
+//    holds a DECTCEM: this ConPTY does not end every frame with `CSI ? 25 h` as Windows 10's does, and a
+//    client hides the cursor of a Windows ring without one (web/js/termfix.js prepareReplay);
+//  * it passes a program's queries (DA, CPR, DECRQM, OSC 10/11/12) on to the terminal, and asks for the
+//    cursor position after each resize. Every viewer's xterm.js answers, and so does a replay of an old
+//    query: createReplyGate lets through one reply per query and drops the rest.
+
+/** The bundled ConPTY's start-up query (DA1) and the host's answer (xterm.js's, as VS Code's terminal). */
+export const DA1_QUERY = '\x1b[c';
+export const DA1_REPLY = '\x1b[?1;2c';
+/** What the host writes in place of the start-up query. */
+export const CURSOR_SHOWN = '\x1b[?25h';
+/** The start-up query is looked for in this many UTF-16 units of output at most. */
+export const HANDSHAKE_SCAN = 256;
+
+/**
+ * Answers the bundled ConPTY's start-up DA1 query (`reply(text)`) and puts CURSOR_SHOWN in its place.
+ * → { feed(chunk) → chunk without it, flush() → what was held back (a cut `ESC [`) }
+ */
+export function createConptyHandshake(reply) {
+  let active = true;
+  let carry = '';
+  let seen = 0;
+  return {
+    get active() {
+      return active;
+    },
+    feed(chunk) {
+      if (!active) return chunk;
+      let data = carry + chunk;
+      carry = '';
+      seen += chunk.length;
+      const at = data.indexOf(DA1_QUERY);
+      if (at >= 0) {
+        active = false;
+        reply(DA1_REPLY);
+        return data.slice(0, at) + CURSOR_SHOWN + data.slice(at + DA1_QUERY.length);
+      }
+      if (seen >= HANDSHAKE_SCAN) {
+        active = false;
+        return data;
+      }
+      const keep = data.endsWith('\x1b[') ? 2 : data.endsWith('\x1b') ? 1 : 0;
+      if (keep) {
+        carry = data.slice(-keep);
+        data = data.slice(0, -keep);
+      }
+      return data;
+    },
+    flush() {
+      active = false;
+      const c = carry;
+      carry = '';
+      return c;
+    },
+  };
+}
+
+/** A reply is let through this long after its query at most. */
+const GATE_OWED_MS = 10_000;
+/** An unasked `CSI 1 ; m R` (also F3 with modifiers) this soon after a CPR query is a late CPR. */
+const GATE_CPR_GRACE_MS = 5_000;
+const GATE_OWED_MAX = 16;
+const GATE_SEQ_MAX = 64;
+const G_DA1 = 0;
+const G_DA2 = 1;
+const G_STATUS = 2;
+const G_CPR = 3;
+const G_MODE = 4;
+const G_COLOR = 5;
+const DIGITS = /^[0-9;]+$/;
+/**
+ * F3 with modifiers as xterm.js sends it (`CSI 1 ; m R`, m 2..16); any other `CSI r ; c R` is a CPR. ConPTY
+ * takes an unasked CPR for F3 (cmd.exe retypes its last command), so a replayed row-1 answer is no key.
+ */
+const F3_KEY = /^1;([2-9]|1[0-6])$/;
+
+/** The query of a CSI body (parameters, intermediates, final), or -1. */
+function csiQuery(body) {
+  if (body === 'c' || body === '0c') return G_DA1;
+  if (body === '>c' || body === '>0c') return G_DA2;
+  if (body === '5n') return G_STATUS;
+  if (body === '6n' || body === '?6n') return G_CPR;
+  if (body.endsWith('$p')) return G_MODE;
+  return -1;
+}
+
+// eslint-disable-next-line no-control-regex
+const REPLY_CSI = /\x1b\[([\x20-\x3f]{0,64})([\x40-\x7e])/y;
+// eslint-disable-next-line no-control-regex
+const REPLY_OSC = /\x1b\](1[012]);rgb:[^\x07\x1b]{0,56}(\x07|\x1b\\)/y;
+
+/** The reply that starts at `s[i]` (an ESC): { len, kind, key (could also be a key) } or null. */
+function replyAt(s, i) {
+  REPLY_CSI.lastIndex = i;
+  let m = REPLY_CSI.exec(s);
+  if (m) {
+    const [all, p, fin] = m;
+    const len = all.length;
+    if (fin === 'c' && p[0] === '?' && DIGITS.test(p.slice(1))) return { len, kind: G_DA1, key: false };
+    if (fin === 'c' && p[0] === '>' && DIGITS.test(p.slice(1))) return { len, kind: G_DA2, key: false };
+    if (fin === 'n' && (p === '0' || p === '3')) return { len, kind: G_STATUS, key: false };
+    if (fin === 'R' && p[0] === '?' && DIGITS.test(p.slice(1))) return { len, kind: G_CPR, key: false };
+    if (fin === 'R' && DIGITS.test(p)) return { len, kind: G_CPR, key: F3_KEY.test(p) };
+    if (fin === 'y' && p.endsWith('$')) return { len, kind: G_MODE, key: false };
+    return null;
+  }
+  REPLY_OSC.lastIndex = i;
+  m = REPLY_OSC.exec(s);
+  return m ? { len: m[0].length, kind: G_COLOR, key: false } : null;
+}
+
+/**
+ * One reply per query (see above): `onOutput(chunk)` counts the queries (a sequence may span chunks);
+ * `filterInput(d)` returns `d` without the replies nothing asked for.
+ * @param {() => number} [now]
+ */
+export function createReplyGate(now = Date.now) {
+  const owed = [0, 0, 0, 0, 0, 0];
+  const asked = [null, null, null, null, null, null];
+  // Output scanner: 0 ground, 1 ESC, 2 CSI, 3 OSC, 4 ESC in OSC.
+  let st = 0;
+  let seq = '';
+  let long = false;
+
+  const expire = (k, t) => {
+    if (asked[k] === null || t - asked[k] > GATE_OWED_MS) owed[k] = 0;
+  };
+  const ask = (k) => {
+    if (k < 0) return;
+    const t = now();
+    expire(k, t);
+    owed[k] = Math.min(GATE_OWED_MAX, owed[k] + 1);
+    asked[k] = t;
+  };
+  const keep = (ch) => {
+    if (seq.length < GATE_SEQ_MAX) seq += ch;
+    else long = true;
+  };
+  const esc = (c, ch) => {
+    seq = '';
+    long = false;
+    st = ch === '[' ? 2 : ch === ']' ? 3 : c === 0x1b ? 1 : 0;
+  };
+  const oscEnd = () => {
+    st = 0;
+    if (!long && (seq === '10;?' || seq === '11;?' || seq === '12;?')) ask(G_COLOR);
+  };
+
+  return {
+    onOutput(text) {
+      const s = String(text ?? '');
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (st === 0) {
+          if (c === 0x1b) st = 1;
+          else {
+            const j = s.indexOf('\x1b', i);
+            if (j < 0) break;
+            i = j - 1;
+          }
+        } else if (st === 1) esc(c, s[i]);
+        else if (st === 2) {
+          if (c >= 0x20 && c <= 0x3f) keep(s[i]);
+          else if (c >= 0x40 && c <= 0x7e) {
+            keep(s[i]);
+            st = 0;
+            if (!long) ask(csiQuery(seq));
+          } else if (c === 0x1b) st = 1;
+          else if (c === 0x18 || c === 0x1a) st = 0;
+        } else if (st === 3) {
+          if (c === 0x07) oscEnd();
+          else if (c === 0x1b) st = 4;
+          else if (c === 0x18 || c === 0x1a) st = 0;
+          else keep(s[i]);
+        } else {
+          oscEnd();
+          if (s[i] !== '\\') esc(c, s[i]);
+        }
+      }
+    },
+    filterInput(d) {
+      const s = String(d ?? '');
+      if (s.indexOf('\x1b') < 0) return s;
+      let out = '';
+      let copied = 0;
+      let i = s.indexOf('\x1b');
+      while (i >= 0 && i < s.length) {
+        const r = replyAt(s, i);
+        if (!r) {
+          i = s.indexOf('\x1b', i + 1);
+          continue;
+        }
+        const t = now();
+        expire(r.kind, t);
+        let pass = false;
+        if (owed[r.kind] > 0) {
+          owed[r.kind] -= 1;
+          pass = true;
+        } else {
+          const recent = asked[r.kind] !== null && t - asked[r.kind] <= GATE_CPR_GRACE_MS;
+          pass = r.key && !recent;
+        }
+        if (!pass) {
+          out += s.slice(copied, i);
+          copied = i + r.len;
+        }
+        i = s.indexOf('\x1b', i + r.len);
+      }
+      return copied === 0 ? s : out + s.slice(copied);
+    },
+  };
 }
 
 /** Variables a shell needs on top of the base environment (Git Bash's login profile keeps the folder). */
@@ -458,8 +688,10 @@ export function maxSessionNumber(ids) {
  * @param {object} [opts.log]
  * @param {number} [opts.firstId]          first session number (default 1)
  * @param {number} [opts.maxExited]        exited sessions kept before the oldest are pruned
+ * @param {boolean} [opts.conptyDll]       Windows: start terminals on node-pty's bundled ConPTY (`useConptyDll`;
+ *                                         ptyhost.js bundledConptyAvailable), else (or when that fails) Windows' own
  */
-export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 1, maxExited = MAX_EXITED_DEFAULT }) {
+export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 1, maxExited = MAX_EXITED_DEFAULT, conptyDll = false }) {
   const logger = log ?? { info() {}, warn() {}, error() {}, debug() {} };
   const limit = Math.max(BUFFER_LIMIT_MIN, Number(scrollbackBytes) || 262144);
   /** @type {Map<string, object>} */
@@ -505,6 +737,16 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
       s.proc.kill();
     } catch {
       /* already gone */
+    }
+    if (s.conpty === 'bundled') {
+      // node-pty (1.2.0-beta.18) stops the output worker of a useConptyDll terminal only when more output
+      // arrives after kill(): without it every ended terminal would keep a worker thread for good. dispose()
+      // lets the output drain for 1 s, then ends the worker.
+      try {
+        s.proc._agent?._conoutSocketWorker?.dispose?.();
+      } catch {
+        /* gone, or another node-pty */
+      }
     }
   }
 
@@ -564,6 +806,7 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
     if (s.exited) return;
     s.exited = true;
     s.exitCode = Number.isInteger(exitCode) ? exitCode : null;
+    if (s.killed && s.conpty === 'bundled') s.exitCode = KILLED_EXIT_CODE_WIN;
     s.programTitle = null;
     // ConPTY keeps its output pipe and worker thread alive after a natural exit until kill() is
     // called; release them shortly after (leaving time for the last output to drain).
@@ -610,8 +853,18 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
       const baseEnv = a.env && typeof a.env === 'object' ? a.env : process.env;
       const env = { ...baseEnv, ...shellEnv(shell), TERM: 'xterm-256color', COLORTERM: 'truecolor' };
       let proc;
+      let conpty = process.platform === 'win32' ? 'inbox' : null;
+      const opts = { name: 'xterm-256color', cols, rows, cwd, env };
+      if (conptyDll) {
+        try {
+          proc = spawn(shell, args, { ...opts, useConptyDll: true });
+          conpty = 'bundled';
+        } catch (err) {
+          logger.warn(`pty: the bundled ConPTY failed (${err.message}); using Windows' own`);
+        }
+      }
       try {
-        proc = spawn(shell, args, { name: 'xterm-256color', cols, rows, cwd, env });
+        if (!proc) proc = spawn(shell, args, opts);
       } catch (err) {
         throw new Error(`failed to start ${shell}: ${err.message}`);
       }
@@ -628,7 +881,10 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
         exitCode: null,
         mirrorWindowId: typeof a.mirrorWindowId === 'string' && a.mirrorWindowId ? a.mirrorWindowId.slice(0, 200) : null,
         proc,
+        conpty,
         scrollback: new Scrollback(limit),
+        handshake: conpty === 'bundled' ? createConptyHandshake((r) => proc.write(r)) : null,
+        gate: conpty === 'bundled' ? createReplyGate() : null,
         released: false,
         // A create title the user typed counts as a rename (`userTitle`, §10.17).
         titleSet: a.userTitle === true && typeof a.title === 'string' && !!a.title.trim(),
@@ -641,6 +897,9 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
       sessions.set(s.id, s);
       proc.onData((d) => {
         if (typeof d !== 'string') d = String(d);
+        if (s.handshake?.active) d = s.handshake.feed(d);
+        if (s.gate) s.gate.onOutput(d);
+        if (!d) return;
         refreshPid(s);
         s.scrollback.push(d);
         emit({ ev: 'data', sid: s.id, d });
@@ -649,7 +908,7 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
       });
       proc.onExit(({ exitCode }) => onExit(s, exitCode));
       watchPid(s);
-      logger.info(`pty ${s.id} started: ${shell}${s.pid ? ` (pid ${s.pid})` : ''} in ${cwd}`);
+      logger.info(`pty ${s.id} started: ${shell}${s.pid ? ` (pid ${s.pid})` : ''} in ${cwd}${conpty === 'bundled' ? ' (bundled ConPTY)' : ''}`);
       // After the reply (ptyhost.js sends it when handle() returns).
       if (s.titleSet) queueMicrotask(() => announceTitle(s, true));
       return meta(s);
@@ -660,7 +919,8 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
       if (typeof a.d !== 'string') throw new Error('d must be a string');
       if (a.d.length > MAX_INPUT_CHARS) throw new Error('input too large');
       if (s.exited || s.released) throw new Error('session has exited');
-      s.proc.write(a.d);
+      const d = s.gate ? s.gate.filterInput(a.d) : a.d;
+      if (d) s.proc.write(d);
       return true;
     },
 
@@ -688,6 +948,7 @@ export function createPtyCore({ spawn, scrollbackBytes = 262144, log, firstId = 
       const s = get(a.sid);
       sessions.delete(s.id);
       if (s.titleTimer) clearTimeout(s.titleTimer);
+      if (!s.exited) s.killed = true;
       release(s);
       logger.info(`pty ${s.id} removed`);
       return true;

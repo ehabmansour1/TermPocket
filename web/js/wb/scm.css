@@ -1,0 +1,109 @@
+/* Source Control view (scm.js), VS Code's layout: two sections — "Changes" (message box, the
+ * Commit split button, the change groups) and "Graph" (the commit graph, gitgraph.js) — with a sash
+ * between them. Loaded after wbc.css; VS Code "Dark Modern" colours (the --wbc-* properties). */
+
+.wbc-scm { display: flex; flex-direction: column; }
+
+/* ------------------------------------------------------------------ sections */
+
+.wbc-scm-pane { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.wbc-scm-pane[hidden] { display: none; }
+/* Changes takes what the Graph leaves (basis 0: a long change list never squeezes the Graph); the
+   Graph keeps its 40 % or dragged height, but shrinks when the view is shorter than that height. */
+.wbc-scm-pane.changes { flex: 1 1 0; min-height: 44px; }
+.wbc-scm-pane.graph { flex: 0 1 40%; min-height: 66px; border-top: 1px solid var(--wbc-border); }
+.wbc-scm.changes-collapsed .wbc-scm-pane.graph { flex: 1 1 auto; }
+.wbc-scm-pane.collapsed { flex: none !important; min-height: 0; }
+.wbc-scm-pane.collapsed > .wbc-scm-pane-body { display: none; }
+.wbc-scm-pane-body { position: relative; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+
+.wbc-scm-pane-header {
+  height: 22px; flex: none; display: flex; align-items: center; padding-right: 8px; cursor: pointer; outline: none;
+  font-size: 11px; font-weight: 700; color: var(--wbc-fg); overflow: hidden;
+}
+.wbc-scm-pane-header:focus-visible { outline: 1px solid var(--wbc-focus); outline-offset: -1px; }
+.wbc-scm-pane-twistie { width: 20px; display: flex; align-items: center; justify-content: center; flex: none; margin-left: 2px; }
+.wbc-scm-pane-title {
+  margin: 0; flex: 1 1 auto; min-width: 0; font-size: 11px; font-weight: 700; line-height: 22px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.wbc-scm-pane-actions { display: flex; align-items: center; gap: 2px; flex: none; visibility: hidden; }
+.wbc-scm-pane:hover .wbc-scm-pane-actions, .wbc-scm-pane:focus-within .wbc-scm-pane-actions { visibility: visible; }
+.wbc-scm-pane.collapsed:not(:hover):not(:focus-within) .wbc-scm-pane-actions { visibility: hidden; }
+.wbc-scm-pane-actions .wbc-action { width: 22px; height: 22px; }
+
+/* the Graph's filter ("Auto" / "All") */
+.wbc-scm-filter {
+  display: inline-flex; align-items: center; gap: 2px; height: 22px; padding: 0 4px; margin: 0 2px 0 0;
+  border: 0; border-radius: 5px; background: transparent; color: var(--wbc-fg); cursor: pointer;
+  font: 11px var(--wbc-font); font-weight: 400; outline: none;
+}
+.wbc-scm-filter:hover { background: var(--wbc-toolbar-hover); }
+.wbc-scm-filter:focus-visible { outline: 1px solid var(--wbc-focus); outline-offset: -1px; }
+
+/* a network action that is running */
+.wbc-scm-pane-actions .wbc-action.busy .wbc-ci { animation: wbc-scm-pulse 1s ease-in-out infinite; }
+@keyframes wbc-scm-pulse { 50% { opacity: 0.35; } }
+
+/* progress line under the Graph's header while it loads or a fetch / pull / push runs */
+.wbc-scm-pane.graph.loading > .wbc-scm-pane-body::before {
+  content: ''; position: absolute; left: 0; top: 0; z-index: 2; height: 2px; width: 30%;
+  background: var(--wbc-focus); animation: wbc-scm-progress 1.4s linear infinite;
+}
+@keyframes wbc-scm-progress { from { left: -30%; } to { left: 100%; } }
+
+.wbc-scm-sash { position: relative; z-index: 5; flex: none; height: 4px; margin: -2px 0; cursor: ns-resize; background: transparent; transition: background-color 0.1s ease-out; }
+.wbc-scm-sash[hidden] { display: none; }
+.wbc-scm-sash:hover, .wbc-scm-sash.dragging { background: var(--wbc-focus); transition-delay: 0.3s; }
+.wbc-scm-sash.dragging { transition-delay: 0s; }
+
+/* ------------------------------------------------------------------ Changes */
+
+.wbc-scm .wbc-side-top.scm { padding: 2px 12px 0 20px; }
+.wbc-scm .wbc-scm-input { overflow-y: hidden; }
+.wbc-scm .wbc-scm-commit { margin: 6px 0 6px; }
+.wbc-scm-commit-split { display: flex; flex: 1 1 auto; min-width: 0; }
+.wbc-scm-commit-split .wbc-button { width: auto; }
+.wbc-scm-commit-split .wbc-scm-commit-main { flex: 1 1 auto; min-width: 0; border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.wbc-scm-commit-split .wbc-scm-commit-main span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wbc-scm-commit-split .wbc-scm-commit-drop {
+  flex: none; width: 26px; padding: 4px 2px; border-top-left-radius: 0; border-bottom-left-radius: 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.25);
+}
+/* VS Code dims both halves together, but the ▾ stays usable for Amend with nothing to commit. */
+.wbc-scm-commit-split .wbc-scm-commit-main[disabled] + .wbc-scm-commit-drop:not([disabled]) { opacity: 0.75; }
+
+/* ------------------------------------------------------------------ Graph */
+
+.wbc-scm-graph-msg { flex: none; padding: 4px 12px 4px 20px; color: var(--wbc-fg-dim); font-size: 12px; line-height: 17px; white-space: normal; overflow-wrap: anywhere; }
+.wbc-scm-graph-msg[hidden] { display: none; }
+.wbc-scm-graph-msg .wbc-link { color: #4daafc; cursor: pointer; background: none; border: 0; padding: 0; font: inherit; }
+.wbc-scm-graph-msg .wbc-link:hover { text-decoration: underline; }
+
+.wbc-row.scm-commit { padding-left: 4px !important; gap: 0; }
+.wbc-scm-graph-svg { flex: none; display: block; margin-right: 4px; overflow: visible; }
+.wbc-scm-graph-svg .wbc-scm-dot-hole { fill: var(--wbc-bg); }
+.wbc-row.selected .wbc-scm-graph-svg .wbc-scm-dot-hole { fill: var(--wbc-sel-inactive); }
+.wbc-tree:focus .wbc-row.selected .wbc-scm-graph-svg .wbc-scm-dot-hole,
+.wbc-tree:focus-within .wbc-row.selected .wbc-scm-graph-svg .wbc-scm-dot-hole { fill: var(--wbc-sel); }
+.wbc-row:hover:not(.selected) .wbc-scm-graph-svg .wbc-scm-dot-hole { fill: var(--wbc-hover); }
+.wbc-row.scm-commit .wbc-scm-subject { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.wbc-row.scm-commit.is-head .wbc-scm-subject { font-weight: 600; }
+.wbc-row.scm-commit .wbc-scm-author { flex: 0 10 auto; min-width: 0; margin-left: 6px; overflow: hidden; text-overflow: ellipsis; color: var(--wbc-fg-dim); font-size: 12px; }
+.wbc-scm-refs { flex: none; display: flex; align-items: center; gap: 3px; margin-left: auto; padding-left: 6px; }
+.wbc-scm-ref {
+  display: inline-flex; align-items: center; gap: 2px; height: 18px; max-width: 120px; padding: 0 6px 0 3px;
+  border-radius: 9px; font-size: 11px; line-height: 18px; color: #1f1f1f; background: var(--wbc-badge-bg);
+}
+.wbc-scm-ref.compact { padding: 0 2px; }
+.wbc-scm-ref .wbc-ci { flex: none; }
+.wbc-scm-ref-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wbc-scm-ref.head { background: #59a4f9; }
+.wbc-scm-ref.remote { background: #b180d7; }
+.wbc-scm-ref.tag, .wbc-scm-ref.branch { background: var(--wbc-badge-bg); color: var(--wbc-badge-fg); }
+.wbc-row.scm-commit-more .wbc-label { color: #4daafc; }
+
+@media (prefers-reduced-motion: reduce) {
+  .wbc-scm-pane-actions .wbc-action.busy .wbc-ci,
+  .wbc-scm-pane.graph.loading > .wbc-scm-pane-body::before { animation: none; }
+}

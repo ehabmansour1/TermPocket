@@ -1075,6 +1075,32 @@ New repositories and GitHub (app services; an older PC answers "unknown method")
   after the create is `E_GIT` "Created <fullName> on GitHub, but the push failed: …" with
   `data {created:true, url, fullName}`. Then `git.changed`. Needs git 2.31.
 
+History and remotes (app services; an older PC or a VS Code window answers "unknown method", and the
+workbench then hides its Graph section). Each takes `root?` (as `git.commit`; default: the repository of the
+first root); git runs with argv only and never prompts (`GIT_TERMINAL_PROMPT=0`, no askpass). Over HTTPS to
+github.com they use the token of GitHub CLI or the saved one, as `git.github.publish` does (once more without
+it when GitHub refuses it), else the PC's own credential helper or SSH setup. One call stays under 60 s (each
+git run at most 45 s); the network calls end with `git.changed`.
+- `git.log {ws, root?, limit?=200 (1..2000), skip?=0, all?=false}` → `{root, head, branch, upstream, commits:
+  [{hash, parents:[hash], subject, author, email, date, refs:[{name, kind}]}], more}`: `git log --topo-order
+  --decorate=full`, newest first. Without `all`: HEAD and its upstream (VS Code's "Auto"); with it: every
+  branch, remote branch and tag too. `date` is the author time in unix seconds; `kind` is `head` (the
+  checked-out branch, or `HEAD` when detached), `branch`, `remote` (`origin/main`; a remote's HEAD is left out)
+  or `tag`. `upstream` is `origin/main` or null; `head` is null (and `commits` empty) before the first commit;
+  `more`: there are older commits (ask again with `skip`).
+- `git.fetch {ws, root?, remote?}` → `{root, remote}`: `git fetch --prune <remote>`; default: the upstream's
+  remote, else `origin`, else the only remote (`E_NOREMOTE` without one).
+- `git.pull {ws, root?}` → `{root, branch, upstream, from, to, updated}`: `git pull --no-rebase --ff-only` from
+  the upstream. `E_REFUSED` when HEAD is detached, `E_NOUPSTREAM` without an upstream, `E_DIVERGED` (with
+  `data {ahead, behind}`) when it cannot fast-forward, `E_DIRTY` when local changes are in the way.
+- `git.push {ws, root?, remote?}` → `{root, branch, remote, upstream, setUpstream}`: the branch to its upstream;
+  without one, `push -u <remote> <branch>` (remote as for fetch). `E_REJECTED` when the remote has commits
+  that are not here.
+- `git.sync {ws, root?, remote?}` → `{root, branch, pulled, pushed}`: `git.pull` (skipped, `pulled:null`,
+  without an upstream), then `git.push`.
+- `git.commit` also takes `amend?=false`: `git commit --amend` (a new message needs no staged changes;
+  `E_NOCHANGES` before the first commit).
+
 Event `git.changed {ws, available, repos:[{root, branch, ahead, behind, changes}]}`.
 
 ### 10.10 State and unsaved buffers
@@ -1259,9 +1285,11 @@ Session (additive; old clients ignore the new keys):
    dormant: null | {endedAt, reason:"restart"|"crash", restorable, lastCwd, claude},
    restored: null | {endedAt, at, reason},
    profile: "shell"|"claude", cwdNow, busy, claude: null | {running, sessionId},
-   titleSet, programTitle}
+   titleSet, programTitle, conpty}
   createdAt and uid never change, not even when a terminal is restarted after a reboot; startedAt does.
   A dormant terminal is sent as exited:true, exitCode:null.
+  conpty: "bundled" | "inbox" | null (Windows: the ConPTY the terminal runs on, Meta2 `conpty`; null when
+  unknown, e.g. an adopted or Node host terminal).
 
 seq: the number of bytes (UTF-8) the terminal has written since it was created. It never goes back,
 including across restarts and host updates. pty.data {id, d, seq}: seq is the offset after d.
@@ -1358,6 +1386,7 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
 | `signal` | int \| null | Unix signal that ended the process |
 | `titleSet` | bool | the title is the user's (`meta` with a title, or `spawn` with `userTitle`) |
 | `programTitle` | string \| null | the running program's cleaned OSC 0/2 title (§10.17 "Program titles"); never persisted |
+| `conpty` | `"bundled"` \| `"inbox"` \| null | Windows: the ConPTY of the last process. `bundled`: `conpty.dll` + `OpenConsole.exe` shipped next to ptyd (Windows Terminal's, as VS Code uses; keeps SGR 2, hides the cursor with `CSI ? 25 l`); `inbox`: the one built into Windows (Windows 10 drops SGR 2 and writes `CSI 25 l`). null off Windows, before a start, for an adopted session. A bundled ConPTY asks the terminal for DA1 at start-up (ptyd answers it and keeps it out of the output), passes a program's queries (DA, CPR, DECRQM, OSC 10/11/12) to the viewers and asks for the cursor position after a resize; ptyd lets one reply per query reach it and drops the others (a second viewer's, a replayed query's). Never persisted |
 
 #### 10.18.3 v2 operations (in addition to every v1 op, which keeps its v1 semantics)
 

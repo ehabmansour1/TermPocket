@@ -13,6 +13,10 @@
 //      kill (`exit` follows, the session leaves the list);
 //   4. v2: handshake with want 2 (ready.host.kind "ptyd"), spawn, `snapshot` (mode snapshot or raw),
 //      kill;
+//   4b. Windows: the bundled ConPTY (conpty.dll + OpenConsole.exe staged next to the binary): a program's
+//      SGR 2 (faint) and `CSI ? 25 l` reach the client unchanged (the ConPTY of Windows 10 drops the first
+//      and writes the second as `CSI 25 l`), the session says `conpty: "bundled"`, and its first output
+//      comes at once (ptyd answers the ConPTY's start-up DA1 query, which is not in the output);
 //   5. `shutdown` on this test's own pipe: replies true, the process exits; temp folders removed.
 //
 // Node built-ins only. Exit code 1 when a check failed. Results also go to the job summary.
@@ -239,7 +243,8 @@ const LONG_RUNNING = IS_WIN ? 'ping -n 60 127.0.0.1\r' : 'sleep 60\r';
 // ------------------------------------------------------------------------------------------------
 
 function checkLayout() {
-  const missing = [BIN, join(STAGED, 'VERSION'), join(STAGED, 'MANIFEST.sha256')].filter((f) => !existsSync(f));
+  const conpty = IS_WIN ? [join(STAGED, 'conpty.dll'), join(STAGED, 'OpenConsole.exe')] : [];
+  const missing = [BIN, join(STAGED, 'VERSION'), join(STAGED, 'MANIFEST.sha256'), ...conpty].filter((f) => !existsSync(f));
   if (!record('layout', missing.length === 0, missing.length ? `missing: ${missing.join(', ')}` : STAGED)) return null;
   const problems = verifyManifest(STAGED);
   if (!record('manifest', problems.length === 0, problems.join('; ') || 'intact')) return null;
@@ -326,6 +331,31 @@ async function v2(info) {
   }
 }
 
+/** Windows: a program's faint text and hidden cursor, through the bundled ConPTY. */
+async function conpty(info) {
+  const c = await Client.open(info.pipe, info.secret, 2);
+  const v1c = await Client.open(info.pipe, info.secret, 0);
+  try {
+    const child = "process.stdout.write('A\\x1b[2mTP_DIM\\x1b[22mB \\x1b[?25lTP_HID\\x1b[?25h\\r\\n');setTimeout(()=>{},5000)";
+    const t0 = Date.now();
+    const meta = await c.request('spawn', { shell: process.execPath, args: ['-e', child], cols: 80, rows: 10 });
+    const sid = meta.id;
+    record('conpty: the session runs on the bundled ConPTY', meta.conpty === 'bundled', `conpty ${JSON.stringify(meta.conpty)}`);
+    // A v1 connection gets every data event (no sub needed).
+    await v1c.until(() => v1c.output(sid).includes('TP_HID'), STEP_TIMEOUT_MS, 'conpty child output');
+    const ms = Date.now() - t0;
+    const out = v1c.output(sid);
+    const show = JSON.stringify(out.slice(0, 200));
+    record('conpty: SGR 2 (faint) survives', out.includes('\x1b[2mTP_DIM'), show);
+    record('conpty: the cursor hides with CSI ? 25 l', out.includes('\x1b[?25lTP_HID') && !out.includes('\x1b[25l'), show);
+    record('conpty: the start-up query is answered by ptyd', ms < 2500 && !out.includes('\x1b[c'), `first output after ${ms} ms`);
+    await c.request('kill', { sid });
+  } finally {
+    c.close();
+    v1c.close();
+  }
+}
+
 async function shutdown(info, pid) {
   const c = await Client.open(info.pipe, info.secret, 0);
   try {
@@ -379,6 +409,7 @@ async function main() {
     record('outlives its launcher', alive(pid), 'the launcher process has exited');
     await v1(info);
     await v2(info);
+    if (IS_WIN) await conpty(info);
     await shutdown(info, pid);
   } catch (err) {
     record('smoke-ptyd', false, err.stack || err.message);

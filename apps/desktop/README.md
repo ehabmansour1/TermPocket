@@ -257,8 +257,10 @@ and skips the copy when one exists whose `MANIFEST.sha256` is identical.
 ### Commands the windows call
 
 Pages call these with `window.__TAURI__.core.invoke(name, args)` (arguments in camelCase). Every
-window gets `window.__TP_BOOT__ = {machineId, ws, device}` before its scripts run (`device` is this
-PC's name, the one other devices see).
+window gets `window.__TP_BOOT__ = {machineId, ws, device, titleBar}` before its scripts run (`device` is
+this PC's name, the one other devices see; `titleBar` is how the window is framed: `custom` on Windows,
+where the window has no native frame and the page draws minimize / maximize / close in its own title
+bar, `overlay` on macOS, where the traffic lights sit in that title bar, else `native`).
 
 | Command | Arguments | Returns |
 |---|---|---|

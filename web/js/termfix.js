@@ -9,6 +9,12 @@
 //    once may have left the ring. prepareReplay() cuts the broken head and, for a Windows host, hides
 //    the cursor when no frame in the ring shows it (ConPTY ends every frame painted with a visible
 //    cursor with `CSI ? 25 h`, so a ring without any DECTCEM was painted with the cursor hidden).
+//  * Both are about the ConPTY built into Windows 10 ("inbox"). A session on the ConPTY TermPocket ships
+//    (Session.conpty "bundled": Windows Terminal's conpty.dll, as VS Code uses) writes `CSI ? 25 l` and
+//    only shows or hides the cursor when a program does, so a ring without DECTCEM there has a visible
+//    cursor: prepareReplay() never hides it. Sessions still running on the inbox ConPTY (started by an
+//    older host and adopted) keep the repair; an unknown kind counts as inbox. The rewrite of
+//    `CSI 25 l/h` stays on for every session (ANSI mode 25 means nothing in xterm).
 //
 // Pure: no DOM (the agent's unit tests import this file in Node).
 
@@ -92,17 +98,18 @@ export function hasDectcem(s) {
  * A raw ring replay (the pre-pty2 attach `buffer`) made safe to write after term.reset():
  *   wrapped (default: at least WRAPPED_MIN UTF-8 bytes): the head up to the first complete sequence or
  *     line is cut;
- *   windowsHost: a ring with no DECTCEM at all ends with `CSI ? 25 l` (see the top of this file);
+ *   windowsHost, unless conpty is "bundled": a ring with no DECTCEM at all ends with `CSI ? 25 l` (see the
+ *     top of this file);
  *   every `CSI 25 l/h` becomes `CSI ? 25 l/h`.
  * @param {string} buffer
- * @param {{windowsHost?: boolean, wrapped?: boolean}} [o]
+ * @param {{windowsHost?: boolean, wrapped?: boolean, conpty?: string|null}} [o]  conpty: Session.conpty
  */
-export function prepareReplay(buffer, { windowsHost = false, wrapped } = {}) {
+export function prepareReplay(buffer, { windowsHost = false, wrapped, conpty = null } = {}) {
   let s = typeof buffer === 'string' ? buffer : '';
   if (!s) return '';
   const cut = (wrapped === undefined ? utf8AtLeast(s, WRAPPED_MIN) : wrapped) ? cleanHead(s) : 0;
   if (cut) s = s.slice(cut);
-  const hidden = windowsHost && s.length > 0 && !hasDectcem(s);
+  const hidden = windowsHost && conpty !== 'bundled' && s.length > 0 && !hasDectcem(s);
   s = fixDectcem(s);
   return hidden ? `${s}\x1b[?25l` : s;
 }

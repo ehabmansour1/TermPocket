@@ -588,11 +588,12 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   /**
    * A raw ring (pre-pty2 `buffer`, or pty2's `buffer` mode): reset, take the terminal's size (the ring
    * was written for it, not for this pane), then write it repaired (termfix.js prepareReplay: a sequence
-   * cut at its head, the hidden cursor of a Windows host). Fit only after it was parsed.
+   * cut at its head, the hidden cursor of a Windows 10 ConPTY, not of the bundled one). Fit only after it
+   * was parsed.
    */
   function applyReplay(buffer) {
     resetScreen();
-    const fixed = prepareReplay(buffer, { windowsHost: !!ctx.windowsPty });
+    const fixed = prepareReplay(buffer, { windowsHost: !!ctx.windowsPty, conpty: session && session.conpty });
     if (!term) { write(fixed); return; } // write() runs it through `dectcem` (once: no carry reordered)
     const data = dectcem.push(fixed);
     const sz = shownSize();

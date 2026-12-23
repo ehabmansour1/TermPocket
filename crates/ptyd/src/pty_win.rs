@@ -2,6 +2,15 @@
 //! `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`, no inherited handles and a
 //! Unicode environment block. On exit, `ClosePseudoConsole` runs on its own thread while the
 //! reader drains to EOF (Windows 10 blocks it until the output pipe is empty).
+//!
+//! The ConPTY comes from `conpty.dll` + `OpenConsole.exe` next to ptyd (or in its `conpty`
+//! subfolder) when they are there: node-pty's build of the Windows Terminal ConPTY, as VS Code
+//! uses. The one built into Windows 10 drops SGR 2 (faint: Claude Code's grey placeholder shows
+//! bright white) and hides the cursor with `CSI 25 l`. Without the files, when they do not load
+//! or when `CreatePseudoConsole` fails there, Windows' own ConPTY is used
+//! (`TERMPOCKET_CONPTY=inbox` forces it). The bundled one asks the terminal for its attributes
+//! (DA1) before any output and holds the output until the answer (or 3 s): [`Handshake`]
+//! answers that query itself.
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
@@ -9,17 +18,18 @@
 
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::os::windows::io::FromRawHandle;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tp_ipc::util::lock;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{HRESULT, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
@@ -38,6 +48,226 @@ const SUBSYSTEM_GUI: u16 = 2;
 /// kill (closing the console) gives a shell, so a v1 `exit` after `kill` is the same
 /// `-1073741510` as from the Node host.
 const KILLED_EXIT_CODE: u32 = 0xC000_013A;
+/// `TERMPOCKET_CONPTY=inbox`: every new terminal on the ConPTY built into Windows.
+const CONPTY_ENV: &str = "TERMPOCKET_CONPTY";
+/// The bundled ConPTY's start-up query (DA1) and ptyd's answer: xterm.js's (a VT100 with
+/// advanced video), what VS Code's terminal answers.
+const DA1_QUERY: &[u8] = b"\x1b[c";
+const DA1_REPLY: &[u8] = b"\x1b[?1;2c";
+/// What takes the query's place in the output: the cursor is visible, as in any fresh terminal.
+/// A raw replay of the session then holds a DECTCEM even when the program never sets one, so a
+/// client does not take it for a Windows 10 ring painted with the cursor hidden (that ConPTY ends
+/// every frame with `CSI ? 25 h`; this one does not).
+const CURSOR_SHOWN: &[u8] = b"\x1b[?25h";
+/// The start-up query is looked for in this many bytes of output at most.
+const HANDSHAKE_SCAN: usize = 256;
+
+// ------------------------------------------------------------------------------------------------
+// The bundled ConPTY (conpty.dll)
+// ------------------------------------------------------------------------------------------------
+
+type RawFn = unsafe extern "system" fn() -> isize;
+type CreateFn = unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> HRESULT;
+type ResizeFn = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
+type CloseFn = unsafe extern "system" fn(HPCON);
+
+/// The exports of the bundled `conpty.dll` (same signatures as kernel32's).
+#[derive(Clone, Copy)]
+struct Bundled {
+    create: CreateFn,
+    resize: ResizeFn,
+    close: CloseFn,
+}
+
+static BUNDLED: OnceLock<Option<Bundled>> = OnceLock::new();
+
+/// The bundled ConPTY, loaded once (None: Windows' own).
+fn bundled() -> Option<Bundled> {
+    *BUNDLED.get_or_init(load_bundled)
+}
+
+fn load_bundled() -> Option<Bundled> {
+    let forced = std::env::var(CONPTY_ENV).unwrap_or_default();
+    if forced.eq_ignore_ascii_case("inbox") {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = bundled_dir(exe.parent()?)?;
+    let dll = wide(&dir.join("conpty.dll").to_string_lossy());
+    // SAFETY: a NUL-terminated path; the library stays loaded for the life of the process.
+    let module = unsafe { LoadLibraryW(PCWSTR(dll.as_ptr())) }.ok()?;
+    // SAFETY: NUL-terminated names; each export has the signature of the kernel32 function of
+    // the same name without the `Conpty` prefix (Windows Terminal's conpty.dll).
+    unsafe {
+        let create = GetProcAddress(module, name(b"ConptyCreatePseudoConsole\0"))?;
+        let resize = GetProcAddress(module, name(b"ConptyResizePseudoConsole\0"))?;
+        let close = GetProcAddress(module, name(b"ConptyClosePseudoConsole\0"))?;
+        Some(Bundled {
+            create: std::mem::transmute::<RawFn, CreateFn>(create),
+            resize: std::mem::transmute::<RawFn, ResizeFn>(resize),
+            close: std::mem::transmute::<RawFn, CloseFn>(close),
+        })
+    }
+}
+
+fn name(n: &'static [u8]) -> PCSTR {
+    PCSTR(n.as_ptr())
+}
+
+/// The folder with `conpty.dll` and `OpenConsole.exe`: ptyd's own, or its `conpty` subfolder.
+fn bundled_dir(exe_dir: &Path) -> Option<PathBuf> {
+    let sub = exe_dir.join("conpty");
+    if has_conpty(exe_dir) {
+        Some(exe_dir.to_path_buf())
+    } else if has_conpty(&sub) {
+        Some(sub)
+    } else {
+        None
+    }
+}
+
+fn has_conpty(dir: &Path) -> bool {
+    dir.join("conpty.dll").is_file() && dir.join("OpenConsole.exe").is_file()
+}
+
+/// A pseudo console from the bundled ConPTY, else (none, or it failed) from Windows.
+fn create_console(
+    size: COORD,
+    input: HANDLE,
+    output: HANDLE,
+) -> Result<(HPCON, Option<Bundled>), String> {
+    if let Some(api) = bundled() {
+        let mut hpc = HPCON(0);
+        // SAFETY: valid pipe handles and a pointer to a local; ConPTY duplicates what it keeps.
+        let hr = unsafe { (api.create)(size, input, output, 0, &mut hpc) };
+        if hr.is_ok() {
+            return Ok((hpc, Some(api)));
+        }
+    }
+    // SAFETY: as above.
+    let hpc = unsafe { CreatePseudoConsole(size, input, output, 0) }
+        .map_err(|e| e.message())?;
+    Ok((hpc, None))
+}
+
+fn close_console(api: Option<Bundled>, h: isize) {
+    // SAFETY: the caller took the handle out of its mutex, so it is closed once, by the
+    // ConPTY that created it.
+    unsafe {
+        match api {
+            Some(api) => (api.close)(HPCON(h)),
+            None => ClosePseudoConsole(HPCON(h)),
+        }
+    }
+}
+
+/// The input pipe, shared by the input queue and the [`Handshake`] answer.
+struct PipeIn(Arc<File>);
+
+impl Write for PipeIn {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(b)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+/// The output of a bundled ConPTY: its start-up DA1 query (within the first
+/// [`HANDSHAKE_SCAN`] bytes) is answered at once, as a terminal, and replaced by [`CURSOR_SHOWN`],
+/// so no viewer, replay or VT model answers it again (ConPTY would hand a second answer to the
+/// shell as typed text). Everything else passes unchanged.
+struct Handshake<R, W> {
+    inner: R,
+    /// The input pipe, until the query was answered (or not found).
+    reply: Option<W>,
+    /// Output for the caller's next reads.
+    ready: Vec<u8>,
+    /// A trailing prefix of the query, held until the next chunk.
+    carry: Vec<u8>,
+    seen: usize,
+}
+
+impl<R: Read, W: Write> Handshake<R, W> {
+    fn new(inner: R, reply: W) -> Handshake<R, W> {
+        Handshake {
+            inner,
+            reply: Some(reply),
+            ready: Vec::new(),
+            carry: Vec::new(),
+            seen: 0,
+        }
+    }
+
+    fn scan(&mut self, chunk: &[u8]) {
+        let mut data = std::mem::take(&mut self.carry);
+        data.extend_from_slice(chunk);
+        self.seen += chunk.len();
+        if let Some(at) = query_at(&data) {
+            if let Some(mut w) = self.reply.take() {
+                let _ = w.write_all(DA1_REPLY).and_then(|()| w.flush());
+            }
+            let rest = data.split_off(at + DA1_QUERY.len());
+            data.truncate(at);
+            data.extend_from_slice(CURSOR_SHOWN);
+            data.extend_from_slice(&rest);
+        } else if self.seen >= HANDSHAKE_SCAN {
+            self.reply = None;
+        } else {
+            let keep = data.len() - query_prefix(&data);
+            self.carry = data.split_off(keep);
+        }
+        self.ready.extend_from_slice(&data);
+    }
+}
+
+impl<R: Read, W: Write> Read for Handshake<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if !self.ready.is_empty() {
+                let n = buf.len().min(self.ready.len());
+                buf[..n].copy_from_slice(&self.ready[..n]);
+                self.ready.drain(..n);
+                return Ok(n);
+            }
+            if self.reply.is_none() {
+                if self.carry.is_empty() {
+                    return self.inner.read(buf);
+                }
+                self.ready = std::mem::take(&mut self.carry);
+                continue;
+            }
+            let mut chunk = vec![0u8; buf.len()];
+            let n = self.inner.read(&mut chunk)?;
+            if n == 0 {
+                // EOF before the query: what is held goes out, then EOF.
+                self.reply = None;
+                if self.carry.is_empty() {
+                    return Ok(0);
+                }
+                continue;
+            }
+            self.scan(chunk.get(..n).unwrap_or_default());
+        }
+    }
+}
+
+fn query_at(data: &[u8]) -> Option<usize> {
+    let n = DA1_QUERY.len();
+    data.windows(n).position(|w| w == DA1_QUERY)
+}
+
+/// The length of the longest proper prefix of the query that ends `data`.
+fn query_prefix(data: &[u8]) -> usize {
+    (1..DA1_QUERY.len())
+        .rev()
+        .find(|&n| data.ends_with(&DA1_QUERY[..n]))
+        .unwrap_or(0)
+}
 
 /// An owned handle (stored as an integer: `HANDLE` is not `Send`).
 struct Owned(usize);
@@ -63,23 +293,25 @@ impl Drop for Owned {
     }
 }
 
-/// The pseudo console, closed once (by the exit watcher, or when dropped).
-struct Console(Mutex<Option<isize>>);
+/// The pseudo console, closed once (by the exit watcher, or when dropped), and the ConPTY that
+/// made it (None: Windows' own).
+struct Console {
+    handle: Mutex<Option<isize>>,
+    api: Option<Bundled>,
+}
 
 impl Console {
     fn close_async(&self) {
-        let Some(h) = lock(&self.0).take() else {
+        let Some(h) = lock(&self.handle).take() else {
             return;
         };
+        let api = self.api;
         let closer = std::thread::Builder::new()
             .name("tp-ptyd-conclose".into())
-            .spawn(move || {
-                // SAFETY: the console handle is taken out of the mutex, so it is closed once.
-                unsafe { ClosePseudoConsole(HPCON(h)) }
-            });
+            .spawn(move || close_console(api, h));
         if closer.is_err() {
-            // SAFETY: as above; inline when no thread can be started.
-            unsafe { ClosePseudoConsole(HPCON(h)) }
+            // Inline when no thread can be started.
+            close_console(api, h);
         }
     }
 }
@@ -109,12 +341,27 @@ impl PtyProc for WinPty {
     }
 
     fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
-        let g = lock(&self.console.0);
+        let g = lock(&self.console.handle);
         let Some(h) = *g else {
             return Ok(());
         };
+        let size = coord(cols, rows);
         // SAFETY: the console is open while its handle is in the mutex (held here).
-        unsafe { ResizePseudoConsole(HPCON(h), coord(cols, rows)) }.map_err(|e| e.message())
+        let done = unsafe {
+            match self.console.api {
+                Some(api) => (api.resize)(HPCON(h), size).ok(),
+                None => ResizePseudoConsole(HPCON(h), size),
+            }
+        };
+        done.map_err(|e| e.message())
+    }
+
+    fn conpty(&self) -> Option<&'static str> {
+        let kind = match self.console.api {
+            Some(_) => "bundled",
+            None => "inbox",
+        };
+        Some(kind)
     }
 
     /// §4.5: the console's processes from the `conlist` helper, else the shell and its
@@ -194,10 +441,12 @@ fn pipe() -> Result<(Owned, Owned), String> {
 pub(crate) fn spawn(req: &PtyReq) -> Result<PtyParts, String> {
     let (in_r, in_w) = pipe()?;
     let (out_r, out_w) = pipe()?;
-    // SAFETY: the pipe handles are valid; ConPTY duplicates the ends it keeps.
-    let hpc = unsafe { CreatePseudoConsole(coord(req.cols, req.rows), in_r.get(), out_w.get(), 0) }
-        .map_err(|e| e.message())?;
-    let console = Arc::new(Console(Mutex::new(Some(hpc.0))));
+    let size = coord(req.cols, req.rows);
+    let (hpc, api) = create_console(size, in_r.get(), out_w.get())?;
+    let console = Arc::new(Console {
+        handle: Mutex::new(Some(hpc.0)),
+        api,
+    });
     // ConPTY holds its own copies now; ours would keep the pipes open forever.
     drop(in_r);
     drop(out_w);
@@ -264,9 +513,14 @@ pub(crate) fn spawn(req: &PtyReq) -> Result<PtyParts, String> {
     // SAFETY: the pipe ends are ours; each File owns one from here on (std maps a broken pipe
     // to EOF on read).
     let reader = unsafe { File::from_raw_handle(out_r.get().0) };
-    let writer = unsafe { File::from_raw_handle(in_w.get().0) };
+    let writer = Arc::new(unsafe { File::from_raw_handle(in_w.get().0) });
     std::mem::forget(out_r);
     std::mem::forget(in_w);
+    let reader: Box<dyn Read + Send> = if api.is_some() {
+        Box::new(Handshake::new(reader, PipeIn(Arc::clone(&writer))))
+    } else {
+        Box::new(reader)
+    };
     let wait_process = Arc::clone(&process);
     let wait_console = Arc::clone(&console);
     Ok(PtyParts {
@@ -275,8 +529,8 @@ pub(crate) fn spawn(req: &PtyReq) -> Result<PtyParts, String> {
             process,
             console,
         }),
-        reader: Box::new(reader),
-        writer: Box::new(writer),
+        reader,
+        writer: Box::new(PipeIn(writer)),
         wait: Box::new(move || {
             let mut code = 0u32;
             // SAFETY: the process handle stays open while `wait_process` lives.
@@ -289,4 +543,91 @@ pub(crate) fn spawn(req: &PtyReq) -> Result<PtyParts, String> {
             (ok.then_some(code as i32), None)
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Output in the given chunks, at most one per read.
+    struct Chunks(Vec<&'static [u8]>);
+
+    impl Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(c) = self.0.first_mut() else {
+                return Ok(0);
+            };
+            let all: &'static [u8] = *c;
+            let n = all.len().min(buf.len());
+            buf[..n].copy_from_slice(&all[..n]);
+            *c = &all[n..];
+            if c.is_empty() {
+                self.0.remove(0);
+            }
+            Ok(n)
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Sent(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for Sent {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(b);
+            Ok(b.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// (output as read, what was written to the input pipe)
+    fn run(chunks: &[&'static [u8]]) -> (Vec<u8>, Vec<u8>) {
+        let sent = Sent::default();
+        let mut h = Handshake::new(Chunks(chunks.to_vec()), sent.clone());
+        let mut out = Vec::new();
+        h.read_to_end(&mut out).unwrap();
+        let replies = sent.0.borrow().clone();
+        (out, replies)
+    }
+
+    #[test]
+    fn startup_query_is_answered_and_replaced() {
+        let start: &[u8] = b"\x1b[c\x1b[?1004h\x1b[?9001h";
+        let (out, sent) = run(&[b"\x1b[1t", start, b"A\x1b[2mB"]);
+        assert_eq!(out, b"\x1b[1t\x1b[?25h\x1b[?1004h\x1b[?9001hA\x1b[2mB");
+        assert_eq!(sent, DA1_REPLY);
+    }
+
+    #[test]
+    fn query_split_across_reads() {
+        let (out, sent) = run(&[b"\x1b[1t\x1b", b"[", b"c", b" then \x1b[c"]);
+        // Only the first query is the handshake; a program's later one goes to the viewers.
+        assert_eq!(out, b"\x1b[1t\x1b[?25h then \x1b[c");
+        assert_eq!(sent, DA1_REPLY);
+    }
+
+    #[test]
+    fn no_query_no_answer() {
+        let text: &'static [u8] = &[b'x'; HANDSHAKE_SCAN];
+        let (out, sent) = run(&[text, b"\x1b[c\x1b"]);
+        assert_eq!(out.len(), HANDSHAKE_SCAN + 4);
+        assert!(out.ends_with(b"\x1b[c\x1b"));
+        assert!(sent.is_empty());
+        let (out, sent) = run(&[b"ab\x1b["]);
+        assert_eq!(out, b"ab\x1b[");
+        assert!(sent.is_empty());
+    }
+
+    #[test]
+    fn query_prefixes() {
+        assert_eq!(query_prefix(b"abc"), 0);
+        assert_eq!(query_prefix(b"a\x1b"), 1);
+        assert_eq!(query_prefix(b"a\x1b["), 2);
+        assert_eq!(query_at(b"x\x1b[c"), Some(1));
+        assert_eq!(query_at(b"\x1b[0c"), None);
+    }
 }

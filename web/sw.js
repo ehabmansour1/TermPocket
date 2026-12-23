@@ -18,7 +18,7 @@
  * Monaco files in the old Monaco cache are moved into the new one first (no second 4.6 MB download).
  */
 
-const VERSION = 'v17'; // + js/termfix.js (ConPTY cursor, ring replays)
+const VERSION = 'v18'; // + js/wb/gitgraph.js, js/wb/scm.css (Source Control Graph)
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
@@ -73,6 +73,8 @@ const CORE = [
   'js/wb/panel.js',
   'js/wb/wbterminal.js',
   'js/wb/scm.js',
+  'js/wb/scm.css',
+  'js/wb/gitgraph.js',
   'js/wb/search.js',
   'js/wb/wbc.css',
   'icons/icon.svg',

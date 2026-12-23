@@ -11,6 +11,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ use tp_ipc::util::{lock, now_ms};
 
 use crate::adopt::Upstream;
 use crate::registry::{Ctx, SessionMeta};
+use crate::replygate::ReplyGate;
 use crate::ring::{ceil_boundary, Ring, Utf8Stream};
 use crate::server::Conn;
 use crate::shell::Argv;
@@ -95,6 +97,10 @@ pub(crate) trait PtyProc: Send + Sync {
     fn resize(&self, cols: u16, rows: u16) -> Result<(), String>;
     /// Ends the process tree (Windows: the console's processes; macOS: SIGHUP, then SIGKILL).
     fn kill(&self, exe: &Path);
+    /// Windows: the ConPTY of the session, `"bundled"` (conpty.dll, pty_win.rs) or `"inbox"`.
+    fn conpty(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// A started PTY: its control, output, input and exit.
@@ -329,6 +335,10 @@ pub(crate) struct State {
     pub title_event_due: bool,
     /// pipe v1 shows `pid:null` since this instant (Windows, until the `pid` event).
     pub v1_pid_hidden: Option<Instant>,
+    /// The ConPTY of the last process (`meta2.conpty`), None off Windows or before a start.
+    pub conpty: Option<&'static str>,
+    /// A bundled ConPTY's process: its terminal replies reach it once (replygate.rs).
+    pub gate: Option<ReplyGate>,
 }
 
 pub(crate) struct Session {
@@ -379,6 +389,8 @@ impl State {
             title_event_at: None,
             title_event_due: false,
             v1_pid_hidden: None,
+            conpty: None,
+            gate: None,
         }
     }
 
@@ -449,6 +461,7 @@ impl State {
             signal: m.signal,
             title_set: m.title_set,
             program_title: self.program_title.clone(),
+            conpty: self.conpty.map(str::to_string),
         }
     }
 
@@ -643,6 +656,10 @@ impl Session {
                 self.close_segment(ctx, st);
             }
         }
+        // Queries first: the VT's replies below go through the gate.
+        if let Some(gate) = st.gate.as_mut() {
+            gate.on_output(text.as_bytes(), now);
+        }
         // VT, and its replies when nobody else can answer (§4.6).
         if let Some(vt) = st.vt.as_mut() {
             vt.feed(text.as_bytes());
@@ -789,12 +806,19 @@ impl Session {
     /// Writes the replies the VT model queued (DA, CPR, DECRQM: after a feed, or held DEC 2026
     /// bytes released by a tick or a resize) to the shell, but only while no viewer is attached
     /// to answer them itself (§4.6).
-    fn answer_replies(&self, ctx: &Ctx, st: &State) {
+    fn answer_replies(&self, ctx: &Ctx, st: &mut State) {
         let Some(vt) = st.vt.as_ref() else {
             return;
         };
         let replies = vt.take_replies();
         if replies.is_empty() || ctx.hub.viewer(&self.sid) {
+            return;
+        }
+        let replies = match st.gate.as_mut() {
+            Some(gate) => gate.filter_input(&replies, Instant::now()).into_owned(),
+            None => replies,
+        };
+        if replies.is_empty() {
             return;
         }
         if let Some(q) = &st.input {
@@ -992,8 +1016,9 @@ impl Session {
         if st.meta.exited || st.removed {
             return Err("session has exited".to_string());
         }
+        let now = Instant::now();
         st.activity = true;
-        st.last_activity = Instant::now();
+        st.last_activity = now;
         if st.attention {
             st.attention = false;
             self.meta_event(ctx, st, false);
@@ -1006,10 +1031,18 @@ impl Session {
             }
             Backend::None => None,
         };
+        // A terminal reply nothing waits for any more (a second viewer's, a replay's) is dropped.
+        let d = match st.gate.as_mut() {
+            Some(gate) => gate.filter_input(d, now),
+            None => Cow::Borrowed(d),
+        };
         drop(g);
         let Some(q) = q else {
             return Err("session has exited".to_string());
         };
+        if d.is_empty() {
+            return Ok(());
+        }
         if q.push(d.as_bytes())? {
             ctx.log
                 .info(&format!("{}: input queue dropped for Ctrl+C", self.sid));
@@ -1099,9 +1132,12 @@ impl Session {
             wait,
         } = parts;
         let input = InputQ::start(&self.sid, writer)?;
+        let conpty = proc.conpty();
         {
             let mut g = self.lock();
             let st = &mut *g;
+            st.conpty = conpty;
+            st.gate = (conpty == Some("bundled")).then(ReplyGate::new);
             st.backend = Backend::Pty(Arc::from(proc));
             st.input = Some(Arc::clone(&input));
         }

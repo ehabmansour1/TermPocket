@@ -25,3 +25,47 @@ html, body { height: 100%; margin: 0; overflow: hidden; background: #1f1f1f; }
 
 /* the terminal list's "(exited)" hint (wbterminal.js, durable terminals) */
 .wbc-term-desc { color: #9d9d9d; margin-left: 4px; white-space: nowrap; }
+
+/* ---- window frame (winframe.js): one title row like VS Code's ------------------------------- */
+/* Windows (html.tpd-frame-custom): no native frame; minimize / maximize / close at the right end of
+   the workbench's title bar. macOS (html.tpd-frame-overlay): the traffic lights over its left end. */
+html.tpd-frame-custom .wb-titlebar { padding-right: 0; }
+html.tpd-frame-custom .wb-tb-right { padding-right: 0; }
+/* The controls take ~150 px of the right column (as wide as the left one: the command center stays
+   centred). So that column does not spill over the command center in narrow windows, the window
+   switcher (VS Code source) may shrink and the command center gives way a little. */
+html.tpd-frame-custom .wb-tb-window { flex: 0 1 auto; }
+html.tpd-frame-custom .wb-cc { width: clamp(160px, calc(38cqw - 48px), 600px); }
+html.tpd-frame-overlay .wb-titlebar { padding-left: 72px; }
+html.tpd-frame-overlay.tpd-fullscreen .wb-titlebar { padding-left: 0; }
+html[class*="tpd-frame-"] .wb-tb-appicon > * { pointer-events: none; }
+
+.tpd-winctl { display: flex; align-items: stretch; align-self: stretch; height: 100%; flex: none; margin-left: 4px; }
+.tpd-wc {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 46px; height: 100%; padding: 0; border: 0; border-radius: 0; background: transparent;
+  color: #cccccc; cursor: default; flex: none;
+}
+.tpd-wc svg { fill: none; stroke: currentColor; stroke-width: 1; shape-rendering: crispEdges; }
+.tpd-wc-close svg { shape-rendering: geometricPrecision; }
+.tpd-wc:hover { background: rgba(255, 255, 255, 0.1); }
+.tpd-wc:active { background: rgba(255, 255, 255, 0.07); }
+.tpd-wc-close:hover { background: #e81123; color: #ffffff; }
+.tpd-wc-close:active { background: #f1707a; color: #000000; }
+.tpd-wc:focus-visible { outline: 1px solid #0078d4; outline-offset: -1px; }
+
+/* the stand-in title bar before the workbench is built (and on the fatal screen) */
+.tpd-framebar { display: none; }
+html.tpd-framebar-on .tpd-framebar {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 10; height: 35px;
+  display: flex; align-items: stretch; background: #181818; border-bottom: 1px solid #2b2b2b; box-sizing: border-box;
+  user-select: none; -webkit-user-select: none;
+}
+html.tpd-framebar-on .tpd-root { top: 35px; }
+.tpd-framebar-title {
+  flex: 1; min-width: 0; display: block; line-height: 34px; padding: 0 12px;
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  color: #9d9d9d; font: 12px "Segoe WPC", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+html.tpd-frame-overlay .tpd-framebar-title { padding-left: 76px; }
+html.tpd-frame-overlay.tpd-fullscreen .tpd-framebar-title { padding-left: 12px; }

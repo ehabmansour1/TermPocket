@@ -11,19 +11,52 @@
 // (with commits), uploaded / skipped decorations, the uploads of the other PCs as "From LAPTOP-A …"
 // streams with chips and Compare / Get / Get All / Dismiss / Undo Get, the conflict dialog, the
 // branch banner, Get directly from an online PC, and the empty / error lines. sync.js is loaded
-// through loadSyncLib(), so the PWA (which has no Upload/Get) never imports it.
+// through loadSyncLib(), so the PWA (which has no Upload/Get) never imports it. Its set-up hints
+// live in the view's "..." menu (Turn On Upload/Get…, Upload/Get Status…), never above Changes.
+// Layout as VS Code's: two resizable sections, "Changes" (message box, the Commit split button —
+// Commit, Commit (Amend), Commit & Push, Commit & Sync, Stage All & Commit — and the change groups)
+// and "Graph" (git.log drawn by gitgraph.js, with Auto / All Branches, Go to Current, Fetch, Pull,
+// Push, Refresh). The Graph, Amend and the network actions need the PC's file services with git.log:
+// a VS Code window or an older PC ("unknown method") has no Graph section.
 
-import { h, copyText } from '../ui.js';
+import { h, copyText, clamp } from '../ui.js';
 import {
   ensureCss, useShell, cicon, fileIcon, countBadge, createTree, contextMenu, onVsc, registerCommand, actionBtn,
   activityIcon, relativeTo, splitDirBase, errText, local, notify, reportError, confirm, once, appOn, loadSyncLib,
 } from './c-common.js';
 import { repoSupported } from './newrepo.js';
+import { computeGraph, rowPaths, badgesOf, commitTooltip, laneColor, laneX, LANE_WIDTH, ROW_HEIGHT } from './gitgraph.js';
 
 const CALL_TIMEOUT_MS = 20000;
 // The PC's file services stage in chunks and discard through the trash: they may take longer.
 const SVC_OP_TIMEOUT_MS = 60000;
 const COMMIT_TIMEOUT_MS = 40000;
+// git.log answers within 30 s on the PC; fetch / pull / push / sync within 60 s (backend.js waits 75 s).
+const GRAPH_TIMEOUT_MS = 45000;
+const NET_TIMEOUT_MS = 80000;
+const GRAPH_PAGE = 200;
+const GRAPH_MIN_H = 66;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const NET = {
+  fetch: { m: 'git.fetch', label: 'Fetch' },
+  pull: { m: 'git.pull', label: 'Pull' },
+  push: { m: 'git.push', label: 'Push' },
+  sync: { m: 'git.sync', label: 'Sync' },
+};
+
+let scmCss = false;
+/** scm.css (next to this module) once, after wbc.css. */
+function ensureScmCss() {
+  ensureCss();
+  if (scmCss) return;
+  scmCss = true;
+  const href = new URL('./scm.css', import.meta.url).href;
+  if ([...document.querySelectorAll('link[rel="stylesheet"]')].some((l) => l.href === href)) return;
+  document.head.append(h('link', { rel: 'stylesheet', href }));
+}
+
+/** "unknown method" from an older PC or a VS Code window. */
+const unknownMethod = (err) => !!err && (err.code === 'E_NOMETHOD' || /unknown method/i.test(errText(err)));
 const REFRESH_DEBOUNCE_MS = 250;
 const STATUS_TITLE = {
   M: 'Modified', A: 'Index Added', D: 'Deleted', R: 'Renamed', C: 'Copied', U: 'Untracked', '!': 'Conflict',
@@ -660,7 +693,7 @@ function trashReason(message) {
 }
 
 function mountScm(wb, container, model, ctx, sx) {
-  ensureCss();
+  ensureScmCss();
   let visible = false;
   let busy = 0;
   const drafts = new Map(); // repo root → message typed here (survives refreshes)
@@ -674,12 +707,15 @@ function mountScm(wb, container, model, ctx, sx) {
     class: 'wbc-scm-input', rows: 1, spellcheck: false, 'aria-label': 'Source Control Input',
     placeholder: 'Message (Ctrl+Enter to commit)',
   });
-  const commitBtn = h('button', { type: 'button', class: 'wbc-button', title: 'Commit Changes' }, cicon('check', { size: 16 }), h('span', 'Commit'));
+  // The Commit split button (VS Code's): main = Commit, ▾ = Commit (Amend) · Commit & Push · Commit & Sync · Stage All & Commit.
+  const commitBtn = h('button', { type: 'button', class: 'wbc-button wbc-scm-commit-main', title: 'Commit Changes' }, cicon('check', { size: 16 }), h('span', 'Commit'));
+  const commitDrop = h('button', { type: 'button', class: 'wbc-button wbc-scm-commit-drop', title: 'More Actions...', 'aria-label': 'More Commit Actions' }, cicon('chevron-down', { size: 16 }));
+  const commitSplit = h('div', { class: 'wbc-scm-commit-split' }, commitBtn, commitDrop);
   // Upload split button (M4): main = Upload All, ▾ = Upload All · Upload with N Commits.
   const upMain = h('button', { type: 'button', class: 'wbc-button wbc-scm-up', title: 'Upload All' }, cicon('cloud-upload', { size: 16 }), h('span', 'Upload'));
   const upDrop = h('button', { type: 'button', class: 'wbc-button wbc-scm-up-drop', title: 'More Upload Actions…', 'aria-label': 'More Upload Actions' }, cicon('chevron-down', { size: 16 }));
   const upSplit = h('div', { class: 'wbc-scm-split', hidden: true }, upMain, upDrop);
-  const top = h('div', { class: 'wbc-side-top scm' }, input, h('div', { class: 'wbc-scm-commit' }, commitBtn, upSplit));
+  const top = h('div', { class: 'wbc-side-top scm' }, input, h('div', { class: 'wbc-scm-commit' }, commitSplit, upSplit));
   const msg = h('div', { class: 'wbc-message', hidden: true });
   const syncMsg = h('div', { class: 'wbc-scm-sync-msg', hidden: true });
   const banner = h('div', { class: 'wbc-scm-banner', hidden: true, role: 'status' });
@@ -687,17 +723,115 @@ function mountScm(wb, container, model, ctx, sx) {
   const scroller = h('div', { class: 'wbc-scroll' });
   const titleUpload = actionBtn('cloud-upload', 'Upload All', () => ops.upload({ all: true }));
   titleUpload.hidden = true;
-  // VS Code shows these in the side bar's title (SOURCE CONTROL ✓ ↻ …).
+  const refreshAll = () => { model.refresh(); if (sx.model) sx.model.refresh({ fetch: true }); loadGraph({ force: true }); };
+  // The side bar's title keeps "..." (and Upload All); Commit and Refresh sit on the Changes header.
   const titleActions = h('div', { class: 'wbc-title-actions' },
-    actionBtn('check', 'Commit (Ctrl+Enter)', () => commit()),
     titleUpload,
-    actionBtn('refresh', 'Refresh', () => { model.refresh(); if (sx.model) sx.model.refresh({ fetch: true }); }),
     actionBtn('ellipsis', 'More Actions...', (e) => moreMenu(e.currentTarget)));
   const inTitle = !!(ctx && ctx.actions instanceof Element);
   if (inTitle) ctx.actions.append(titleActions);
+
+  /* ------------------------------------------------ the two sections and the sash between them */
+  const panes = local.get('scmPanes', {}) || {};
+  let changesOpen = panes.changes !== false;
+  let graphOpen = panes.graph !== false;
+  let graphH = Number(panes.graphH) > 0 ? Number(panes.graphH) : 0; // 0: the default (40 %)
+  const savePanes = () => local.set('scmPanes', { changes: changesOpen, graph: graphOpen, graphH: graphH || null });
+
+  function paneHeader(title, actions, onToggle) {
+    const tw = h('span', { class: 'wbc-scm-pane-twistie', 'aria-hidden': 'true' }, cicon('chevron-down'));
+    const el = h('div', { class: 'wbc-scm-pane-header', role: 'button', tabindex: '0', 'aria-expanded': 'true' },
+      tw, h('h3', { class: 'wbc-scm-pane-title' }, title), h('div', { class: 'wbc-scm-pane-actions' }, ...actions));
+    el.addEventListener('click', (e) => { if (!e.target.closest('.wbc-scm-pane-actions')) onToggle(); });
+    el.addEventListener('keydown', (e) => {
+      if (e.target === el && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onToggle(); }
+    });
+    return {
+      el,
+      setOpen(open) { tw.replaceChildren(cicon(open ? 'chevron-down' : 'chevron-right')); el.setAttribute('aria-expanded', String(open)); },
+    };
+  }
+
+  const changesHead = paneHeader('Changes', [
+    actionBtn('check', 'Commit (Ctrl+Enter)', () => commit()),
+    actionBtn('refresh', 'Refresh', refreshAll),
+  ], () => { changesOpen = !changesOpen; savePanes(); applyLayout(); });
+  const changesPane = h('section', { class: 'wbc-scm-pane changes', 'aria-label': 'Changes' }, changesHead.el,
+    h('div', { class: 'wbc-scm-pane-body' }, top, msg, syncMsg, pubMsg, banner, scroller));
+
+  let graphAll = !!local.get('scmGraphAll', false);
+  const filterLabel = h('span');
+  const filterBtn = h('button', { type: 'button', class: 'wbc-scm-filter' }, cicon('git-branch', { size: 14 }), filterLabel);
+  filterBtn.addEventListener('mousedown', (e) => e.preventDefault());
+  filterBtn.addEventListener('click', (e) => { e.stopPropagation(); graphFilterMenu(filterBtn); });
+  const netBtns = {
+    fetch: actionBtn('repo-fetch', 'Fetch', () => net('fetch')),
+    pull: actionBtn('repo-pull', 'Pull', () => net('pull')),
+    push: actionBtn('repo-push', 'Push', () => net('push')),
+  };
+  const graphHead = paneHeader('Graph', [
+    filterBtn,
+    actionBtn('target', 'Go to Current History Item', () => revealHead()),
+    netBtns.fetch, netBtns.pull, netBtns.push,
+    actionBtn('refresh', 'Refresh', () => loadGraph({ force: true })),
+    actionBtn('ellipsis', 'More Actions...', (e) => graphMenu(e.currentTarget)),
+  ], () => { graphOpen = !graphOpen; savePanes(); applyLayout(); if (graphOpen) loadGraph(); });
+  const graphMsg = h('div', { class: 'wbc-scm-graph-msg', hidden: true });
+  const graphScroller = h('div', { class: 'wbc-scroll' });
+  const graphPane = h('section', { class: 'wbc-scm-pane graph', 'aria-label': 'Graph', hidden: true }, graphHead.el,
+    h('div', { class: 'wbc-scm-pane-body' }, graphMsg, graphScroller));
+  const sash = h('div', { class: 'wbc-scm-sash', 'aria-hidden': 'true', hidden: true });
+
   const root = h('div', { class: 'wbc-view wbc-side wbc-scm', 'aria-label': 'Source Control' },
-    inTitle ? null : h('div', { class: 'wbc-side-toolbar' }, titleActions), top, msg, syncMsg, pubMsg, banner, scroller);
+    inTitle ? null : h('div', { class: 'wbc-side-toolbar' }, titleActions), changesPane, sash, graphPane);
   container.append(root);
+
+  function applyLayout() {
+    const both = changesOpen && graphOpen && !graphPane.hidden;
+    changesPane.classList.toggle('collapsed', !changesOpen);
+    graphPane.classList.toggle('collapsed', !graphOpen);
+    root.classList.toggle('changes-collapsed', !changesOpen);
+    sash.hidden = !both;
+    graphPane.style.flexBasis = both && graphH ? `${graphH}px` : '';
+    changesHead.setOpen(changesOpen);
+    graphHead.setOpen(graphOpen);
+  }
+
+  sash.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = graphPane.getBoundingClientRect().height;
+    const total = root.getBoundingClientRect().height;
+    const max = Math.max(GRAPH_MIN_H, total - 22 - GRAPH_MIN_H);
+    try { sash.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    sash.classList.add('dragging');
+    const move = (ev) => {
+      graphH = Math.round(clamp(startH - (ev.clientY - startY), GRAPH_MIN_H, max));
+      applyLayout();
+    };
+    const end = () => {
+      sash.removeEventListener('pointermove', move);
+      sash.removeEventListener('pointerup', end);
+      sash.removeEventListener('pointercancel', end);
+      sash.classList.remove('dragging');
+      savePanes();
+    };
+    sash.addEventListener('pointermove', move);
+    sash.addEventListener('pointerup', end);
+    sash.addEventListener('pointercancel', end);
+  });
+  // Double-click: back to the default size.
+  sash.addEventListener('dblclick', () => { graphH = 0; savePanes(); applyLayout(); });
+  applyLayout();
+
+  // The Graph: supported null (not asked yet) | true | false ("unknown method": the section stays hidden).
+  const graph = {
+    supported: null, commits: [], more: false, loading: false, error: '', key: '', seq: 0,
+    head: null, upstream: null, layout: null,
+  };
+  let netBusy = '';
+  let graphNodes = [];
 
   let nodes = [];
   const tree = createTree({
@@ -819,6 +953,7 @@ function mountScm(wb, container, model, ctx, sx) {
     renderTop();
     renderMessage();
     renderSync();
+    loadGraph();
   }
 
   /* --------------------------------------------------------- Upload / Get */
@@ -1058,34 +1193,30 @@ function mountScm(wb, container, model, ctx, sx) {
     titleUpload.hidden = !canUpload;
     upSplit.hidden = !canUpload;
     upMain.disabled = !!(sx.model && sx.model.busy);
+    // Only what needs action now (warnings) or is running: how to turn Upload/Get on, the server's
+    // state and "no uploads" are in the "..." menu (syncMenuItems), never a standing hint above Changes.
     const lines = [];
-    const line = (text, { tone = 'dim', action = null } = {}) => lines.push(h('div', { class: ['wbc-scm-sync-line', tone] }, text, action ? ' ' : null, action));
+    const line = (text, { tone = 'warn', action = null } = {}) => lines.push(h('div', { class: ['wbc-scm-sync-line', tone] }, text, action ? ' ' : null, action));
     const link = (label, fn) => h('button', { type: 'button', class: 'wbc-link', onClick: () => fn() }, label);
-    const live = !!(wb.app && wb.app.syncPeers);
     if (on && sx.model) {
-      if (sx.model.error && !s) line(`Upload/Get is not available: ${sx.model.error}`, { tone: 'warn', action: link('Retry', () => sx.model.refresh({ fetch: true })) });
+      if (sx.model.error && !s) line(`Upload/Get is not available: ${sx.model.error}`, { action: link('Retry', () => sx.model.refresh({ fetch: true })) });
       else if (s && s.key) {
         const k = s.key.state;
-        if (k === 'none') line('Upload and Get use your server and a sync key. Turn them on in Welcome › Upload/Get.', { action: link('Open Welcome', ops.openWelcome) });
-        else if (k === 'locked') line('The sync key is locked: allow TermPocket in the keychain.', { tone: 'warn', action: link('Try again', () => sx.model.refresh({ fetch: true })) });
-        else if (k === 'error') line('The sync key on this computer cannot be read: enter the sync code again in Welcome › Upload/Get.', { tone: 'warn', action: link('Open Welcome', ops.openWelcome) });
+        if (k === 'locked') line('The sync key is locked: allow TermPocket in the keychain.', { action: link('Try again', () => sx.model.refresh({ fetch: true })) });
+        else if (k === 'error') line('The sync key on this computer cannot be read: enter the sync code again in Welcome › Upload/Get.', { action: link('Open Welcome', ops.openWelcome) });
         else if (k === 'set') {
           const server = s.server || {};
           const st = sx.lib.serverText(server);
-          if (st) line(st, { tone: server.state === 'full' || server.state === 'revoked' ? 'warn' : 'dim', action: live ? link('Get directly from an online PC…', () => ops.liveGet(r.root)) : null });
-          if (typeof server.warning === 'string' && server.warning) line(server.warning, { tone: 'warn' });
+          if (st && (server.state === 'full' || server.state === 'revoked')) line(st);
+          if (typeof server.warning === 'string' && server.warning) line(server.warning);
           for (const o of Array.isArray(server.otherKey) ? server.otherKey : []) {
-            if (o && o.name) line(`Uploads from ${o.name} use a different sync key. Enter ${o.name}'s sync code here.`, { tone: 'warn', action: link('Open Welcome', ops.openWelcome) });
+            if (o && o.name) line(`Uploads from ${o.name} use a different sync key. Enter ${o.name}'s sync code here.`, { action: link('Open Welcome', ops.openWelcome) });
           }
-          if (sr && sr.ok === false && sr.reason) line(`${sr.reason}.`.replace(/\.\.$/, '.'));
           const b = s.busy && typeof s.busy === 'object' ? s.busy : null;
           const p = ops.pending;
           if (b && b.op === 'upload') line(p.upload ? 'Still uploading… (a slow connection)' : 'Uploading…', { tone: 'busy' });
           else if (b && b.op === 'get') line(p.apply ? 'Still getting…' : 'Getting…', { tone: 'busy' });
           else if (b && b.op === 'undo') line(p.undo ? 'Still undoing Get…' : 'Undoing Get…', { tone: 'busy' });
-          if (!st && sr && Array.isArray(sr.streams) && !sr.streams.length) {
-            line('No uploads from your other PCs.', { action: live ? link('Get directly from an online PC…', () => ops.liveGet(r.root)) : null });
-          }
         }
       }
     }
@@ -1153,12 +1284,18 @@ function mountScm(wb, container, model, ctx, sx) {
     renderPublish(show ? r : null);
     if (!show) return;
     const branch = r.branch || (r.commit ? r.commit.slice(0, 8) : '');
-    input.placeholder = `Message (Ctrl+Enter to commit on '${branch || 'HEAD'}')`;
+    input.placeholder = `Message (Ctrl+Enter to commit on "${branch || 'HEAD'}")`;
     if (!drafts.has(r.root) && r.message && !input.value) { input.value = r.message; autoGrow(); }
     const changes = Array.isArray(r.changes) ? r.changes : [];
     commitBtn.title = changes.some((c) => c.staged) ? 'Commit Changes' : 'Commit Changes (stages all tracked changes first)';
     commitBtn.disabled = busy > 0 || !changes.length;
+    commitDrop.disabled = busy > 0 || !(changes.length || canAmend(r));
   }
+
+  /** Commit (Amend) is offered: the PC's services know it (they have git.log) and there is a commit. */
+  const canAmend = (r) => !isVsc(wb) && graph.supported === true && !!(r && r.commit);
+  /** Fetch / Pull / Push / Sync are offered (the same services). */
+  const canNet = () => !isVsc(wb) && graph.supported === true;
 
   /** "This branch is not on GitHub yet." under the commit box: a branch with commits and no upstream. */
   function renderPublish(r) {
@@ -1350,7 +1487,12 @@ function mountScm(wb, container, model, ctx, sx) {
     }
   }
 
-  async function commit({ all: forceAll = false } = {}) {
+  /**
+   * Commit the message: staged changes (else, after asking, all tracked ones). `all` commits the
+   * tracked changes, `amend` rewrites the last commit, `stageAll` stages every change (new files too)
+   * first, `then` ('push' | 'sync') runs after a commit that worked.
+   */
+  async function commit({ all: forceAll = false, amend = false, stageAll = false, then = null } = {}) {
     const r = currentRepo();
     if (!r || busy) return;
     const message = input.value.trim();
@@ -1361,7 +1503,11 @@ function mountScm(wb, container, model, ctx, sx) {
     }
     const changes = Array.isArray(r.changes) ? r.changes : [];
     let all = forceAll;
-    if (!all && !changes.some((c) => c.staged)) {
+    if (stageAll) {
+      const work = nodesOf('work');
+      if (!work.length && !changes.some((c) => c.staged)) { notify('There are no changes to commit.', 'info'); return; }
+      if (work.length && (await stage(work)) === undefined) return;
+    } else if (!all && !amend && !changes.some((c) => c.staged)) {
       if (!changes.some((c) => c.status !== 'U')) {
         notify('There are no changes to commit: stage the new (untracked) files first.', 'warning');
         return;
@@ -1376,14 +1522,275 @@ function mountScm(wb, container, model, ctx, sx) {
       all = true;
     }
     const p = { message, all };
+    if (amend) p.amend = true;
     if (model.repos.length > 1) p.root = r.root;
-    const res = await runOp('Git: commit failed', () => callT(wb, 'git.commit', p, COMMIT_TIMEOUT_MS));
+    const res = await runOp(amend ? 'Git: amend failed' : 'Git: commit failed', () => callT(wb, 'git.commit', p, COMMIT_TIMEOUT_MS));
     // The answer can come after git.changed already refreshed the view (VS Code runs its post-commit
     // work first): clear only the message that was committed, never one typed since.
     if (res && input.value.trim() === message) {
       input.value = '';
       drafts.delete(r.root);
       autoGrow();
+    }
+    if (res) loadGraph({ force: true });
+    if (res && then && NET[then]) await net(then);
+  }
+
+  /** The Commit button's ▾ menu. */
+  function commitMenu(anchor) {
+    const rect = anchor.getBoundingClientRect();
+    const r = currentRepo();
+    const changes = r && Array.isArray(r.changes) ? r.changes : [];
+    const any = changes.length > 0;
+    const items = [
+      { label: 'Commit', disabled: !any, onSelect: () => commit() },
+      canAmend(r) ? { label: 'Commit (Amend)', onSelect: () => commit({ amend: true }) } : null,
+    ];
+    if (canNet()) {
+      items.push('sep',
+        { label: 'Commit & Push', disabled: !any, onSelect: () => commit({ then: 'push' }) },
+        { label: 'Commit & Sync', disabled: !any, onSelect: () => commit({ then: 'sync' }) });
+    }
+    items.push('sep',
+      { label: 'Stage All & Commit', disabled: !any, onSelect: () => commit({ stageAll: true }) },
+      { label: 'Commit All Tracked', disabled: !changes.some((c) => c.status !== 'U'), onSelect: () => commit({ all: true }) });
+    contextMenu(rect.left, rect.bottom + 2, items.filter(Boolean));
+  }
+
+  /* --------------------------------------------------------- Graph */
+
+  /** What the Graph shows for a repository: reloaded when it changes (a commit, a fetch, a switch). */
+  const graphKey = (r) => (r ? [r.root, r.commit, r.branch, r.upstream, r.ahead, r.behind, graphAll].join('\n') : '');
+
+  /** git.log of the current repository → graph.*; `more`: the next page. */
+  async function loadGraph({ force = false, more = false } = {}) {
+    const r = currentRepo();
+    const usable = !isVsc(wb) && graph.supported !== false && !!(model.status && model.status.available && r && !repoError(r));
+    if (!usable) {
+      graph.seq++;
+      graph.commits = [];
+      graph.key = '';
+      graph.loading = false;
+      renderGraph();
+      return;
+    }
+    const key = graphKey(r);
+    if (!force && !more && key === graph.key) return;
+    if (more && (!graph.more || graph.loading)) return;
+    // Collapsed: loaded when the section opens (but asked once, to know whether the PC has git.log).
+    if (!graphOpen && !more && graph.supported !== null) { graph.key = ''; renderGraph(); return; }
+    const my = ++graph.seq;
+    graph.loading = true;
+    graph.key = key;
+    renderGraphMsg();
+    const p = { limit: GRAPH_PAGE, all: graphAll };
+    if (model.repos.length > 1) p.root = r.root;
+    if (more) p.skip = graph.commits.length;
+    try {
+      const res = await callT(wb, 'git.log', p, GRAPH_TIMEOUT_MS);
+      if (my !== graph.seq) return;
+      graph.supported = true;
+      const list = res && Array.isArray(res.commits) ? res.commits.filter((c) => c && typeof c.hash === 'string' && c.hash) : [];
+      if (more) {
+        const seen = new Set(graph.commits.map((c) => c.hash));
+        graph.commits = [...graph.commits, ...list.filter((c) => !seen.has(c.hash))];
+      } else graph.commits = list;
+      graph.more = !!(res && res.more);
+      graph.head = res && typeof res.head === 'string' ? res.head : null;
+      graph.upstream = res && typeof res.upstream === 'string' ? res.upstream : null;
+      graph.error = '';
+    } catch (err) {
+      if (my !== graph.seq) return;
+      if (unknownMethod(err)) graph.supported = false;
+      else { graph.error = errText(err); graph.key = ''; }
+    }
+    graph.loading = false;
+    renderGraph();
+    renderTop();
+  }
+
+  const graphTree = createTree({
+    label: 'Graph',
+    roots: () => graphNodes,
+    twistieless: true,
+    rowClass: (n) => (n.kind === 'more' ? 'scm-commit-more' : ['scm-commit', n.commit.hash === graph.head ? 'is-head' : '']),
+    renderRow: (n, row) => {
+      if (n.kind === 'more') {
+        row.title = 'Load More Commits';
+        row.append(h('span', { class: 'wbc-label' }, graph.loading ? 'Loading…' : 'Load More…'));
+        return;
+      }
+      const c = n.commit;
+      row.title = commitTooltip(c);
+      const badges = badgesOf(c, { upstream: graph.upstream }).map(refBadge);
+      row.append(
+        graphSvg(n.row, c.hash === graph.head),
+        h('span', { class: 'wbc-label wbc-scm-subject' }, String(c.subject || '')),
+        c.author ? h('span', { class: 'wbc-desc wbc-scm-author' }, String(c.author)) : null,
+        badges.length ? h('span', { class: 'wbc-scm-refs' }, ...badges) : null);
+    },
+    onOpen: (n) => { if (n.kind === 'more') loadGraph({ more: true }); },
+    onContext: (n, e) => { if (n.kind === 'commit') commitRowMenu(n.commit, e.clientX, e.clientY); },
+  });
+  graphScroller.append(graphTree.el);
+  graphScroller.addEventListener('scroll', () => {
+    // Near the end: the next page (VS Code loads more as the list scrolls).
+    if (graph.more && !graph.loading && graphScroller.scrollTop + graphScroller.clientHeight > graphScroller.scrollHeight - 3 * ROW_HEIGHT) {
+      loadGraph({ more: true });
+    }
+  }, { passive: true });
+
+  const REF_ICON = { head: 'target', remote: 'cloud', tag: 'tag', branch: 'git-branch' };
+  function refBadge(b) {
+    return h('span', { class: ['wbc-scm-ref', b.kind, b.compact ? 'compact' : ''], title: b.name },
+      cicon(REF_ICON[b.kind] || 'git-branch', { size: 14 }), b.compact ? null : h('span', { class: 'wbc-scm-ref-name' }, b.name));
+  }
+
+  /** The graph cell of a row: its lines and the commit's dot (a ring for a merge, a target for HEAD). */
+  function graphSvg(r, isHead) {
+    const width = Math.max(1, r.width) * LANE_WIDTH + 2;
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'wbc-scm-graph-svg');
+    svg.setAttribute('width', String(width));
+    svg.setAttribute('height', String(ROW_HEIGHT));
+    svg.setAttribute('viewBox', `0 0 ${width} ${ROW_HEIGHT}`);
+    svg.setAttribute('aria-hidden', 'true');
+    const el = (tag, attrs) => {
+      const node = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+      svg.append(node);
+      return node;
+    };
+    for (const p of rowPaths(r)) el('path', { d: p.d, stroke: p.color, 'stroke-width': 2, fill: 'none' });
+    const color = laneColor(r.color);
+    const cx = laneX(r.col);
+    const cy = ROW_HEIGHT / 2;
+    if (isHead) {
+      el('circle', { cx, cy, r: 5, fill: color, class: 'wbc-scm-dot-ring' });
+      el('circle', { cx, cy, r: 3, class: 'wbc-scm-dot-hole' });
+      el('circle', { cx, cy, r: 1.5, fill: color });
+    } else if (r.merge) {
+      el('circle', { cx, cy, r: 4, fill: color });
+      el('circle', { cx, cy, r: 2, class: 'wbc-scm-dot-hole' });
+    } else {
+      el('circle', { cx, cy, r: 4, fill: color });
+    }
+    return svg;
+  }
+
+  function renderGraphMsg() {
+    let text = '';
+    let retry = false;
+    if (graph.error) { text = `The history could not be read: ${graph.error} `; retry = true; } else if (!graph.loading && !graph.commits.length) text = 'No commits yet.';
+    graphMsg.hidden = !text;
+    graphMsg.replaceChildren(text, retry ? h('button', { type: 'button', class: 'wbc-link', onClick: () => loadGraph({ force: true }) }, 'Retry') : '');
+    graphPane.classList.toggle('loading', graph.loading || !!netBusy);
+  }
+
+  function renderGraph() {
+    const r = currentRepo();
+    const show = !isVsc(wb) && graph.supported !== false && !!(model.status && model.status.available && r && !repoError(r));
+    if (graphPane.hidden === show) { graphPane.hidden = !show; applyLayout(); }
+    filterLabel.textContent = graphAll ? 'All' : 'Auto';
+    filterBtn.title = graphAll ? 'History Item Reference: All Branches' : 'History Item Reference: Auto (the current branch and its upstream)';
+    for (const [op, b] of Object.entries(netBtns)) {
+      b.disabled = !!netBusy || graph.supported !== true;
+      b.classList.toggle('busy', netBusy === op || (netBusy === 'sync' && (op === 'pull' || op === 'push')));
+    }
+    const upstreamHash = graph.upstream
+      ? (graph.commits.find((c) => Array.isArray(c.refs) && c.refs.some((x) => x && x.kind === 'remote' && x.name === graph.upstream)) || {}).hash || null
+      : null;
+    graph.layout = computeGraph(graph.commits, { head: graph.head, upstream: upstreamHash });
+    const byHash = new Map(graph.layout.rows.map((row) => [row.hash, row]));
+    graphNodes = graph.commits.filter((c) => byHash.has(c.hash)).map((c) => ({ id: `c:${c.hash}`, kind: 'commit', commit: c, row: byHash.get(c.hash) }));
+    if (graph.more) graphNodes.push({ id: 'more', kind: 'more' });
+    graphTree.render();
+    renderGraphMsg();
+  }
+
+  /** Go to Current History Item: HEAD's row. */
+  function revealHead() {
+    if (!graph.head) return;
+    const id = `c:${graph.head}`;
+    if (!graphTree.row(id)) { notify('The current commit is not in the loaded history.', 'info'); return; }
+    graphTree.setFocus(id);
+    graphTree.focus();
+  }
+
+  function graphFilterMenu(anchor) {
+    const rect = anchor.getBoundingClientRect();
+    const set = (v) => { if (graphAll === v) return; graphAll = v; local.set('scmGraphAll', v); loadGraph({ force: true }); };
+    contextMenu(rect.left, rect.bottom + 2, [
+      { label: 'Auto', checked: !graphAll, onSelect: () => set(false) },
+      { label: 'All Branches', checked: graphAll, onSelect: () => set(true) },
+    ]);
+  }
+
+  function netItems() {
+    if (!canNet()) return [];
+    const off = !!netBusy;
+    return [
+      { label: 'Pull', disabled: off, onSelect: () => net('pull') },
+      { label: 'Push', disabled: off, onSelect: () => net('push') },
+      { label: 'Sync', disabled: off, onSelect: () => net('sync') },
+      { label: 'Fetch', disabled: off, onSelect: () => net('fetch') },
+    ];
+  }
+
+  function graphMenu(anchor) {
+    const rect = anchor.getBoundingClientRect();
+    contextMenu(rect.left, rect.bottom + 2, [
+      { label: 'Show All Branches', checked: graphAll, onSelect: () => { graphAll = !graphAll; local.set('scmGraphAll', graphAll); loadGraph({ force: true }); } },
+      'sep',
+      ...netItems(),
+      'sep',
+      { label: 'Refresh', onSelect: () => loadGraph({ force: true }) },
+    ]);
+  }
+
+  function commitRowMenu(c, x, y) {
+    contextMenu(x, y, [
+      { label: 'Copy Commit ID', onSelect: () => copy(c.hash) },
+      { label: 'Copy Commit Message', onSelect: () => copy(String(c.subject || '')) },
+    ]);
+  }
+
+  /** Fetch / Pull / Push / Sync of the current repository (one at a time). */
+  async function net(op) {
+    const spec = NET[op];
+    const r = currentRepo();
+    if (!spec || !r || netBusy || !canNet()) return undefined;
+    const p = {};
+    if (model.repos.length > 1) p.root = r.root;
+    netBusy = op;
+    renderGraph();
+    try {
+      return await callT(wb, spec.m, p, NET_TIMEOUT_MS);
+    } catch (err) {
+      netFailed(op, err, r);
+      return undefined;
+    } finally {
+      netBusy = '';
+      renderGraph();
+      model.refreshSoon();
+      loadGraph({ force: true });
+    }
+  }
+
+  function netFailed(op, err, r) {
+    const code = err && err.code;
+    const text = errText(err).replace(/^./, (ch) => ch.toUpperCase());
+    if (code === 'E_NOUPSTREAM') {
+      notify(`${text}.`.replace(/\.\.$/, '.'), 'info', { actions: [{ label: 'Push', run: () => net('push') }] });
+    } else if (code === 'E_NOREMOTE') {
+      const actions = canPublish(wb) ? [{ label: 'Publish to GitHub…', run: () => publishRepo(wb, r.root) }] : [];
+      notify(`${text}.`.replace(/\.\.$/, '.'), 'info', { actions });
+    } else if (code === 'E_REJECTED') {
+      notify(`${text}.`.replace(/\.\.$/, '.'), 'warning', { actions: [{ label: 'Sync', run: () => net('sync') }] });
+    } else if (code === 'E_DIVERGED' || code === 'E_DIRTY') {
+      notify(`${text}.`.replace(/\.\.$/, '.'), 'warning');
+    } else {
+      reportError(err, `Git: ${NET[op].label} failed`);
     }
   }
 
@@ -1454,10 +1861,42 @@ function mountScm(wb, container, model, ctx, sx) {
         wb.app && wb.app.syncPeers ? { label: 'Get Directly from an Online PC…', onSelect: () => ops.liveGet(repo.root) } : null,
         { label: 'Undo Get', disabled: !(sr.lastGet && sr.lastGet.undoable), onSelect: () => ops.undoGet() });
     }
+    items.push(...syncMenuItems(repo, sr));
+    const remote = netItems();
+    if (remote.length) items.push('sep', ...remote);
     items.push('sep',
-      { label: 'Refresh', onSelect: () => { model.refresh(); if (sx.model) sx.model.refresh({ fetch: true }); } },
+      { label: 'Refresh', onSelect: refreshAll },
       { label: 'Collapse All', onSelect: () => tree.expandAll(false) });
     contextMenu(r.left, r.bottom + 2, items.filter(Boolean));
+  }
+
+  /**
+   * Upload/Get items that used to be standing hints above Changes: turning it on, the server's state,
+   * Get directly when nothing was uploaded. Nothing while Upload/Get is not in this window.
+   */
+  function syncMenuItems(repo, sr) {
+    if (!ops.syncOn() || !repo || repoError(repo) || !sx.model) return [];
+    const s = sx.model.status;
+    const k = s && s.key ? s.key.state : '';
+    if (k === 'none' || k === 'error') {
+      return ['sep', { label: 'Turn On Upload/Get…', onSelect: ops.openWelcome }];
+    }
+    if (k !== 'set') return [];
+    const items = [];
+    const live = !!(wb.app && wb.app.syncPeers);
+    if (live && !sr) items.push({ label: 'Get Directly from an Online PC…', onSelect: () => ops.liveGet(repo.root) });
+    const server = (s && s.server) || {};
+    const st = sx.lib.serverText(server);
+    const why = sr && sr.ok === false && sr.reason ? `${sr.reason}.`.replace(/\.\.$/, '.') : '';
+    const none = sr && Array.isArray(sr.streams) && !sr.streams.length ? 'No uploads from your other PCs.' : '';
+    const text = [st, why, none].filter(Boolean).join(' ');
+    if (text) {
+      items.push({
+        label: 'Upload/Get Status…',
+        onSelect: () => notify(text, 'info', { actions: [{ label: 'Open Welcome', run: ops.openWelcome }] }),
+      });
+    }
+    return items.length ? ['sep', ...items] : [];
   }
 
   async function getAllPicked() {
@@ -1467,7 +1906,10 @@ function mountScm(wb, container, model, ctx, sx) {
 
   function autoGrow() {
     input.style.height = 'auto';
-    input.style.height = `${Math.min(134, Math.max(26, input.scrollHeight + 2))}px`;
+    const want = input.scrollHeight + 2;
+    input.style.height = `${Math.min(134, Math.max(26, want))}px`;
+    // No scroll bar in a one-line box (VS Code's input has none until it is full).
+    input.style.overflowY = want > 134 ? 'auto' : 'hidden';
   }
 
   input.addEventListener('input', () => {
@@ -1479,6 +1921,7 @@ function mountScm(wb, container, model, ctx, sx) {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); commit(); }
   });
   commitBtn.addEventListener('click', () => commit());
+  commitDrop.addEventListener('click', (e) => { e.stopPropagation(); commitMenu(commitSplit); });
 
   const off = model.on(() => { if (visible) rebuild(); });
   // Upload/Get: rebuild on the sync model's changes and on pending long operations (desktop app only).
@@ -1518,7 +1961,7 @@ export function register(wb) {
 }
 
 function registerImpl(wb) {
-  ensureCss();
+  ensureScmCss();
   useShell(wb);
   const model = gitModel(wb);
   let view = null;

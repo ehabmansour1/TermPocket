@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use tauri_plugin_window_state::StateFlags;
 use termpocket_desktop_core::engine::{self, EngineSetup, HostMode, HostStatus, Supervisor};
 use termpocket_desktop_core::ghtoken;
 use termpocket_desktop_core::machines::{self, Machine, LOCAL_ID};
@@ -650,7 +651,13 @@ fn second_launch(app: &AppHandle, args: Vec<String>, cwd: String) {
 fn run_host(mode: Mode) {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(second_launch))
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        // Editor windows draw their own title bar on Windows (wins.rs): a state saved by an older
+        // version (decorated) must not bring the native title bar back.
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(StateFlags::all().difference(StateFlags::DECORATIONS))
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
