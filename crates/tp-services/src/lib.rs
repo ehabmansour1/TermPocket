@@ -5,7 +5,10 @@
 //! `workspace.*`, `state.*` and `buffer.*` calls over that pipe. `tp-svc` runs them alone, for
 //! the conformance suite.
 
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 mod auth;
 mod buffer;

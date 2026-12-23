@@ -207,7 +207,10 @@ struct Item {
 fn list_dir(dir: &Path, input: &str, shown: &str, dirs_only: bool) -> SvcResult {
     let meta = std::fs::metadata(dir).map_err(|e| SvcError::io("list", input, &e))?;
     if !meta.is_dir() {
-        return Err(SvcError::new("E_NOTDIR", format!("{input} is not a folder")));
+        return Err(SvcError::new(
+            "E_NOTDIR",
+            format!("{input} is not a folder"),
+        ));
     }
     let entries = std::fs::read_dir(dir).map_err(|e| SvcError::io("list", input, &e))?;
     let deadline = Instant::now() + LIST_DEADLINE;

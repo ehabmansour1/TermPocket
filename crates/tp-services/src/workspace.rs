@@ -140,7 +140,13 @@ pub fn load(core: &Core, ws: &str) -> Result<Workspace, SvcError> {
     };
     let dir = core.workspaces_dir().join(ws);
     let id = ws.to_string();
-    Ok(Workspace::new(id, meta.roots, meta.name, meta.machine_id, dir))
+    Ok(Workspace::new(
+        id,
+        meta.roots,
+        meta.name,
+        meta.machine_id,
+        dir,
+    ))
 }
 
 /// Opens a folder: canonical root, `ws`, `meta.json`, the top of Recent, the registry. Every

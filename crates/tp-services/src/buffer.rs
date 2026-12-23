@@ -277,14 +277,7 @@ pub fn drop_buffer(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     Ok(Value::Bool(true))
 }
 
-fn emit_changed(
-    core: &Core,
-    ws: &str,
-    caller: &Caller,
-    path: &str,
-    op: &str,
-    saved_at: u64,
-) {
+fn emit_changed(core: &Core, ws: &str, caller: &Caller, path: &str, op: &str, saved_at: u64) {
     let by = json!({"client": caller.client, "device": caller.device});
     let payload = json!({
         "path": path,

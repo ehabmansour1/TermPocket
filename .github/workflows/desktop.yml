@@ -272,9 +272,12 @@ jobs:
         run: npm run test:conformance
 
       # ci.yml only runs these on main / pull requests; the desktop branch needs them too.
+      # The agent tests target Windows (ci.yml runs them there only). On macOS some PTY tests time out and
+      # one can hang, so they are informational there and capped at 10 minutes.
       - name: Agent unit tests
         working-directory: agent
         continue-on-error: ${{ runner.os == 'macOS' }}
+        timeout-minutes: ${{ runner.os == 'macOS' && 10 || 20 }}
         run: npm test
 
       - name: PWA static check

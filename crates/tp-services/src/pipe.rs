@@ -322,7 +322,8 @@ where
             Ok(Some(())) => {}
             Ok(None) => return,
             Err(e) => {
-                ctx.core.log(&format!("engine link {} failed: {e}", ctx.link));
+                ctx.core
+                    .log(&format!("engine link {} failed: {e}", ctx.link));
                 return;
             }
         }
@@ -330,7 +331,8 @@ where
             continue;
         }
         let Ok(msg) = serde_json::from_slice::<Value>(&buf) else {
-            ctx.core.log(&format!("engine link {} sent invalid JSON", ctx.link));
+            ctx.core
+                .log(&format!("engine link {} sent invalid JSON", ctx.link));
             return;
         };
         on_message(ctx, &msg);

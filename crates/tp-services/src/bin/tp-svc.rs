@@ -1,7 +1,10 @@
 //! `tp-svc --config <dir> --data <dir> [--pipe <name>]`: runs the file services alone (for the
 //! conformance suite). Prints the handoff line, then runs until stdin closes.
 
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;

@@ -224,7 +224,9 @@ fn is_temp_name(path: &Path) -> bool {
     }
     let tag = name.get(n - 16..n - 12);
     let hex = name.get(n - 12..n - 4).unwrap_or_default();
-    let lower_hex = hex.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+    let lower_hex = hex
+        .iter()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
     tag == Some(b".tp-".as_slice()) && lower_hex
 }
 
@@ -447,10 +449,19 @@ mod tests {
         let cases = [
             (EventKind::Create(CreateKind::File), Some(Kind::Created)),
             (EventKind::Remove(RemoveKind::File), Some(Kind::Deleted)),
-            (EventKind::Modify(ModifyKind::Data(DataChange::Content)), Some(Kind::Changed)),
+            (
+                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                Some(Kind::Changed),
+            ),
             (EventKind::Modify(ModifyKind::Any), Some(Kind::Changed)),
-            (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), Some(Kind::Any)),
-            (EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)), None),
+            (
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                Some(Kind::Any),
+            ),
+            (
+                EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+                None,
+            ),
             (EventKind::Access(AccessKind::Any), None),
             (EventKind::Any, Some(Kind::Any)),
             (EventKind::Other, Some(Kind::Any)),
@@ -521,7 +532,8 @@ mod tests {
 
         let mut many = Classified::default();
         for i in 0..=MAX_CHANGES {
-            many.changes.push((root.join(format!("f{i}")), Kind::Changed));
+            many.changes
+                .push((root.join(format!("f{i}")), Kind::Changed));
         }
         pending.add(many);
         assert!(pending.overflow && pending.changes.is_empty());

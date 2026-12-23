@@ -1294,7 +1294,9 @@ mod tests {
         assert_eq!(repo_rel("sub", ""), "sub");
         assert_eq!(repo_rel("sub", "a"), "sub/a");
         assert_eq!(pathspec(""), ".");
-        assert!(is_missing("fatal: path 'x' exists on disk, but not in 'HEAD'"));
+        assert!(is_missing(
+            "fatal: path 'x' exists on disk, but not in 'HEAD'"
+        ));
         assert!(is_missing("fatal: invalid object name 'HEAD'."));
         assert!(!is_missing("fatal: unable to read 0123"));
     }
