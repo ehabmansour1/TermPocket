@@ -19,17 +19,25 @@
 // Options:
 //   --out <dir>       output folder (default apps/desktop/resources/engine)
 //   --node <file>     Node binary to bundle (default: env TERMPOCKET_ENGINE_NODE, else this Node)
-//   --arch <x64|arm64>  fail unless the bundled Node is this architecture (CI passes the target's)
+//   --arch <x64|arm64>  the target architecture (CI passes it); default: this machine's
 //   --no-install      copy agent/node_modules from this checkout instead of running npm ci
 //                     (offline local builds; the checkout's modules must match this OS/arch)
 //
 // node-pty: @lydell/node-pty ships its native code as per-platform optionalDependencies with no
-// install script, so `npm ci --ignore-scripts` on the target OS/arch picks the right prebuild. The
-// engine cannot be staged for another OS or architecture than the one this runs on.
+// install script, so `npm ci --ignore-scripts` on the target OS/arch picks the right prebuild.
+//
+// Cross-architecture (macOS only): `--arch arm64` on an Intel Mac (or `--arch x64` on Apple
+// Silicon) stages the other architecture. GitHub's Apple Silicon runners are often unavailable, so
+// CI builds the arm64 app on the Intel runner. The Node runtime is then downloaded from nodejs.org
+// (the version running this script, checked against SHASUMS256.txt), `npm ci` gets --os/--cpu so it
+// installs the target's node-pty prebuild, and the Mach-O headers of node, pty.node and
+// spawn-helper are checked. Nothing of the other architecture can run here, so the load probe is
+// skipped (and CI skips the engine smoke test for that job). Other OSes cannot be staged.
 //
 // Node built-ins only.
 
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,6 +48,7 @@ const ROOT = resolve(DESKTOP, '..', '..');
 const AGENT = join(ROOT, 'agent');
 const WEB = join(ROOT, 'web');
 const IS_WIN = process.platform === 'win32';
+const ARCHES = new Set(['x64', 'arm64']);
 
 class StageError extends Error {}
 /** Abort staging: the half-built folder is removed and the script exits 1. */
@@ -121,7 +130,7 @@ function runtimePackages(agentDir) {
   return keep;
 }
 
-function prune(agentDir) {
+function prune(agentDir, target) {
   const nodeModules = join(agentDir, 'node_modules');
   const keep = runtimePackages(agentDir);
   for (const d of readdirSync(nodeModules, { withFileTypes: true })) {
@@ -145,7 +154,7 @@ function prune(agentDir) {
   // Prebuilds for other platforms (only when node_modules was copied from a checkout).
   const lydell = join(nodeModules, '@lydell');
   if (existsSync(lydell)) {
-    const keep = `node-pty-${process.platform}-${process.arch}`;
+    const keep = `node-pty-${target}`;
     for (const name of readdirSync(lydell)) {
       if (name.startsWith('node-pty-') && name !== keep) rmSync(join(lydell, name), { recursive: true, force: true });
     }
@@ -153,8 +162,7 @@ function prune(agentDir) {
 }
 
 /** node-pty prebuild of this OS/arch; returns problems (empty = fine). Makes helpers executable. */
-function checkPtyPrebuild(nodeModules) {
-  const id = `${process.platform}-${process.arch}`;
+function checkPtyPrebuild(nodeModules, id) {
   const dir = join(nodeModules, '@lydell', `node-pty-${id}`, 'prebuilds', id);
   const want = IS_WIN ? ['conpty.node', 'conpty_console_list.node', 'conpty/conpty.dll', 'conpty/OpenConsole.exe'] : ['pty.node', 'spawn-helper'];
   const missing = want.filter((f) => !existsSync(join(dir, ...f.split('/'))));
@@ -162,7 +170,45 @@ function checkPtyPrebuild(nodeModules) {
   return missing.map((f) => `@lydell/node-pty-${id}/prebuilds/${id}/${f} is missing`);
 }
 
-function main() {
+/** CPU of a thin 64-bit Mach-O file: 'arm64', 'x64', or null (anything else). */
+function machoArch(file) {
+  const b = readFileSync(file).subarray(0, 8);
+  if (b.length < 8 || b.readUInt32LE(0) !== 0xfeedfacf) return null;
+  return { 0x0100000c: 'arm64', 0x01000007: 'x64' }[b.readUInt32LE(4)] ?? null;
+}
+
+/**
+ * Downloads the official macOS Node binary `version` for `arch` into `dir`, verified against the
+ * release's SHASUMS256.txt. Returns the path of its bin/node.
+ */
+async function downloadNode(version, arch, dir) {
+  const name = `node-${version}-darwin-${arch}`;
+  const base = `https://nodejs.org/dist/${version}`;
+  const get = async (url) => {
+    const res = await fetch(url);
+    if (!res.ok) fail(`GET ${url}: HTTP ${res.status}`);
+    return Buffer.from(await res.arrayBuffer());
+  };
+  const sums = (await get(`${base}/SHASUMS256.txt`)).toString('utf8');
+  const want = sums
+    .split('\n')
+    .map((line) => line.trim().split(/\s+/))
+    .find((parts) => parts[1] === `${name}.tar.gz`)?.[0];
+  if (!want) fail(`${name}.tar.gz is not listed in ${base}/SHASUMS256.txt`);
+  const tarball = await get(`${base}/${name}.tar.gz`);
+  const got = createHash('sha256').update(tarball).digest('hex');
+  if (got !== want) fail(`${name}.tar.gz: sha256 ${got}, expected ${want}`);
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const archive = join(dir, `${name}.tar.gz`);
+  writeFileSync(archive, tarball);
+  const r = spawnSync('tar', ['-xzf', archive, '-C', dir, `${name}/bin/node`], { stdio: 'inherit' });
+  if (r.status !== 0) fail(`tar could not extract ${name}/bin/node`);
+  log(`downloaded ${name}.tar.gz (sha256 ${got.slice(0, 16)}..., matches SHASUMS256.txt)`);
+  return join(dir, name, 'bin', 'node');
+}
+
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const version = appVersion();
 
@@ -170,12 +216,27 @@ function main() {
   if (!existsSync(join(WEB, 'vendor', 'xterm.js')) || !existsSync(join(WEB, 'vendor', 'monaco', 'vs', 'loader.js'))) {
     fail('web/vendor is incomplete (xterm.js, Monaco): run npm ci in agent/ first.');
   }
-  if (!existsSync(opts.node)) fail(`Node binary not found: ${opts.node}`);
+  if (opts.arch && !ARCHES.has(opts.arch)) fail(`--arch must be x64 or arm64 (got ${opts.arch})`);
+  const targetArch = opts.arch || process.arch;
+  const cross = targetArch !== process.arch;
+  if (cross && process.platform !== 'darwin') fail(`cannot stage ${targetArch} on ${process.platform}-${process.arch}: cross-architecture staging is macOS only`);
+  if (cross && opts.node !== process.execPath) fail('--node / TERMPOCKET_ENGINE_NODE cannot be combined with a cross-architecture --arch (the runtime is downloaded)');
+  if (cross && !opts.install) fail("--no-install cannot be combined with a cross-architecture --arch (the checkout holds this machine's prebuild)");
+  const target = `${process.platform}-${targetArch}`;
 
-  const node = nodeInfo(opts.node);
-  if (node.platform !== process.platform) fail(`${opts.node} is for ${node.platform}, this is ${process.platform}`);
-  if (node.arch !== process.arch) fail(`${opts.node} is ${node.arch} but this Node is ${process.arch}: node-pty would get the wrong prebuild`);
-  if (opts.arch && node.arch !== opts.arch) fail(`the bundled Node is ${node.arch}, expected ${opts.arch} (--arch)`);
+  let node;
+  if (cross) {
+    log(`cross-architecture staging: ${process.platform}-${process.arch} -> ${target}`);
+    opts.node = await downloadNode(process.version, targetArch, join(DESKTOP, 'resources', '.node-download'));
+    const arch = machoArch(opts.node);
+    if (arch !== targetArch) fail(`the downloaded Node is ${arch ?? 'not a thin Mach-O 64 binary'}, expected ${targetArch}`);
+    node = { version: process.version, platform: process.platform, arch: targetArch };
+  } else {
+    if (!existsSync(opts.node)) fail(`Node binary not found: ${opts.node}`);
+    node = nodeInfo(opts.node);
+    if (node.platform !== process.platform) fail(`${opts.node} is for ${node.platform}, this is ${process.platform}`);
+    if (node.arch !== process.arch) fail(`${opts.node} is ${node.arch} but this Node is ${process.arch}: node-pty would get the wrong prebuild`);
+  }
   if (Number(node.version.slice(1).split('.')[0]) < 20) fail(`Node ${node.version} is too old (the agent needs >= 20)`);
 
   // Build next to the target, then swap it in: an interrupted run never leaves a half-staged tree.
@@ -197,8 +258,10 @@ function main() {
     for (const f of ['package.json', 'package-lock.json']) cpSync(join(AGENT, f), join(agent, f));
     const nodeModules = join(agent, 'node_modules');
     if (opts.install) {
-      log('npm ci --omit=dev --ignore-scripts in the staged agent');
-      run(IS_WIN ? 'npm.cmd' : 'npm', ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], agent);
+      // --os/--cpu make npm install the target's optional dependencies (the node-pty prebuild).
+      const platformArgs = cross ? [`--os=${process.platform}`, `--cpu=${targetArch}`] : [];
+      log(['npm ci --omit=dev --ignore-scripts', ...platformArgs, 'in the staged agent'].join(' '));
+      run(IS_WIN ? 'npm.cmd' : 'npm', ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', ...platformArgs], agent);
     } else {
       if (!existsSync(join(AGENT, 'node_modules', 'ws'))) fail('--no-install: agent/node_modules is missing (run npm ci in agent/)');
       // monaco-editor alone is ~100 MB: leave it out of the copy (prune() drops the rest).
@@ -210,11 +273,29 @@ function main() {
         filter: (src) => !skip.has(rel(join(AGENT, 'node_modules'), src).split('/')[0]),
       });
     }
-    prune(agent);
+    prune(agent, target);
 
-    const problems = checkPtyPrebuild(nodeModules);
-    // Load the native module with the bundled Node, from the staged folder.
-    const probe = spawnSync(
+    const problems = checkPtyPrebuild(nodeModules, target);
+    if (cross) {
+      // Nothing of the other architecture runs here: check the prebuild's binaries instead.
+      if (problems.length) fail(`${problems.join('; ')} (did npm honour --cpu=${targetArch}?)`);
+      const dir = join(nodeModules, '@lydell', `node-pty-${target}`, 'prebuilds', target);
+      for (const f of ['pty.node', 'spawn-helper']) {
+        const arch = machoArch(join(dir, f));
+        if (arch !== targetArch) fail(`@lydell/node-pty-${target}/prebuilds/${target}/${f} is ${arch ?? 'not a thin Mach-O 64 binary'}, expected ${targetArch}`);
+        // Apple Silicon kills arm64 code without a valid signature: ad-hoc sign it unless it has one.
+        if (spawnSync('codesign', ['--verify', join(dir, f)]).status !== 0) {
+          run('codesign', ['--force', '--sign', '-', join(dir, f)], dir);
+          log(`ad-hoc signed ${f}`);
+        }
+      }
+      if (spawnSync('codesign', ['--verify', opts.node]).status !== 0) fail(`the downloaded Node has no valid signature (${opts.node})`);
+      warn(`cross-architecture build: the node-pty ${target} prebuild is staged and is ${targetArch}, but it was not loaded (no ${targetArch} CPU here)`);
+    }
+    // Load the native module with the bundled Node, from the staged folder (not possible cross-arch).
+    const probe = cross
+      ? { status: 0 }
+      : spawnSync(
       join(tmp, nodeName),
       ['-e', "const p=require('@lydell/node-pty');require('ws');require('qrcode-terminal');if(typeof p.spawn!=='function')throw new Error('node-pty has no spawn');"],
       { cwd: agent, encoding: 'utf8' },
@@ -224,7 +305,7 @@ function main() {
       // macOS hosting is gated separately (smoke-engine.mjs): the app still ships as editor + client.
       if (process.platform === 'darwin') problems.forEach(warn);
       else fail(problems.join('; '));
-    } else log(`node-pty ${process.platform}-${process.arch} prebuild loads`);
+    } else if (!cross) log(`node-pty ${target} prebuild loads`);
 
     // 3. The web app the engine serves to phones and browsers (all of it, with vendor/).
     cpSync(WEB, join(tmp, 'web'), { recursive: true, dereference: true });
@@ -251,9 +332,7 @@ function main() {
   log(`${files.length} files, ${(bytes / 1048576).toFixed(1)} MB in ${rel(ROOT, out) || out}/ (engine ${version})`);
 }
 
-try {
-  main();
-} catch (err) {
+main().catch((err) => {
   console.error(`stage-resources: ${err instanceof StageError ? err.message : err.stack || err}`);
   process.exit(1);
-}
+});

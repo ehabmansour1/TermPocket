@@ -7,10 +7,16 @@ name: Desktop
 # (resources/engine/: node, agent + production node_modules, web/), an engine smoke test with the
 # macOS PTY gate, clippy -D warnings, the Rust unit tests, then the installer as an artifact:
 #   Windows x64     NSIS installer (unsigned)
-#   macOS arm64     disk image (ad-hoc signed)
+#   macOS arm64     disk image (ad-hoc signed), cross-built on the Intel runner (see below)
 #   macOS x64       disk image (ad-hoc signed; Intel runner, allowed to fail)
 # One disk image per architecture: the bundled node binary and the node-pty prebuild are per-arch,
 # so there is no universal build while Node is bundled (until M7).
+#
+# Apple Silicon: GitHub's arm64 macOS runners (macos-latest) sat queued for hours or were cancelled
+# for capacity on this repo, so the arm64 app is cross-built on macos-15-intel: rustc targets
+# aarch64-apple-darwin, and stage-resources downloads the arm64 Node and node-pty prebuild and checks
+# their Mach-O headers. Nothing arm64 can run there, so that job skips the engine smoke test and the
+# Rust tests (the x64 job runs them on the same code). Back to a native runner once they schedule.
 #
 # TODO(updater): sign update bundles with a minisign key from secrets (TAURI_SIGNING_PRIVATE_KEY /
 # TAURI_SIGNING_PRIVATE_KEY_PASSWORD) and publish latest.json with the GitHub release, once
@@ -57,12 +63,14 @@ jobs:
             bundle: |
               target/release/bundle/nsis/*.exe
           - name: macOS arm64
-            os: macos-latest
+            os: macos-15-intel
             arch: arm64
+            target: aarch64-apple-darwin
+            cross: true
             artifact: termpocket-macos-arm64
             experimental: false
             bundle: |
-              target/release/bundle/dmg/*.dmg
+              target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - name: macOS x64
             os: macos-15-intel
             arch: x64
@@ -73,8 +81,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # This Node is also the runtime bundled into the app (stage-resources copies its binary), so it
-      # must match the target architecture: each job builds natively on its own runner.
+      # This Node is also the runtime bundled into the app (stage-resources copies its binary), except
+      # in the cross-built arm64 job, where stage-resources downloads the same version for arm64.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -93,6 +101,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: ${{ matrix.target || '' }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -124,17 +133,20 @@ jobs:
       # and SIGTERM. Includes the macOS PTY gate: on macOS a PTY failure is a warning in the job
       # summary (the Mac build then ships as editor + client only until M5), not a failed build.
       - name: Engine smoke test (and macOS PTY gate)
+        if: ${{ !matrix.cross }}
         working-directory: apps/desktop
         timeout-minutes: 10
         run: node scripts/smoke-engine.mjs --pty-gate auto
 
+      # In the cross job clippy checks the arm64 target (it compiles, nothing runs); the tests are skipped.
       - name: cargo clippy
         id: clippy
         continue-on-error: true
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -- -D warnings
 
       - name: cargo test
         id: test
+        if: ${{ !matrix.cross }}
         continue-on-error: true
         run: cargo test --workspace
 
@@ -142,7 +154,7 @@ jobs:
       # would stage both again).
       - name: Build the app and its installer
         working-directory: apps/desktop
-        run: npm run tauri -- build
+        run: npm run tauri -- build ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
       # `TermPocket migrate --dry-run` against a fabricated legacy install (old tasks, old folder): it
       # must exit 0, write the report and change nothing.
