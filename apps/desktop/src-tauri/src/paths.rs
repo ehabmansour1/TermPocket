@@ -212,7 +212,12 @@ mod tests {
         assert_eq!(p.data_dir, PathBuf::from("D:/tpdata"));
 
         // Pre-rename variable, no APPDATA / LOCALAPPDATA: derived from the profile.
-        let env = env_of(&[("USERPROFILE", "C:/u"), ("VSCONTROL_HOME", "D:/o")]);
+        // HOME too: home_dir() reads HOME when the tests run on macOS.
+        let env = env_of(&[
+            ("USERPROFILE", "C:/u"),
+            ("HOME", "C:/u"),
+            ("VSCONTROL_HOME", "D:/o"),
+        ]);
         let p = windows_paths(&env);
         assert_eq!(p.config_dir, PathBuf::from("D:/o"));
         let local = Path::new("C:/u").join("AppData").join("Local");

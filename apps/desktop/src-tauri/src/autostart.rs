@@ -152,8 +152,8 @@ pub fn decode_output(bytes: &[u8]) -> String {
     if !utf16 {
         return String::from_utf8_lossy(bytes).into_owned();
     }
-    let pairs = bytes.chunks_exact(2);
-    let units: Vec<u16> = pairs.map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = pairs.iter().map(|c| u16::from_le_bytes(*c)).collect();
     let text = String::from_utf16_lossy(&units);
     text.trim_start_matches('\u{feff}').to_string()
 }
