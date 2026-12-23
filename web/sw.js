@@ -18,7 +18,7 @@
  * Monaco files in the old Monaco cache are moved into the new one first (no second 4.6 MB download).
  */
 
-const VERSION = 'v12'; // - js/desktop.js; + js/wb/source.js, js/wb/source-vscode.js (workbench source seam)
+const VERSION = 'v13'; // + js/device.js, js/wb/backend.js, js/wb/folders.js (folders without VS Code)
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
@@ -34,6 +34,7 @@ const CORE = [
   'styles.css',
   'manifest.webmanifest',
   'js/conn.js',
+  'js/device.js',
   'js/pair.js',
   'js/ui.js',
   'js/icons.js',
@@ -53,6 +54,8 @@ const CORE = [
   'js/wb/shell.js',
   'js/wb/source.js',
   'js/wb/source-vscode.js',
+  'js/wb/backend.js',
+  'js/wb/folders.js',
   'js/wb/base.js',
   'js/wb/explorer.js',
   'js/wb/tabs.js',

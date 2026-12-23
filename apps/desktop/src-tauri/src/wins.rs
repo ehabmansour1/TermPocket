@@ -1,19 +1,29 @@
-//! Windows: editor windows (`wb-<n>`, loading workbench.html) and the pairing window.
+//! Windows: editor windows (loading workbench.html) and the pairing window.
 //!
-//! One editor window shows one machine (and, from M2, one workspace `ws`). Opening one that is
-//! already open focuses it. Each gets `window.__TP_BOOT__ = {machineId, ws}` before its scripts
-//! run. The pairing window ("pair") loads the engine's loopback `/pair` page; no capability names
-//! it, so it can call no command.
+//! One editor window shows one machine and, optionally, one workspace `ws` (a folder). A folder's
+//! window has the fixed label `wb-<machine>-<ws>`, so the window-state plugin keeps its bounds per
+//! folder; a window without a folder is `wb-<n>`. Opening one that is already open focuses it.
+//! Each gets `window.__TP_BOOT__ = {machineId, ws, device}` before its scripts run. The pairing
+//! window ("pair") loads the engine's loopback `/pair` page; no capability names it, so it can call
+//! no command.
 
 use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use termpocket_desktop_core::engine::HostMode;
 use termpocket_desktop_core::machines::LOCAL_ID;
+use termpocket_desktop_core::workspace_window_label;
 
 use crate::{lock, Host};
 
 const PAIR_LABEL: &str = "pair";
 const WORKBENCH: &str = "workbench.html";
+/// A user launch that starts the host waits this long for `start_host`'s decision before it
+/// reopens the last folder (Welcome opens instead when the decision takes longer).
+const DECIDE_WAIT: Duration = Duration::from_secs(5);
+const DECIDE_POLL: Duration = Duration::from_millis(100);
 
 /// An editor window and what it shows.
 pub struct Entry {
@@ -53,9 +63,9 @@ fn latest(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window(&entry.label)
 }
 
-/// The boot script of an editor window.
-fn boot_script(machine: &str, ws: Option<&str>) -> String {
-    let boot = serde_json::json!({ "machineId": machine, "ws": ws });
+/// The boot script of an editor window. `device` is this PC's name (what other devices see).
+fn boot_script(machine: &str, ws: Option<&str>, device: &str) -> String {
+    let boot = serde_json::json!({ "machineId": machine, "ws": ws, "device": device });
     format!("window.__TP_BOOT__ = Object.freeze({boot});")
 }
 
@@ -66,16 +76,37 @@ pub fn open(app: &AppHandle, machine: &str, ws: Option<&str>) -> Result<(), Stri
         return Ok(());
     }
     let host = app.state::<Host>();
-    let n = host.next_window.fetch_add(1, Ordering::Relaxed) + 1;
-    let label = format!("wb-{n}");
+    let label = match ws {
+        Some(ws) => workspace_window_label(machine, ws),
+        None => {
+            let n = host.next_window.fetch_add(1, Ordering::Relaxed) + 1;
+            format!("wb-{n}")
+        }
+    };
+    // A folder's label is fixed: its window may be open without an entry here yet.
+    if let Some(window) = app.get_webview_window(&label) {
+        focus(&window);
+        return Ok(());
+    }
     let url = WebviewUrl::App(WORKBENCH.into());
     let builder = WebviewWindowBuilder::new(app, &label, url)
         .title("TermPocket")
         .inner_size(1280.0, 840.0)
         .min_inner_size(720.0, 480.0)
         .browser_accelerator_keys(false)
-        .initialization_script(boot_script(machine, ws));
-    let window = builder.build().map_err(|e| e.to_string())?;
+        .initialization_script(boot_script(machine, ws, host.pc_name()));
+    let window = match builder.build() {
+        Ok(window) => window,
+        Err(e) => {
+            // Two launches (or a double click on Recent) raced: `find` releases its lock before
+            // `build`, so the other one built this label first. Focus that window instead.
+            let Some(window) = app.get_webview_window(&label) else {
+                return Err(e.to_string());
+            };
+            focus(&window);
+            return Ok(());
+        }
+    };
     let entry = Entry {
         label,
         machine: machine.to_string(),
@@ -86,19 +117,62 @@ pub fn open(app: &AppHandle, machine: &str, ws: Option<&str>) -> Result<(), Stri
     Ok(())
 }
 
-/// "Open TermPocket": focus the last editor window, or open This PC's Welcome.
-pub fn open_any(app: &AppHandle) {
-    if app.try_state::<Host>().is_none() {
-        return;
+/// Opens (or focuses) a window and logs why when that fails.
+pub fn open_logged(app: &AppHandle, machine: &str, ws: Option<&str>) {
+    if let Err(e) = open(app, machine, ws) {
+        let host = app.state::<Host>();
+        host.log(&format!("cannot open a window: {e}"));
     }
+}
+
+/// "Open TermPocket": focus the last editor window; else reopen the last folder of This PC (only
+/// while the engine owns this PC, so the folder's window can work); else This PC's Welcome.
+pub fn open_any(app: &AppHandle) {
+    let Some(host) = app.try_state::<Host>() else {
+        return;
+    };
     if let Some(window) = latest(app) {
         focus(&window);
         return;
     }
-    if let Err(e) = open(app, LOCAL_ID, None) {
-        let host = app.state::<Host>();
+    if host.mode() == HostMode::Legacy || host.services.is_none() {
+        open_logged(app, LOCAL_ID, None);
+        return;
+    }
+    // Recent may name a folder on a slow or unplugged drive, and a user launch that starts the
+    // host comes before `start_host` decides (Deciding): look the folder up and wait for that
+    // decision off the main thread, then build the window on the main thread.
+    let handle = app.clone();
+    let spawned = thread::Builder::new()
+        .name("open-last".into())
+        .spawn(move || open_last(handle));
+    if let Err(e) = spawned {
+        host.log(&format!("cannot look up the last folder: {e}"));
+        open_logged(app, LOCAL_ID, None);
+    }
+}
+
+/// The newest Recent folder of This PC whose root still exists, opened while the engine owns this
+/// PC; else Welcome.
+fn open_last(app: AppHandle) {
+    let host = app.state::<Host>();
+    let last = host.services.as_ref().and_then(|s| s.last_workspace());
+    let usable = last.filter(|_| managed_after_start(&host));
+    let ws = usable.map(|folder| folder.ws);
+    let handle = app.clone();
+    let show = move || open_logged(&handle, LOCAL_ID, ws.as_deref());
+    if let Err(e) = app.run_on_main_thread(show) {
         host.log(&format!("cannot open a window: {e}"));
     }
+}
+
+/// Whether the engine owns this PC, waiting (at most `DECIDE_WAIT`) while the host still decides.
+fn managed_after_start(host: &Host) -> bool {
+    let deadline = Instant::now() + DECIDE_WAIT;
+    while host.mode() == HostMode::Deciding && Instant::now() < deadline {
+        thread::sleep(DECIDE_POLL);
+    }
+    host.mode() == HostMode::Managed
 }
 
 /// "Pair a device…": the engine's pairing page (QR code) in its own window.

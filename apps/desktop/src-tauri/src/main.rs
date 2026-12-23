@@ -1,6 +1,7 @@
 // TermPocket: one program. `--background` (autostart) is the host: tray, the engine (the Node
-// agent, hidden), migration of a legacy install. A normal launch opens an editor window in the
-// running host, or becomes the host and opens one. `migrate --dry-run` / `--revert` run and exit.
+// agent, hidden), the file services (tp-services, in-process), migration of a legacy install. A
+// normal launch opens an editor window in the running host, or becomes the host and opens one;
+// `open <folder>` opens that folder's window. `migrate --dry-run` / `--revert` run and exit.
 // See apps/desktop/README.md.
 
 // No console window next to the app in release builds on Windows.
@@ -12,24 +13,43 @@ mod wins;
 
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use termpocket_desktop_core::engine::{self, EngineSetup, HostMode, HostStatus, Supervisor};
 use termpocket_desktop_core::machines::{self, Machine, LOCAL_ID};
 use termpocket_desktop_core::paths::{self, Paths};
 use termpocket_desktop_core::{append_log, autostart, migrate, migration_info, Mode};
+use tp_services::OpenedFolder;
 
 /// The event every window gets when host-status changes.
 pub const STATUS_EVENT: &str = "host-status";
+/// Sent to every window before Quit stops the engine: the folder windows back up their unsaved
+/// files (hot exit) and flush their state while the engine can still carry them to the services.
+pub const BEFORE_QUIT_EVENT: &str = "tp-before-quit";
+/// How long Quit waits for those backups when a folder window is open.
+const BACKUP_GRACE: Duration = Duration::from_millis(1500);
+
+pub const NO_SERVICES: &str = "File services are not running. Restart TermPocket from the tray.";
+const NOT_MOVED: &str = "Move TermPocket into the app first (Welcome page) to open folders.";
+const STARTING: &str = "TermPocket is still starting: try again in a moment";
+/// The services' error while the engine has not written config.json's machineId yet.
+const MACHINE_UNKNOWN: &str = "the machine id is not known yet";
+/// `open <folder>` at the first launch waits this long for the host to finish starting.
+const OPEN_WAIT: Duration = Duration::from_secs(20);
+const OPEN_POLL: Duration = Duration::from_millis(250);
 
 /// The host's state, managed by Tauri.
 pub struct Host {
     pub paths: Paths,
     pub engine: Supervisor,
+    /// The file services (None when they could not start: folders cannot be opened then).
+    pub services: Option<tp_services::Services>,
     mode: Mutex<HostMode>,
     machines_gate: Mutex<()>,
     pub windows: Mutex<Vec<wins::Entry>>,
@@ -46,10 +66,11 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Host {
-    fn new(paths: Paths, engine: Supervisor) -> Host {
+    fn new(paths: Paths, engine: Supervisor, services: Option<tp_services::Services>) -> Host {
         Host {
             paths,
             engine,
+            services,
             mode: Mutex::new(HostMode::Deciding),
             machines_gate: Mutex::new(()),
             windows: Mutex::new(Vec::new()),
@@ -118,6 +139,12 @@ impl Host {
 
 fn host_log(paths: &Paths, line: &str) {
     append_log(&paths.logs_dir.join("host.log"), line);
+}
+
+/// The file services log to `<logs>/services.log` (rotated like host.log).
+fn services_logger(paths: &Paths) -> tp_services::LogFn {
+    let file = paths.logs_dir.join("services.log");
+    Arc::new(move |line: &str| append_log(&file, line))
 }
 
 /// Tells every window and the tray about the current host status.
@@ -235,16 +262,141 @@ pub fn decline_migration(app: &AppHandle) {
 }
 
 /// Quits the host. Terminals keep running unless `end_terminals`.
+///
+/// Runs off the main thread (the tray's background action, the `app_quit` command): it waits for
+/// the windows' backups, then for the engine.
 pub fn quit(app: &AppHandle, end_terminals: bool) -> Result<(), String> {
     let host = app.state::<Host>();
+    // `app.exit` never fires the windows' close handlers: ask them to back up first, while the
+    // engine still carries the backups to the file services.
+    let _ = app.emit(BEFORE_QUIT_EVENT, ());
+    let editors = app.webview_windows();
+    if editors.keys().any(|label| label.starts_with("wb-")) {
+        thread::sleep(BACKUP_GRACE);
+    }
     if end_terminals {
         let ended = host.engine.end_terminals()?;
         host.log(&format!("ended all terminals: {ended}"));
     }
     host.exiting.store(true, Ordering::Relaxed);
     host.engine.stop();
+    if let Some(services) = &host.services {
+        services.shutdown();
+    }
     app.exit(0);
     Ok(())
+}
+
+// ------------------------------------------------------------------------------------------------
+// Folders of this PC (the file services)
+// ------------------------------------------------------------------------------------------------
+
+/// Why a folder could not be opened.
+pub enum OpenError {
+    /// The host is still starting (deciding who owns this PC, or the machine id is not known yet).
+    Starting(String),
+    /// A legacy agent owns this PC: it has no file services.
+    Legacy,
+    Failed(String),
+}
+
+impl OpenError {
+    pub fn message(self) -> String {
+        match self {
+            OpenError::Starting(text) | OpenError::Failed(text) => text,
+            OpenError::Legacy => NOT_MOVED.into(),
+        }
+    }
+}
+
+/// Opens `dir` in the file services (workspace.open for the host), waiting up to `wait` while the
+/// host is still starting. Blocking: never call it on the main thread.
+pub fn open_in_services(
+    host: &Host,
+    dir: &Path,
+    wait: Duration,
+) -> Result<OpenedFolder, OpenError> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match try_open_folder(host, dir) {
+            Err(OpenError::Starting(_)) if Instant::now() < deadline => thread::sleep(OPEN_POLL),
+            outcome => return outcome,
+        }
+    }
+}
+
+fn try_open_folder(host: &Host, dir: &Path) -> Result<OpenedFolder, OpenError> {
+    let Some(services) = host.services.as_ref() else {
+        return Err(OpenError::Failed(NO_SERVICES.into()));
+    };
+    match host.mode() {
+        HostMode::Deciding => return Err(OpenError::Starting(STARTING.into())),
+        HostMode::Legacy => return Err(OpenError::Legacy),
+        HostMode::Managed => {}
+    }
+    // On a fresh install config.json gets its machineId only when the engine first starts.
+    match services.open_folder(dir) {
+        Ok(folder) => Ok(folder),
+        Err(e) if e.contains(MACHINE_UNKNOWN) => Err(OpenError::Starting(e)),
+        Err(e) => Err(OpenError::Failed(e)),
+    }
+}
+
+/// `open <folder>` (the first launch or a second one): opens or focuses that folder's window. Runs
+/// on its own thread, because at the first launch it races the host's start.
+fn open_folder_window(app: &AppHandle, dir: PathBuf) {
+    let handle = app.clone();
+    let spawned = thread::Builder::new()
+        .name("open-folder".into())
+        .spawn(move || open_folder_now(&handle, &dir));
+    if let (Err(e), Some(host)) = (spawned, app.try_state::<Host>()) {
+        host.log(&format!("cannot open a folder: {e}"));
+    }
+}
+
+/// Waits for the host, opens the folder in the services, then its window on the main thread.
+/// Legacy mode opens Welcome (never a folder window that cannot work); an error opens Welcome too
+/// and says why.
+fn open_folder_now(app: &AppHandle, dir: &Path) {
+    // A second launch can arrive before `setup` manages the host: `state()` would panic (abort).
+    let Some(host) = app.try_state::<Host>() else {
+        return;
+    };
+    let opened = open_in_services(&host, dir, OPEN_WAIT);
+    let handle = app.clone();
+    let shown = match opened {
+        Ok(folder) => {
+            let ws = folder.ws;
+            let show = move || wins::open_logged(&handle, LOCAL_ID, Some(&ws));
+            app.run_on_main_thread(show)
+        }
+        Err(OpenError::Legacy) => {
+            // Welcome says "Move TermPocket into the app to open folders".
+            host.log(&format!("open {}: {NOT_MOVED}", dir.display()));
+            let show = move || wins::open_any(&handle);
+            app.run_on_main_thread(show)
+        }
+        Err(e) => {
+            let text = format!("Could not open {}: {}", dir.display(), e.message());
+            host.log(&text);
+            let show = move || {
+                wins::open_logged(&handle, LOCAL_ID, None);
+                tell_error(&handle, text);
+            };
+            app.run_on_main_thread(show)
+        }
+    };
+    if let Err(e) = shown {
+        host.log(&format!("cannot open a window: {e}"));
+    }
+}
+
+fn tell_error(app: &AppHandle, text: String) {
+    app.dialog()
+        .message(text)
+        .title("TermPocket")
+        .kind(MessageDialogKind::Error)
+        .show(|_| {});
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -281,6 +433,7 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
     }
     let source = engine_source(app);
     let app_version = app.package_info().version.to_string();
+    let services = start_services(&paths, app_version.clone());
     let version = match &source {
         Some(dir) => engine::bundled_version(dir, &app_version),
         None => app_version,
@@ -291,21 +444,48 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
         paths: paths.clone(),
         source,
         version,
+        services_line: services.as_ref().map(|s| s.handoff_line()),
     };
     let supervisor = Supervisor::new(setup, listener);
-    app.manage(Host::new(paths, supervisor));
+    app.manage(Host::new(paths, supervisor, services));
     let host = app.state::<Host>();
     host.log(&format!("host started ({mode:?})"));
     import_m0_machines(&host);
     tray::create(app.handle())?;
-    if *mode == Mode::Window {
-        wins::open_any(app.handle());
+    match mode {
+        Mode::Window => wins::open_any(app.handle()),
+        Mode::Open(dir) => {
+            // Relative to the directory the command was typed in.
+            let cwd = std::env::current_dir().unwrap_or_default();
+            open_folder_window(app.handle(), cwd.join(dir));
+        }
+        _ => {}
     }
     let handle = app.handle().clone();
     std::thread::Builder::new()
         .name("host-start".into())
         .spawn(move || start_host(&handle))?;
     Ok(())
+}
+
+/// Starts the file services (in this process, on their own runtime). Without them the app works
+/// as in M1: terminals and VS Code windows, no folders.
+fn start_services(paths: &Paths, version: String) -> Option<tp_services::Services> {
+    let config = tp_services::Config {
+        config_dir: paths.config_dir.clone(),
+        data_dir: paths.data_dir.clone(),
+        pipe: None,
+        version,
+        log: Some(services_logger(paths)),
+    };
+    match tp_services::start(config) {
+        Ok(services) => Some(services),
+        Err(e) => {
+            eprintln!("TermPocket: file services did not start: {e}");
+            host_log(paths, &format!("file services did not start: {e}"));
+            None
+        }
+    }
 }
 
 /// Decides who owns this PC: the engine, or a legacy agent install that is not moved yet (or that
@@ -334,10 +514,23 @@ fn start_host(app: &AppHandle) {
     }
 }
 
-/// A second launch: open (or focus) a window here, unless it is the autostart one.
-fn second_launch(app: &AppHandle, args: Vec<String>, _cwd: String) {
-    if !args.iter().any(|a| a == "--background") {
-        wins::open_any(app);
+/// A second launch: open (or focus) a window here, unless it is the autostart one. `open <folder>`
+/// opens that folder's window. Runs on the main thread: the work goes to other threads.
+fn second_launch(app: &AppHandle, args: Vec<String>, cwd: String) {
+    // args[0] is the program.
+    let rest = args.get(1..).unwrap_or_default();
+    match termpocket_desktop_core::parse_mode(rest) {
+        Mode::Background => {}
+        Mode::Open(dir) => open_folder_window(app, Path::new(&cwd).join(dir)),
+        _ => {
+            let handle = app.clone();
+            let spawned = thread::Builder::new()
+                .name("open-window".into())
+                .spawn(move || wins::open_any(&handle));
+            if let (Err(e), Some(host)) = (spawned, app.try_state::<Host>()) {
+                host.log(&format!("cannot open a window: {e}"));
+            }
+        }
     }
 }
 
@@ -356,6 +549,8 @@ fn run_host(mode: Mode) {
             commands::window_open,
             commands::pair_open,
             commands::pick_folder,
+            commands::folder_open,
+            commands::reveal,
             commands::autostart_get,
             commands::autostart_set,
             commands::migration_run,
@@ -377,6 +572,9 @@ fn on_event(app: &AppHandle, event: RunEvent) {
             if let Some(host) = app.try_state::<Host>() {
                 host.exiting.store(true, Ordering::Relaxed);
                 host.engine.stop();
+                if let Some(services) = &host.services {
+                    services.shutdown();
+                }
             }
         }
         // macOS: clicking the Dock icon with no window open.
@@ -465,7 +663,7 @@ fn main() {
             eprintln!("{text}");
             2
         }
-        Mode::Window | Mode::Background => {
+        Mode::Window | Mode::Background | Mode::Open(_) => {
             run_host(mode);
             0
         }

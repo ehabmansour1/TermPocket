@@ -88,7 +88,7 @@ export function createTabStrip({ onActivate, onClose, onPin, onReorder, onContex
   return { el: scroller, render };
 }
 
-/** Context menu of a tab. ctx: {key, path, others, toRight, saved, preview, close*, pin, reveal, openOnPc, roots} */
+/** Context menu of a tab. ctx: {key, path, others, toRight, saved, preview, close*, pin, reveal, openOnPc?, roots} */
 export function tabContextMenu(x, y, c) {
   const relative = c.path ? relativeTo(c.path, c.roots) : null;
   contextMenu({ x, y }, [
@@ -102,7 +102,8 @@ export function tabContextMenu(x, y, c) {
     c.path && relative != null && { label: 'Copy Relative Path', kb: 'ctrl+k ctrl+shift+c', onSelect: () => copyText(relative) },
     'sep',
     c.path && { label: 'Reveal in Explorer View', onSelect: c.reveal },
-    c.path && { label: 'Open in VS Code on the PC', onSelect: c.openOnPc },
+    // Only for a VS Code window (the editor passes no openOnPc for the PC's own file services).
+    c.path && typeof c.openOnPc === 'function' && { label: 'Open in VS Code on the PC', onSelect: c.openOnPc },
     'sep',
     { label: 'Keep Open', kb: 'ctrl+k enter', disabled: !c.preview, onSelect: c.pin },
   ]);

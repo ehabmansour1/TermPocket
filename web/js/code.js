@@ -1,5 +1,14 @@
 // Code tab: VS Code window picker, file browser (+breadcrumbs, search), open tabs,
 // problems, command runner and Save all — all relayed through vsc.call (§4.2, §5.2).
+//
+// Folders without VS Code (PROTOCOL §10.7, when the PC advertises the `fs` and `workspace`
+// features):
+//   * desktop layout: the workbench runs on the workspace source (backend.js) for the folder kept in
+//     localStorage['termpocket.code.ws.<machineId>'], with Open Folder (remote picker) and Recent;
+//     localStorage['termpocket.code.source'] = 'vscode' keeps the VS Code window source instead;
+//   * phone layout (this classic view): the window picker also lists the PC's folders; a folder is
+//     the pseudo window 'ws:<ws>', which conn.vsc routes to the native fs.* methods (conn.js). Only
+//     Files and search are shown for it, and files open in the phone editor (safe save, baseHash).
 
 import {
   h, btn, iconBtn, toast, toastError, actionSheet, sheet, promptDialog, confirmDialog, setChildren,
@@ -8,11 +17,24 @@ import {
 } from './ui.js';
 import { icon } from './icons.js';
 import { openEditor } from './editor.js';
+import { isWsWindow } from './conn.js';
+import { deviceName } from './device.js';
+import { createWorkspaceSource } from './wb/backend.js';
+import { pickRemoteFolder, openWorkspace, loadRecent, noFolderViews, cloneRepository, folderName } from './wb/folders.js';
 import { openTermView } from './termview.js';
 import { createDeck } from './deck.js';
 import { isDesktop, onLayoutChange } from './layout.js';
 
 const PANEL_VIEWS = ['tabs', 'problems', 'commands'];
+const SOURCE_PREF = 'termpocket.code.source'; // 'vscode' → the workbench keeps the VS Code window source
+const WS_PREF = 'termpocket.code.ws.';        // + machineId → the folder the workbench shows
+
+/** Raw localStorage (these keys are plain strings, shared with other builds of the app). */
+function lsGet(key) { try { return localStorage.getItem(key); } catch { return null; } }
+function lsSet(key, value) {
+  try { if (value == null || value === '') localStorage.removeItem(key); else localStorage.setItem(key, String(value)); } catch { /* storage unavailable */ }
+}
+const withTimeout = (promise, ms) => Promise.race([promise, new Promise((_, reject) => { setTimeout(() => reject(new Error('timed out')), ms); })]);
 
 const QUICK_COMMANDS = [
   { id: 'workbench.action.files.saveAll', label: 'Save all' },
@@ -26,6 +48,18 @@ const QUICK_COMMANDS = [
 
 export function createCodeTab(panel, app) {
   const { conn, vs } = app;
+  // For the workbench (wb.app): this device's name, the PC's name, Open Folder and Clone.
+  app.deviceName = deviceName();
+  app.machineName = () => (conn.info && conn.info.hostname) || 'the PC';
+  app.openFolder = () => openFolderWb().catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
+  app.clone = () => cloneWb().catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
+  /** The PC can open folders without VS Code (its file services are connected). */
+  const hasFolders = () => {
+    const f = (conn.info && Array.isArray(conn.info.features)) ? conn.info.features : [];
+    return f.includes('fs') && f.includes('workspace');
+  };
+  const wsPrefKey = () => `${WS_PREF}${(conn.info && conn.info.machineId) || ''}`;
+  let recentFolders = null; // workspace.recent, for the classic view's picker
   let windowId = null;
   let sub = store.get('codeSub', 'files');
   // Desktop: Files is always the left pane; the bottom panel shows one of Tabs / Problems / Cmds.
@@ -120,16 +154,194 @@ export function createCodeTab(panel, app) {
     }
   }
 
+  let wbKind = null; // the source the workbench was built with: 'workspace' | 'vscode'
+  let wbWs = null;   // its folder (workspace source), or null
+  const wantWorkspaceSource = () => hasFolders() && lsGet(SOURCE_PREF) !== 'vscode';
+
+  /**
+   * The workbench's source: the workspace source (with the stored folder, or without one) when the
+   * PC can open folders and the user did not choose VS Code; else the VS Code window source.
+   */
+  async function wbSource() {
+    if (!wantWorkspaceSource()) return { kind: 'vscode', ws: null, opts: {} };
+    const key = wsPrefKey();
+    let ws = lsGet(key);
+    if (ws && !/^[0-9a-f]{16}$/.test(ws)) { lsSet(key, null); ws = null; } // not a folder id
+    let info = null;
+    if (ws) {
+      try {
+        info = await conn.request('workspace.info', { ws }, { timeout: 30000 });
+        if (!info || typeof info !== 'object' || (info.ws || info.id) !== ws) info = null;
+      } catch (err) {
+        // Forgotten on the PC (or refused): drop the choice, else every reconnect would rebuild.
+        if (err && (err.code === 'E_NOWS' || err.code === 'E_BADPARAM')) lsSet(key, null);
+        console.warn('[termpocket] workspace.info failed', err && err.message);
+        info = null;
+      }
+    }
+    const factory = createWorkspaceSource({
+      name: () => (conn.info && conn.info.hostname) || 'PC',
+      info,
+      device: app.deviceName,
+      onOpenFolder: () => app.openFolder(),
+      views: info ? [] : noFolderViews({
+        openFolder: () => app.openFolder(),
+        recent: () => loadRecent(conn),
+        openRecent: (id) => switchWbFolder(id),
+        clone: () => app.clone(),
+        useVscode: () => useVscodeSource(),
+      }),
+    });
+    return { kind: 'workspace', ws: info ? String(info.ws || info.id) : null, opts: { source: factory } };
+  }
+
+  /** Commands of the PWA's workbench for folders (File menu, palette). */
+  function registerFolderCommands(w) {
+    if (!hasFolders()) return;
+    const reg = (id, title, fn, o) => { try { w.commands.register(id, title, fn, o); } catch (err) { console.warn('[termpocket] command', id, err); } };
+    if (wbKind === 'workspace') {
+      reg('workbench.action.files.openFolder', 'Open Folder...', () => app.openFolder(), { category: 'File' });
+      reg('termpocket.cloneRepository', 'Clone Repository...', () => app.clone(), { category: 'Git' });
+      reg('termpocket.openThroughVscode', 'Open through a VS Code Window...', () => useVscodeSource(), { category: 'File' });
+      if (wbWs) reg('workbench.action.closeFolder', 'Close Folder', () => switchWbFolder(null), { category: 'File' });
+    } else {
+      reg('termpocket.useWorkspaceSource', 'Back to This PC (Folders and Terminals)', async () => {
+        if (!(await mayLeaveWb())) return;
+        lsSet(SOURCE_PREF, null);
+        await rebuildWb();
+      }, { category: 'File' });
+    }
+  }
+
+  function wbNotify(message, severity = 'info') {
+    if (wb) wb.notify(message, { severity });
+    else if (severity === 'error') toastError(new Error(message));
+    else toast(message);
+  }
+
+  /** Back up the workbench's unsaved editors and state (best effort, bounded) before it goes away. */
+  async function settleWb(w) {
+    const jobs = [];
+    try { if (w.state && typeof w.state.flush === 'function') jobs.push(Promise.resolve(w.state.flush()).catch(() => {})); } catch { /* ignore */ }
+    try {
+      if (w.can('buffers') && w.editors && typeof w.editors.backupAll === 'function') jobs.push(Promise.resolve(w.editors.backupAll({ timeoutMs: 2000 })).catch(() => false));
+    } catch { /* ignore */ }
+    await Promise.race([Promise.all(jobs), new Promise((resolve) => { setTimeout(resolve, 2500); })]);
+  }
+
+  /**
+   * Before the user switches the workbench to another folder or source: unsaved editors that cannot
+   * be backed up on the PC (the VS Code source) are only dropped after a confirmation.
+   */
+  async function mayLeaveWb() {
+    const w = wb;
+    if (!w || !w.editors || typeof w.editors.dirtyCount !== 'function') return true;
+    let dirty = 0;
+    try { dirty = w.editors.dirtyCount(); } catch { dirty = 0; }
+    if (!dirty || w.can('buffers')) return true; // none, or backed up (hot exit) before the switch
+    return confirmDialog({
+      title: 'Discard unsaved changes?',
+      message: `${dirty} file${dirty === 1 ? ' has' : 's have'} unsaved changes that will be lost.`,
+      confirmText: 'Discard', danger: true, iconName: 'alert',
+    });
+  }
+
+  /** Throw the workbench away and build it again (another folder or source). */
+  async function rebuildWb() {
+    const old = wb;
+    wb = null;
+    wbLoading = null;
+    wbKind = null;
+    wbWs = null;
+    if (old) {
+      await settleWb(old);
+      try { old.dispose(); } catch (err) { console.warn('[termpocket] workbench dispose failed', err); }
+    }
+    if (visible && wbActive()) showWb();
+  }
+
+  /** Show folder `ws` (null: no folder) in the workbench. */
+  async function switchWbFolder(ws) {
+    if (!(await mayLeaveWb())) return;
+    const prev = wbWs;
+    lsSet(wsPrefKey(), ws || null);
+    await rebuildWb();
+    // Stop the previous folder's events for this device (the room membership of this socket).
+    if (prev && prev !== ws && conn.online) conn.request('workspace.close', { ws: prev }).catch(() => {});
+  }
+
+  async function useVscodeSource() {
+    if (!(await mayLeaveWb())) return;
+    lsSet(SOURCE_PREF, 'vscode');
+    await rebuildWb();
+  }
+
+  /** Open Folder (workbench): the remote folder picker, then workspace.open. */
+  async function openFolderWb() {
+    if (!hasFolders()) { wbNotify('This PC cannot open folders without VS Code yet: update TermPocket on the PC.'); return; }
+    const w = wb;
+    const path = await pickRemoteFolder({
+      conn,
+      quickPick: w ? (items, o) => w.quickPick(items, o) : phonePick,
+      notify: (m, o) => wbNotify(m, (o && o.severity) || 'info'),
+    });
+    if (!path) return;
+    const info = await openWorkspace(conn, path);
+    if (!info || typeof info.ws !== 'string') throw new Error('The PC did not open that folder.');
+    if (wbKind === 'workspace' && wbWs === info.ws) return; // already shown
+    lsSet(SOURCE_PREF, null);
+    await switchWbFolder(info.ws);
+  }
+
+  /** Clone Repository (workbench): URL, parent folder of the PC, then git clone in a terminal. */
+  async function cloneWb() {
+    const w = wb;
+    if (!w || !hasFolders()) { wbNotify('Clone needs the desktop layout and a PC that can open folders.'); return; }
+    await cloneRepository({
+      conn,
+      quickPick: (items, o) => w.quickPick(items, o),
+      notify: (m, o) => w.notify(m, o),
+      pickFolder: () => pickRemoteFolder({ conn, quickPick: (items, o) => w.quickPick(items, o), notify: (m, o) => w.notify(m, o) }),
+      ws: wbWs,
+      onTerminal: () => { try { w.panel.show('terminal', { focus: true }); } catch { /* no terminal panel */ } },
+    });
+  }
+
+  /**
+   * The PC's features or the stored folder changed: rebuild the workbench when folders became
+   * available, or its folder is not the stored one (a failed workspace.info is retried on the next
+   * connect). Losing the file services keeps the workbench as it is: they usually come back (a
+   * restart of the service), and its calls fail with E_NOSVC meanwhile.
+   */
+  function recheckWb() {
+    if (!wb || !wantWorkspaceSource()) return;
+    const ws = lsGet(wsPrefKey()) || null;
+    if (wbKind === 'workspace' && ws === wbWs) return;
+    let dirty = 0;
+    try { dirty = wb.editors && typeof wb.editors.dirtyCount === 'function' ? wb.editors.dirtyCount() : 0; } catch { dirty = 0; }
+    if (dirty) return; // never drop unsaved edits behind the user's back; checked again on the next change
+    rebuildWb();
+  }
+
   function ensureWb() {
     if (wb) return Promise.resolve(wb);
     if (!wbLoading) {
-      wbLoading = (async () => {
+      const loading = (async () => {
         if (!(await monacoInstalled())) throw new Error('web/vendor/monaco is missing (run npm install in agent/)');
         const mod = await import('./wb/shell.js');
-        wb = mod.createWorkbench(wbHost, app);
+        const src = await wbSource();
+        if (wbLoading !== loading) return wb; // replaced meanwhile (rebuildWb)
+        wb = mod.createWorkbench(wbHost, app, src.opts);
+        wbKind = src.kind;
+        wbWs = src.ws;
+        registerFolderCommands(wb);
+        // The file services were announced while this was loading (ready / features.changed found
+        // no workbench to rebuild then): switch to the workspace source now.
+        if (wbKind === 'vscode' && wantWorkspaceSource()) setTimeout(() => recheckWb(), 0);
         return wb;
       })().catch((err) => {
         console.warn('[termpocket] desktop workbench unavailable, using the classic Code view:', err && err.message);
+        if (wbLoading !== loading) return null; // a rebuild replaced this attempt
         wbUnavailable = true;
         wbLoading = null;
         applyWbMode();
@@ -138,6 +350,7 @@ export function createCodeTab(panel, app) {
         if (visible) loadSub();
         return null;
       });
+      wbLoading = loading;
     }
     return wbLoading;
   }
@@ -201,6 +414,7 @@ export function createCodeTab(panel, app) {
   /* ------------------------------------------------------------- events */
 
   vs.on('windows', (wins) => {
+    if (isWsWindow(windowId)) { renderTop(); return; } // a folder: VS Code windows do not matter
     if (!windowId || !wins.some((w) => w.windowId === windowId)) autoPickWindow(wins);
     else renderTop();
   });
@@ -221,7 +435,24 @@ export function createCodeTab(panel, app) {
     }
   });
 
-  conn.on('ready', () => { if (windowId) { wsInfo = null; loadWorkspace(); if (visible) loadSub(true); } });
+  conn.on('ready', () => {
+    recentFolders = null;
+    if (windowId) { wsInfo = null; loadWorkspace(); if (visible) loadSub(true); }
+    else autoPickWindow(vs.windows); // a stored folder can be picked once the features are known
+    renderTop();
+    renderContent();
+    recheckWb();
+  });
+  // The PC's file services connect after the engine (and may go away): folders appear / disappear.
+  conn.on('features.changed', () => {
+    recentFolders = null;
+    if (!windowId) autoPickWindow(vs.windows);
+    else if (isWsWindow(windowId) && hasFolders()) { wsInfo = null; loadWorkspace(); if (visible) loadSub(true); }
+    renderTop();
+    renderContent();
+    recheckWb();
+  });
+  conn.on('workspace.changed', (p) => { if (p && !p.ws && p.reason === 'recent') recentFolders = null; });
 
   const reloadProblemsSoon = debounce(() => loadProblems(), 600);
 
@@ -230,13 +461,16 @@ export function createCodeTab(panel, app) {
   /* ------------------------------------------------------ window choice */
 
   function autoPickWindow(wins) {
-    if (!wins.length) { selectWindow(null); return; }
     const pref = store.get('codeWindow', '');
+    // A folder chosen before ('ws:<ws>'): kept while the PC can open folders.
+    if (isWsWindow(pref) && hasFolders()) { selectWindow(pref, { auto: true }); return; }
+    if (!wins.length) { selectWindow(null, { auto: true }); return; }
     const w = wins.find((x) => vs.label(x) === pref) || wins.find((x) => x.focused) || wins[0];
-    selectWindow(w.windowId);
+    selectWindow(w.windowId, { auto: true });
   }
 
-  function selectWindow(id) {
+  /** The window (or folder, 'ws:<ws>') shown; `auto`: not the user's choice (keeps a stored folder). */
+  function selectWindow(id, { auto = false } = {}) {
     if (id === windowId && id) { renderTop(); return; }
     windowId = id;
     wsInfo = null; cwd = null; listing = null; filesState = 'idle'; filesErr = ''; filesSeq++;
@@ -244,7 +478,9 @@ export function createCodeTab(panel, app) {
     tabs = null; active = null; problems = null; cmdList = null;
     // A request still running for the previous window must not leave its spinner behind.
     cmdState = 'idle'; cmdErr = ''; cmdSeq++;
-    if (id) store.set('codeWindow', vs.label(id));
+    if (id && isWsWindow(id)) store.set('codeWindow', id);
+    else if (id && !(auto && isWsWindow(store.get('codeWindow', '')))) store.set('codeWindow', vs.label(id));
+    applyWindowKind();
     renderTop();
     renderBadges();
     renderContent();
@@ -255,21 +491,131 @@ export function createCodeTab(panel, app) {
     }
   }
 
-  function chooseWindow() {
+  async function chooseWindow() {
     const wins = vs.windows;
-    if (!wins.length) { toast('No VS Code window connected', { type: 'warn' }); vs.refresh(); return; }
-    actionSheet({
-      title: 'VS Code windows',
-      actions: wins.map((w) => ({
-        label: vs.label(w) + (w.windowId === windowId ? '  ✓' : ''),
-        sub: (w.folders || []).join(' · ') || `VS Code ${w.vscodeVersion || ''}`,
-        iconName: 'window',
-        onSelect: () => selectWindow(w.windowId),
-      })),
+    const folders = hasFolders() && conn.online;
+    if (!wins.length && !folders) { toast('No VS Code window connected', { type: 'warn' }); vs.refresh(); return; }
+    let recent = recentFolders || [];
+    if (folders) {
+      try { recent = await withTimeout(loadRecent(conn), 6000); recentFolders = recent; } catch { /* the last list */ }
+    }
+    const sections = [];
+    if (wins.length || !folders) {
+      sections.push({
+        title: 'VS Code windows',
+        actions: wins.map((w) => ({
+          label: vs.label(w) + (w.windowId === windowId ? '  ✓' : ''),
+          sub: (w.folders || []).join(' · ') || `VS Code ${w.vscodeVersion || ''}`,
+          iconName: 'window',
+          onSelect: () => selectWindow(w.windowId),
+        })),
+      });
+    }
+    if (folders) {
+      sections.push({
+        title: 'Folders',
+        actions: [
+          ...recent.slice(0, 12).map((e) => {
+            const root = (Array.isArray(e.roots) && e.roots[0]) || '';
+            return {
+              label: (e.name || folderName(root) || e.ws) + (`ws:${e.ws}` === windowId ? '  ✓' : ''),
+              sub: e.missing ? `${root} (not found)` : root,
+              iconName: 'folder', disabled: !!e.missing,
+              onSelect: () => selectWindow(`ws:${e.ws}`),
+            };
+          }),
+          { label: 'Open Folder…', sub: 'Browse the folders of the PC', iconName: 'plus', onSelect: () => openFolderClassic() },
+        ],
+      });
+    }
+    sectionSheet({ title: folders ? 'Open in the Code tab' : 'VS Code windows', sections });
+  }
+
+  /** Action sheet with captioned sections (VS Code windows / Folders). */
+  function sectionSheet({ title, sections }) {
+    sheet({
+      title, cls: 'action-sheet',
+      content: (api) => h('div', { class: 'action-list' }, sections.map((sec) => [
+        sections.length > 1 ? h('div', { class: 'list-caption' }, sec.title) : null,
+        sec.actions.filter(Boolean).map((a) => h('button', {
+          type: 'button', class: ['action-item', a.danger && 'danger'], disabled: a.disabled,
+          onClick: () => { api.close().then(() => { if (a.onSelect) a.onSelect(); }); },
+        },
+        a.iconName ? icon(a.iconName, { size: 20 }) : h('span', { class: 'ico-spacer' }),
+        h('span', { class: 'action-labels' }, h('span', { class: 'action-label' }, a.label),
+          a.sub ? h('span', { class: 'action-sub' }, a.sub) : null))),
+      ])),
     });
   }
 
+  /**
+   * A quick pick for the phone (folders.js pickRemoteFolder): a bottom sheet with one row per item.
+   * Resolves with the chosen item, or null when dismissed.
+   */
+  function phonePick(items, { title, placeholder } = {}) {
+    return new Promise((resolve) => {
+      Promise.resolve(typeof items === 'function' ? items('') : items).then((list) => {
+        let picking = false;
+        let settled = false;
+        const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+        const rows = (Array.isArray(list) ? list : []).filter(Boolean);
+        const iconOf = (it) => (it.icon === 'home' ? 'home' : /^⬆/.test(it.label) ? 'folderUp' : /^✓/.test(it.label) ? 'checkCircle' : 'folder');
+        sheet({
+          title: title || 'Select', subtitle: placeholder || null, cls: 'action-sheet',
+          onClose: () => { if (!picking) finish(null); },
+          content: (api) => h('div', { class: 'action-list' }, rows.map((it) => h('button', {
+            type: 'button', class: 'action-item',
+            onClick: () => { picking = true; api.close().then(() => finish(it)); },
+          },
+          icon(iconOf(it), { size: 20 }),
+          h('span', { class: 'action-labels' }, h('span', { class: 'action-label' }, it.label),
+            it.description ? h('span', { class: 'action-sub' }, it.description) : null)))),
+        });
+      }, () => resolve(null));
+    });
+  }
+
+  /** Open Folder… in the classic view: the remote picker, workspace.open, then show it as 'ws:<ws>'. */
+  async function openFolderClassic() {
+    try {
+      const path = await pickRemoteFolder({ conn, quickPick: phonePick, notify: (m) => toast(m, { type: 'warn' }) });
+      if (!path) return;
+      const info = await openWorkspace(conn, path);
+      if (!info || typeof info.ws !== 'string') throw new Error('The PC did not open that folder.');
+      recentFolders = null;
+      selectWindow(`ws:${info.ws}`);
+    } catch (err) { toastError(err, 'Could not open the folder'); }
+  }
+
+  /** Folders ('ws:' windows) show Files and search only: no tabs, problems or commands of VS Code. */
+  function applyWindowKind() {
+    const folder = isWsWindow(windowId);
+    // style.display: these elements have a display of their own, which beats the hidden attribute.
+    // The Files / Tabs / Problems / Cmds switch is hidden: Files is the only view of a folder.
+    seg.el.style.display = folder ? 'none' : '';
+    if (folder && sub !== 'files') { sub = 'files'; seg.set('files'); }
+    codePanel.style.display = folder ? 'none' : '';
+    vHandle.style.display = folder ? 'none' : '';
+    saveAllBtn.style.display = folder ? 'none' : '';
+  }
+
   function renderTop() {
+    if (isWsWindow(windowId)) {
+      const root = wsInfo && wsInfo.folders && wsInfo.folders[0] ? wsInfo.folders[0].path : '';
+      const entry = (recentFolders || []).find((e) => `ws:${e.ws}` === windowId);
+      const name = (wsInfo && wsInfo.name) || (entry && entry.name) || 'Folder';
+      const path = root || (entry && entry.roots && entry.roots[0]) || '';
+      setChildren(winBtn,
+        icon('folder', { size: 18 }),
+        h('span', { class: 'window-pick-text' },
+          h('span', { class: 'window-pick-name' }, name),
+          path
+            ? h('span', { class: 'window-pick-sub lead-ellipsis', title: path }, `\u200E${path}\u200E`)
+            : h('span', { class: 'window-pick-sub' }, conn.online ? 'Folder on the PC' : 'Offline')),
+        icon('chevronDown', { size: 16 }));
+      saveAllBtn.disabled = true;
+      return;
+    }
     const w = windowId ? vs.get(windowId) : null;
     setChildren(winBtn,
       icon('window', { size: 18 }),
@@ -278,7 +624,7 @@ export function createCodeTab(panel, app) {
         w && (w.folders || [])[0]
           // Folder path cut from the left, so its end (the part that identifies it) stays visible.
           ? h('span', { class: 'window-pick-sub lead-ellipsis', title: w.folders[0] }, `\u200E${w.folders[0]}\u200E`)
-          : h('span', { class: 'window-pick-sub' }, w ? 'No folder open' : (conn.online ? 'Open VS Code with the TermPocket extension' : 'Offline'))),
+          : h('span', { class: 'window-pick-sub' }, w ? 'No folder open' : (!conn.online ? 'Offline' : hasFolders() ? 'Open a folder or a VS Code window' : 'Open VS Code with the TermPocket extension'))),
       vs.windows.length > 1 ? pill(String(vs.windows.length), 'muted') : null,
       icon('chevronDown', { size: 16 }));
     saveAllBtn.disabled = !w;
@@ -303,9 +649,17 @@ export function createCodeTab(panel, app) {
       const info = await conn.vsc(wid, 'workspace.info');
       if (wid !== windowId) return;
       wsInfo = info;
+      if (isWsWindow(wid)) renderTop();
       if (visible && where('files') && !searchQ) renderView('files');
     } catch (err) {
       console.warn('[termpocket] workspace.info failed', err);
+      // A folder the PC no longer knows (removed from Recent and forgotten): back to the picker.
+      if (wid === windowId && isWsWindow(wid) && err && err.code === 'E_NOWS') {
+        store.set('codeWindow', '');
+        toast('That folder is not open on the PC any more. Open it again.', { type: 'warn' });
+        selectWindow(null);
+        autoPickWindow(vs.windows);
+      }
     }
   }
 
@@ -402,18 +756,49 @@ export function createCodeTab(panel, app) {
 
   /** Sub-views currently on screen: phone → the selected one; desktop → Files + the panel's one. */
   function shownViews() {
+    if (isWsWindow(windowId)) return ['files']; // a folder: Files and search only
     return isDesktop() ? ['files', panelSub] : [sub];
   }
 
   /** The container a sub-view renders into, or null when it isn't on screen. */
   function where(name) {
+    if (isWsWindow(windowId)) return name === 'files' ? content : null;
     if (isDesktop()) return name === 'files' ? content : name === panelSub ? panelContent : null;
     return name === sub ? content : null;
+  }
+
+  /** No window chosen, and the PC can open folders: its Recent folders and Open Folder. */
+  let recentLoading = false;
+  function renderNoWindowFolders(el) {
+    if (recentFolders === null && !recentLoading && conn.online) {
+      recentLoading = true;
+      withTimeout(loadRecent(conn), 8000).then((list) => { recentFolders = list; }, () => { recentFolders = []; })
+        .finally(() => { recentLoading = false; if (!windowId) renderContent(); });
+    }
+    const list = (recentFolders || []).filter((e) => !e.missing).slice(0, 8);
+    setChildren(el,
+      emptyState({
+        iconName: 'folder', title: 'Open a folder',
+        text: vs.windows.length
+          ? 'Open a folder of the PC, or pick one of the VS Code windows above.'
+          : 'Open a folder of the PC to browse and edit its files. VS Code does not need to run.',
+        action: btn('Open Folder…', { small: true, iconName: 'folder', variant: 'primary', onClick: () => openFolderClassic() }),
+      }),
+      list.length ? h('div', { class: 'list-caption' }, 'Recent folders') : null,
+      list.length ? h('div', { class: 'list file-list' }, list.map((e) => {
+        const root = (Array.isArray(e.roots) && e.roots[0]) || '';
+        return h('div', { class: 'file-row-wrap' },
+          h('button', { type: 'button', class: 'file-row dir', title: root, onClick: () => selectWindow(`ws:${e.ws}`) },
+            h('span', { class: 'file-ico' }, icon('folder', { size: 18 })),
+            h('span', { class: 'file-name' }, e.name || folderName(root) || e.ws),
+            h('span', { class: 'file-meta' }, e.lastOpened ? relTime(e.lastOpened) : '')));
+      })) : (recentFolders === null && conn.online ? spinner('Loading recent folders…') : null));
   }
 
   function renderView(name) {
     const el = where(name);
     if (!el) return;
+    if (!windowId && el === content && hasFolders() && conn.online) { renderNoWindowFolders(el); return; }
     if (!windowId) {
       setChildren(el, el === content ? emptyState({
         iconName: 'code', title: 'No VS Code window',
@@ -555,6 +940,7 @@ export function createCodeTab(panel, app) {
 
   function fileMenu(full, e) {
     const isDir = e.type === 'dir';
+    const folder = isWsWindow(windowId); // no VS Code behind it: only this app's editor
     actionSheet({
       title: e.name,
       subtitle: full,
@@ -562,8 +948,8 @@ export function createCodeTab(panel, app) {
         isDir
           ? { label: 'Open folder', iconName: 'folder', onSelect: () => loadDir(full) }
           : { label: isDesktop() ? 'Open in editor' : 'Open in phone editor', iconName: 'edit', onSelect: () => openFile(full) },
-        !isDir && { label: 'Open on PC', iconName: 'external', onSelect: () => openOnPc(full) },
-        isDir && { label: 'Terminal here', sub: 'New mirrored terminal in this folder', iconName: 'terminal', onSelect: () => terminalHere(full) },
+        !isDir && !folder && { label: 'Open on PC', iconName: 'external', onSelect: () => openOnPc(full) },
+        isDir && { label: 'Terminal here', sub: folder ? 'New terminal of the PC in this folder' : 'New mirrored terminal in this folder', iconName: 'terminal', onSelect: () => terminalHere(full) },
         { label: 'Copy path', iconName: 'copy', onSelect: async () => toast((await copyText(full)) ? 'Path copied' : 'Copy failed') },
       ],
     });
@@ -601,7 +987,12 @@ export function createCodeTab(panel, app) {
 
   async function terminalHere(folder) {
     try {
-      const s = await conn.request('pty.create', { cwd: folder, vscodeWindowId: windowId, title: basename(folder) });
+      // A folder opened in TermPocket: the terminal belongs to it (pty.create {ws}); a VS Code window
+      // mirrors it.
+      const params = isWsWindow(windowId)
+        ? { cwd: folder, ws: windowId.slice(3), title: basename(folder) }
+        : { cwd: folder, vscodeWindowId: windowId, title: basename(folder) };
+      const s = await conn.request('pty.create', params, { timeout: 30000 });
       if (isDesktop() && app.openTerminalSession) app.openTerminalSession(s);
       else openTermView({ conn, vs, getSession: () => s, windowsPty: app.windowsPty }, { id: s.id, title: s.title });
     } catch (err) { toastError(err, 'Could not start terminal'); }
@@ -644,7 +1035,7 @@ export function createCodeTab(panel, app) {
             h('span', { class: 'file-ico' }, icon('file', { size: 18 })),
             h('span', { class: 'file-name' }, basename(p)),
             h('span', { class: 'file-meta mono' }, dirname(rel) === rel ? '' : dirname(rel))),
-          iconBtn('external', 'Open on PC', () => openOnPc(p), { cls: 'row-more sm' }));
+          isWsWindow(windowId) ? null : iconBtn('external', 'Open on PC', () => openOnPc(p), { cls: 'row-more sm' }));
       })));
   }
 
@@ -847,7 +1238,7 @@ export function createCodeTab(panel, app) {
       visible = true;
       applyWbMode();
       if (wbActive()) { showWb(); return; }
-      if (!windowId && vs.windows.length) autoPickWindow(vs.windows);
+      if (!windowId && (vs.windows.length || hasFolders())) autoPickWindow(vs.windows);
       renderContent();
       loadSub();
     },

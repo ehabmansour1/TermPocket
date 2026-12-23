@@ -194,6 +194,7 @@ The same `TermPocket` program has a few modes, chosen before any window opens:
 |---|---|
 | `TermPocket` | Opens a window. If TermPocket is already running, the running copy opens (or focuses) it; otherwise this copy becomes the host and opens a window. |
 | `TermPocket --background` | Becomes the host with no window (used by Start at login). |
+| `TermPocket open <folder>` | Opens (or focuses) the window of that folder of this PC. A relative folder is taken from the directory the command runs in. |
 | `TermPocket migrate --dry-run` | Writes the move report and exits. Changes nothing. |
 | `TermPocket migrate --revert` | Moves back to the old install and exits. |
 
@@ -202,7 +203,7 @@ The same `TermPocket` program has a few modes, chosen before any window opens:
 | | Windows | macOS |
 |---|---|---|
 | Settings (`config.json` with the pairing token, `relay.json`, `devices.json`, saved PCs) | `%APPDATA%\TermPocket` (or the folder in `TERMPOCKET_HOME`) | `~/Library/Application Support/TermPocket` |
-| Data: engine runtime copies, logs, move state | `%LOCALAPPDATA%\TermPocketData` (`runtime\`, `logs\`, `migration.json`) | `~/Library/Application Support/TermPocket/data` |
+| Data: engine runtime copies, logs (`host.log`, `services.log` of the file services), workspaces, move state | `%LOCALAPPDATA%\TermPocketData` (`runtime\`, `logs\`, `workspaces\`, `migration.json`) | `~/Library/Application Support/TermPocket/data` |
 | The app | `%LOCALAPPDATA%\TermPocket` (installer default) | `/Applications/TermPocket.app` |
 
 The settings folder is the one the old install used, so pairings carry over. The data folder is
@@ -256,7 +257,8 @@ and skips the copy when one exists whose `MANIFEST.sha256` is identical.
 ### Commands the windows call
 
 Pages call these with `window.__TAURI__.core.invoke(name, args)` (arguments in camelCase). Every
-window gets `window.__TP_BOOT__ = {machineId, ws}` before its scripts run.
+window gets `window.__TP_BOOT__ = {machineId, ws, device}` before its scripts run (`device` is this
+PC's name, the one other devices see).
 
 | Command | Arguments | Returns |
 |---|---|---|
@@ -268,11 +270,14 @@ window gets `window.__TP_BOOT__ = {machineId, ws}` before its scripts run.
 | `window_open` | `{machineId, ws?}` | `null` |
 | `pair_open` | none | `null` (opens the engine's loopback `/pair` page in its own window) |
 | `pick_folder` | none | a path or `null` |
+| `folder_open` | `{path}` | `{ws, name}` (opens or focuses that folder's window; this PC only) |
+| `reveal` | `{ws, path}` | `null` (shows the file of that workspace in File Explorer / Finder) |
 | `autostart_get` / `autostart_set` | none / `{enabled}` | `boolean` / `null` |
 | `migration_run` / `migration_decline` / `migration_revert` | none | `{ok, detail}` / `null` / `{ok, detail}` |
 | `app_quit` | `{endTerminals}` | `null` |
 
-Windows also receive a `host-status` event (the `host_status` payload) whenever it changes.
+Windows also receive a `host-status` event (the `host_status` payload) whenever it changes, and
+`tp-before-quit` right before Quit stops the engine (folder windows back up their unsaved files).
 
 ## Builds (CI)
 

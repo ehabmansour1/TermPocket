@@ -387,3 +387,33 @@
 .wbc-act-icon { display: flex; align-items: center; justify-content: center; }
 .wbc-term-sash.dragging { background: var(--wbc-focus); }
 .wbc-side-toolbar .wbc-title-actions { margin-left: auto; }
+
+/* ------------------------------------------------------------------ WP6: folders on the PC's file services */
+
+/* terminal panel: "Other terminals on this PC" under the folder's terminals */
+.wbc-term-tab .wbc-term-desc { flex: none; margin-left: 4px; font-size: 12px; color: var(--wbc-fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wbc-term-other .wbc-label { flex: 0 1 auto; }
+.wbc-term-other .wbc-term-desc { flex: 1 1 auto; min-width: 0; }
+.wbc-term-others { margin-top: 6px; border-top: 1px solid var(--wbc-border); }
+.wbc-term-others[hidden] { display: none; }
+.wbc-term-others-head {
+  display: flex; align-items: center; gap: 2px; height: 22px; padding: 0 6px 0 2px; cursor: pointer; user-select: none;
+  font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--wbc-fg); outline: none;
+}
+.wbc-term-others-head:hover { background: var(--wbc-hover); }
+.wbc-term-others-head:focus-visible { outline: 1px solid var(--wbc-focus); outline-offset: -1px; }
+.wbc-term-others-head .wbc-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wbc-term-others-chevron { display: flex; align-items: center; justify-content: center; width: 16px; flex: none; }
+.wbc-term-others-chevron .ci { transition: transform 0.1s ease-out; }
+.wbc-term-others-chevron.open .ci { transform: rotate(90deg); }
+.wbc-term-others-count { flex: none; min-width: 18px; padding: 0 5px; border-radius: 9px; background: #616161; color: #f8f8f8; font-size: 11px; font-weight: 400; line-height: 18px; text-align: center; text-transform: none; }
+
+/* source control: Initialize Repository, and a repository git refuses to read */
+.wbc-scm-init { margin: 10px 0 2px; max-width: 300px; }
+.wbc-scm-init .wbc-button { border-radius: 2px; }
+.wbc-scm-repo-error { color: var(--wbc-warn); white-space: normal; overflow-wrap: anywhere; }
+.wbc-row .wbc-scm-repo-error { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (prefers-reduced-motion: reduce) {
+  .wbc-term-others-chevron .ci { transition: none; }
+}

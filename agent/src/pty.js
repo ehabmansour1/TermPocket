@@ -685,6 +685,8 @@ export function createPtyManager({ config, log, registry, spawn = nodePty.spawn,
     get(id) {
       return sessions.get(String(id)) ?? null;
     },
+    /** Schedule a coalesced pty.changed broadcast (svcClient.js: pty.assign). */
+    emitChanged,
     input,
     resize,
     kill,

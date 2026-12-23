@@ -90,3 +90,26 @@
 .tpw-view p { color: var(--vsc-fg); }
 .tpw-view-actions { display: flex; flex-direction: column; gap: 8px; margin: 14px 0 0; }
 .tpw-view-actions .wb-btn { width: 100%; height: 28px; cursor: pointer; }
+
+/* Recent folders on the Welcome page (welcome.js) */
+.tpw-h-gap { margin-top: 28px !important; }
+.tpw-recent li { align-items: flex-start; }
+.tpw-folder .tpw-entry-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tpw-folder .tpw-folder-note { color: var(--vsc-fg-dim); font-style: italic; }
+.tpw-folder.missing { color: var(--vsc-fg-dim); }
+.tpw-folder.missing .wb-ci { color: var(--vsc-warning); }
+.tpw-recent .tpw-icon-btn { margin-top: 2px; }
+
+/* Recent folders in the PWA's no-folder side views (folders.js noFolderViews) */
+.tpw-recent[hidden] { display: none; }
+.tpw-recent-h { margin: 18px 0 6px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--vsc-fg-dim); }
+.tpw-recent-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.tpw-recent-item {
+  display: flex; flex-direction: column; width: 100%; padding: 4px 6px; text-align: left; min-width: 0;
+  border: 0; border-radius: 4px; background: transparent; color: var(--vsc-link); cursor: pointer; font: inherit;
+}
+.tpw-recent-item:hover { background: var(--vsc-hover); }
+.tpw-recent-name { font-size: 13px; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tpw-recent-path, .tpw-recent-meta {
+  font-size: 12px; line-height: 16px; color: var(--vsc-fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}

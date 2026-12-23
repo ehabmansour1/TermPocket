@@ -1,12 +1,18 @@
 // Phone-side file editor for VS Code windows: fs.read / fs.write / editor.open (§5.2).
 // A monospace textarea with a synced line-number gutter, EOL preservation,
 // unsaved-change protection, a coding-symbols key row and "Open on PC".
+//
+// Folders opened in TermPocket (pseudo window 'ws:<ws>', conn.js) answer fs.read with a `hash`:
+// saving then sends fs.write {baseHash}, and the PC refuses with E_CONFLICT when the file changed
+// since it was read (PROTOCOL §10.8) — no read-compare round trip. VS Code windows send no hash and
+// keep the read-compare path. A folder has no VS Code behind it: no "Open on PC" there.
 
 import {
-  h, iconBtn, btn, toast, toastError, openView, actionSheet, confirmDialog, promptDialog, setChildren,
+  h, iconBtn, btn, toast, toastError, openView, actionSheet, sheet, confirmDialog, promptDialog, setChildren,
   banner, spinner, emptyState, copyText, fmtBytes, basename, dirname, store, clamp, noFocusSteal, haptic, edgeFade, shortPath,
 } from './ui.js';
 import { icon } from './icons.js';
+import { isWsWindow } from './conn.js';
 
 const FONT_KEY = 'editorFontSize';
 const WRAP_KEY = 'editorWrap';
@@ -48,6 +54,7 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
   const embedded = !!(embed && embed.host);
   let lastDirty = false;
   const { conn, vs } = ctx;
+  const folder = isWsWindow(windowId); // a folder opened in TermPocket: no VS Code window behind it
   let doc = null;           // last fs.read result
   let original = '';        // textarea-normalised (LF) text as loaded/saved
   let eol = '\n';
@@ -88,7 +95,7 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
       h('div', { class: 'view-titles' }, h('div', { class: 'title-row' }, nameEl, dirtyDot), subEl),
       h('div', { class: 'view-actions' },
         saveBtn,
-        iconBtn('external', 'Open on PC', () => openOnPc(), { keepFocus: true }),
+        folder ? null : iconBtn('external', 'Open on PC', () => openOnPc(), { keepFocus: true }),
         iconBtn('more', 'More', () => showMenu()))),
     bannerSlot, body, symRow, status);
 
@@ -139,8 +146,8 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
       if (doc.binary) {
         setChildren(body, emptyState({
           iconName: 'file', title: 'Binary file',
-          text: `${fmtBytes(doc.size)} — it can’t be shown as text. Open it on the PC instead.`,
-          action: btn('Open on PC', { small: true, iconName: 'external', onClick: () => openOnPc() }),
+          text: folder ? `${fmtBytes(doc.size)} — it can’t be shown as text.` : `${fmtBytes(doc.size)} — it can’t be shown as text. Open it on the PC instead.`,
+          action: folder ? null : btn('Open on PC', { small: true, iconName: 'external', onClick: () => openOnPc() }),
         }));
         readOnly = true;
         saveBtn.disabled = true;
@@ -152,7 +159,8 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
       original = raw.replace(/\r\n?/g, '\n');
       indentUnit = /^\t/m.test(original) && !/^ {2,}\S/m.test(original) ? '\t' : (/^ {4}\S/m.test(original) && !/^ {2}\S/m.test(original) ? '    ' : '  ');
       // A legacy code page (not UTF-8) is shown, but saving would re-encode it: VS Code on the PC edits it.
-      readOnly = !!doc.truncated || doc.encoding === 'windows-1252';
+      // Above 64 MiB the PC sends no hash (hash: null): such a file is a read-only placeholder.
+      readOnly = !!doc.truncated || doc.encoding === 'windows-1252' || doc.hash === null;
       ta.value = original;
       ta.readOnly = readOnly;
       saveBtn.disabled = readOnly;
@@ -178,7 +186,11 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
         ? `File is larger than 2 MB — showing the first part read-only (${fmtBytes(doc.size)}).`
         : `File is too large to preview here (${fmtBytes(doc.size)}). Open it on the PC instead.`, { tone: 'warn' }));
     }
-    if (doc && doc.encoding === 'windows-1252') nodes.push(banner('This file is not UTF-8 (legacy Windows code page) — shown read-only so its characters are not damaged. Edit it on the PC.', { tone: 'warn' }));
+    if (doc && doc.encoding === 'windows-1252') {
+      nodes.push(banner(folder
+        ? 'This file uses a legacy encoding (Windows-1252) and is read-only here.'
+        : 'This file is not UTF-8 (legacy Windows code page) — shown read-only so its characters are not damaged. Edit it on the PC.', { tone: 'warn' }));
+    }
     if (doc && doc.isDirty) nodes.push(banner('This file has unsaved changes in VS Code — you’re seeing the editor’s current text. Saving here saves it on the PC.', { tone: 'info' }));
     setChildren(bannerSlot, nodes);
   }
@@ -191,6 +203,10 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
     const value = ta.value;
     const content = eol === '\r\n' ? value.replace(/\n/g, '\r\n') : value;
     try {
+      if (typeof doc.hash === 'string') {
+        await saveWithHash(value, content);
+        return;
+      }
       // fs.write replaces the whole file: make sure nobody changed it on the PC (VS Code, another tool)
       // since we loaded it — a long-lived desktop tab would otherwise silently overwrite those changes.
       const fresh = await conn.vsc(windowId, 'fs.read', { path });
@@ -216,6 +232,80 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
     }
   }
 
+  /**
+   * Safe save (the PC checks baseHash): E_CONFLICT → the "changed on the PC" prompt with Overwrite
+   * (sent again against the file's current hash) or Reload (drop these edits).
+   */
+  async function saveWithHash(value, content) {
+    let baseHash = doc.hash;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const params = { path, content };
+      if (baseHash !== undefined) params.baseHash = baseHash;
+      let r;
+      try {
+        r = await conn.vsc(windowId, 'fs.write', params);
+      } catch (err) {
+        if (!err || err.code !== 'E_CONFLICT' || view.closed) throw err;
+        const data = err.data && typeof err.data === 'object' ? err.data : {};
+        const gone = !data.exists; // deleted (or moved away) on the PC
+        const choice = await choose({
+          title: 'File changed on the PC',
+          message: gone
+            ? `${basename(path)} was deleted on the PC since you opened it here.`
+            : `${basename(path)} was changed on the PC since you opened it here.`,
+          actions: [
+            { value: 'overwrite', label: gone ? 'Save my version again' : 'Overwrite with my version', iconName: 'save', danger: !gone },
+            { value: 'reload', label: 'Reload from PC', sub: 'Your edits here are discarded', iconName: 'refresh' },
+          ],
+        });
+        if (choice === 'reload') { load(); return; }
+        if (choice !== 'overwrite' || view.closed) return;
+        // Overwrite exactly the version that is there now (null: create it again); a file whose hash
+        // the PC does not compute (very large) is overwritten without a check.
+        if (gone) baseHash = null;
+        else if (typeof data.hash === 'string') baseHash = data.hash;
+        else baseHash = undefined;
+        continue;
+      }
+      if (view.closed) return;
+      if (r && typeof r === 'object') {
+        if (typeof r.hash === 'string') doc.hash = r.hash;
+        if (r.mtime != null) doc.mtime = r.mtime;
+        if (r.size != null) doc.size = r.size;
+      }
+      original = value;
+      onEdit();
+      toast(`Saved ${basename(path)}`, { type: 'ok', timeout: 1500 });
+      return;
+    }
+    throw new Error(`${basename(path)} keeps changing on the PC: try again in a moment.`);
+  }
+
+  /** A bottom sheet with choices → the chosen value, or null when dismissed. */
+  function choose({ title, message, actions }) {
+    return new Promise((resolve) => {
+      let picking = false;
+      let settled = false;
+      const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+      sheet({
+        title, subtitle: message, cls: 'action-sheet',
+        onClose: () => { if (!picking) finish(null); },
+        content: (api) => h('div', { class: 'action-list' },
+          actions.map((a) => h('button', {
+            type: 'button', class: ['action-item', a.danger && 'danger'],
+            onClick: () => { picking = true; api.close().then(() => finish(a.value)); },
+          },
+          a.iconName ? icon(a.iconName, { size: 20 }) : h('span', { class: 'ico-spacer' }),
+          h('span', { class: 'action-labels' }, h('span', { class: 'action-label' }, a.label),
+            a.sub ? h('span', { class: 'action-sub' }, a.sub) : null))),
+          h('button', {
+            type: 'button', class: 'action-item',
+            onClick: () => { picking = true; api.close().then(() => finish(null)); },
+          }, icon('x', { size: 20 }), h('span', { class: 'action-labels' }, h('span', { class: 'action-label' }, 'Cancel')))),
+      });
+    });
+  }
+
   /** Re-read the file when this editor has no unsaved edits (a desktop tab coming back to the front). */
   let refreshing = false;
   async function refreshIfClean() {
@@ -224,6 +314,11 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
     try {
       const r = await conn.vsc(windowId, 'fs.read', { path });
       if (!r || view.closed || isDirty() || saving || r.binary || r.truncated !== doc.truncated) return;
+      // Same text: keep the editor as it is, but remember the file's current hash (a rewrite with
+      // identical text, or a BOM change, must not cause a false conflict on the next save).
+      if (r.hash !== undefined) { doc.hash = r.hash; doc.mtime = r.mtime; }
+      // Line endings changed on the PC (the text compares equal below): save with the new ones.
+      if (typeof r.content === 'string') eol = /\r\n/.test(r.content) ? '\r\n' : '\n';
       if (norm(r.content) === original && !!r.isDirty === !!doc.isDirty) return;
       const { selectionStart, selectionEnd, scrollTop } = ta;
       doc = r;
@@ -365,7 +460,7 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
       subtitle: path,
       actions: [
         { label: 'Save', iconName: 'save', disabled: readOnly, onSelect: save },
-        { label: 'Open on PC at cursor', iconName: 'external', onSelect: openOnPc },
+        folder ? null : { label: 'Open on PC at cursor', iconName: 'external', onSelect: openOnPc },
         { label: 'Go to line…', iconName: 'hash', disabled: !doc || doc.binary, onSelect: async () => {
           const v = await promptDialog({ title: 'Go to line', inputMode: 'numeric', placeholder: `1 – ${lineCount || 1}`, confirmText: 'Go',
             validate: (s) => (/^\d+$/.test(s.trim()) ? null : 'Enter a line number') });
@@ -377,7 +472,7 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
         { label: 'Reload from PC', iconName: 'refresh', onSelect: reload },
         { label: 'Copy path', iconName: 'copy', onSelect: async () => { toast((await copyText(path)) ? 'Path copied' : 'Copy failed'); } },
         { label: 'Copy contents', iconName: 'clipboard', disabled: !doc || doc.binary, onSelect: async () => { toast((await copyText(ta.value)) ? 'Contents copied' : 'Copy failed'); } },
-        { label: 'Close in VS Code', iconName: 'x', onSelect: async () => {
+        folder ? null : { label: 'Close in VS Code', iconName: 'x', onSelect: async () => {
           try { await conn.vsc(windowId, 'editor.close', { path }); toast('Closed in VS Code'); } catch (err) { toastError(err); }
         } },
       ],

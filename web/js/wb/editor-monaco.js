@@ -3,15 +3,24 @@
 //
 // * One text model per file (per VS Code window), one code editor + one diff editor instance; tabs
 //   swap models and keep each tab's view state (scroll, cursor, folding) like VS Code.
-// * Save (Ctrl+S) = fs.write, after re-reading the file (fs.read) to make sure it was not changed
-//   on the PC since it was loaded (otherwise ask before overwriting).
+// * Save (Ctrl+S) = fs.write. A source whose fs.read returns `hash` (the PC's own file services,
+//   backend.js) saves with `baseHash` and gets E_CONFLICT when the file changed on disk (Compare /
+//   Overwrite / Revert); a VS Code window re-reads the file (fs.read) first and asks before
+//   overwriting a newer version.
 // * VS Code's own diagnostics (diagnostics.list / diagnostics.changed) become Monaco markers;
 //   Monaco's built-in TS/JS/JSON/CSS/HTML validation and language workers are switched off.
-// * Diff editor for {diffWith: 'HEAD' | '~' (index)} via git.show.
+// * Diff editor for {diffWith: 'HEAD' | '~' (index)} via git.show, and {diffWith: 'disk'} (the file
+//   on disk ↔ the unsaved text) via fs.read.
 // * Per VS Code window an editor group (tabs, MRU, closed stack) — switching windows swaps groups.
+// * With a shared wb.state (a folder opened through the file services) the tabs and the view state
+//   (cursor, scroll) live in the folder's state document, so every device reopens the same tabs.
+// * Hot exit (wb.can('buffers')): unsaved text is backed up with buffer.put (2 s after typing, and at
+//   once when the window loses focus); this client's backups come back silently, another device's
+//   are offered (Restore / Discard) when the file is opened.
 
-import { h, setChildren, store, debounce, basename, copyText, fmtBytes } from '../ui.js';
+import { h, setChildren, store, debounce, basename, copyText, fmtBytes, relTime } from '../ui.js';
 import { registerDirtySource } from '../editor.js';
+import * as connModule from '../conn.js';
 import { ci, fileIcon, notify, dialog, progressBar, pathKey, relativeTo, kbBoxes, MONACO_BASE, contextMenu, actionBtn } from './base.js';
 import { createTabStrip, tabContextMenu, createBreadcrumbs } from './tabs.js';
 
@@ -313,6 +322,68 @@ function hashKey(s) {
   return (x >>> 0).toString(36);
 }
 
+const NOT_FOUND_RE = /not found|ENOENT|does not exist|FileNotFound|EntryNotFound/i;
+/** The /ws frame limit is 16 MiB (server.js MAX_PAYLOAD): a bigger frame closes the socket. */
+const MAX_SAVE_JSON = 15 * 1024 * 1024;
+const BUFFER_MAX_BYTES = 4 * 1024 * 1024; // buffer.put limit per file (services §3.12)
+const BACKUP_DELAY_MS = 2000;
+const VIEWSTATE_MAX = 200;
+const STATE_TABS_MAX = 40;
+
+/** UTF-8 byte length of a string (without building the bytes). */
+function utf8Length(s) {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) { n += 4; i++; } else n += 3;
+  }
+  return n;
+}
+/**
+ * The JSON string of `s` is over `max` bytes as sent (UTF-8). JSON.stringify keeps non-ASCII text
+ * as is, so its .length (UTF-16 units) undercounts: 6 M CJK characters are 18 MB on the wire.
+ */
+function jsonBytesOver(s, max) {
+  const json = JSON.stringify(String(s));
+  if (json.length > max) return true;
+  if (json.length * 3 <= max) return false;
+  return utf8Length(json) > max;
+}
+function overBufferLimit(s) {
+  if (s.length > BUFFER_MAX_BYTES) return true;
+  if (s.length * 3 <= BUFFER_MAX_BYTES) return false;
+  return utf8Length(s) > BUFFER_MAX_BYTES;
+}
+
+/**
+ * This client's origin id for buffer.put (D17): conn.js's originId() (one per browser profile /
+ * desktop WebView); the same localStorage key when that module does not provide it.
+ */
+const ORIGIN_RE = /^[A-Za-z0-9_-]{8,64}$/;
+let localOrigin = '';
+function originId() {
+  try {
+    if (typeof connModule.originId === 'function') {
+      const o = connModule.originId();
+      if (typeof o === 'string' && ORIGIN_RE.test(o)) return o;
+    }
+  } catch { /* fall back */ }
+  if (localOrigin) return localOrigin;
+  try {
+    const saved = localStorage.getItem('termpocket.origin');
+    if (saved && ORIGIN_RE.test(saved)) { localOrigin = saved; return saved; }
+  } catch { /* storage blocked */ }
+  const abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+  const bytes = new Uint8Array(16);
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') globalThis.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  localOrigin = [...bytes].map((b) => abc[b & 63]).join('');
+  try { localStorage.setItem('termpocket.origin', localOrigin); } catch { /* storage blocked: per session */ }
+  return localOrigin;
+}
+
 /* ===================================================================== editor service */
 
 /**
@@ -336,6 +407,25 @@ export function createEditorService(wb, part) {
   let histIdx = -1;
   let navigating = false;
 
+  /* ------------------------------------------------------------- source capabilities */
+  // A VS Code window (source-vscode.js) or the PC's own file services (backend.js). Every behaviour
+  // of the file services is guarded, so a VS Code window behaves exactly as before. One source per
+  // workbench: the VS Code check is fixed for the service's life.
+  const can = (cap) => typeof wb.can === 'function' && wb.can(cap);
+  const VSC = typeof wb.can !== 'function' || wb.can('vscode');
+  const conn = wb.app && wb.app.conn;
+  const buffersOn = () => can('buffers') && !!wb.windowId;
+  /** wb.state when it is the folder's shared state document (tabs + view state), else null. */
+  const sharedState = () => (wb.state && wb.state.shared === true && typeof wb.state.get === 'function' ? wb.state : null);
+  let stateReady = false; // the shared document has been read (never write it before: it would wipe the tabs)
+  const machineName = () => {
+    try {
+      const n = wb.app && typeof wb.app.machineName === 'function' ? wb.app.machineName() : '';
+      if (n) return String(n);
+    } catch { /* fall back */ }
+    return (conn && conn.info && conn.info.hostname) || 'the PC';
+  };
+
   /* ---------------------------------------------------------------------------- DOM */
   const strip = createTabStrip({
     onActivate: (key) => activate(key, { focus: true }),
@@ -346,23 +436,26 @@ export function createEditorService(wb, part) {
   });
   const followBtn = actionBtn('eye', 'Follow the Active Editor of VS Code on the PC', () => setFollow(!followPc));
   const actions = h('div', { class: 'wb-editor-actions' },
-    actionBtn('link-external', 'Open in VS Code on the PC', () => openOnPc()),
-    followBtn,
+    VSC ? actionBtn('link-external', 'Open in VS Code on the PC', () => openOnPc()) : null,
+    VSC ? followBtn : null,
     actionBtn('ellipsis', 'More Actions...', (e) => moreMenu(e.currentTarget)));
   const title = h('div', { class: 'wb-editor-title' }, strip.el, actions);
   const crumbs = createBreadcrumbs(wb, { onPick: (p) => open(p, { preview: true }) });
   const progress = progressBar();
+  // Editor notification bar (unsaved changes from another device; the file changed on disk).
+  const banner = h('div', { class: 'wb-editor-banner', role: 'status', hidden: true });
   const host = h('div', { class: 'wb-editor-host' });
   const codeHost = h('div', { class: 'wb-monaco', hidden: true });
   const diffHost = h('div', { class: 'wb-monaco diff', hidden: true });
   const placeholder = h('div', { class: 'wb-editor-placeholder', hidden: true });
   host.append(codeHost, diffHost, placeholder);
-  const group = h('div', { class: 'wb-editor-group' }, title, crumbs.el, h('div', { class: 'wb-editor-progress' }, progress.el), host);
+  const group = h('div', { class: 'wb-editor-group' }, title, crumbs.el, h('div', { class: 'wb-editor-progress' }, progress.el), banner, host);
   const watermark = h('div', { class: 'wb-watermark' });
   part.append(group, watermark);
   host.addEventListener('contextmenu', (e) => { if (e.target === host || e.target === placeholder) e.preventDefault(); });
 
-  registerDirtySource(() => [...docs.values()].some((d) => d.dirty));
+  // Unsaved edits that are backed up on the PC (hot exit) do not block a reload: they come back.
+  registerDirtySource(() => [...docs.values()].some((d) => d.dirty && !(buffersOn() && d.model && !d.model.isDisposed() && d.backedUpVersion === d.model.getAlternativeVersionId())));
 
   /* --------------------------------------------------------------------- group state */
   function grp(key = wb.windowKey) {
@@ -371,26 +464,47 @@ export function createEditorService(wb, part) {
     if (!g) {
       g = { key: k, tabs: [], activeKey: null, mru: [], closed: [] };
       // Reopen the editors this window had before the page was reloaded (contents load on activation).
-      const saved = k ? store.get(`wb.editors.${k}`, null) : null;
-      if (saved && Array.isArray(saved.tabs)) {
-        for (const t of saved.tabs.slice(0, 40)) {
-          if (!t || typeof t.path !== 'string' || !t.path) continue;
-          const ref = typeof t.ref === 'string' && t.ref ? t.ref : null;
-          const key = ref ? diffTabKey(t.path, ref) : fileTabKey(t.path);
-          if (g.tabs.some((x) => x.key === key)) continue;
-          g.tabs.push({ key, kind: ref ? 'diff' : 'file', path: t.path, ref, preview: !!t.preview });
-        }
-        g.activeKey = g.tabs.some((t) => t.key === saved.active) ? saved.active : (g.tabs[0] ? g.tabs[0].key : null);
-        g.mru = g.activeKey ? [g.activeKey, ...g.tabs.map((t) => t.key).filter((x) => x !== g.activeKey)] : [];
-      }
+      // A folder with a shared state document gets its tabs from there instead (restoreSharedTabs).
+      const saved = k && !(sharedState() && k === (wb.windowKey || '')) ? store.get(`wb.editors.${k}`, null) : null;
+      fillTabs(g, saved);
       groups.set(k, g);
     }
     return g;
   }
+  /** Add the tabs of a saved `{tabs:[{path, ref?, preview?}], active}` (wb.editors.<key> shape). */
+  function fillTabs(g, saved) {
+    if (!saved || typeof saved !== 'object' || !Array.isArray(saved.tabs)) return;
+    for (const t of saved.tabs.slice(0, STATE_TABS_MAX)) {
+      if (!t || typeof t.path !== 'string' || !t.path) continue;
+      const ref = typeof t.ref === 'string' && t.ref ? t.ref : null;
+      const key = ref ? diffTabKey(t.path, ref) : fileTabKey(t.path);
+      if (g.tabs.some((x) => x.key === key)) continue;
+      g.tabs.push({ key, kind: ref ? 'diff' : 'file', path: t.path, ref, preview: !!t.preview });
+    }
+    if (!g.activeKey || !g.tabs.some((t) => t.key === g.activeKey)) {
+      g.activeKey = g.tabs.some((t) => t.key === saved.active) ? saved.active : (g.tabs[0] ? g.tabs[0].key : null);
+    }
+    g.mru = g.activeKey ? [g.activeKey, ...g.tabs.map((t) => t.key).filter((x) => x !== g.activeKey)] : [];
+  }
+  const tabsDoc = (g) => ({
+    v: 1,
+    tabs: g.tabs.slice(0, STATE_TABS_MAX).map((t) => ({ path: t.path, ref: t.ref || undefined, preview: t.preview || undefined })),
+    active: g.tabs.slice(0, STATE_TABS_MAX).some((t) => t.key === g.activeKey) ? g.activeKey : null,
+  });
   const persistTabs = debounce(() => {
+    const st = sharedState();
+    const cur = wb.windowKey || '';
     for (const g of groups.values()) {
       if (!g.key) continue;
-      store.set(`wb.editors.${g.key}`, { tabs: g.tabs.map((t) => ({ path: t.path, ref: t.ref || undefined, preview: t.preview || undefined })), active: g.activeKey });
+      if (st && g.key === cur) {
+        // The folder's state document (every device of this folder reopens the same tabs).
+        if (!stateReady) continue;
+        const doc = tabsDoc(g);
+        if (JSON.stringify(doc) !== JSON.stringify(st.get('editors') || null)) st.set('editors', doc);
+        continue;
+      }
+      const { tabs, active } = tabsDoc(g);
+      store.set(`wb.editors.${g.key}`, { tabs, active });
     }
   }, 500);
   const docKey = (path, winKey = wb.windowKey) => `${winKey || ''}|${pathKey(path)}`;
@@ -490,26 +604,22 @@ export function createEditorService(wb, part) {
     const done = progress.start();
     d.loading = (async () => {
       try {
-        const [m, r] = await Promise.all([ensureMonaco(), wb.call('fs.read', { path: d.path })]);
+        const [m, r0] = await Promise.all([ensureMonaco(), wb.call('fs.read', { path: d.path })]);
         // Closed while loading (and maybe reopened as a new doc): never touch the newer doc's model.
         if (docs.get(d.key) !== d) return d;
-        d.meta = r || {};
-        if (r && r.path && pathKey(r.path) === pathKey(d.path)) d.path = r.path;
+        const r = r0 || {};
+        const { content, ...meta } = r;
+        d.meta = meta;
+        // The file services answer with `hash`: saves then go through fs.write {baseHash} (E_CONFLICT).
+        d.hashed = Object.prototype.hasOwnProperty.call(r, 'hash');
+        if (r.path && pathKey(r.path) === pathKey(d.path)) d.path = r.path;
         if (r.binary) { d.state = 'binary'; return d; }
-        if (r.truncated && !r.content) { d.state = 'large'; return d; }
-        const text = String(r.content ?? '');
-        const uri = m.Uri.from({ scheme: 'termpocket', authority: hashKey(d.winKey || 'none'), path: `/${d.path.replace(/\\/g, '/').replace(/^\/+/, '')}` });
-        const existing = m.editor.getModel(uri);
-        if (existing) existing.dispose();
-        d.model = m.editor.createModel(text, monacoLanguage(m, r.languageId, d.path), uri);
-        d.original = norm(text);
-        d.savedVersion = d.model.getAlternativeVersionId();
-        d.readOnly = !!r.truncated || r.encoding === 'windows-1252';
-        d.readOnlyReason = r.truncated ? `${basename(d.path)} is larger than 2 MB: only the first part is shown, read-only.`
-          : r.encoding === 'windows-1252' ? `${basename(d.path)} is not UTF-8 (Windows 1252): it is shown read-only so its characters are not damaged. Edit it in VS Code on the PC.` : '';
-        d.subs.push(d.model.onDidChangeContent(() => onDocEdited(d)));
+        if (r.truncated && !content) { d.state = 'large'; return d; }
+        createDocModel(m, d, String(content ?? ''), r.languageId);
+        d.readOnlyReason = readOnlyReasonOf(d, r);
+        d.readOnly = !!d.readOnlyReason;
         d.state = 'ready';
-        if (r.isDirty) notify(`${basename(d.path)} has unsaved changes in VS Code on the PC. You are seeing its current text; saving here saves it on the PC.`, { severity: 'info' });
+        if (r.isDirty && VSC) notify(`${basename(d.path)} has unsaved changes in VS Code on the PC. You are seeing its current text; saving here saves it on the PC.`, { severity: 'info' });
         if (d.readOnlyReason) notify(d.readOnlyReason, { severity: 'warning' });
         refreshMarkers(d);
       } catch (err) {
@@ -524,14 +634,54 @@ export function createEditorService(wb, part) {
     return d.loading;
   }
 
+  /** Why an fs.read answer is read-only here ('' = editable): only a part of it, or a legacy encoding. */
+  function readOnlyReasonOf(d, r) {
+    if (r.truncated) return `${basename(d.path)} is larger than 2 MB: only the first part is shown, read-only.`;
+    if (r.encoding === 'windows-1252') {
+      return VSC ? `${basename(d.path)} is not UTF-8 (Windows 1252): it is shown read-only so its characters are not damaged. Edit it in VS Code on the PC.`
+        : 'This file uses a legacy encoding (Windows-1252) and is read-only here.';
+    }
+    return '';
+  }
+  /**
+   * A re-read (refresh, revert) of an editable document found a file that must be read-only here (it
+   * grew past 2 MB, or is no longer UTF-8): lock it, so saving never writes back only a part of it.
+   */
+  function lockIfReadOnly(d, r) {
+    const why = readOnlyReasonOf(d, r);
+    if (!why || d.readOnly) return;
+    d.readOnly = true;
+    d.readOnlyReason = why;
+    if (codeEditor && codeEditor.getModel() === d.model) codeEditor.updateOptions({ readOnly: true, readOnlyMessage: { value: why } });
+    if (diffEditor) {
+      const dm = diffEditor.getModel();
+      if (dm && dm.modified === d.model) diffEditor.getModifiedEditor().updateOptions({ readOnly: true });
+    }
+    renderTabsSoon();
+    notify(why, { severity: 'warning' });
+  }
+
+  /** The text model of a document (one per file and window), clean at `text`. */
+  function createDocModel(m, d, text, languageId) {
+    const uri = m.Uri.from({ scheme: 'termpocket', authority: hashKey(d.winKey || 'none'), path: `/${d.path.replace(/\\/g, '/').replace(/^\/+/, '')}` });
+    const existing = m.editor.getModel(uri);
+    if (existing) existing.dispose();
+    d.model = m.editor.createModel(text, monacoLanguage(m, languageId, d.path), uri);
+    d.original = norm(text);
+    d.savedVersion = d.model.getAlternativeVersionId();
+    d.subs.push(d.model.onDidChangeContent(() => onDocEdited(d)));
+  }
+
   function onDocEdited(d) {
-    const dirty = d.model && d.model.getAlternativeVersionId() !== d.savedVersion;
+    const dirty = !!(d.model && d.model.getAlternativeVersionId() !== d.savedVersion);
     if (dirty !== d.dirty) {
       d.dirty = dirty;
       // Editing a preview editor pins it (VS Code).
       if (dirty) for (const t of grp(d.winKey).tabs) if (t.preview && t.path && pathKey(t.path) === pathKey(d.path)) t.preview = false;
+      if (!dirty) d.diskChanged = false;
       renderTabsSoon();
     }
+    if (dirty) scheduleBackup(d);
     emitActiveSoon();
   }
 
@@ -540,17 +690,37 @@ export function createEditorService(wb, part) {
     return !!(d && d.dirty);
   }
 
-  /** Re-read a clean document from the PC (tab brought to front / workbench shown). */
+  /**
+   * Remember what is on disk (fs.read / fs.write answer of the file services): the hash the next save
+   * sends as baseHash. Called for EVERY read of an open document, or the next save would raise a
+   * false conflict.
+   */
+  function noteDisk(d, r) {
+    if (!d || !r || typeof r !== 'object') return;
+    if (!d.meta) d.meta = {};
+    if (Object.prototype.hasOwnProperty.call(r, 'hash')) { d.meta.hash = r.hash; d.hashed = true; }
+    for (const k of ['mtime', 'size', 'encoding', 'languageId']) if (r[k] !== undefined) d.meta[k] = r[k];
+  }
+
+  /** Re-read a clean document from the PC (tab brought to front / workbench shown / fs.changed). */
   async function refreshIfClean(d) {
-    if (!d || d.state !== 'ready' || d.dirty || d.refreshing || d.saving) return;
+    if (!d || d.state !== 'ready' || d.dirty || d.saving) return;
+    if (d.refreshing) { d.refreshAgain = true; return; } // changed again while reading: read once more
     d.refreshing = true;
+    d.refreshAgain = false;
     try {
       const r = await wb.call('fs.read', { path: d.path });
-      if (!r || d.dirty || r.binary || !d.model || d.model.isDisposed()) return;
-      if (norm(r.content) === d.original) return;
+      if (!r || r.binary || !d.model || d.model.isDisposed() || d.saving) return;
+      if (norm(r.content) === d.original) { noteDisk(d, r); return; }
+      // Typed while the read was running: the text on disk is newer than the one this doc was loaded
+      // from. Keep the hash (a save must raise the conflict) and say so.
+      if (d.dirty) { setDiskChanged(d, true); return; }
+      lockIfReadOnly(d, r);
       applyExternal(d, String(r.content ?? ''));
+      noteDisk(d, r);
     } catch { /* keep what we have */ } finally {
       d.refreshing = false;
+      if (d.refreshAgain) { d.refreshAgain = false; refreshIfClean(d); }
     }
   }
   function applyExternal(d, text) {
@@ -559,7 +729,14 @@ export function createEditorService(wb, part) {
     m.pushStackElement();
     d.original = norm(text);
     d.savedVersion = m.getAlternativeVersionId();
+    d.diskChanged = false;
     onDocEdited(d);
+  }
+  function setDiskChanged(d, on) {
+    if (!!d.diskChanged === !!on) return;
+    d.diskChanged = !!on;
+    renderTabsSoon();
+    emitActiveSoon();
   }
 
   /* --------------------------------------------------------------------- showing */
@@ -584,6 +761,7 @@ export function createEditorService(wb, part) {
     if (codeEditor.getModel() !== d.model) {
       codeEditor.setModel(d.model);
       if (d.viewState) codeEditor.restoreViewState(d.viewState);
+      else if (!line) restoreSharedViewState(d);
     }
     codeEditor.updateOptions({ readOnly: d.readOnly, readOnlyMessage: d.readOnly ? { value: d.readOnlyReason || 'Read-only' } : undefined });
     shown = { kind: 'code', key: tab.key };
@@ -592,6 +770,7 @@ export function createEditorService(wb, part) {
     if (focus) codeEditor.focus();
     renderTabs();
     emitActive();
+    renderBanner();
     refreshIfClean(d);
   }
 
@@ -607,11 +786,10 @@ export function createEditorService(wb, part) {
         diffOrig.set(tab.key, mine);
         mine.promise = (async () => {
           try {
-            const r = await wb.call('git.show', { path: tab.path, ref: tab.ref });
+            const r = await readOriginal(tab);
             if (diffOrig.get(tab.key) !== mine) return; // the tab was closed meanwhile: no orphan model
-            const text = r && r.exists !== false && !r.binary ? String(r.content ?? '') : '';
-            mine.model = monaco.editor.createModel(text, monacoLanguage(monaco, null, tab.path));
-            mine.binary = !!(r && r.binary);
+            mine.model = monaco.editor.createModel(r.text, monacoLanguage(monaco, null, tab.path));
+            mine.binary = r.binary;
             mine.state = 'ready';
           } catch (err) {
             mine.state = 'error';
@@ -620,6 +798,12 @@ export function createEditorService(wb, part) {
           }
         })();
         o = mine;
+      } else if (tab.ref === 'disk' && o.state === 'ready' && o.model) {
+        // "The file on disk" changes: compare against what is there now.
+        const cur = o;
+        readOriginal(tab).then((r) => {
+          if (diffOrig.get(tab.key) === cur && cur.model && !cur.model.isDisposed() && cur.model.getValue() !== r.text) cur.model.setValue(r.text);
+        }).catch(() => { /* keep the last text */ });
       }
       // A second showTab while the first is still fetching waits for the same original model.
       if (o.state === 'loading') await o.promise;
@@ -665,6 +849,40 @@ export function createEditorService(wb, part) {
     if (focus) diffEditor.getModifiedEditor().focus();
     renderTabs();
     emitActive();
+    renderBanner();
+  }
+
+  /**
+   * The original (left) side of a diff tab → {text, binary}: git.show for 'HEAD' / '~' (index) / a
+   * ref, fs.read for 'disk' (the file as it is on the PC now, against the unsaved text here). Reading
+   * the disk side also takes its hash: after comparing, saving overwrites what was compared.
+   */
+  async function readOriginal(tab) {
+    if (tab.ref !== 'disk') {
+      const r = await wb.call('git.show', { path: tab.path, ref: tab.ref });
+      return { text: r && r.exists !== false && !r.binary ? String(r.content ?? '') : '', binary: !!(r && r.binary) };
+    }
+    let r;
+    try {
+      r = await wb.call('fs.read', { path: tab.path });
+    } catch (err) {
+      if (NOT_FOUND_RE.test(err && err.message)) return { text: '', binary: false };
+      throw err;
+    }
+    const d = docs.get(docKey(tab.path));
+    const text = r && !r.binary ? String(r.content ?? '') : '';
+    if (d && r && !r.binary && !r.truncated && d.state === 'ready' && d.model && !d.model.isDisposed()) {
+      if (d.dirty || norm(text) === d.original) {
+        noteDisk(d, r);
+        setDiskChanged(d, false);
+      } else if (!d.saving) {
+        // A clean document holding older text: take the disk's text with its hash (never a hash
+        // that describes text this document does not hold, or a save would overwrite unseen changes).
+        applyExternal(d, text);
+        noteDisk(d, r);
+      }
+    }
+    return { text, binary: !!(r && r.binary) };
   }
 
   function revealPos(ed, line, column = 1) {
@@ -678,19 +896,20 @@ export function createEditorService(wb, part) {
     diffHost.hidden = true;
     placeholder.hidden = false;
     shown = { kind: 'placeholder', key: grp().activeKey };
+    renderBanner();
     if (state === 'loading') { setChildren(placeholder); return; }
     const name = d && d.path ? basename(d.path) : '';
     let msg;
     let btns = [];
     if (state === 'binary') {
       msg = 'The file is not displayed in the text editor because it is either binary or uses an unsupported text encoding.';
-      btns = [['Open in VS Code on the PC', () => openOnPc(d.path)]];
+      if (VSC) btns = [['Open in VS Code on the PC', () => openOnPc(d.path)]];
     } else if (state === 'large') {
       msg = `The file is not displayed in the text editor because it is very large (${fmtBytes((d.meta && d.meta.size) || 0)}).`;
-      btns = [['Open in VS Code on the PC', () => openOnPc(d.path)]];
+      if (VSC) btns = [['Open in VS Code on the PC', () => openOnPc(d.path)]];
     } else {
       const err = (d && d.error) || 'unknown error';
-      const notFound = /not found|ENOENT|does not exist|FileNotFound|EntryNotFound/i.test(err);
+      const notFound = NOT_FOUND_RE.test(err);
       msg = notFound ? `The editor could not be opened because the file was not found.` : `The editor could not be opened due to an unexpected error: ${err}`;
       btns = [['Try Again', () => { if (d && d.retry) d.retry(); else retryDoc(d); }]];
     }
@@ -753,11 +972,12 @@ export function createEditorService(wb, part) {
     return codeEditor;
   }
 
-  function wireEditor(ed) {
-    ed.onDidChangeCursorSelection(() => emitActiveSoon());
+  function wireEditor(ed, isDiff) {
+    ed.onDidChangeCursorSelection(() => { emitActiveSoon(); if (!isDiff) sharedViewStateSoon(); });
     ed.onDidChangeModelOptions && ed.onDidChangeModelOptions(() => emitActiveSoon());
     ed.onDidFocusEditorWidget && ed.onDidFocusEditorWidget(() => part.classList.add('focused'));
     ed.onDidBlurEditorWidget && ed.onDidBlurEditorWidget(() => part.classList.remove('focused'));
+    if (!isDiff && ed.onDidScrollChange) ed.onDidScrollChange(() => sharedViewStateSoon());
     // Ctrl+S etc. also reach the workbench dispatcher (capture phase); nothing to add here.
   }
 
@@ -774,7 +994,58 @@ export function createEditorService(wb, part) {
     const t = g.tabs.find((x) => x.key === shown.key);
     if (!t) return;
     const d = docs.get(docKey(t.path));
-    if (d && d.model && codeEditor.getModel() === d.model) d.viewState = codeEditor.saveViewState();
+    if (d && d.model && codeEditor.getModel() === d.model) {
+      d.viewState = codeEditor.saveViewState();
+      saveSharedViewState(d);
+    }
+  }
+
+  /* ------------------------------------------------- view state in the folder's state */
+  // `viewState`: {<pathKey>: {line, column, scrollTop, at}} (≤ 200 entries, oldest dropped), saved on
+  // tab switch and at most every second while scrolling or typing; applied when a tab is shown and
+  // this window has no view state of its own for it.
+  let viewStateTimer = 0;
+  function sharedViewStateSoon() {
+    if (viewStateTimer || !sharedState() || !stateReady) return;
+    viewStateTimer = setTimeout(() => {
+      viewStateTimer = 0;
+      if (!shown || shown.kind !== 'code' || !codeEditor) return;
+      const t = grp().tabs.find((x) => x.key === shown.key);
+      const d = t ? docs.get(docKey(t.path)) : null;
+      if (d && d.model && codeEditor.getModel() === d.model) saveSharedViewState(d);
+    }, 1000);
+  }
+  function saveSharedViewState(d) {
+    const st = sharedState();
+    if (!st || !stateReady || !codeEditor || !d || !d.path) return;
+    const pos = codeEditor.getPosition();
+    if (!pos) return;
+    const entry = { line: pos.lineNumber, column: pos.column, scrollTop: Math.round(codeEditor.getScrollTop() || 0), at: Date.now() };
+    const cur = st.get('viewState');
+    const map = cur && typeof cur === 'object' && !Array.isArray(cur) ? { ...cur } : {};
+    const k = pathKey(d.path);
+    const old = map[k];
+    if (old && old.line === entry.line && old.column === entry.column && old.scrollTop === entry.scrollTop) return;
+    map[k] = entry;
+    const keys = Object.keys(map);
+    if (keys.length > VIEWSTATE_MAX) {
+      keys.sort((a, b) => (Number(map[a] && map[a].at) || 0) - (Number(map[b] && map[b].at) || 0));
+      for (const x of keys.slice(0, keys.length - VIEWSTATE_MAX)) delete map[x];
+    }
+    st.set('viewState', map);
+  }
+  function restoreSharedViewState(d) {
+    const st = sharedState();
+    if (!st || !stateReady || !codeEditor || !d.model) return;
+    const map = st.get('viewState');
+    const v = map && typeof map === 'object' ? map[pathKey(d.path)] : null;
+    if (!v || typeof v !== 'object') return;
+    const lineCount = d.model.getLineCount();
+    const lineNumber = Math.min(Math.max(1, Number(v.line) | 0), lineCount);
+    const column = Math.min(Math.max(1, Number(v.column) | 0), d.model.getLineMaxColumn(lineNumber));
+    codeEditor.setPosition({ lineNumber, column });
+    if (Number.isFinite(Number(v.scrollTop))) codeEditor.setScrollTop(Math.max(0, Number(v.scrollTop)));
+    else codeEditor.revealPositionInCenterIfOutsideViewport({ lineNumber, column });
   }
 
   /* ---------------------------------------------------------------------- tabs */
@@ -791,11 +1062,16 @@ export function createEditorService(wb, part) {
       description = dir.length ? dir[dir.length - 1] : '';
     }
     // The modified (right) side is always the working-tree file, as in VS Code's 'Open Changes'.
-    const label = t.kind === 'diff' ? `${name} (Working Tree)` : name;
+    // 'disk': the file on the PC ↔ the unsaved text here (the save conflict's Compare).
+    const disk = t.kind === 'diff' && t.ref === 'disk';
+    const label = t.kind === 'diff' ? (disk ? `${name} (On Disk ↔ Unsaved)` : `${name} (Working Tree)`) : name;
+    let tooltip;
+    if (disk) tooltip = `${t.path} (on ${machineName()}) ↔ ${t.path} (your unsaved changes)`;
+    else if (t.kind === 'diff') tooltip = `${t.path} (${t.ref === '~' || t.ref === ':0' ? 'Index' : t.ref}) ↔ ${t.path} (Working Tree)`;
+    else tooltip = t.path + (d && d.dirty ? ' • Modified' : '') + (d && d.diskChanged ? ' • Changed on disk' : '');
     return {
       key: t.key, path: t.path, label, description, icon: fileIcon(t.path), dirty: !!(d && d.dirty), preview: t.preview,
-      active: t.key === g.activeKey, readOnly: !!(d && d.readOnly && d.state === 'ready'),
-      tooltip: t.kind === 'diff' ? `${t.path} (${t.ref === '~' || t.ref === ':0' ? 'Index' : t.ref}) ↔ ${t.path} (Working Tree)` : t.path + (d && d.dirty ? ' • Modified' : ''),
+      active: t.key === g.activeKey, readOnly: !!(d && d.readOnly && d.state === 'ready'), tooltip,
     };
   }
 
@@ -861,6 +1137,9 @@ export function createEditorService(wb, part) {
       });
       if (choice === 2) return false;
       if (choice === 0 && !(await saveDoc(d))) return false;
+      if (choice === 1) dropBuffer(d);
+    } else if (force && d && d.dirty && lastRef) {
+      dropBuffer(d); // the file was deleted here: its unsaved text goes with it
     }
     if (g.activeKey === key) saveViewState();
     const i = g.tabs.indexOf(t);
@@ -893,6 +1172,7 @@ export function createEditorService(wb, part) {
     if (g.tabs.some((x) => x.path && pathKey(x.path) === pathKey(t.path))) return;
     const d = docs.get(docKey(t.path));
     if (!d) return;
+    clearTimeout(d.backupTimer);
     if (codeEditor && codeEditor.getModel() === d.model) codeEditor.setModel(null);
     if (diffEditor) { const m = diffEditor.getModel(); if (m && (m.modified === d.model || m.original === d.model)) diffEditor.setModel(null); }
     for (const s of d.subs) { try { s.dispose(); } catch { /* ignore */ } }
@@ -924,7 +1204,7 @@ export function createEditorService(wb, part) {
       closeAll: () => closeMany(g.tabs.map((z) => z.key)),
       pin: () => pin(key),
       reveal: () => { wb.activity.show('explorer'); if (wb.explorer) wb.explorer.reveal(t.path, { focus: true }); },
-      openOnPc: () => openOnPc(t.path),
+      openOnPc: VSC ? () => openOnPc(t.path) : null,
     });
   }
 
@@ -937,7 +1217,7 @@ export function createEditorService(wb, part) {
       'sep',
       { label: 'Word Wrap', kb: 'alt+z', checked: wordWrap === 'on', onSelect: () => toggleWordWrap() },
       { label: 'Minimap', checked: minimap, onSelect: () => toggleMinimap() },
-      { label: 'Follow Active Editor on PC', checked: followPc, onSelect: () => setFollow(!followPc) },
+      VSC ? { label: 'Follow Active Editor on PC', checked: followPc, onSelect: () => setFollow(!followPc) } : null,
       'sep',
       { label: 'Revert File', disabled: !t, onSelect: () => revertActive() },
       { label: 'Reveal in Explorer View', disabled: !t, onSelect: () => { wb.activity.show('explorer'); wb.explorer.reveal(t.path, { focus: true }); } },
@@ -951,6 +1231,10 @@ export function createEditorService(wb, part) {
     if (!d || d.state !== 'ready' || !d.model) return true;
     if (d.readOnly) { notify(d.readOnlyReason || `${basename(d.path)} is read-only here.`, { severity: 'warning' }); return false; }
     if (d.saving) return d.saving;
+    if (d.hashed) {
+      d.saving = saveHashed(d).finally(() => { d.saving = null; });
+      return d.saving;
+    }
     d.saving = (async () => {
       const content = d.model.getValue();
       const version = d.model.getAlternativeVersionId();
@@ -988,6 +1272,108 @@ export function createEditorService(wb, part) {
     return d.saving;
   }
 
+  /**
+   * Safe save on the file services: fs.write {baseHash} (the hash of the text this doc was loaded
+   * from). E_CONFLICT (changed on disk since) → Compare / Overwrite / Revert / Cancel.
+   */
+  async function saveHashed(d) {
+    const name = basename(d.path);
+    const content = d.model.getValue();
+    const version = d.model.getAlternativeVersionId();
+    if (jsonBytesOver(content, MAX_SAVE_JSON)) {
+      notify(`This file is too large to save from here ('${name}', ${fmtBytes(utf8Length(content))}).`, { severity: 'error' });
+      return false;
+    }
+    let baseHash = d.meta && typeof d.meta.hash === 'string' ? d.meta.hash : null;
+    let done = progress.start();
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let r;
+        try {
+          r = await wb.call('fs.write', { path: d.path, content, baseHash });
+        } catch (err) {
+          if (err && err.code === 'E_CONFLICT') {
+            done();
+            const data = err.data && typeof err.data === 'object' ? err.data : {};
+            const exists = data.exists !== false;
+            const choice = await dialog({
+              message: exists ? `'${name}' was changed on ${machineName()} since you opened it.` : `'${name}' was deleted on ${machineName()} since you opened it.`,
+              detail: exists
+                ? 'Compare shows the file on disk next to your changes. Overwrite replaces it with your version; Revert discards your changes.'
+                : 'Overwrite creates it again with your version; Revert closes your changes.',
+              buttons: ['Compare', 'Overwrite', 'Revert', 'Cancel'], type: 'warning', cancelId: 3,
+            });
+            if (choice === 0) { open(d.path, { diffWith: 'disk', preview: false }); return false; }
+            if (choice === 2) { await revertDoc(d); return false; }
+            if (choice !== 1) return false;
+            if (exists && typeof data.hash !== 'string') {
+              notify(`'${name}' cannot be overwritten from here: the file on disk is too large to compare.`, { severity: 'error' });
+              return false;
+            }
+            baseHash = exists ? data.hash : null;
+            done = progress.start();
+            continue;
+          }
+          if (err && err.code === 'E_NOTTEXT') {
+            d.readOnly = true;
+            d.readOnlyReason = `${name} is not UTF-8 text on disk: it is read-only here so its contents are not damaged.`;
+            if (codeEditor && codeEditor.getModel() === d.model) codeEditor.updateOptions({ readOnly: true, readOnlyMessage: { value: d.readOnlyReason } });
+            renderTabs();
+            notify(d.readOnlyReason, { severity: 'warning' });
+            return false;
+          }
+          throw err;
+        }
+        d.original = norm(content);
+        d.savedVersion = version;
+        noteDisk(d, r);
+        d.diskChanged = false;
+        onDocEdited(d);
+        renderTabs();
+        // Typed on while saving: the backup goes on; else there is nothing left to back up.
+        if (!d.dirty) dropBuffer(d);
+        return true;
+      }
+      notify(`Failed to save '${name}': the file keeps changing on ${machineName()}. Try again in a moment.`, { severity: 'error' });
+      return false;
+    } catch (err) {
+      notify(`Failed to save '${name}': ${err && err.message ? err.message : String(err)}`, { severity: 'error' });
+      return false;
+    } finally {
+      done();
+    }
+  }
+
+  /** Discard the unsaved text: the file as it is on disk now (fs.read), and its backup goes. */
+  async function revertDoc(d) {
+    if (!d || d.state !== 'ready' || !d.model || d.model.isDisposed()) return;
+    let r;
+    try {
+      r = await wb.call('fs.read', { path: d.path });
+    } catch (err) {
+      if (d.hashed && NOT_FOUND_RE.test(err && err.message)) {
+        // Deleted on the PC (the conflict dialog's "Revert closes your changes"): drop the unsaved
+        // text and its backup, and close the file's tabs.
+        dropBuffer(d);
+        await closeDocTabs(d.path);
+        return;
+      }
+      notify(err && err.message ? err.message : String(err), { severity: 'error' });
+      return;
+    }
+    if (!r || r.binary || !d.model || d.model.isDisposed()) return;
+    lockIfReadOnly(d, r);
+    applyExternal(d, String(r.content ?? ''));
+    noteDisk(d, r);
+    dropBuffer(d);
+  }
+
+  /** Close every tab of a file without asking (its unsaved text is gone on purpose). */
+  async function closeDocTabs(path) {
+    const g = grp();
+    for (const t of g.tabs.filter((x) => x.path && pathKey(x.path) === pathKey(path))) await closeTab(t.key, { force: true });
+  }
+
   function activeDoc() {
     const g = grp();
     const t = g.tabs.find((x) => x.key === g.activeKey);
@@ -1008,10 +1394,7 @@ export function createEditorService(wb, part) {
   async function revertActive() {
     const d = activeDoc();
     if (!d || d.state !== 'ready') return;
-    try {
-      const r = await wb.call('fs.read', { path: d.path });
-      if (r && !r.binary) applyExternal(d, String(r.content ?? ''));
-    } catch (err) { notify(err.message, { severity: 'error' }); }
+    await revertDoc(d);
   }
 
   async function openOnPc(path) {
@@ -1032,6 +1415,7 @@ export function createEditorService(wb, part) {
   const SEV = { error: 8, warning: 4, info: 2, hint: 1 };
   async function refreshMarkers(d) {
     if (!d || !d.model || !monaco || d.model.isDisposed()) return;
+    if (typeof wb.can === 'function' && !wb.can('diagnostics')) return;
     let list;
     try { list = await wb.call('diagnostics.list', { path: d.path }); } catch { return; }
     if (!d.model || d.model.isDisposed()) return;
@@ -1098,6 +1482,7 @@ export function createEditorService(wb, part) {
       insertSpaces: opts ? opts.insertSpaces : true,
       encoding: (d && d.meta && d.meta.encoding) || 'utf8',
       dirty: !!(d && d.dirty),
+      diskChanged: !!(d && d.diskChanged),
       readOnly: !!(d && d.readOnly),
       state: d ? d.state : 'new',
     };
@@ -1123,6 +1508,8 @@ export function createEditorService(wb, part) {
   /* ---------------------------------------------------------------------- misc commands */
 
   function setFollow(on) {
+    // Following needs a VS Code window (editor.active / editor.changed): off for other sources.
+    if (!VSC) { followPc = false; return; }
     followPc = !!on;
     store.set('wb.followPc', followPc);
     followBtn.classList.toggle('checked', followPc);
@@ -1195,8 +1582,10 @@ export function createEditorService(wb, part) {
   reg('workbench.action.navigateForward', 'Go Forward', () => navigate(1), { keybinding: 'alt+right', category: 'Go' });
   reg('editor.action.toggleWordWrap', 'Toggle Word Wrap', () => toggleWordWrap(), { keybinding: 'alt+z', category: 'View', checked: () => wordWrap === 'on' });
   reg('editor.action.toggleMinimap', 'Toggle Minimap', () => toggleMinimap(), { category: 'View' });
-  reg('termpocket.toggleFollowPc', 'Toggle Follow Active Editor on PC', () => setFollow(!followPc), { category: 'TermPocket' });
-  reg('termpocket.openOnPc', 'Open Active File in VS Code on the PC', () => openOnPc(), { category: 'TermPocket' });
+  if (VSC) {
+    reg('termpocket.toggleFollowPc', 'Toggle Follow Active Editor on PC', () => setFollow(!followPc), { category: 'TermPocket' });
+    reg('termpocket.openOnPc', 'Open Active File in VS Code on the PC', () => openOnPc(), { category: 'TermPocket' });
+  }
   reg('workbench.action.files.copyPathOfActiveFile', 'Copy Path of Active File', async () => { const a = active(); if (a) await copyText(a.path); }, { keybinding: 'shift+alt+c', category: 'File' });
   reg('workbench.files.action.showActiveFileInExplorer', 'Reveal Active File in Explorer View', () => { const a = active(); if (a) { wb.activity.show('explorer'); wb.explorer.reveal(a.path, { focus: true }); } }, { category: 'File' });
   // Monaco editor actions exposed to the menu bar / palette (run in the active editor).
@@ -1221,6 +1610,339 @@ export function createEditorService(wb, part) {
     ['editor.action.marker.nextInFiles', 'Go to Next Problem in Files (Error, Warning, Info)'], ['editor.action.marker.prevInFiles', 'Go to Previous Problem in Files (Error, Warning, Info)'],
     ['editor.action.formatDocument', 'Format Document']]) edAct(id, t);
 
+  /* ------------------------------------------------------------------ hot exit (buffers) */
+  // buffer.put {path, baseHash, content, origin} 2 s after the last edit, and at once when the window
+  // loses focus or is hidden; buffer.drop after a save, a revert or "Don't Save". At start this
+  // client's backups (same origin, D17) come back silently, keeping the hash they were made from (a
+  // file changed on disk since then gives E_CONFLICT on save); another device's backups are offered
+  // in the editor (Restore / Discard) when their file is shown.
+  const foreign = new Map(); // pathKey → buffer.list entry made by another client
+  const dismissed = new Set(); // pathKeys whose offer this window closed (the backup stays)
+  const tooBigSaid = new Set();
+  let ownRestored = false;
+  let restoring = null;
+  const curWinKey = () => wb.windowKey || '';
+  // The workbench was disposed (its DOM left the document after having been in it): stop backing up.
+  let wasConnected = false;
+  const alive = () => {
+    if (part.isConnected) { wasConnected = true; return true; }
+    return !wasConnected;
+  };
+
+  function scheduleBackup(d) {
+    if (!d || !buffersOn() || (d.winKey || '') !== curWinKey()) return;
+    clearTimeout(d.backupTimer);
+    d.backupTimer = setTimeout(() => { d.backupTimer = 0; backup(d); }, BACKUP_DELAY_MS);
+  }
+
+  /** Back up the unsaved text of `d` → Promise<boolean> (true: backed up, or nothing to back up). */
+  function backup(d) {
+    if (!d || !buffersOn() || docs.get(d.key) !== d || !d.dirty || !d.model || d.model.isDisposed()) return Promise.resolve(true);
+    clearTimeout(d.backupTimer);
+    d.backupTimer = 0;
+    const version = d.model.getAlternativeVersionId();
+    if (d.backedUpVersion === version) return Promise.resolve(true);
+    if (d.backupPending && d.backupPendingVersion === version) return d.backupPending;
+    const content = d.model.getValue();
+    if (overBufferLimit(content)) {
+      const k = pathKey(d.path);
+      if (!tooBigSaid.has(k)) {
+        tooBigSaid.add(k);
+        notify(`'${basename(d.path)}' is too large (over 4 MB) to keep a backup of its unsaved changes: save it to keep them.`, { severity: 'warning' });
+      }
+      return Promise.resolve(false);
+    }
+    const gen = d.bufGen || 0;
+    const path = d.path;
+    const baseHash = d.meta && typeof d.meta.hash === 'string' ? d.meta.hash : null;
+    // One buffer call of a document at a time: the PC may run concurrent calls in any order, and an
+    // older put landing last would leave a stale backup (or a drop would remove a newer one).
+    const prev = d.backupPending;
+    const p = (async () => {
+      if (prev) { try { await prev; } catch { /* its own failure */ } }
+      try {
+        await wb.call('buffer.put', { path, baseHash, content, origin: originId() });
+        if ((d.bufGen || 0) === gen) d.backedUpVersion = version;
+        // One backup per file: another device's offer for it is gone now.
+        if (foreign.delete(pathKey(path))) renderBanner();
+        return true;
+      } catch (err) {
+        console.warn('[wb] buffer.put failed', path, err && err.message);
+        return false;
+      } finally {
+        if (d.backupPending === p) d.backupPending = null;
+      }
+    })();
+    d.backupPending = p;
+    d.backupPendingVersion = version;
+    return p;
+  }
+
+  /** Forget the backup of `d` (saved, reverted, closed without saving). Waits for a put in flight. */
+  function dropBuffer(d) {
+    if (!d) return;
+    clearTimeout(d.backupTimer);
+    d.backupTimer = 0;
+    d.backedUpVersion = null;
+    d.bufGen = (d.bufGen || 0) + 1;
+    if (!buffersOn()) return;
+    const path = d.path;
+    if (foreign.delete(pathKey(path))) renderBanner();
+    // Queued behind a put in flight, and a later put waits for it (backup() chains on backupPending).
+    const p = Promise.resolve(d.backupPending)
+      .catch(() => {})
+      .then(() => wb.call('buffer.drop', { path }))
+      .then(() => true, (err) => { console.warn('[wb] buffer.drop failed', path, err && err.message); return true; })
+      .finally(() => { if (d.backupPending === p) d.backupPending = null; });
+    d.backupPending = p;
+    d.backupPendingVersion = null;
+  }
+
+  function currentDirtyDocs() {
+    const k = curWinKey();
+    return [...docs.values()].filter((d) => (d.winKey || '') === k && d.dirty);
+  }
+
+  /** wb.editors.backupAll: every dirty document backed up within timeoutMs → true (none dirty: true). */
+  function backupAll({ timeoutMs = 3000 } = {}) {
+    const dirty = currentDirtyDocs();
+    if (!dirty.length) return Promise.resolve(true);
+    if (!buffersOn()) return Promise.resolve(false);
+    const all = Promise.all(dirty.map((d) => backup(d).catch(() => false))).then((r) => r.every(Boolean));
+    let timer = 0;
+    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, Number(timeoutMs) || 0)); });
+    return Promise.race([all, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  function backupNow() {
+    if (!alive() || !buffersOn()) return;
+    for (const d of currentDirtyDocs()) backup(d);
+  }
+  window.addEventListener('blur', backupNow);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') backupNow(); });
+
+  /**
+   * Put a backup's text into an open, loaded document: undoable, dirty, saving against the hash the
+   * backup was made from. `own`: this client's backup (already on the PC, no new put needed).
+   */
+  function applyBuffer(d, content, baseHash, { own = false } = {}) {
+    const m = d.model;
+    m.pushEditOperations([], [{ range: m.getFullModelRange(), text: content }], () => null);
+    m.pushStackElement();
+    if (!d.meta) d.meta = {};
+    d.meta.hash = baseHash;
+    d.hashed = true;
+    if (own) d.backedUpVersion = m.getAlternativeVersionId();
+    onDocEdited(d);
+    renderTabs();
+    const diskHash = d.diskHash;
+    if (baseHash !== diskHash) {
+      setDiskChanged(d, true);
+      notify(`'${basename(d.path)}' changed on disk since these unsaved changes were made.`, {
+        severity: 'warning',
+        actions: [{ label: 'Compare', run: () => open(d.path, { diffWith: 'disk', preview: false }) }],
+      });
+    }
+  }
+
+  /** A document for a backup whose file no longer exists: empty and clean, saved create-only. */
+  function readyMissingDoc(m, d) {
+    createDocModel(m, d, '', null);
+    d.meta = { hash: null };
+    d.hashed = true;
+    d.readOnly = false;
+    d.readOnlyReason = '';
+    d.error = '';
+    d.state = 'ready';
+  }
+
+  /** Restore one of this client's backups (silently): open its tab if needed, put the text back. */
+  async function restoreOwn(e) {
+    let b;
+    try {
+      b = await wb.call('buffer.get', { path: e.path });
+    } catch (err) {
+      if (err && err.code === 'E_NOTFOUND') return;
+      throw err;
+    }
+    if (!b || typeof b.content !== 'string' || !alive()) return;
+    const g = grp();
+    if (!g.tabs.some((t) => t.kind === 'file' && pathKey(t.path) === pathKey(e.path))) {
+      const key = fileTabKey(e.path);
+      g.tabs.push({ key, kind: 'file', path: e.path, ref: null, preview: false });
+      if (!g.activeKey) { g.activeKey = key; g.mru = [key, ...g.mru.filter((k) => k !== key)]; }
+      renderTabs();
+    }
+    const d = getDoc(e.path);
+    await loadDoc(d);
+    if (docs.get(d.key) !== d) return;
+    if (d.state === 'error' && NOT_FOUND_RE.test(d.error)) readyMissingDoc(await ensureMonaco(), d);
+    if (d.state !== 'ready' || d.readOnly || d.dirty || !d.model) return; // binary / large / legacy, or typed here already
+    d.diskHash = d.meta && typeof d.meta.hash === 'string' ? d.meta.hash : null;
+    if (norm(b.content) === d.original) { dropBuffer(d); return; } // nothing unsaved after all
+    applyBuffer(d, b.content, typeof b.baseHash === 'string' ? b.baseHash : null, { own: true });
+    const g2 = grp();
+    const at = g2.tabs.find((t) => t.key === g2.activeKey);
+    if (at && at.kind === 'file' && pathKey(at.path) === pathKey(d.path)) showTab(at, {});
+  }
+
+  function setForeign(list) {
+    const mine = originId();
+    foreign.clear();
+    for (const e of Array.isArray(list) ? list : []) {
+      if (!e || typeof e.path !== 'string' || !e.path) continue;
+      if (mine && e.origin === mine) continue;
+      foreign.set(pathKey(e.path), e);
+    }
+  }
+
+  /** Once per workbench (retried on reconnect when it failed): own backups back, others offered. */
+  function restoreBuffers() {
+    if (ownRestored || restoring || !buffersOn() || !alive()) return restoring || Promise.resolve();
+    restoring = (async () => {
+      let list;
+      try { list = await wb.call('buffer.list', {}); } catch { return; } // offline: again on 'ready'
+      ownRestored = true;
+      const mine = originId();
+      const own = (Array.isArray(list) ? list : []).filter((e) => e && typeof e.path === 'string' && e.path && mine && e.origin === mine);
+      setForeign(list);
+      for (const e of own) {
+        try { await restoreOwn(e); } catch (err) { console.warn('[wb] restoring unsaved changes failed', e.path, err && err.message); }
+      }
+      renderBanner();
+    })().finally(() => { restoring = null; });
+    return restoring;
+  }
+
+  const refreshForeignSoon = debounce(async () => {
+    if (!buffersOn() || !alive()) return;
+    let list;
+    try { list = await wb.call('buffer.list', {}); } catch { return; }
+    setForeign(list);
+    renderBanner();
+  }, 500);
+
+  async function restoreForeign(e) {
+    const k = pathKey(e.path);
+    const d = docs.get(docKey(e.path));
+    if (!d || d.state !== 'ready' || !d.model) return;
+    const who = e.device || 'another device';
+    if (d.dirty) {
+      const choice = await dialog({
+        message: `Replace your unsaved changes to '${basename(d.path)}' with those from ${who}?`,
+        detail: 'Your changes here will be lost.',
+        buttons: ['Replace', 'Cancel'], type: 'warning', cancelId: 1,
+      });
+      if (choice !== 0) return;
+    }
+    let b;
+    try {
+      b = await wb.call('buffer.get', { path: e.path });
+    } catch (err) {
+      if (err && err.code === 'E_NOTFOUND') { foreign.delete(k); renderBanner(); notify(`The unsaved changes from ${who} are no longer there.`, { severity: 'info' }); return; }
+      notify(`Could not restore the unsaved changes from ${who}: ${err && err.message ? err.message : String(err)}`, { severity: 'error' });
+      return;
+    }
+    if (!b || typeof b.content !== 'string' || !d.model || d.model.isDisposed()) return;
+    foreign.delete(k);
+    d.diskHash = d.meta && typeof d.meta.hash === 'string' ? d.meta.hash : null;
+    // Taken over here: backed up again under this client's origin by the next scheduled backup.
+    applyBuffer(d, b.content, typeof b.baseHash === 'string' ? b.baseHash : null);
+    renderBanner();
+  }
+
+  function discardForeign(e) {
+    foreign.delete(pathKey(e.path));
+    renderBanner();
+    wb.call('buffer.drop', { path: e.path }).catch((err) => notify(`Could not discard the unsaved changes: ${err && err.message ? err.message : String(err)}`, { severity: 'error' }));
+  }
+
+  /** The editor notification of the active file: another device's unsaved changes (Restore / Discard). */
+  function renderBanner() {
+    const g = grp();
+    const t = g.tabs.find((x) => x.key === g.activeKey);
+    const d = t && t.kind === 'file' ? docs.get(docKey(t.path)) : null;
+    const e = d && buffersOn() && shown && shown.key === t.key && d.state === 'ready' && !d.readOnly ? foreign.get(pathKey(t.path)) : null;
+    if (!e || dismissed.has(pathKey(t.path))) {
+      banner.hidden = true;
+      setChildren(banner);
+      return;
+    }
+    const ago = relTime(Number(e.savedAt) || 0);
+    const btn = (label, cls, fn) => h('button', { type: 'button', class: ['wb-btn', cls, 'small'], onClick: fn }, label);
+    setChildren(banner,
+      h('span', { class: 'wb-editor-banner-icon' }, ci('info')),
+      h('span', { class: 'wb-editor-banner-text' }, `Unsaved changes from ${e.device || 'another device'}${ago ? `, ${ago}` : ''}`),
+      h('span', { class: 'wb-editor-banner-actions' },
+        btn('Restore', 'primary', () => restoreForeign(e)),
+        btn('Discard', 'secondary', () => discardForeign(e))),
+      actionBtn('close', 'Hide (keeps the unsaved changes on the PC)', () => { dismissed.add(pathKey(e.path)); renderBanner(); }));
+    banner.hidden = false;
+  }
+
+  /* ------------------------------------------------------------- changes on disk */
+  // fs.changed (file services): a clean open document is re-read; a dirty one is marked "changed on
+  // disk" when its file's hash moved (the next save raises the conflict anyway).
+  const diskPaths = new Set();
+  let diskOverflow = false;
+  const handleDiskChanges = debounce(() => {
+    const all = diskOverflow;
+    const keys = new Set(diskPaths);
+    diskOverflow = false;
+    diskPaths.clear();
+    const k = curWinKey();
+    for (const d of [...docs.values()]) {
+      if ((d.winKey || '') !== k || d.state !== 'ready' || !d.model || d.deleted) continue;
+      if (!all && !keys.has(pathKey(d.path))) continue;
+      if (!d.dirty) refreshIfClean(d);
+      else checkDisk(d);
+    }
+  }, 150);
+  async function checkDisk(d) {
+    if (!d.hashed) { setDiskChanged(d, true); return; }
+    try {
+      const r = await wb.call('fs.read', { path: d.path });
+      if (!d.dirty) return;
+      setDiskChanged(d, !r || r.hash !== (d.meta && d.meta.hash));
+    } catch (err) {
+      if (NOT_FOUND_RE.test(err && err.message)) setDiskChanged(d, true);
+    }
+  }
+  wb.onVsc('fs.changed', (p) => {
+    if (!p || typeof p !== 'object') return;
+    if (p.overflow) diskOverflow = true;
+    for (const c of Array.isArray(p.changes) ? p.changes : []) if (c && typeof c.path === 'string') diskPaths.add(pathKey(c.path));
+    handleDiskChanges();
+  });
+  wb.onVsc('buffer.changed', (p) => {
+    if (!p || typeof p.path !== 'string' || !buffersOn()) return;
+    const self = conn && conn.info && conn.info.clientId;
+    if (p.by && self && p.by.client === self) return;
+    if (p.op === 'drop') { if (foreign.delete(pathKey(p.path))) renderBanner(); return; }
+    refreshForeignSoon(); // the event has no origin: buffer.list has it
+  });
+
+  /* ------------------------------------------------- tabs in the folder's state document */
+  // Read once the shared document is there (wb.state.ready); never written before (it would replace
+  // the folder's tabs with this window's empty list). Remote `editors` changes are ignored while the
+  // window is open (each window keeps its own tabs; the last one closed wins for the next open).
+  async function initSharedState() {
+    const st = sharedState();
+    if (st) {
+      try { await st.ready; } catch { /* the document stays local */ }
+      if (!alive() || !sharedState()) return;
+      stateReady = true;
+      const g = grp();
+      const hadShown = !!(shown && shown.key);
+      fillTabs(g, st.get('editors'));
+      renderTabs();
+      const t = g.tabs.find((x) => x.key === g.activeKey);
+      if (t && !hadShown) showTab(t, {});
+    }
+    restoreBuffers();
+  }
+  Promise.resolve().then(initSharedState).catch((err) => console.warn('[wb] editor state', err));
+
   /* ---------------------------------------------------------------------- events */
 
   wb.onVsc('diagnostics.changed', () => refreshAllMarkers());
@@ -1237,12 +1959,19 @@ export function createEditorService(wb, part) {
   });
   wb.onWorkspaceChange(() => { const g = grp(); renderCrumbs(g.tabs.find((x) => x.key === g.activeKey) || null); renderTabsSoon(); });
   wb.onVisibilityChange((v) => {
-    if (!v) { saveViewState(); return; }
+    if (!v) { saveViewState(); backupNow(); return; }
     const d = activeDoc();
     if (d) refreshIfClean(d);
     if (codeEditor) codeEditor.layout();
   });
-  wb.app.conn.on('ready', () => refreshAllMarkers());
+  wb.app.conn.on('ready', () => {
+    refreshAllMarkers();
+    if (!buffersOn() || !alive()) return;
+    if (!ownRestored) restoreBuffers();
+    else refreshForeignSoon();
+    // Unsaved text typed while offline: back it up now that the PC answers again.
+    for (const d of currentDirtyDocs()) if (d.backedUpVersion !== (d.model && !d.model.isDisposed() ? d.model.getAlternativeVersionId() : null)) scheduleBackup(d);
+  });
 
   renderTabs();
   setFollow(followPc);
@@ -1259,6 +1988,10 @@ export function createEditorService(wb, part) {
     closeKey: (key) => closeTab(key),
     saveActive,
     saveAll,
+    /** Hot exit: back up every unsaved document → Promise<boolean> (true: all backed up, or none dirty). */
+    backupAll,
+    /** Number of documents with unsaved changes in this window. */
+    dirtyCount: () => currentDirtyDocs().length,
     closeActive: () => { const g = grp(); return g.activeKey ? closeTab(g.activeKey) : Promise.resolve(true); },
     /** Close every tab of a path (after delete); force = drop unsaved edits. */
     async closePath(path, { force = false } = {}) {
@@ -1281,7 +2014,22 @@ export function createEditorService(wb, part) {
         const np = t.path && remap(t.path);
         if (!np) continue;
         const d = docs.get(docKey(t.path));
-        if (d) { docs.delete(d.key); d.path = np; d.key = docKey(np); docs.set(d.key, d); }
+        if (d) {
+          const oldPath = d.path;
+          docs.delete(d.key);
+          d.path = np;
+          d.key = docKey(np);
+          docs.set(d.key, d);
+          // The backup of unsaved text is keyed by path: move it with the file.
+          if (d.dirty && buffersOn()) {
+            const pending = d.backupPending;
+            dropBuffer(d); // the new path has no backup yet
+            Promise.resolve(pending)
+              .then(() => wb.call('buffer.drop', { path: oldPath }))
+              .catch((err) => console.warn('[wb] buffer.drop failed', oldPath, err && err.message));
+            scheduleBackup(d);
+          }
+        }
         const oldKey = t.key;
         t.path = np;
         t.key = t.kind === 'diff' ? diffTabKey(np, t.ref) : fileTabKey(np);

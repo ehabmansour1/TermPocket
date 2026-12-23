@@ -2,6 +2,7 @@
 //
 //   request  {"t":"req","id":7,"m":"pty.create","p":{...}}
 //   response {"t":"res","id":7,"ok":true,"r":<any>} | {"t":"res","id":7,"ok":false,"e":"message"}
+//            (an error may also carry "code":"E_…" and, only with a code, "data":<any>: PROTOCOL.md §10.5)
 //   event    {"t":"evt","ev":"pty.data","p":{...}}
 //
 // Either side may send requests; ids are per-sender integers. Malformed frames are ignored.
@@ -63,6 +64,16 @@ export class RpcClosedError extends Error {
   }
 }
 
+/** Machine-readable error codes that go on the wire (PROTOCOL.md §10.5); Node codes (ENOENT…) never do. */
+export const WIRE_CODE_RE = /^E_[A-Z_]+$/;
+
+/** The `code` / `data` fields of an error frame for `err`, or undefined when it has no wire code. */
+export function errorExtra(err) {
+  const code = err !== null && typeof err === 'object' ? err.code : undefined;
+  if (typeof code !== 'string' || !WIRE_CODE_RE.test(code)) return undefined;
+  return err.data !== undefined ? { code, data: err.data } : { code };
+}
+
 function errorMessage(err) {
   if (err instanceof Error) return err.message || err.name || 'error';
   if (typeof err === 'string') return err;
@@ -117,15 +128,17 @@ export function makeConn(ws, { log, defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_M
     return true;
   }
 
-  function respond(id, ok, value) {
+  /** `extra` (errors only): `{code, data?}` as errorExtra() builds it; the frame is `{t, id, ok, e, ...extra}`. */
+  function respond(id, ok, value, extra) {
     if (ok) {
       const frame = { t: 'res', id, ok: true, r: value === undefined ? null : value };
       if (!sendJson(frame) && isOpen()) {
         // The result was not JSON-serialisable: report that instead of leaving the caller hanging.
         sendJson({ t: 'res', id, ok: false, e: 'result is not JSON-serialisable' });
       }
-    } else {
-      sendJson({ t: 'res', id, ok: false, e: value });
+    } else if (!sendJson({ t: 'res', id, ok: false, e: value, ...extra }) && isOpen() && extra) {
+      // `data` was not JSON-serialisable: still answer, with the message and the code.
+      sendJson({ t: 'res', id, ok: false, e: value, code: extra.code });
     }
   }
 
@@ -138,7 +151,7 @@ export function makeConn(ws, { log, defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_M
       const result = await requestHandler(msg.m, msg.p === undefined ? {} : msg.p, msg);
       respond(msg.id, true, result);
     } catch (err) {
-      respond(msg.id, false, errorMessage(err));
+      respond(msg.id, false, errorMessage(err), errorExtra(err));
     }
   }
 
@@ -151,6 +164,10 @@ export function makeConn(ws, { log, defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_M
     else {
       const err = new Error(typeof msg.e === 'string' && msg.e ? msg.e : 'request failed');
       err.remote = true;
+      if (typeof msg.code === 'string' && WIRE_CODE_RE.test(msg.code)) {
+        err.code = msg.code;
+        if (msg.data !== undefined) err.data = msg.data;
+      }
       entry.reject(err);
     }
   }
@@ -227,7 +244,10 @@ export function makeConn(ws, { log, defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_M
       if (p !== undefined) frame.p = p;
       return sendJson(frame);
     },
-    /** handler(m, p, rawMsg) → result | Promise<result>; throw to answer ok:false with err.message. */
+    /**
+     * handler(m, p, rawMsg) → result | Promise<result>; throw to answer ok:false with err.message (plus
+     * err.code and err.data when the code matches E_[A-Z_]+).
+     */
     onRequest(handler) {
       requestHandler = handler;
     },

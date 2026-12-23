@@ -12,6 +12,11 @@
 // workspace source, backend.js) the panel lists the machine's durable terminals instead (pty.*
 // through the backend's terminals.* shim): create / attach / kill / rename, all in the agent PTY
 // view. Closing the panel or the window only detaches; the terminals keep running.
+// With a folder open (wb.windowId = the workspace id) the list is that folder's terminals; the
+// machine's other terminals are a collapsible "Other terminals on this PC" group under it (click:
+// attach here without moving it; context menu: Move to this Folder = terminals.assign). The order
+// and the active terminal live in the folder's state document (wb.state key `terminals`), adopted
+// live when another device changes them.
 
 import { h, store, clamp, resizer, debounce, VSCODE_TERM_THEME, VSCODE_TERM_FONT } from '../ui.js';
 import { openTermView } from '../termview.js';
@@ -25,6 +30,8 @@ import {
 const TABS_W_KEY = 'wbTermTabsW';
 const MIRROR_TIP_KEY = 'wbTermMirrorTip'; // the one-time "make new terminals phone-visible" tip was shown
 const CALL_TIMEOUT_MS = 15000;
+const CREATE_TIMEOUT_MS = 30000; // terminals.create: pty.create {ws} resolves the workspace first
+const OTHERS_KEY = 'wbTermOthersCollapsed';
 const NARROW_W = 80;
 
 /** VS Code "Dark Modern" terminal colours (panel background #181818) — shared with the Terminals tab. */
@@ -53,6 +60,11 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   let loading = false;
   let listError = null;
   let sessions = [];       // pty.list (for mirrored terminals)
+  let others = [];         // terminals.others: the machine's terminals outside this folder
+  let othersCollapsed = !!store.get(OTHERS_KEY, false);
+  let termState = null;    // wb.state 'terminals' {order, active} last read or written
+  let stateReady = false;
+  let lastSavedState = '';
   let activeTid = null;
   let pendingSelect = null; // tid created from here: select it when it shows up
   // The terminal last shown per VS Code window. While the agent restarts the window list empties and
@@ -70,7 +82,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   const ctx = {
     conn,
     vs: app.vs,
-    getSession: (id) => sessions.find((s) => s.id === id) || null,
+    getSession: (id) => sessions.find((s) => s.id === id) || sessionOfOther(id),
     get windowsPty() { return app.windowsPty; },
     // VS Code's terminal look: Dark Modern colours, the editor font (terminal.integrated.fontFamily
     // falls back to it on Windows) at 14 px, line height 1, a steady block cursor.
@@ -142,6 +154,63 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   tree.el.classList.add('wbc-term-list');
   tabsScroll.append(tree.el);
 
+  // "Other terminals on this PC" (a folder is open): a header that collapses, and its own list.
+  const othersChevron = h('span', { class: 'wbc-term-others-chevron', 'aria-hidden': 'true' }, cicon('chevronRight', { size: 16 }));
+  const othersCount = h('span', { class: 'wbc-term-others-count' });
+  const othersHead = h('div', {
+    class: 'wbc-term-others-head', role: 'button', tabindex: '0', title: 'Terminals of other folders, or of no folder, on this PC',
+  }, othersChevron, h('span', { class: 'wbc-label' }, 'Other terminals on this PC'), othersCount);
+  othersHead.addEventListener('click', () => setOthersCollapsed(!othersCollapsed));
+  othersHead.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOthersCollapsed(!othersCollapsed); }
+  });
+  const othersTree = createTree({
+    label: 'Other terminals on this PC',
+    roots: () => (othersCollapsed ? [] : others.map((t) => ({ id: `o:${t.tid}`, t }))),
+    twistieless: true,
+    rowClass: (n) => ['wbc-term-tab', 'wbc-term-other', n.t.tid === activeTid && 'active-term', narrow() && 'narrow'],
+    renderRow: (n, row) => {
+      const t = n.t;
+      const v = views.get(t.tid);
+      row.title = tabTooltip(t);
+      row.append(
+        h('span', { class: 'wbc-term-ico' }, cicon('terminal', { size: 16 })),
+        h('span', { class: 'wbc-label' }, t.name || 'Terminal'),
+        h('span', { class: 'wbc-term-desc' }, ` — ${folderLabel(t)}`),
+        t.exited ? h('span', { class: 'wbc-term-desc' }, ' (exited)') : null,
+        v && v.state ? h('span', { class: ['wbc-term-dot', v.state === 'err' ? 'err' : 'warn'], title: v.state === 'err' ? 'Disconnected' : 'Needs attention' }) : null);
+    },
+    onOpen: (n) => select(n.t.tid, { focus: true }),
+    onContext: (n, e) => otherMenu(n.t, e.clientX, e.clientY),
+    onKey: (n, e) => {
+      if (e.key === 'Delete') { killTerminal(n.t.tid); return true; }
+      return false;
+    },
+  });
+  othersTree.el.classList.add('wbc-term-list', 'wbc-term-others-list');
+  const othersBox = h('div', { class: 'wbc-term-others', hidden: true }, othersHead, othersTree.el);
+  tabsScroll.append(othersBox);
+
+  /** A folder is open (the PC's file services): this panel shows that folder's terminals only. */
+  const folderMode = () => !vsc && !!wb.windowId;
+  const folderLabel = (t) => t.wsName || (t.ws ? 'another folder' : 'no folder');
+  /** Every terminal this panel can show: the folder's own, then the others. */
+  const findTerm = (tid) => terms.find((t) => t.tid === tid) || others.find((t) => t.tid === tid) || null;
+  /** termview.js metadata of another folder's terminal (until pty.changed brings its session). */
+  function sessionOfOther(id) {
+    const t = others.find((x) => x.ptyId === id || x.tid === id);
+    if (!t) return null;
+    return {
+      id: t.ptyId || t.tid, title: t.name, cwd: t.cwd, shell: t.shell, pid: t.pid, exited: t.exited,
+      exitCode: t.exitCode, createdAt: t.createdAt, mirror: !!t.inVscode,
+    };
+  }
+  function setOthersCollapsed(on) {
+    othersCollapsed = !!on;
+    store.set(OTHERS_KEY, othersCollapsed);
+    renderOthers();
+  }
+
   const narrow = () => tabs.getBoundingClientRect().width < NARROW_W && tabs.getBoundingClientRect().width > 0;
 
   function tabTooltip(t) {
@@ -152,6 +221,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       if (t.shell) lines.push(`Shell: ${t.shell}`);
       if (t.pid) lines.push(`Process ID (PID): ${t.pid}`);
       if (t.cwd) lines.push(`Started in: ${t.cwd}`);
+      if (folderMode() && others.includes(t)) lines.push(`Folder: ${folderLabel(t)} (Move to this Folder from its menu)`);
       return lines.join('\n');
     }
     if (t.isMirror) lines.push('Phone-visible (mirrored by TermPocket): exactly as in VS Code, with its whole history');
@@ -171,14 +241,16 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     loading = !quiet;
     if (!quiet) render();
     try {
+      // With a folder, pty.list {ws}: only this folder's sessions (never other folders' terminals).
       const [list, ptys] = await Promise.all([
         callT(wb, 'terminals.list', {}),
-        conn.request('pty.list').catch(() => sessions),
+        conn.request('pty.list', folderMode() ? { ws: wb.windowId } : undefined).catch(() => sessions),
       ]);
       if (my !== seq || disposed) return;
       sessions = Array.isArray(ptys) ? ptys : sessions;
       setTerms(Array.isArray(list) ? list : []);
       listError = null;
+      loadOthers();
     } catch (err) {
       if (my !== seq || disposed) return;
       listError = errText(err);
@@ -189,11 +261,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   }
 
   function setTerms(list) {
-    terms = list.filter((t) => t && t.tid);
+    terms = orderTerms(list.filter((t) => t && t.tid));
     const ids = new Set(terms.map((t) => t.tid));
-    for (const [tid, v] of views) {
-      if (!ids.has(tid)) closeView(tid, v);
-    }
+    closeStaleViews();
     if (pendingSelect && ids.has(pendingSelect)) {
       const tid = pendingSelect;
       pendingSelect = null;
@@ -203,9 +273,101 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       if (!activeTid && ids.has(restoreTid)) activeTid = restoreTid;
       restoreTid = null;
     }
-    if (!activeTid || !ids.has(activeTid)) {
+    if (!activeTid || !findTerm(activeTid)) {
+      // The folder's state document names the active terminal (it may have been read before the list).
+      const saved = termState && termState.active && ids.has(termState.active) ? termState.active : null;
       const vsActive = terms.find((t) => t.active);
-      activeTid = (vsActive || terms[0] || {}).tid || null;
+      activeTid = saved || (vsActive || terms[0] || {}).tid || null;
+    }
+  }
+
+  /** Close the views of terminals that are in neither list any more. */
+  function closeStaleViews() {
+    for (const [tid, v] of [...views]) if (!findTerm(tid)) closeView(tid, v);
+  }
+
+  function setOthers(list) {
+    const next = folderMode() && Array.isArray(list) ? list.filter((t) => t && t.tid && !terms.some((x) => x.tid === t.tid)) : [];
+    others = next;
+    closeStaleViews();
+    if (activeTid && !findTerm(activeTid)) activeTid = (terms[0] || {}).tid || null;
+  }
+
+  /** terminals.others (a folder is open). Never fails loudly: the group just stays as it was. */
+  let othersSeq = 0;
+  async function loadOthers() {
+    if (!folderMode()) { if (others.length) { setOthers([]); render(); } return; }
+    const my = ++othersSeq;
+    try {
+      const list = await callT(wb, 'terminals.others', {});
+      if (my !== othersSeq || disposed) return;
+      setOthers(list);
+      render();
+    } catch (err) {
+      console.warn('[wb] terminals.others failed', err && err.message);
+    }
+  }
+  const loadOthersSoon = debounce(() => { loadOthers(); }, 250);
+
+  /* ---------------------------------------------------------------- order (wb.state) */
+
+  function stateStore() {
+    const st = wb.state;
+    return folderMode() && st && st.shared === true && typeof st.get === 'function' ? st : null;
+  }
+  /** The terminals in the order of the state document; unknown ones after, as listed. */
+  function orderTerms(list) {
+    const order = termState && Array.isArray(termState.order) ? termState.order.map(String) : null;
+    if (!order || !order.length) return list;
+    const idx = new Map(order.map((id, i) => [id, i]));
+    return list.map((t, i) => ({ t, i }))
+      .sort((a, b) => (idx.has(a.t.tid) ? idx.get(a.t.tid) : 1e9 + a.i) - (idx.has(b.t.tid) ? idx.get(b.t.tid) : 1e9 + b.i))
+      .map((x) => x.t);
+  }
+  function normState(v) {
+    const o = v && typeof v === 'object' ? v : {};
+    return {
+      order: Array.isArray(o.order) ? o.order.filter((x) => typeof x === 'string' && x).slice(0, 2000) : [],
+      active: typeof o.active === 'string' && o.active ? o.active : null,
+    };
+  }
+  /** Write {order, active} when it changed (only with a loaded list: never an empty one by accident). */
+  function saveTermState() {
+    const st = stateStore();
+    if (!st || !stateReady || !loaded || listError) return;
+    const doc = {
+      order: terms.map((t) => String(t.tid)),
+      active: activeTid && terms.some((t) => t.tid === activeTid) ? String(activeTid) : null,
+    };
+    const j = JSON.stringify(doc);
+    if (j === lastSavedState) return;
+    lastSavedState = j;
+    termState = doc;
+    try { st.set('terminals', doc); } catch (err) { console.warn('[wb] terminals state', err && err.message); }
+  }
+  /** Take the state document's order and active terminal (at start, and live from other devices). */
+  function adoptTermState() {
+    const st = stateStore();
+    if (!st) return;
+    termState = normState(st.get('terminals'));
+    lastSavedState = JSON.stringify(termState);
+    terms = orderTerms(terms);
+    if (termState.active && terms.some((t) => t.tid === termState.active)) activeTid = termState.active;
+    render();
+  }
+  async function initTermState() {
+    const st = stateStore();
+    if (!st) return;
+    try { await st.ready; } catch { /* stays local */ }
+    if (disposed || !stateStore()) return;
+    stateReady = true;
+    adoptTermState();
+    if (typeof st.onChange === 'function') {
+      const off = st.onChange((keys, by) => {
+        if (disposed || (by && by.self) || !Array.isArray(keys) || !keys.includes('terminals')) return;
+        adoptTermState();
+      });
+      if (typeof off === 'function') offs.push(off);
     }
   }
 
@@ -269,7 +431,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   }
 
   function select(tid, { focus = false } = {}) {
-    if (!terms.some((t) => t.tid === tid)) return;
+    if (!findTerm(tid)) return;
     activeTid = tid;
     render();
     if (focus) {
@@ -283,7 +445,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   function render() {
     if (disposed) return;
     renderTabs();
-    const t = terms.find((x) => x.tid === activeTid) || null;
+    const t = findTerm(activeTid);
     const showEmpty = !t;
     empty.hidden = !showEmpty;
     if (showEmpty) renderEmpty();
@@ -304,11 +466,25 @@ function mountTerminal(wb, container, hooks, panelCtx) {
         try { if (v.api && v.api.onActivate) v.api.onActivate(); } catch (err) { console.error(err); }
       }
     }
+    saveTermState();
   }
 
   function renderTabs() {
     tree.render();
-    if (activeTid && tree.selectedId !== activeTid) tree.setFocus(activeTid, { reveal: true });
+    if (activeTid && terms.some((t) => t.tid === activeTid) && tree.selectedId !== activeTid) tree.setFocus(activeTid, { reveal: true });
+    renderOthers();
+  }
+
+  function renderOthers() {
+    const show = folderMode() && others.length > 0;
+    othersBox.hidden = !show;
+    if (!show) return;
+    othersHead.setAttribute('aria-expanded', String(!othersCollapsed));
+    othersChevron.classList.toggle('open', !othersCollapsed);
+    othersCount.textContent = String(others.length);
+    othersTree.render();
+    const oid = activeTid && others.some((t) => t.tid === activeTid) ? `o:${activeTid}` : null;
+    if (oid && othersTree.selectedId !== oid) othersTree.setFocus(oid, { reveal: true });
   }
 
   function renderEmpty() {
@@ -320,7 +496,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
         kids.push(h('button', { type: 'button', class: 'wbc-button', onClick: () => refresh() }, 'Retry'));
       } else if (!loaded || loading) kids.push(h('div', 'Loading terminals…'));
       else {
-        kids.push(h('div', 'There are no terminals on this PC yet. They keep running when you close this window.'));
+        kids.push(h('div', folderMode() ? 'No terminals in this folder yet.'
+          : 'There are no terminals on this PC yet. They keep running when you close this window.'));
         kids.push(h('button', { type: 'button', class: 'wbc-button', onClick: () => createTerminal() }, cicon('add', { size: 16 }), 'New Terminal'));
       }
       empty.replaceChildren(...kids);
@@ -341,14 +518,15 @@ function mountTerminal(wb, container, hooks, panelCtx) {
 
   /* ---------------------------------------------------------------- actions */
 
-  async function createTerminal({ mirror = true } = {}) {
-    if (!vsc) { createPtyTerminal(); return; }
+  async function createTerminal({ mirror = true, cwd = null } = {}) {
+    if (!vsc) { createPtyTerminal(cwd); return; }
     if (!wb.windowId) { notify('Choose a VS Code window first (title bar).', 'warning'); return; }
     const folders = windowFolders(wb);
     const p = { mirror };
-    if (folders[0]) p.cwd = folders[0];
+    if (cwd) p.cwd = cwd;
+    else if (folders[0]) p.cwd = folders[0];
     try {
-      const r = await callT(wb, 'terminals.create', p, 25000);
+      const r = await callT(wb, 'terminals.create', p, CREATE_TIMEOUT_MS);
       if (r && r.tid) {
         pendingSelect = r.tid;
         if (r.ptyId) fitOnOpen.add(r.tid);
@@ -367,13 +545,14 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   }
 
   /** A new durable terminal of the machine (workspace source): pty.create, then fit it to the panel. */
-  async function createPtyTerminal() {
+  async function createPtyTerminal(cwd = null) {
     if (!conn.online) { notify('Not connected to the PC.', 'warning'); return; }
     const p = {};
     const folders = windowFolders(wb);
-    if (folders[0]) p.cwd = folders[0];
+    if (cwd) p.cwd = cwd;
+    else if (folders[0]) p.cwd = folders[0];
     try {
-      const r = await callT(wb, 'terminals.create', p, 25000);
+      const r = await callT(wb, 'terminals.create', p, CREATE_TIMEOUT_MS);
       if (r && r.tid) {
         pendingSelect = r.tid;
         fitOnOpen.add(r.tid);
@@ -391,7 +570,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   }
 
   async function killTerminal(tid) {
-    const t = terms.find((x) => x.tid === tid);
+    const t = findTerm(tid);
     if (!t) return;
     // A durable terminal may be running something long (Claude, a build) that the phone also shows.
     if (t.pty && !t.exited) {
@@ -407,8 +586,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       // terminals.changed follows; drop it locally right away so the panel reacts instantly.
       const idx = terms.findIndex((x) => x.tid === tid);
       terms = terms.filter((x) => x.tid !== tid);
+      others = others.filter((x) => x.tid !== tid);
       closeView(tid);
-      if (activeTid === tid) activeTid = (terms[Math.min(idx, terms.length - 1)] || {}).tid || null;
+      if (activeTid === tid) activeTid = (terms[Math.min(Math.max(idx, 0), terms.length - 1)] || {}).tid || null;
       render();
     } catch (err) {
       reportError(err, `Could not kill ${t.name || 'the terminal'}`);
@@ -480,6 +660,29 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     contextMenu(x, y, items);
   }
 
+  /** Move another folder's (or no folder's) terminal into this folder: terminals.assign. */
+  async function moveHere(t) {
+    try {
+      await callT(wb, 'terminals.assign', { tid: t.tid });
+      pendingSelect = t.tid;
+      await refresh({ quiet: true });
+      select(t.tid, { focus: true });
+    } catch (err) {
+      reportError(err, `Could not move ${t.name || 'the terminal'} to this folder`);
+    }
+  }
+
+  function otherMenu(t, x, y) {
+    const v = views.get(t.tid);
+    const items = [
+      { label: 'Open Here', onSelect: () => select(t.tid, { focus: true }) },
+      { label: 'Move to this Folder', onSelect: () => moveHere(t) },
+    ];
+    if (v && v.api && v.api.fit) items.push('sep', { label: 'Fit Terminal to Panel', onSelect: () => { select(t.tid); v.api.fit(); } });
+    items.push('sep', { label: 'Kill Terminal', kbd: 'Delete', onSelect: () => killTerminal(t.tid) });
+    contextMenu(x, y, items);
+  }
+
   async function profileMenu(anchor) {
     const r = anchor.getBoundingClientRect();
     if (!vsc) {
@@ -510,9 +713,10 @@ function mountTerminal(wb, container, hooks, panelCtx) {
 
   /** "…" in the panel title: the active terminal's actions, plus the extra-keys row toggle. */
   function moreMenu(anchor) {
-    const t = terms.find((x) => x.tid === activeTid);
+    const t = findTerm(activeTid);
     const r = anchor.getBoundingClientRect();
-    if (t) tabMenu(t, r.left, r.bottom + 2, { keys: true });
+    if (t && others.includes(t)) otherMenu(t, r.left, r.bottom + 2);
+    else if (t) tabMenu(t, r.left, r.bottom + 2, { keys: true });
     else profileMenu(anchor);
   }
 
@@ -546,6 +750,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     setTerms(p.terminals);
     loaded = true;
     listError = null;
+    if (Array.isArray(p.others)) setOthers(p.others);
+    else if (folderMode()) loadOthersSoon();
     render();
   }));
   offs.push(conn.on('ready', () => refresh({ quiet: true })));
@@ -554,6 +760,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       if (windowId && activeTid) lastActive.set(windowId, activeTid);
       closeAll();
       terms = [];
+      others = [];
       activeTid = null;
       pendingSelect = null;
       restoreTid = (wb.windowId && lastActive.get(wb.windowId)) || null;
@@ -567,6 +774,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   window.addEventListener('resize', onResize);
 
   refresh();
+  initTermState().catch((err) => console.warn('[wb] terminals state', err && err.message));
 
   const api = {
     show(o) {
@@ -588,7 +796,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     },
     createTerminal,
     killActive() { if (activeTid) killTerminal(activeTid); },
-    renameActive() { const t = terms.find((x) => x.tid === activeTid); if (t) renameTerminal(t); },
+    renameActive() { const t = findTerm(activeTid); if (t) renameTerminal(t); },
     showActiveOnPc() { const t = terms.find((x) => x.tid === activeTid); if (t && vsc) showOnPc(t); },
     next(delta = 1) {
       if (!terms.length) return;
@@ -600,6 +808,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       disposed = true;
       for (const off of offs) { try { off(); } catch { /* ignore */ } }
       window.removeEventListener('resize', onResize);
+      loadOthersSoon.cancel && loadOthersSoon.cancel();
       closeAll();
       tabsBar.remove();
       root.remove();
@@ -656,5 +865,13 @@ function registerImpl(wb) {
   registerCommand(wb, 'workbench.action.terminal.focusNext', 'Focus Next Terminal Group', () => { if (view) { show(); view.next(1); } }, { category: 'Terminal' });
   registerCommand(wb, 'workbench.action.terminal.focusPrevious', 'Focus Previous Terminal Group', () => { if (view) { show(); view.next(-1); } }, { category: 'Terminal' });
   if (vsc) registerCommand(wb, 'workbench.action.terminal.showInVsCode', 'Show Active Terminal in VS Code on the PC', () => { if (view) view.showActiveOnPc(); }, { category: 'Terminal' });
+  // Explorer "Open in Integrated Terminal": a terminal started in that folder (arg {path} or a path).
+  if (typeof wb.can === 'function' && wb.can('pty')) {
+    registerCommand(wb, 'workbench.action.terminal.newInFolder', 'Open in Integrated Terminal', (arg) => {
+      const cwd = typeof arg === 'string' ? arg : arg && typeof arg.path === 'string' ? arg.path : null;
+      show();
+      if (view) view.createTerminal({ mirror: true, cwd: cwd || null });
+    }, { category: 'Terminal' });
+  }
   return { get view() { return view; } };
 }

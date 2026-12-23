@@ -4,10 +4,14 @@
 //   right: [Ln, Col (n selected)] [Spaces: n] [UTF-8] [CRLF] [language mode] [bell]
 // Texts use VS Code's "$(icon) text" syntax (rendered by the shell). Data: the shared problems and
 // git models, wb.editors.active() (+ onActiveChange / onCursorChange) and the connection state.
+// Remote strings (branch and folder names) are escaped so they never go through the icon syntax.
 
 import { ensureCss, useShell, languageName, registerCommand, once, appOn } from './c-common.js';
 import { problemsModel } from './problems.js';
 import { gitModel } from './scm.js';
+
+/** Text from the PC with "$(" broken up, so the shell's "$(icon)" label parser shows it as is. */
+const plain = (s) => String(s ?? '').replace(/\$\(/g, '$\u200b(');
 
 const ENC_NAMES = { utf8: 'UTF-8', utf8bom: 'UTF-8 with BOM', 'windows-1252': 'Windows 1252', utf16le: 'UTF-16 LE', utf16be: 'UTF-16 BE' };
 
@@ -26,6 +30,12 @@ function registerImpl(wb) {
     try { return wb.status.add(spec); } catch (err) { console.warn('[wb] status.add', spec.id, err); return { set() {}, remove() {} }; }
   };
   const run = (id) => { try { return wb.commands.run(id); } catch { return undefined; } };
+  /** A VS Code window (source-vscode.js), not the PC's own file services. */
+  const vsc = () => typeof wb.can !== 'function' || wb.can('vscode');
+  const machine = () => {
+    try { if (wb.app && typeof wb.app.machineName === 'function') return wb.app.machineName() || 'the PC'; } catch { /* ignore */ }
+    return (conn.info && conn.info.hostname) || 'the PC';
+  };
 
   /* ---------------------------------------------------------- left */
 
@@ -42,6 +52,15 @@ function registerImpl(wb) {
 
   /* ---------------------------------------------------------- right */
 
+  items.disk = add({
+    id: 'status.editor.diskChanged', side: 'right', order: 5, text: '', tooltip: '',
+    onClick: () => {
+      const a = safeActive();
+      if (a && a.path && wb.editors && typeof wb.editors.open === 'function') {
+        Promise.resolve(wb.editors.open(a.path, { diffWith: 'disk', preview: false })).catch(() => {});
+      }
+    },
+  });
   items.position = add({
     id: 'status.editor.selection', side: 'right', order: 10, text: '', tooltip: 'Go to Line/Column',
     onClick: () => { try { wb.quickInput(':'); } catch { /* ignore */ } },
@@ -65,11 +84,15 @@ function registerImpl(wb) {
       const w = wb.app.vs && wb.windowId ? wb.app.vs.get(wb.windowId) : null;
       win = w ? wb.app.vs.label(w) : '';
     } catch { /* ignore */ }
+    let where = win ? `\nVS Code window: ${win}` : '\nNo VS Code window selected';
+    if (!vsc()) {
+      const ws = wb.workspace || {};
+      const name = ws.name || (Array.isArray(ws.folders) && ws.folders[0] && ws.folders[0].name) || '';
+      where = name ? `\nFolder: ${name}` : '';
+    }
     items.remote.set({
       text: online ? '$(remote) TermPocket' : '$(sync~spin) TermPocket',
-      tooltip: online
-        ? `TermPocket — connected to ${host}${win ? `\nVS Code window: ${win}` : '\nNo VS Code window selected'}`
-        : 'TermPocket — reconnecting to the PC…',
+      tooltip: online ? `TermPocket — connected to ${host}${where}` : 'TermPocket — reconnecting to the PC…',
     });
   }
 
@@ -80,13 +103,14 @@ function registerImpl(wb) {
   function renderGit() {
     const a = safeActive();
     const r = a && a.path ? git.repoFor(a.path) : git.repos[0];
-    if (!r || !(git.status && git.status.available)) {
+    if (!r || !(git.status && git.status.available) || (typeof r.error === 'string' && r.error)) {
       items.branch.set({ text: '', tooltip: '' });
       items.sync.set({ text: '', tooltip: '' });
       return;
     }
-    const name = r.branch || (r.commit ? r.commit.slice(0, 8) : '');
-    const dirty = r.changes.some((c) => !c.staged) ? '*' : r.changes.some((c) => c.staged) ? '+' : '';
+    const name = plain(r.branch || (r.commit ? r.commit.slice(0, 8) : ''));
+    const changes = Array.isArray(r.changes) ? r.changes : [];
+    const dirty = changes.some((c) => !c.staged) ? '*' : changes.some((c) => c.staged) ? '+' : '';
     const repoName = splitName(r.root);
     items.branch.set({
       text: `$(${r.detached ? 'git-commit' : 'git-branch'}) ${name}${dirty}`,
@@ -96,13 +120,15 @@ function registerImpl(wb) {
       const behind = r.behind || 0;
       const ahead = r.ahead || 0;
       items.sync.set({
-        text: behind || ahead ? `$(sync) ${behind}$(arrow-down) ${ahead}$(arrow-up)` : '$(sync)',
+        text: behind || ahead ? `$(sync) ${Number(behind) || 0}$(arrow-down) ${Number(ahead) || 0}$(arrow-up)` : '$(sync)',
         tooltip: behind || ahead
           ? `${repoName} (Git) - Synchronize Changes: ${behind} incoming, ${ahead} outgoing (${r.upstream})`
           : `${repoName} (Git) - In sync with ${r.upstream}`,
       });
-    } else {
+    } else if (vsc()) {
       items.sync.set({ text: name ? '$(cloud-upload)' : '', tooltip: name ? `${repoName} (Git) - Publish Branch (do it in VS Code on the PC)` : '' });
+    } else {
+      items.sync.set({ text: '', tooltip: '' }); // publishing is not offered without VS Code
     }
   }
 
@@ -120,9 +146,12 @@ function registerImpl(wb) {
 
   function renderEditor(a = safeActive()) {
     if (!a || !a.path) {
-      for (const k of ['position', 'indent', 'encoding', 'eol', 'language']) items[k].set({ text: '' });
+      for (const k of ['disk', 'position', 'indent', 'encoding', 'eol', 'language']) items[k].set({ text: '' });
       return;
     }
+    items.disk.set(a.diskChanged
+      ? { text: '$(warning) Changed on disk', tooltip: `This file was changed on ${machine()} since you opened it. Click to compare; saving asks before overwriting.`, kind: 'warning' }
+      : { text: '', tooltip: '', kind: null });
     const sel = Number(a.selectionLength || 0);
     const cursors = Number(a.cursorCount || a.selections || 0);
     items.position.set({
@@ -144,9 +173,9 @@ function registerImpl(wb) {
     const host = (conn.info && conn.info.hostname) || 'the PC';
     const opts = [
       { label: conn.online ? `Reconnect to ${host}` : 'Reconnect Now', description: conn.online ? 'TermPocket' : 'the connection is down', run: () => conn.reconnectNow() },
-      { label: 'Switch VS Code Window...', run: () => run('workbench.action.switchWindow') },
+      vsc() && { label: 'Switch VS Code Window...', run: () => run('workbench.action.switchWindow') },
       { label: 'Show All Commands', description: 'Ctrl+Shift+P', run: () => wb.quickInput('>') },
-    ];
+    ].filter(Boolean);
     Promise.resolve(wb.quickInput({ items: opts, placeholder: 'Select an option to open a Remote Window' })).then((it) => {
       if (it && typeof it.run === 'function') it.run();
     }).catch(() => {});
@@ -158,6 +187,7 @@ function registerImpl(wb) {
   appOn(wb, conn, 'ready', renderRemote);
   try { if (wb.app.vs) appOn(wb, wb.app.vs, 'windows', renderRemote); } catch { /* ignore */ }
   try { wb.onWindowChange(() => { renderRemote(); renderGit(); renderEditor(); }); } catch { /* ignore */ }
+  try { if (typeof wb.onWorkspaceChange === 'function') wb.onWorkspaceChange(() => renderRemote()); } catch { /* ignore */ }
   const ed = wb.editors || {};
   try { if (typeof ed.onActiveChange === 'function') ed.onActiveChange((a) => { renderEditor(a && typeof a === 'object' ? a : undefined); renderGit(); }); } catch { /* ignore */ }
   try { if (typeof ed.onCursorChange === 'function') ed.onCursorChange(() => renderEditor()); } catch { /* ignore */ }

@@ -3,6 +3,7 @@
 // pairing flow, service worker and viewport handling.
 
 import { Conn, STATUS } from './js/conn.js';
+import { deviceName } from './js/device.js';
 import { captureTokenFromHash, getToken, clearToken, showPairScreen, isPairScreenOpen } from './js/pair.js';
 import { createVsState } from './js/vsstate.js';
 import { createTerminalsTab } from './js/terminals.js';
@@ -52,7 +53,8 @@ syncViewport();
 /* ----------------------------------------------------------------- boot */
 
 const tokenFromLink = captureTokenFromHash();
-const conn = new Conn({ getToken });
+// `device` is this device's display name for other devices ("Unsaved changes from Phone").
+const conn = new Conn({ getToken, device: deviceName() });
 const vs = createVsState(conn);
 
 const app = {

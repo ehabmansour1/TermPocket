@@ -12,7 +12,7 @@ pub mod paths;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::engine::MigrationInfo;
@@ -22,6 +22,7 @@ use crate::paths::Paths;
 const MAX_LOG: u64 = 4 * 1024 * 1024;
 
 pub const USAGE: &str = "Usage: TermPocket [--background]
+       TermPocket open <folder>       open a folder in TermPocket
        TermPocket migrate --dry-run   write a report of the old install, change nothing
        TermPocket migrate --revert    go back to the previous TermPocket agent";
 
@@ -32,6 +33,8 @@ pub enum Mode {
     Window,
     /// Autostart: be the host, open no window.
     Background,
+    /// `open <folder>`: like `Window`, but opens (or focuses) the window of that folder.
+    Open(PathBuf),
     /// `migrate --dry-run`: write the report and exit.
     MigrateDryRun,
     /// `migrate --revert`: go back to the legacy agent and exit.
@@ -42,11 +45,15 @@ pub enum Mode {
 
 /// The mode for the arguments after the program name.
 ///
-/// Unknown arguments (macOS may add `-psn_…` on old systems) mean a normal launch.
+/// Unknown arguments (macOS may add `-psn_…` on old systems) mean a normal launch. `open` is
+/// checked before the `--background` scan.
 pub fn parse_mode(args: &[String]) -> Mode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if args.first() == Some(&"migrate") {
         return migrate_mode(&args[1..]);
+    }
+    if args.first() == Some(&"open") {
+        return open_mode(&args[1..]);
     }
     if args.contains(&"--background") {
         return Mode::Background;
@@ -60,6 +67,36 @@ fn migrate_mode(args: &[&str]) -> Mode {
         ["--revert"] => Mode::MigrateRevert,
         _ => Mode::Usage(USAGE.into()),
     }
+}
+
+fn open_mode(args: &[&str]) -> Mode {
+    match args {
+        [dir] if !dir.trim().is_empty() => Mode::Open(PathBuf::from(*dir)),
+        _ => Mode::Usage(USAGE.into()),
+    }
+}
+
+/// Longest machine part of a window label.
+const LABEL_MACHINE_MAX: usize = 40;
+
+/// A window label keeps only `[A-Za-z0-9_-]`; anything else becomes `_`.
+fn label_char(c: char) -> char {
+    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+        c
+    } else {
+        '_'
+    }
+}
+
+/// The label of the editor window of workspace `ws` on `machine`: `wb-<machine>-<ws>`.
+///
+/// One window per workspace with a fixed label, so the window-state plugin keeps the bounds of
+/// each folder's window. It still matches the `wb-*` capability.
+pub fn workspace_window_label(machine: &str, ws: &str) -> String {
+    let short = machine.chars().take(LABEL_MACHINE_MAX);
+    let machine: String = short.map(label_char).collect();
+    let ws: String = ws.chars().map(label_char).collect();
+    format!("wb-{machine}-{ws}")
 }
 
 /// Whether the legacy (pre-app) TermPocket agent is installed or running on this PC.
@@ -125,6 +162,47 @@ mod tests {
         assert!(matches!(mode(&["migrate", "--x"]), Mode::Usage(_)));
         let both = mode(&["migrate", "--dry-run", "--revert"]);
         assert!(matches!(both, Mode::Usage(_)));
+    }
+
+    #[test]
+    fn parses_open() {
+        let dir = r"C:\Users\me\proj";
+        assert_eq!(mode(&["open", dir]), Mode::Open(PathBuf::from(dir)));
+        assert_eq!(mode(&["open", "."]), Mode::Open(PathBuf::from(".")));
+        let spaced = mode(&["open", "my proj"]);
+        assert_eq!(spaced, Mode::Open(PathBuf::from("my proj")));
+        // `open` is checked before the --background scan.
+        let odd = mode(&["open", "--background"]);
+        assert_eq!(odd, Mode::Open(PathBuf::from("--background")));
+        assert!(matches!(mode(&["open"]), Mode::Usage(_)));
+        assert!(matches!(mode(&["open", " "]), Mode::Usage(_)));
+        assert!(matches!(mode(&["open", "a", "b"]), Mode::Usage(_)));
+        // Only as the first argument.
+        assert_eq!(mode(&["x", "open"]), Mode::Window);
+        assert_eq!(mode(&["--background", "open", "a"]), Mode::Background);
+    }
+
+    #[test]
+    fn usage_lists_open() {
+        assert!(USAGE.contains("TermPocket open <folder>"));
+        let Mode::Usage(text) = mode(&["open"]) else {
+            panic!("open without a folder must print the usage");
+        };
+        assert!(text.contains("open a folder in TermPocket"));
+    }
+
+    #[test]
+    fn workspace_window_labels() {
+        let ws = "3f9a0c1d2e4b5a69";
+        let label = workspace_window_label("local", ws);
+        assert_eq!(label, "wb-local-3f9a0c1d2e4b5a69");
+        let odd = workspace_window_label("my pc.\u{e9}/x", "a:b");
+        assert_eq!(odd, "wb-my_pc___x-a_b");
+        let long = "m".repeat(50);
+        let cut = workspace_window_label(&long, ws);
+        assert_eq!(cut, format!("wb-{}-{ws}", "m".repeat(40)));
+        let id = "01JF0000-abc_DEF";
+        assert_eq!(workspace_window_label(id, ws), format!("wb-{id}-{ws}"));
     }
 
     #[test]

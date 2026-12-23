@@ -15,7 +15,8 @@ const CALL_TIMEOUT_MS = 25000;
 
 function callT(wb, m, p, ms = CALL_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`VS Code did not answer ${m} within ${Math.round(ms / 1000)} s`)), ms);
+    const who = typeof wb.can === 'function' && !wb.can('vscode') ? 'The PC' : 'VS Code';
+    const t = setTimeout(() => reject(new Error(`${who} did not answer ${m} within ${Math.round(ms / 1000)} s`)), ms);
     Promise.resolve().then(() => wb.call(m, p)).then((r) => { clearTimeout(t); resolve(r); }, (e) => { clearTimeout(t); reject(e); });
   });
 }
@@ -124,15 +125,15 @@ function mountSearch(wb, container, ctx) {
         fileIcon(wb, n.base),
         h('span', { class: 'wbc-label wbc-match' }, highlightRun(n.base, matchPositions(query, n.base, matchCase))),
         !asTree && n.dir ? h('span', { class: 'wbc-desc' }, n.dir) : null,
-        h('span', { class: 'wbc-row-end wbc-hover-actions' },
-          actionBtn('link-external', 'Open in VS Code on the PC', () => openOnPc(n.path))));
+        vsc() ? h('span', { class: 'wbc-row-end wbc-hover-actions' },
+          actionBtn('link-external', 'Open in VS Code on the PC', () => openOnPc(n.path))) : null);
     },
     onOpen: (n, { pinned }) => { if (n.kind === 'file') open(n.path, pinned); },
     onContext: (n, e) => {
       if (n.kind !== 'file') return;
       contextMenu(e.clientX, e.clientY, [
         { label: 'Open', onSelect: () => open(n.path, true) },
-        { label: 'Open in VS Code on the PC', onSelect: () => openOnPc(n.path) },
+        ...(vsc() ? [{ label: 'Open in VS Code on the PC', onSelect: () => openOnPc(n.path) }] : []),
         'sep',
         { label: 'Copy Path', kbd: 'Shift+Alt+C', onSelect: () => copy(n.path) },
         { label: 'Copy Relative Path', onSelect: () => copy(n.rel) },
@@ -156,6 +157,9 @@ function mountSearch(wb, container, ctx) {
       if (r && typeof r.catch === 'function') r.catch((err) => reportError(err, 'Could not open the file'));
     } catch (err) { reportError(err, 'Could not open the file'); }
   }
+
+  /** A VS Code window (its editor.open exists), not the PC's own file services. */
+  function vsc() { return typeof wb.can !== 'function' || wb.can('vscode'); }
 
   async function openOnPc(path) {
     try { await callT(wb, 'editor.open', { path, preview: false }); } catch (err) { reportError(err, 'Could not open it in VS Code'); }
@@ -192,7 +196,7 @@ function mountSearch(wb, container, ctx) {
   function renderMsg(n, folders) {
     let text = '';
     let err = false;
-    if (!wb.windowId) text = 'No VS Code window is selected.';
+    if (!wb.windowId) text = vsc() ? 'No VS Code window is selected.' : 'Open a folder to search its files by name.';
     else if (error) { text = `Search failed: ${error} `; err = true; }
     else if (!query) text = '';
     else if (searching && !n) text = 'Searching…';

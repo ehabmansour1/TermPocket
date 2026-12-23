@@ -1,8 +1,8 @@
 // Workbench source "this machine's own backend" (blueprint §3, backend adapter). The workbench
 // modules keep calling the method names they already use (wb.call / wb.onVsc); this adapter maps
-// them onto the agent's native namespaces.
+// them onto the agent's native namespaces (PROTOCOL §4.1, §10).
 //
-// M1 subset (no folder yet): the terminal shim on the existing pty.* RPC (PROTOCOL §4.1):
+// Without a folder (info null): the terminal shim on the existing pty.* RPC:
 //   terminals.list            → pty.list            (every terminal of the machine)
 //   terminals.create {cwd?}   → pty.create {cwd, cols, rows}
 //   terminals.dispose {tid}   → pty.kill {id}
@@ -10,10 +10,22 @@
 //   terminals.show            → no-op
 //   diagnostics.list          → [] (answered locally)
 //   everything else           → E_UNSUPPORTED
-// Events: pty.changed → terminals.changed {terminals}.
-// From M2 the same adapter adds fs.* / git.* / workspace.* / state.* with a `ws` parameter.
+//
+// With a folder (info = its WorkspaceInfo, PROTOCOL §10.7), every call carries its `ws`:
+//   fs.* · git.* · buffer.* · workspace.info → the same method with {...p, ws}
+//   terminals.list            → pty.list {ws}                (this folder's terminals)
+//   terminals.create          → pty.create {ws, cwd?, title?, cols?, rows?}
+//   terminals.others          → pty.list {} minus this folder's, + {ws, wsName}
+//   terminals.assign {tid}    → pty.assign {id, ws}          ("Move to this Folder")
+//   diagnostics.list / commands.list → []; editor.active → null; editor.open / commands.run → E_UNSUPPORTED
+// Events: pty.changed → terminals.changed {terminals, others}; fs.changed, git.changed,
+// state.changed, buffer.changed and workspace.changed are passed through for this folder only.
+// Each (re)connect calls workspace.info again: that rejoins the folder's room on the PC.
+//
+// No DOM access (the agent's unit tests import this file in Node).
 
 import { CAPS, unsupported } from './source.js';
+import { loadRecent, folderName } from './folders.js';
 
 /** pty.list session → the terminal shape of terminals.list (tid = the pty id). */
 export function terminalOfSession(s) {
@@ -30,29 +42,79 @@ export function terminalOfSession(s) {
     exitCode: s.exitCode ?? null,
     createdAt: s.createdAt || null,
     inVscode: !!s.mirror,   // also mirrored in a VS Code window
+    ws: typeof s.ws === 'string' && s.ws ? s.ws : null, // the folder it belongs to (PROTOCOL §10.11)
   };
 }
 
+/** Timeouts of the forwarded calls (ms). The engine's own svc timeout is 30 s, 70 s for git.*. */
+export function callTimeout(m) {
+  if (m === 'fs.search') return 25000;
+  if (m === 'git.commit') return 45000;
+  if (m === 'git.stage' || m === 'git.unstage' || m === 'git.discard') return 65000;
+  return 30000;
+}
+
+const FORWARD_NS = /^(?:fs|git|buffer)\.[A-Za-z]+$/;
+const ROOM_EVENTS = new Set(['fs.changed', 'git.changed', 'state.changed', 'buffer.changed', 'workspace.changed']);
+const RECENT_TTL_MS = 10000;
+
+/** WorkspaceInfo → the {name, folders} shape the workbench modules read (wb.workspace). */
+function workspaceOf(info) {
+  const roots = info && Array.isArray(info.roots) ? info.roots.filter((r) => typeof r === 'string') : [];
+  const folders = info && Array.isArray(info.folders) && info.folders.length
+    ? info.folders.filter((f) => f && typeof f.path === 'string').map((f) => ({ name: String(f.name || folderName(f.path)), path: f.path }))
+    : roots.map((path) => ({ name: folderName(path), path }));
+  return { name: (info && info.name) || (folders[0] && folders[0].name) || '', folders, activeFile: null };
+}
+
 /**
- * createWorkspaceSource({ name?: () => string, views?: object[] }) → source factory (source.js).
- * `name` is the machine's display name (command center), `views` side views shown while there is
- * no folder (welcome.js noFolderViews).
+ * createWorkspaceSource({name?, views?, info?, device?, onOpenFolder?}) → source factory (source.js).
+ *   name          the machine's display name (string or () => string; command center)
+ *   views         side views shown while there is no folder (welcome.js / folders.js noFolderViews)
+ *   info          the open folder's WorkspaceInfo, or null for a window without a folder
+ *   device        this device's display name (a label; exposed as source.device)
+ *   onOpenFolder  what "Open Folder" does (exposed as source.openFolder)
  */
-export function createWorkspaceSource({ name, views } = {}) {
+export function createWorkspaceSource({ name, views, info = null, device = '', onOpenFolder } = {}) {
   return (host) => {
     const { conn } = host;
     const machineName = () => {
       const n = typeof name === 'function' ? name() : name;
       return n || (conn.info && conn.info.hostname) || 'This PC';
     };
+    const hasFolder = !!(info && typeof (info.ws || info.id) === 'string' && (info.ws || info.id));
+    const ws = hasFolder ? String(info.ws || info.id) : null;
+    let current = hasFolder ? info : null;
+    let workspace = hasFolder ? workspaceOf(info) : { name: '', folders: [] };
+    const offs = [];
+    let disposed = false;
 
+    /* ------------------------------------------------------------ names of other folders */
+    const wsNames = new Map(); // ws → folder name (from workspace.recent)
+    let recentAt = 0;
+    let recentLoading = null;
+    function refreshNames(force = false) {
+      if (!hasFolder) return Promise.resolve();
+      if (recentLoading) return recentLoading;
+      if (!force && Date.now() - recentAt < RECENT_TTL_MS) return Promise.resolve();
+      recentLoading = loadRecent(conn, 50).then((list) => {
+        recentAt = Date.now();
+        for (const e of list) wsNames.set(e.ws, String(e.name || folderName(e.roots && e.roots[0]) || e.ws));
+      }).catch(() => { recentAt = Date.now(); }).finally(() => { recentLoading = null; });
+      return recentLoading;
+    }
+    const wsNameOf = (id) => (id ? (id === ws ? workspace.name : wsNames.get(id) || null) : null);
+    const otherOf = (s) => ({ ...terminalOfSession(s), ws: s.ws || null, wsName: wsNameOf(s.ws || null) });
+
+    /* ------------------------------------------------------------ methods */
     const methods = {
       'terminals.list': async () => {
-        const list = await conn.request('pty.list');
-        return (Array.isArray(list) ? list : []).map(terminalOfSession);
+        const list = await conn.request('pty.list', hasFolder ? { ws } : {});
+        const all = Array.isArray(list) ? list : [];
+        return (hasFolder ? all.filter((s) => s && s.ws === ws) : all).map(terminalOfSession);
       },
       'terminals.create': async (p) => {
-        const params = {};
+        const params = hasFolder ? { ws } : {};
         if (p && p.cwd) params.cwd = String(p.cwd);
         if (p && p.name) params.title = String(p.name);
         if (p && p.cols && p.rows) { params.cols = p.cols | 0; params.rows = p.rows | 0; }
@@ -70,34 +132,147 @@ export function createWorkspaceSource({ name, views } = {}) {
       'terminals.show': async () => null,
       'diagnostics.list': async () => [],
     };
+    if (hasFolder) {
+      Object.assign(methods, {
+        'terminals.others': async () => {
+          const list = await conn.request('pty.list', {});
+          const others = (Array.isArray(list) ? list : []).filter((s) => s && s.ws !== ws);
+          if (others.some((s) => s.ws && !wsNames.has(s.ws))) await refreshNames(true);
+          return others.map(otherOf);
+        },
+        'terminals.assign': async (p) => {
+          const id = String((p && (p.tid ?? p.id)) || '');
+          const s = await conn.request('pty.assign', { id, ws });
+          return s ? terminalOfSession(s) : null;
+        },
+        'commands.list': async () => [],
+        'editor.active': async () => null,
+      });
+    }
 
-    return {
-      kind: 'workspace',
-      caps: [CAPS.PTY, CAPS.TERMINALS],
-      // No folder in M1: no window / workspace id, so the folder-based modules stay idle.
-      get windowId() { return null; },
-      get window() { return null; },
-      get windowKey() { return ''; },
-      get workspace() { return { name: '', folders: [] }; },
-      modules: ['palette', 'statusbar', 'wbterminal'],
-      views: Array.isArray(views) ? views : [],
-      call(m, p) {
-        const fn = methods[m];
-        if (!fn) return Promise.reject(unsupported(m));
-        try { return Promise.resolve(fn(p || {})); } catch (err) { return Promise.reject(err); }
-      },
-      onEvent(ev, fn) {
-        if (ev !== 'terminals.changed') return () => {};
+    function call(m, p) {
+      const params = p && typeof p === 'object' ? p : {};
+      if (hasFolder && (FORWARD_NS.test(m) || m === 'workspace.info')) {
+        const r = conn.request(m, { ...params, ws }, { timeout: callTimeout(m) });
+        return m === 'workspace.info' ? r.then((i) => { setInfo(i); return i; }) : r;
+      }
+      const fn = methods[m];
+      if (!fn) return Promise.reject(unsupported(m));
+      try { return Promise.resolve(fn(params)); } catch (err) { return Promise.reject(err); }
+    }
+
+    /* ------------------------------------------------------------ the folder's info */
+    function setInfo(next) {
+      if (!hasFolder || !next || typeof next !== 'object' || (next.ws && next.ws !== ws)) return;
+      const before = JSON.stringify(workspace);
+      current = next;
+      workspace = workspaceOf(next);
+      if (JSON.stringify(workspace) !== before) host.emitWorkspace();
+      else host.renderTitle();
+    }
+
+    async function rejoin() {
+      if (!hasFolder || disposed) return;
+      try {
+        setInfo(await conn.request('workspace.info', { ws }, { timeout: callTimeout('workspace.info') }));
+      } catch (err) {
+        console.warn('[wb] workspace.info failed', err && err.message);
+      }
+    }
+
+    if (hasFolder) {
+      // Each reconnect: rejoin the folder's room (events) and pick up a renamed / moved folder.
+      offs.push(conn.on('ready', () => { rejoin(); }));
+      offs.push(conn.on('workspace.changed', (p) => {
+        if (!p) return;
+        if (p.ws === ws && p.reason === 'info' && p.info) setInfo(p.info);
+        if (!p.ws && p.reason === 'recent') recentAt = 0; // folder names may have changed
+      }));
+    }
+
+    /* ------------------------------------------------------------ events */
+    function onEvent(ev, fn) {
+      const deliver = (p, label) => {
+        try { fn(p, ws); } catch (err) { console.error(`[wb] ${label} handler failed`, err); }
+      };
+      if (ev === 'terminals.changed') {
+        let seq = 0; // the newest pty.changed wins over a late re-send with folder names
         return conn.on('pty.changed', (p) => {
+          const my = ++seq;
           const sessions = p && Array.isArray(p.sessions) ? p.sessions : null;
-          try { fn(sessions ? { terminals: sessions.map(terminalOfSession) } : {}, null); } catch (err) { console.error('[wb] terminals.changed handler failed', err); }
+          if (!sessions) { deliver({}, ev); return; }
+          if (!hasFolder) { deliver({ terminals: sessions.map(terminalOfSession) }, ev); return; }
+          const mine = sessions.filter((s) => s && s.ws === ws);
+          const others = sessions.filter((s) => s && s.ws !== ws);
+          const unknown = others.filter((s) => s.ws && !wsNames.has(s.ws));
+          deliver({ terminals: mine.map(terminalOfSession), others: others.map(otherOf) }, ev);
+          if (unknown.length) {
+            // Names of other folders arrive with workspace.recent: send the list again with them.
+            refreshNames().then(() => {
+              if (!disposed && my === seq && unknown.some((s) => wsNames.has(s.ws))) {
+                deliver({ terminals: mine.map(terminalOfSession), others: others.map(otherOf) }, ev);
+              }
+            });
+          }
         });
+      }
+      if (hasFolder && ROOM_EVENTS.has(ev)) {
+        return conn.on(ev, (p) => {
+          const payload = p && typeof p === 'object' ? p : {};
+          if (!payload.ws || payload.ws === ws) deliver(payload, ev);
+        });
+      }
+      return () => {};
+    }
+
+    /* ------------------------------------------------------------ shared state document */
+    const state = hasFolder ? {
+      load: () => conn.request('state.get', { ws }, { timeout: 30000 }),
+      patch: (set, del) => {
+        const p = { ws };
+        if (set && typeof set === 'object' && Object.keys(set).length) p.set = set;
+        if (Array.isArray(del) && del.length) p.del = del;
+        return conn.request('state.patch', p, { timeout: 30000 });
       },
+      onChanged: (fn) => conn.on('state.changed', (p) => {
+        if (p && p.ws === ws) { try { fn(p); } catch (err) { console.error('[wb] state.changed handler failed', err); } }
+      }),
+    } : undefined;
+
+    const caps = hasFolder
+      ? [CAPS.PTY, CAPS.TERMINALS, CAPS.FS, CAPS.GIT, CAPS.DIAGNOSTICS, CAPS.STATE, CAPS.BUFFERS]
+      : [CAPS.PTY, CAPS.TERMINALS];
+
+    const source = {
+      kind: 'workspace',
+      caps,
+      get windowId() { return ws; },
+      get window() { return null; },
+      get windowKey() { return ws ? `ws:${ws}` : ''; },
+      get workspace() { return workspace; },
+      /** The open folder's WorkspaceInfo (live: workspace.changed / rejoin), or null. */
+      get info() { return current; },
+      device: typeof device === 'string' ? device : '',
+      openFolder: typeof onOpenFolder === 'function' ? onOpenFolder : undefined,
+      views: hasFolder ? [] : (Array.isArray(views) ? views : []),
+      call,
+      onEvent,
       title() {
-        return { windows: false, center: conn.online ? machineName() : `${machineName()} (offline)` };
+        const machine = machineName();
+        const center = hasFolder ? `${workspace.name || ws} — ${machine}` : machine;
+        return { windows: false, center: conn.online ? center : `${center} (offline)` };
       },
-      start() { host.renderTitle(); },
+      start() { host.renderTitle(); if (hasFolder) refreshNames(); },
       onShow() { host.renderTitle(); },
+      dispose() {
+        disposed = true;
+        for (const off of offs.splice(0)) { try { off(); } catch { /* ignore */ } }
+      },
     };
+    // Without a folder: only the modules that work without one (no folder → no Explorer data,
+    // Source Control or Search). With a folder: every module (shell default).
+    if (!hasFolder) source.modules = ['palette', 'statusbar', 'wbterminal'];
+    if (state) source.state = state;
+    return source;
   };
 }

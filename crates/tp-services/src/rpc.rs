@@ -1,0 +1,153 @@
+//! The method table: one call from the engine (or the host) to its handler, then the caller
+//! joins the workspace's room.
+
+use std::sync::Arc;
+
+use serde_json::{Map, Value};
+
+use crate::error::{SvcError, SvcResult};
+use crate::params::{opt_bool, req_str};
+use crate::svccore::{Caller, Core};
+use crate::util::lock;
+use crate::workspace::valid_ws;
+use crate::{buffer, git, search, state, watch, workspace};
+
+/// Methods after which the caller does not join the room.
+const NO_JOIN: [&str; 3] = ["workspace.close", "workspace.forget", "workspace.resolve"];
+
+/// Runs method `m`. A `p` that is not an object is treated as `{}`.
+pub fn dispatch(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
+    let empty = Value::Object(Map::new());
+    let mut params = p;
+    if !p.is_object() {
+        params = &empty;
+    }
+    let result = call(core, m, params, caller);
+    match &result {
+        Ok(value) => after_success(core, m, params, value, caller),
+        Err(e) => log_failure(core, m, e, caller),
+    }
+    result
+}
+
+fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
+    match m {
+        "workspace.open" => workspace::open(core, p, caller),
+        "workspace.info" => workspace::info(core, p, caller),
+        "workspace.close" => workspace::close(core, p, caller),
+        "workspace.recent" => workspace::recent(core, p, caller),
+        "workspace.forget" => workspace::forget(core, p, caller),
+        "workspace.resolve" => workspace::resolve(core, p, caller),
+        "fs.roots" => crate::fs::roots(core, p, caller),
+        "fs.list" if browse_mode(p) => crate::fs::list_dirs_browse(req_str(p, "path")?),
+        "fs.list" => crate::fs::list(core, p, caller),
+        "fs.read" => crate::fs::read(core, p, caller),
+        "fs.write" => crate::fs::write(core, p, caller),
+        "fs.stat" => crate::fs::stat(core, p, caller),
+        "fs.mkdir" => crate::fs::mkdir(core, p, caller),
+        "fs.rename" => crate::fs::rename(core, p, caller),
+        "fs.delete" => crate::fs::delete(core, p, caller),
+        "fs.search" => search::search(core, p, caller),
+        "fs.watch" => watch::fs_watch(core, p, caller),
+        "git.status" => git::status(core, p, caller),
+        "git.show" => git::show(core, p, caller),
+        "git.stage" => git::stage(core, p, caller),
+        "git.unstage" => git::unstage(core, p, caller),
+        "git.discard" => git::discard(core, p, caller),
+        "git.commit" => git::commit(core, p, caller),
+        "git.init" => git::init(core, p, caller),
+        "state.get" => state::get(core, p, caller),
+        "state.patch" => state::patch(core, p, caller),
+        "buffer.put" => buffer::put(core, p, caller),
+        "buffer.list" => buffer::list(core, p, caller),
+        "buffer.get" => buffer::get(core, p, caller),
+        "buffer.drop" => buffer::drop_buffer(core, p, caller),
+        _ => Err(SvcError::new("E_NOMETHOD", format!("unknown method: {m}"))),
+    }
+}
+
+/// `fs.list` without `ws` and with `dirsOnly:true`: the folder browser of Open Folder.
+fn browse_mode(p: &Value) -> bool {
+    p.get("ws").is_none_or(Value::is_null) && opt_bool(p, "dirsOnly", false)
+}
+
+/// The caller joins the room of the call's `ws` (`workspace.open`: the returned one).
+fn after_success(core: &Arc<Core>, m: &str, p: &Value, result: &Value, caller: &Caller) {
+    if caller.client.is_empty() || NO_JOIN.contains(&m) {
+        return;
+    }
+    let mut source = p;
+    if m == "workspace.open" {
+        source = result;
+    }
+    let Some(ws) = source.get("ws").and_then(Value::as_str) else {
+        return;
+    };
+    join_room(core, ws, caller);
+}
+
+/// Joins the room; the first member starts the watcher.
+fn join_room(core: &Arc<Core>, ws: &str, caller: &Caller) {
+    if !valid_ws(ws) {
+        return;
+    }
+    let was_empty = lock(&core.rooms).join(ws, caller);
+    if !was_empty {
+        return;
+    }
+    let Ok(w) = core.workspace_by_id(ws) else {
+        return;
+    };
+    watch::ensure_started(core, &w);
+}
+
+/// OS errors are logged (the others are the caller's business).
+fn log_failure(core: &Core, m: &str, e: &SvcError, caller: &Caller) {
+    if e.code != "E_IO" {
+        return;
+    }
+    let mut from = caller.via.as_str();
+    if caller.local {
+        from = "this PC";
+    }
+    core.log(&format!("{m} failed (from {from}): {}", e.message));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::svccore::test_core;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_methods_and_rooms() {
+        let (core, base) = test_core("rpc-basic");
+        let me = Caller::test(1, "c1");
+        let e = dispatch(&core, "nope.nope", &json!({}), &me);
+        let e = e.err().unwrap();
+        assert_eq!(e.code, "E_NOMETHOD");
+        assert_eq!(e.message, "unknown method: nope.nope");
+        let dir = base.join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = json!({"path": crate::util::display(&dir)});
+        let info = dispatch(&core, "workspace.open", &p, &me).unwrap();
+        let ws = info["ws"].as_str().unwrap().to_string();
+        assert_eq!(core.room_size(&ws), 1);
+        let other = Caller::test(1, "c2");
+        let p = json!({"ws": ws});
+        dispatch(&core, "workspace.resolve", &p, &other).unwrap();
+        assert_eq!(core.room_size(&ws), 1);
+        dispatch(&core, "state.get", &p, &other).unwrap();
+        assert_eq!(core.room_size(&ws), 2);
+        dispatch(&core, "workspace.close", &p, &me).unwrap();
+        assert_eq!(core.room_size(&ws), 1);
+        let host = Caller::test(0, "");
+        dispatch(&core, "state.get", &p, &host).unwrap();
+        assert_eq!(core.room_size(&ws), 1);
+        let text = json!("text");
+        let bad = dispatch(&core, "state.get", &text, &me).err().unwrap();
+        assert_eq!(bad.code, "E_BADPARAM");
+        crate::watch::stop(&core.workspace_by_id(&ws).unwrap());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}

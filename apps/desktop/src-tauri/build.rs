@@ -10,6 +10,8 @@ const COMMANDS: &[&str] = &[
     "window_open",
     "pair_open",
     "pick_folder",
+    "folder_open",
+    "reveal",
     "autostart_get",
     "autostart_set",
     "migration_run",

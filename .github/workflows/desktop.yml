@@ -12,6 +12,11 @@ name: Desktop
 # One disk image per architecture: the bundled node binary and the node-pty prebuild are per-arch,
 # so there is no universal build while Node is bundled (until M7).
 #
+# The `services` job (Windows x64 and macOS x64, independent of `build`) builds the file services
+# alone (crates/tp-services, debug `tp-svc`), runs their unit tests and the Node conformance suite
+# (agent/test/conformance: engine /ws -> services pipe -> tp-services), plus the agent unit tests,
+# the PWA static check and the extension tests on this branch.
+#
 # Apple Silicon: GitHub's arm64 macOS runners (macos-latest) sat queued for hours or were cancelled
 # for capacity on this repo, so the arm64 app is cross-built on macos-15-intel: rustc targets
 # aarch64-apple-darwin, and stage-resources downloads the arm64 Node and node-pty prebuild and checks
@@ -218,3 +223,72 @@ jobs:
         run: |
           echo "fmt=${{ steps.fmt.outcome }} clippy=${{ steps.clippy.outcome }} test=${{ steps.test.outcome }}"
           exit 1
+
+  # The file services (crates/tp-services) without Tauri: a debug build of tp-svc, its unit tests, then
+  # the Node conformance suite (engine /ws -> services pipe -> tp-services) against that binary. Also
+  # the agent unit tests, the PWA static check and the extension tests, which ci.yml runs only on main
+  # and pull requests. Independent of `build`; not experimental.
+  services:
+    name: Services conformance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            agent/package-lock.json
+            vscode-extension/package-lock.json
+
+      - name: npm ci - agent
+        working-directory: agent
+        run: npm ci --no-audit --no-fund
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: services-${{ matrix.os }}
+
+      # A debug build of the services crate alone: no Tauri, no LTO, a few minutes.
+      - name: Build tp-svc
+        run: cargo build -p tp-services --bin tp-svc
+
+      - name: Services unit tests
+        run: cargo test -p tp-services
+
+      - name: Conformance (engine /ws -> svc pipe -> tp-services)
+        working-directory: agent
+        shell: bash
+        env:
+          TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/tp-svc${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: npm run test:conformance
+
+      # ci.yml only runs these on main / pull requests; the desktop branch needs them too.
+      - name: Agent unit tests
+        working-directory: agent
+        continue-on-error: ${{ runner.os == 'macOS' }}
+        run: npm test
+
+      - name: PWA static check
+        if: runner.os == 'Windows'
+        run: node web/tools/check-refs.mjs --strict
+
+      - name: npm ci - extension
+        if: runner.os == 'Windows'
+        working-directory: vscode-extension
+        run: npm ci --no-audit --no-fund
+
+      - name: Extension tests
+        if: runner.os == 'Windows'
+        working-directory: vscode-extension
+        run: |
+          npm test
+          npm run check

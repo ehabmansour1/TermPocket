@@ -20,6 +20,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 | **Pairing token** (32 random bytes, base64url) | `%APPDATA%\TermPocket\config.json` on the PC; the browser storage of each paired phone / laptop; the pairing link and QR code | **Everything:** terminals, files, VS Code, screen, keyboard and mouse, clipboard, processes, power |
 | **Relay key** (`RELAY_KEY`, only with the optional relay) | `relay/.env` on your server; `%APPDATA%\TermPocket\relay.json` on the PC | Registering as "the PC" on your relay — not access to the PC |
 | **Terminals host secret** | `%APPDATA%\TermPocket\ptyhost.json`, readable only by your Windows account | Talking to the terminals host on its named pipe |
+| **Services secret** (desktop app; 32 random bytes, base64url) | In the app's memory only; handed to the engine on its stdin; new on every start; never on disk or in the environment | Talking to the app's file services (folders, files, git, unsaved buffers) on their pipe |
 
 ## The pieces and who can talk to them
 
@@ -28,6 +29,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
   your phone ──(HTTPS to your relay)──► relay ◄──(outbound wss + relay key)── agent
   VS Code extension ──ws://127.0.0.1:8765/vscode (HMAC challenge-response)──► agent
   agent ──\\.\pipe\termpocket-ptyhost-… (HMAC challenge-response)──► terminals host
+  engine ⇄ \\.\pipe\termpocket-svc-<h> (HMAC challenge-response) ⇄ desktop app's file services
   tray monitor / dashboard ──http://127.0.0.1:8765/status, /monitor (loopback only)──► agent
 ```
 
@@ -113,6 +115,31 @@ then prove to each other that they know the secret (HMAC challenge-response, as 
 labels); the agent checks the host's proof first, so an impostor on the pipe learns nothing. Before
 authentication a connection may send at most 4 KiB.
 
+### Services pipe (desktop app)
+
+In the desktop app, folders, files, git, editor state and unsaved buffers are served by the app itself (its
+"file services"); the engine (the agent inside the app) forwards those requests to it over a local pipe:
+`\\.\pipe\termpocket-svc-<hash of your user name and config folder>` on Windows, a socket
+`tp-svc-<hash>.sock` in your per-user `TMPDIR` on macOS.
+
+- **Local only.** The Windows pipe rejects remote clients and is created as the first instance of its name
+  (if something else already holds the name, the app does not start its services rather than share it).
+  The macOS socket is created with mode `0600` inside the per-user temporary folder.
+- **A secret that never touches the disk.** The app makes a new random secret on every start, keeps it in
+  memory and hands it to the engine as one line on the engine's stdin. It is never put in an environment
+  variable (every terminal would inherit it), a file or a log line.
+- **Mutual proof, host first.** Engine and app prove to each other that they know the secret (HMAC-SHA256
+  challenge-response with labels of their own, as for the terminals host). The engine checks the app's
+  proof first and never sends its own to a process that failed it; after a wrong proof it stops trying.
+- **Before authentication** a connection may send at most 4 KiB per line and must finish within 5 seconds;
+  anything else is dropped without a reply.
+- **Paths are confined to the open folder.** Every file path is checked against the workspace's root
+  folders: `..` is refused, and writing, renaming or deleting is also checked after resolving symbolic links
+  (reading through a link that points elsewhere still works). The workspace id is validated before it is
+  used in any path. Deleting goes to the Recycle Bin / Trash unless the client asks for a permanent delete.
+- **Git runs as the git program** with an argument list (no shell) and paths after `--`; the status checks
+  that run on their own turn off repository-configured helpers such as `core.fsmonitor`.
+
 ### The relay key
 
 The relay requires `Authorization: Bearer <RELAY_KEY>` (≥ 32 characters, compared in constant time) for the
@@ -143,7 +170,8 @@ your LAN when you bound to `0.0.0.0`). They can, as your Windows account:
 
 - open terminals and run any program — so read, change or delete anything your account can, and install
   software that runs as you;
-- read and edit files through VS Code, run VS Code commands, commit with your Git identity;
+- read and edit files through the editor (with or without VS Code), run VS Code commands, commit with your
+  Git identity;
 - watch your screen, move the mouse, type, read and set the clipboard;
 - list and kill processes, lock, sign out, sleep, hibernate, restart or shut down the PC.
 
@@ -161,6 +189,9 @@ So: **the token is as sensitive as your Windows password while you are logged in
 - Other administrators on the PC.
 - A compromised phone or browser that holds the token.
 - A relay server you don't control: it can read the traffic it carries. Use Tailscale, or your own server.
+  That includes **file contents and git data**: when you edit a folder through the relay, the files you open,
+  save and compare cross it readable by whoever runs it (the relay only forwards; this version adds no
+  end-to-end encryption on top).
 - Physical access to an unlocked PC.
 
 ## Do and don't

@@ -1,10 +1,14 @@
 // WebSocket client for the agent's phone socket (/ws) — PROTOCOL §3 / §4.
 //
-//  * First frame is always {"t":"req","id":1,"m":"auth","p":{token, client:"pwa"}}.
+//  * First frame is always {"t":"req","id":1,"m":"auth","p":{token, client:"pwa", device?}}.
 //  * Request/response correlation with per-request timeouts (ids restart at 1 per socket).
-//  * Server events are re-emitted under their own name (e.g. 'pty.data').
+//  * Failed responses become RpcError with the frame's `code`/`data` (PROTOCOL §10.5, E_CONFLICT …).
+//  * Server events are re-emitted under their own name (e.g. 'pty.data'); `features.changed` also
+//    updates `info.features` (the file services come and go, PROTOCOL §10.6).
 //  * Binary frames are emitted as 'binary' (ArrayBuffer).
 //  * Automatic reconnect with exponential backoff + jitter; liveness probing.
+//  * vsc(windowId, …) relays to a VS Code window, or — for a pseudo window id 'ws:<ws>' (a folder
+//    opened in TermPocket, no VS Code) — maps the extension's methods onto the native fs.* calls.
 //
 // Local events:  'status' (status, detail) · 'ready' ({info, reconnect}) · 'down' ·
 //                'unauthorized' ({reason}) · 'binary' (ArrayBuffer) · 'evt' (name, payload)
@@ -33,12 +37,19 @@ export class Emitter {
   }
 }
 
-/** Error returned by the agent ({ok:false, e}). */
+/**
+ * Error returned by the agent ({ok:false, e, code?, data?}). `code` is a machine-readable
+ * E_[A-Z_]+ code when the agent sent one (E_CONFLICT, E_NOWS …); `data` its details.
+ */
 export class RpcError extends Error {
-  constructor(message, method) {
+  constructor(message, method, code, data) {
     super(message);
     this.name = 'RpcError';
     this.method = method;
+    if (typeof code === 'string' && code) {
+      this.code = code;
+      if (data !== undefined) this.data = data;
+    }
   }
 }
 
@@ -70,14 +81,70 @@ export function defaultSocketUrl() {
   return `${proto}//${location.host}/ws`;
 }
 
+/* ------------------------------------------------------------------ origin id (hot exit) */
+
+const ORIGIN_KEY = 'termpocket.origin';
+const ORIGIN_RE = /^[A-Za-z0-9_-]{16}$/;
+const ORIGIN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+let memoryOrigin = null; // when localStorage is not available (private mode)
+
+/** A new random id of 16 characters from [A-Za-z0-9_-]. */
+export function newOriginId() {
+  const bytes = new Uint8Array(16);
+  const c = globalThis.crypto;
+  if (c && typeof c.getRandomValues === 'function') c.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  let out = '';
+  for (const b of bytes) out += ORIGIN_ALPHABET[b & 63];
+  return out;
+}
+
+/**
+ * This client's origin id, kept in localStorage['termpocket.origin'] (one per browser profile or
+ * desktop WebView). Sent as buffer.put {origin}: unsaved buffers are restored without asking only
+ * by the client that made them (PROTOCOL §10.10).
+ */
+export function originId() {
+  let stored = null;
+  try { stored = globalThis.localStorage ? globalThis.localStorage.getItem(ORIGIN_KEY) : null; } catch { stored = null; }
+  if (typeof stored === 'string' && ORIGIN_RE.test(stored)) return stored;
+  if (memoryOrigin) return memoryOrigin;
+  const id = newOriginId();
+  memoryOrigin = id;
+  try { if (globalThis.localStorage) globalThis.localStorage.setItem(ORIGIN_KEY, id); } catch { /* memory only */ }
+  return id;
+}
+
+/* ------------------------------------------------------------------ ws: pseudo windows */
+
+const WS_WINDOW_PREFIX = 'ws:';
+const FOLDER_UNSUPPORTED = 'Not available for folders opened in TermPocket';
+/** Extension methods that map 1:1 onto the native fs.* methods (same params plus ws, same results). */
+const WS_FORWARD = new Set(['fs.list', 'fs.read', 'fs.write', 'fs.stat', 'fs.search', 'fs.mkdir', 'fs.rename', 'fs.delete']);
+/** Answered locally for a folder: there is no VS Code window behind it. */
+const WS_LOCAL = { 'editor.tabs': () => [], 'editor.active': () => null, 'diagnostics.list': () => [], 'commands.list': () => [] };
+
+/** True for a pseudo window id 'ws:<ws>' (a folder opened in TermPocket). */
+export function isWsWindow(windowId) {
+  return typeof windowId === 'string' && windowId.startsWith(WS_WINDOW_PREFIX);
+}
+
+function baseName(p) {
+  const t = String(p || '').replace(/[\\/]+$/, '');
+  const i = Math.max(t.lastIndexOf('/'), t.lastIndexOf('\\'));
+  return (i >= 0 ? t.slice(i + 1) : t) || t;
+}
+
 export class Conn extends Emitter {
   /**
-   * @param {{ getToken: () => string|null, url?: string }} opts
+   * @param {{ getToken: () => string|null, url?: string, device?: string }} opts
+   *   device: this device's display name, sent with auth ("Unsaved changes from <device>").
    */
-  constructor({ getToken, url = defaultSocketUrl() }) {
+  constructor({ getToken, url = defaultSocketUrl(), device = '' }) {
     super();
     this.url = url;
     this.getToken = getToken;
+    this.device = typeof device === 'string' ? device.trim().slice(0, 64) : '';
     this.status = STATUS.IDLE;
     this.detail = '';
     /** Result of the last successful auth (hostname, version, features…). */
@@ -148,9 +215,37 @@ export class Conn extends Emitter {
     return this._rawRequest(ws, m, p, timeout);
   }
 
-  /** Relay a call to a VS Code window (§4.2). The agent itself times out at 30 s. */
+  /**
+   * Relay a call to a VS Code window (§4.2). The agent itself times out at 30 s.
+   * A pseudo window id 'ws:<ws>' is a folder opened in TermPocket: the call goes to the native
+   * methods instead (see vscWs).
+   */
   vsc(windowId, m, p, { timeout = 35000 } = {}) {
+    if (isWsWindow(windowId)) return this.vscWs(windowId.slice(WS_WINDOW_PREFIX.length), m, p, { timeout });
     return this.request('vsc.call', { windowId, m, p: p ?? {} }, { timeout });
+  }
+
+  /**
+   * The extension's methods for a folder opened in TermPocket (`ws`), with the extension's
+   * result shapes: workspace.info → {name, folders, activeFile}; fs.* → the native fs.* with `ws`;
+   * editor.tabs/editor.active/diagnostics.list/commands.list answered locally; anything else
+   * (editor.open/close/save, commands.run …) → RpcError E_UNSUPPORTED.
+   */
+  vscWs(ws, m, p, { timeout = 35000 } = {}) {
+    const params = p && typeof p === 'object' ? p : {};
+    if (m === 'workspace.info') {
+      return this.request('workspace.info', { ws }, { timeout }).then((info) => {
+        const roots = info && Array.isArray(info.roots) ? info.roots : [];
+        return {
+          name: (info && info.name) || baseName(roots[0]),
+          folders: roots.map((path) => ({ name: baseName(path), path })),
+          activeFile: null,
+        };
+      });
+    }
+    if (WS_FORWARD.has(m)) return this.request(m, { ...params, ws }, { timeout });
+    if (Object.prototype.hasOwnProperty.call(WS_LOCAL, m)) return Promise.resolve(WS_LOCAL[m]());
+    return Promise.reject(new RpcError(FOLDER_UNSUPPORTED, m, 'E_UNSUPPORTED'));
   }
 
   /** Fire-and-forget event to the agent (symmetric envelope). */
@@ -201,7 +296,8 @@ export class Conn extends Emitter {
     ws.onopen = () => {
       if (this._ws !== ws) return;
       this._setStatus(STATUS.AUTH);
-      this._rawRequest(ws, 'auth', { token, client: 'pwa' }, 12000).then((info) => {
+      const auth = this.device ? { token, client: 'pwa', device: this.device } : { token, client: 'pwa' };
+      this._rawRequest(ws, 'auth', auth, 12000).then((info) => {
         if (this._ws !== ws) return;
         clearTimeout(this._connectTimer);
         this.info = info || {};
@@ -262,9 +358,16 @@ export class Conn extends Emitter {
       this._pending.delete(msg.id);
       clearTimeout(pend.timer);
       if (msg.ok) pend.resolve(msg.r);
-      else pend.reject(new RpcError(msg.e || 'request failed', pend.m));
+      else {
+        const code = typeof msg.code === 'string' ? msg.code : undefined;
+        pend.reject(new RpcError(msg.e || 'request failed', pend.m, code, code ? msg.data : undefined));
+      }
     } else if (msg.t === 'evt') {
       const p = msg.p ?? {};
+      // The file services connect after the engine (PROTOCOL §10.6): keep info.features current.
+      if (msg.ev === 'features.changed' && this.info && p && Array.isArray(p.features)) {
+        this.info.features = p.features.filter((f) => typeof f === 'string');
+      }
       this.emit('evt', msg.ev, p);
       if (typeof msg.ev === 'string') this.emit(msg.ev, p);
     } else if (msg.t === 'req') {

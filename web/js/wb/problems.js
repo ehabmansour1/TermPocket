@@ -18,7 +18,8 @@ const CALL_TIMEOUT_MS = 15000;
 
 function callT(wb, m, p, ms = CALL_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`VS Code did not answer ${m} within ${Math.round(ms / 1000)} s`)), ms);
+    const who = typeof wb.can === 'function' && !wb.can('vscode') ? 'The PC' : 'VS Code';
+    const t = setTimeout(() => reject(new Error(`${who} did not answer ${m} within ${Math.round(ms / 1000)} s`)), ms);
     Promise.resolve().then(() => wb.call(m, p)).then((r) => { clearTimeout(t); resolve(r); }, (e) => { clearTimeout(t); reject(e); });
   });
 }
@@ -43,7 +44,8 @@ export function problemsModel(wb) {
   async function refresh() {
     const my = ++seq;
     const wid = wb.windowId;
-    if (!wid) { list = []; loaded = true; error = null; loading = false; emit(); return; }
+    // No window, or a source without diagnostics (the PC's file services): nothing to load.
+    if (!wid || (typeof wb.can === 'function' && !wb.can('diagnostics'))) { list = []; loaded = true; error = null; loading = false; emit(); return; }
     loading = true;
     emit();
     try {
@@ -228,7 +230,7 @@ function mountProblems(wb, container, model, ctx) {
     const c = model.counts();
     const shown = groups.reduce((n, g) => n + g.children.length, 0);
     summary.textContent = match ? `Showing ${shown} of ${model.list.length}` : '';
-    if (!wb.windowId) showMsg('No VS Code window is selected.');
+    if (!wb.windowId) showMsg(typeof wb.can === 'function' && !wb.can('vscode') ? 'No problems have been detected in the workspace.' : 'No VS Code window is selected.');
     else if (model.error && !model.list.length) showMsg(`Could not load problems: ${model.error} `, () => model.refresh());
     else if (!model.loaded) showMsg('Loading problems…');
     else if (!model.list.length) showMsg('No problems have been detected in the workspace.');

@@ -196,6 +196,16 @@ function makeFakeSets() {
       'sys.fail': async () => {
         throw new Error('fake failure');
       },
+      // PROTOCOL.md §10.5: an E_… code (and its data) goes on the wire; a Node code never does.
+      'sys.coded': async () => {
+        throw Object.assign(new Error('x'), { code: 'E_FOO', data: { a: 1 } });
+      },
+      'sys.codedNoData': async () => {
+        throw Object.assign(new Error('y'), { code: 'E_BAR' });
+      },
+      'sys.enoent': async () => {
+        throw Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT', data: { secret: 1 } });
+      },
     },
     onClientClose(client) {
       closedClients.push(client.id);
@@ -223,6 +233,26 @@ async function authedPhone() {
   const phone = await Peer.open(wsUrl);
   const info = await phone.request('auth', { token: config.token, client: 'test' });
   return { phone, info };
+}
+
+/** Send a request and resolve with the raw response frame (Peer.request keeps only `e`). */
+function rawFrame(peer, m, p = {}) {
+  const id = `raw-${peer.nextId++}`;
+  return new Promise((resolve, reject) => {
+    const onMsg = (data) => {
+      const msg = JSON.parse(String(data));
+      if (msg.t !== 'res' || msg.id !== id) return;
+      clearTimeout(timer);
+      peer.ws.off('message', onMsg);
+      resolve(msg);
+    };
+    const timer = setTimeout(() => {
+      peer.ws.off('message', onMsg);
+      reject(new Error(`test timeout waiting for ${m}`));
+    }, 10_000);
+    peer.ws.on('message', onMsg);
+    peer.send({ t: 'req', id, m, p });
+  });
 }
 
 before(async () => {
@@ -473,6 +503,35 @@ describe('auth', () => {
     await phone.close();
   });
 
+  test('the auth result carries this socket\'s clientId (also on a re-auth); features are live', async () => {
+    const { phone, info } = await authedPhone();
+    const { phone: other, info: otherInfo } = await authedPhone();
+    assert.match(info.clientId, /^c\d+$/);
+    assert.match(otherInfo.clientId, /^c\d+$/);
+    assert.notEqual(info.clientId, otherInfo.clientId);
+    const again = await phone.request('auth', { token: config.token });
+    assert.equal(again.clientId, info.clientId);
+    assert.deepEqual(again.features, info.features);
+    assert.deepEqual(server.features(), ['pty', 'vscode', 'sys', 'screen', 'input'], 'no services set: unchanged');
+    await phone.close();
+    await other.close();
+  });
+
+  test('error frames carry an E_ code and its data; Node codes are not sent', async () => {
+    const { phone } = await authedPhone();
+    const coded = await rawFrame(phone, 'sys.coded');
+    assert.deepEqual(coded, { t: 'res', id: coded.id, ok: false, e: 'x', code: 'E_FOO', data: { a: 1 } });
+    const noData = await rawFrame(phone, 'sys.codedNoData');
+    assert.deepEqual(noData, { t: 'res', id: noData.id, ok: false, e: 'y', code: 'E_BAR' });
+    const enoent = await rawFrame(phone, 'sys.enoent');
+    assert.equal(enoent.ok, false);
+    assert.equal(enoent.e, 'ENOENT: no such file');
+    assert.ok(!('code' in enoent) && !('data' in enoent), JSON.stringify(enoent));
+    const plain = await rawFrame(phone, 'sys.fail');
+    assert.deepEqual(Object.keys(plain).sort(), ['e', 'id', 'ok', 't']);
+    await phone.close();
+  });
+
   test('bad token → error then close 4401', async () => {
     const phone = await Peer.open(wsUrl);
     await assert.rejects(phone.request('auth', { token: 'wrong' }), /bad token/);
@@ -563,6 +622,25 @@ describe('auth', () => {
     await assert.rejects(pendingCall, (err) => err.code === 'ECONNCLOSED');
     await closed;
     await assert.rejects(a.request('add', { x: 1, y: 1 }), (err) => err.code === 'ECONNCLOSED');
+    await new Promise((r) => wss.close(r));
+  });
+
+  test('makeConn as a client: an E_ code and data of an error response reach the caller', async () => {
+    const { WebSocketServer } = await import('ws');
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise((r) => wss.once('listening', r));
+    const serverSide = new Promise((r) => wss.once('connection', (ws) => r(makeConn(ws))));
+    const ws = new WebSocket(`ws://127.0.0.1:${wss.address().port}`);
+    await new Promise((r) => ws.once('open', r));
+    const a = makeConn(ws);
+    const b = await serverSide;
+    b.onRequest(async (m) => {
+      if (m === 'conflict') throw Object.assign(new Error('changed on disk'), { code: 'E_CONFLICT', data: { hash: null, mtime: 0, exists: false } });
+      throw Object.assign(new Error('nope'), { code: 'ENOENT' });
+    });
+    await assert.rejects(a.request('conflict'), (err) => err.message === 'changed on disk' && err.code === 'E_CONFLICT' && err.data.exists === false && err.remote === true);
+    await assert.rejects(a.request('other'), (err) => err.message === 'nope' && err.code === undefined && err.data === undefined);
+    a.close();
     await new Promise((r) => wss.close(r));
   });
 });

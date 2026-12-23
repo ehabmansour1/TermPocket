@@ -215,6 +215,10 @@ Binary frames (agent → phone only): byte 0 = type. `0x01` = screen frame:
 `[0x01][u32 BE seq][u16 BE monitorIndex][...JPEG bytes]`.
 
 Unknown method → `ok:false, e:"unknown method: <m>"`. Handler exceptions → `ok:false, e:err.message`.
+An error response may also carry a machine-readable `code` (`^E_[A-Z_]+$`, e.g. `"E_CONFLICT"`) and, only
+together with a code, `data`: `{"t":"res","id":7,"ok":false,"e":"…","code":"E_CONFLICT","data":{…}}`
+(§10.5). `e` stays the human message; clients that only read `e` are unaffected. Node error codes such as
+`ENOENT` are never sent.
 Server pings every 25 s (ws ping); dead sockets terminated.
 
 ## 4. Phone socket `/ws`
@@ -227,19 +231,27 @@ else close 4401. Wrong token → `ok:false,e:"bad token"` then close 4401. Succe
   "features":["pty","vscode","sys","screen","input"] }
 ```
 
+Protocol 2 (§10.2, §10.6) adds an optional `device` name to the params and `protocol`, `machineId` and
+`clientId` to the result; with the desktop app's file services `features` changes at run time
+(`features.changed`).
+
 ### 4.1 PTY sessions (agent-owned, full interactive terminals)
 
 Session object:
 ```json
 { "id":"p1", "title":"PowerShell", "shell":"powershell.exe", "cwd":"E:\\x", "cols":120, "rows":30,
   "pid":1234, "createdAt":1732100000000, "exited":false, "exitCode":null,
-  "mirror": null | { "windowId":"…" } }
+  "mirror": null | { "windowId":"…" }, "ws": null | "3f9a0c1d2e4b5a69" }
 ```
+
+`ws` (desktop engine with the file services, §10.11) is the workspace the terminal belongs to, or `null`.
+Agents without the file services leave it out; clients treat a missing `ws` as `null`.
 
 | method | params | result |
 |---|---|---|
-| `pty.list` | – | `Session[]` |
-| `pty.create` | `{shell?, args?, cwd?, cols?, rows?, title?, vscodeWindowId?}` | `Session` (if `vscodeWindowId` → also opened as a mirrored terminal in that VS Code window, see §5.3) |
+| `pty.list` | `{ws?}` | `Session[]` (with `ws`: only that workspace's terminals, §10.11) |
+| `pty.create` | `{shell?, args?, cwd?, cols?, rows?, title?, vscodeWindowId?, ws?}` | `Session` (if `vscodeWindowId` → also opened as a mirrored terminal in that VS Code window, see §5.3; with `ws`, `cwd` defaults to the workspace's first root and a relative `cwd` is resolved against it, §10.11) |
+| `pty.assign` | `{id, ws}` (`ws` a workspace id, or `null`) | `Session`: moves the terminal into that workspace ("Move to this Folder") or out of every workspace; needs the file services (§10.11) |
 | `pty.attach` | `{id}` | `{session, buffer}` — `buffer` = scrollback string (≤ `scrollbackBytes`, trimmed from the front). After this the client receives `pty.data` for that id. |
 | `pty.detach` | `{id}` | `true` |
 | `pty.input` | `{id, d}` | `true` |
@@ -618,7 +630,7 @@ The PTY lives in the agent; VS Code shows it through a `vscode.Pseudoterminal`.
 
 ```
 agent/
-  package.json            name "termpocket-agent", type module, bin, scripts: start, vendor, postinstall, test
+  package.json            name "termpocket-agent", type module, bin, scripts: start, vendor, postinstall, test, test:conformance
   src/index.js            entry: load config, start http+ws server, print pairing info, graceful shutdown
   src/legacyEnv.js        imported first by index.js / ptyhost.js: old VSCONTROL_* env names → TERMPOCKET_*
   src/config.js           load/create config, one-time migration of the pre-rename config dir (§1)
@@ -630,6 +642,8 @@ agent/
   src/ptyhost.js          the long-lived PTY host process (§4.1 Durable sessions, §7.1); also `startPtyHost()` for tests
   src/ptyhostClient.js    connect/authenticate to the host, start it if needed, in-process fallback transport
   src/vscodeHub.js        extension connections registry, vsc.* relay, mirror plumbing (§4.2, §5)
+  src/svcClient.js        desktop engine only: forwards workspace/fs/git/state/buffer to the host's file services
+                          over the services pipe, routes their events, adds `ws` to pty.* (§10.5–10.12)
   src/system.js           §4.3   ─┐  built by the "system/screen" owner
   src/screen.js           §4.4   ─┤
   src/winhelper.js        spawns & talks to the long-lived PowerShell helper (C# via Add-Type) ─┘
@@ -637,6 +651,7 @@ agent/
   scripts/vendor.js       copy xterm UMD files into ../web/vendor/
   demo/                   demo desktop (desktop.html → desktop-1920x1080.jpg / desktop-1280x720.jpg, make-demo-desktop.mjs)
   test/*.mjs              node:test tests (node --test)
+  test/conformance/       engine + tp-svc (crates/tp-services) end to end; needs TERMPOCKET_TEST_SVC_BIN
 ```
 
 **Module contract between core (server/pty/vscodeHub) and system/screen:**
@@ -664,9 +679,10 @@ export function createWinHelper({ log }) → {
 ```
 
 `client` (passed by server.js to every handler) is:
-`{ id, remote, sendJson(obj), sendBinary(buffer), get bufferedAmount(), isOpen() }`.
+`{ id, remote, via, device, local, clientName, sendJson(obj), sendBinary(buffer), get bufferedAmount(), isOpen() }`.
 server.js merges `methods` maps from pty, vscodeHub, system, screen into one dispatch table and calls every
-`onClientClose(client)` when a phone socket closes.
+`onClientClose(client)` when a phone socket closes. A set may also provide `forward(m)` → handler or null (methods it forwards
+without listing them) and `features()` → extra `features` of the auth result (svcClient.js).
 
 Helper process I/O: requests are single JSON lines on stdin `{"id":1,"op":"grab","args":{…}}`;
 responses are single JSON lines on stdout `{"id":1,"ok":true,"r":…}` / `{"id":1,"ok":false,"e":"…"}`.
@@ -821,12 +837,12 @@ For screenshots, videos and docs. The wire protocol is unchanged; only what the 
 
 ---------------------------------------------------------------------------------------------------
 
-## 10. Protocol 2 (TermPocket Desktop) — stub
+## 10. Protocol 2 (TermPocket Desktop)
 
 Added for the TermPocket desktop app (one program: the agent runs inside it as the hidden "engine").
 Everything here is **additive**: protocol-1 clients (phone PWA, VS Code extension) keep working unchanged.
-Later milestones add methods and `features` here (M2 `fs git workspace state buffer`, M3 `devices`,
-M4 `sync`, M5 `pty2`).
+M2 ("Edit local folders") adds the file services of §10.5–10.12 (`features` `fs git workspace state
+buffer`, only while they are connected); later milestones add `devices` (M3), `sync` (M4) and `pty2` (M5).
 
 ### 10.1 machineId
 
@@ -880,3 +896,101 @@ How the desktop app runs the agent. The app starts it with `cwd` = the `agent/` 
   `<agent>/monitor`, the Windows helper = `<agent>/src/winhelper.ps1`, the PTY host =
   `process.execPath <agent>/src/ptyhost.js`. A copied layout `<dir>/{node(.exe), agent/, web/}` therefore
   runs as is; `scripts/` is not needed.
+
+### 10.5 Errors with a code
+
+A failed response may carry a machine-readable code and data next to the message:
+`{"t":"res","id":7,"ok":false,"e":"…","code":"E_CONFLICT","data":{"hash":"…","mtime":0,"exists":true}}`.
+`code` matches `^E_[A-Z_]+$`; `data` only appears with a code. `e` is unchanged (clients that only read `e` keep
+working, and the phrases "does not exist", "already exists", "is a directory", "not UTF-8", "unknown method"
+are kept).
+
+Codes: `E_BADPARAM` `E_NOWS` `E_OUTSIDE` `E_NOTFOUND` `E_EXISTS` `E_ISDIR` `E_NOTDIR` `E_NOTEMPTY` `E_REFUSED`
+`E_CONFLICT` `E_NOTTEXT` `E_TOOBIG` `E_TRASH` `E_NOGIT` `E_NOREPO` `E_NOCHANGES` `E_GIT` `E_TIMEOUT` `E_IO`
+`E_BUSY` `E_NOSVC` `E_NOMETHOD`.
+
+### 10.6 auth: device, clientId, dynamic features
+
+`auth {token, client, device?}`: `device` (≤ 64 chars) is the name other devices see ("Unsaved changes from
+LAPTOP-A"). The result adds `clientId` ("c12", per engine process; also on a re-auth). `features` adds
+`fs git workspace state buffer` while the file services are connected; `features.changed {features}` is
+broadcast when that changes. Forwarded calls fail with `E_NOSVC` while they are not connected, `E_BUSY` above
+16 in flight per socket, `E_TIMEOUT` after 30 s (70 s for `git.*`).
+
+### 10.7 Workspaces
+
+A workspace is one or more folder roots on one machine: `ws = first 16 hex of sha256(machineId + "\n" + sorted
+roots)`, each root the canonical real path without a trailing separator, lowercased on Windows.
+
+`workspace.open {path}` → WorkspaceInfo · `workspace.info {ws}` · `workspace.close {ws}` ·
+`workspace.recent {max?}` · `workspace.forget {ws}` · `workspace.resolve {ws}` → `{ws, roots}`.
+
+`WorkspaceInfo = {ws, id, machineId, name, roots, folders:[{name, path}], isGit, missing, activeFile:null,
+lastOpened}`.
+
+A socket that calls a method with `ws` (open, info, state.get, fs.*, git.* …) receives that workspace's events
+until it calls `workspace.close` or disconnects.
+
+### 10.8 Files (fs.*)
+
+All take `ws` and paths inside the workspace roots (absolute, or relative to the first root; `..` is refused
+with `E_OUTSIDE`).
+
+`fs.roots {}` · `fs.list {ws, path?}` (or `{path, dirsOnly:true}` to browse folders without a workspace) ·
+`fs.read {ws, path}` (adds `hash` = sha256 hex of the bytes on disk) · `fs.write {ws, path, content, baseHash?}`
+(`baseHash` a string: must match, else `E_CONFLICT {hash, mtime, exists}`; `null`: create only; absent:
+overwrite) → `{path, hash, mtime, size}` · `fs.stat` · `fs.mkdir` · `fs.rename {from, to, overwrite?}` ·
+`fs.delete {path, recursive?, useTrash?=true}` → `{path, trash}` · `fs.search {query, max?}` (file-name glob
+`*query*`, `node_modules`/`.git` skipped) · `fs.watch {ws}` → `{watching, mode}`.
+
+Event `fs.changed {ws, changes:[{path, kind}], overflow?}`.
+
+Result shapes are those of §5.2 (the VS Code extension), plus `hash`.
+
+### 10.9 Git (git.*)
+
+`git.status` / `show` / `stage` / `unstage` / `discard` / `commit` as in §5.2, plus `ws`, implemented with the
+git CLI; and `git.init {ws}` → `{root}`.
+
+Event `git.changed {ws, available, repos:[{root, branch, ahead, behind, changes}]}`.
+
+### 10.10 State and unsaved buffers
+
+`state.get {ws}` → `{rev, doc}`; `state.patch {ws, set?, del?}` → `{rev}`; last writer wins per top-level key;
+event `state.changed {ws, rev, keys, by:{client, device}}`.
+
+`buffer.put {ws, path, baseHash, content, origin?}` → `{path, savedAt}`; `buffer.list {ws}`;
+`buffer.get {ws, path}`; `buffer.drop {ws, path}`; event `buffer.changed {ws, path, op, savedAt, device, by}`.
+
+`origin` is an opaque per-client id (8–64 of `A–Z a–z 0–9 _ -`); a client restores a buffer without asking only
+when the origin is its own. `device` is a display label.
+
+### 10.11 Terminals of a workspace
+
+`pty.create {…, ws?}` (`cwd` defaults to the first root; a relative `cwd` is resolved against it),
+`pty.list {ws?}`, `pty.assign {id, ws|null}`; every Session gains `ws` (`null` when it belongs to no
+workspace).
+
+### 10.12 The services pipe (desktop app only)
+
+The app's host runs the file services and listens on `\\.\pipe\termpocket-svc-<h>` (Windows) or
+`$TMPDIR/tp-svc-<h>.sock` (macOS, mode 0600), `h` = first 16 hex of `sha256(lower(user) + "\n" +
+lower(configDir))`.
+
+Right after starting the engine it writes one line to the engine's stdin: `{"t":"svc","pipe":"…","secret":"…"}`
+(the secret is 32 random bytes, base64url, new on every host start, never written to disk or the environment).
+
+JSON lines:
+
+1. The engine says `{"op":"hello","nonce":cn}`.
+2. The host answers `{"t":"hello","nonce":sn,"proof","protocol":1,"pid"}` with
+   `proof = base64url(HMAC-SHA256(secret, "termpocket-svc\n" + cn + "\n" + sn))`. The engine checks it first.
+3. The engine sends `{"op":"auth","proof"}` with `HMAC(secret, "termpocket-svcclient\n" + sn + "\n" + cn)`.
+4. The host answers `{"t":"ready","protocol":1,"version","features","ptyWs"}`.
+
+Before auth: 4 KiB per line, 5 s. After auth: 24 MiB per line.
+
+- Calls `{"id","op":"call","m","p","client":{id,via,name,device,local}}` → `{"t":"res","id","ok","r"|"e",
+  "code"?,"data"?}`.
+- Notifications `{"op":"engine"|"client.closed"|"pty.link"|"pty.unlink"|"pty.live",…}`.
+- Events `{"t":"evt","ev","p","to"?:[clientId]}` (with `to`: only those sockets; without: all).

@@ -24,6 +24,16 @@ const LIST_CAP = 5000; // rows per folder rendered (huge folders: the rest behin
 // VS Code's default "files.exclude" (hidden in its explorer too).
 const EXCLUDED = new Set(['.git', '.svn', '.hg', 'cvs', '.ds_store', 'thumbs.db']);
 
+/** The <reason> of an E_TRASH message "<path> cannot be moved to the trash here (<reason>); …". */
+function trashReason(message) {
+  const s = String(message || '');
+  const at = s.indexOf('trash here (');
+  if (at < 0) return '';
+  const rest = s.slice(at + 'trash here ('.length);
+  const end = rest.lastIndexOf(');') >= 0 ? rest.lastIndexOf(');') : rest.lastIndexOf(')');
+  return (end >= 0 ? rest.slice(0, end) : rest).trim();
+}
+
 export function createExplorer(wb) {
   const nodes = new Map(); // pathKey → node
   let roots = []; // top-level nodes (folders of the workspace)
@@ -41,6 +51,34 @@ export function createExplorer(wb) {
   let foldersCollapsed = false;
   const progress = progressBar();
   const refreshSoon = debounce(() => refresh(), 400);
+  // A VS Code window (source-vscode.js) or the PC's own file services (backend.js): the VS Code-only
+  // entries are hidden for the latter. One source per workbench.
+  const VSC = typeof wb.can !== 'function' || wb.can('vscode');
+  const FILES = !VSC && typeof wb.can === 'function' && wb.can('fs'); // the PC's own file services
+
+  /** "You have not yet opened a folder." with Open Folder / Clone Repository (no VS Code window). */
+  function noFolderMessage() {
+    const app = wb.app || {};
+    const buttons = [];
+    if (typeof app.openFolder === 'function') {
+      buttons.push(h('button', { type: 'button', class: 'wb-btn primary', onClick: () => runAppAction(() => app.openFolder()) }, 'Open Folder'));
+    }
+    if (typeof app.clone === 'function') {
+      buttons.push(h('button', { type: 'button', class: 'wb-btn secondary', onClick: () => runAppAction(() => app.clone()) }, 'Clone Repository'));
+    }
+    return h('div', { class: 'wb-view-message wb-no-folder' },
+      h('p', null, wb.app && wb.app.conn && !wb.app.conn.online ? 'Not connected to the PC.' : 'You have not yet opened a folder.'),
+      buttons.length ? h('div', { class: 'wb-view-actions' }, buttons) : null);
+  }
+  function runAppAction(fn) {
+    try {
+      const r = fn();
+      if (r && typeof r.catch === 'function') r.catch((err) => notify(err && err.message ? err.message : String(err), { severity: 'error' }));
+    } catch (err) { notify(err && err.message ? err.message : String(err), { severity: 'error' }); }
+  }
+  /** The OS's trash for a path on the PC (a Windows path: Recycle Bin; else the macOS Trash). */
+  const trashName = (p) => (/^[A-Za-z]:|^\\\\/.test(String(p || '')) ? 'Recycle Bin' : 'Trash');
+  const revealLabel = (p) => (/^[A-Za-z]:|^\\\\/.test(String(p || '')) ? 'Reveal in File Explorer' : 'Reveal in Finder');
 
   /* ---------------------------------------------------------------------- DOM */
   const openHeaderActions = h('div', { class: 'wb-pane-actions' },
@@ -216,7 +254,9 @@ export function createExplorer(wb) {
     const rows = visibleRows();
     rowsCache = rows;
     const frag = [];
-    if (!wb.windowId) {
+    if (!wb.windowId && !VSC) {
+      frag.push(noFolderMessage());
+    } else if (!wb.windowId) {
       frag.push(h('div', { class: 'wb-view-message' },
         h('p', null, wb.app.conn.online ? 'No VS Code window is connected.' : 'Not connected to the PC.'),
         h('p', null, 'Open VS Code on the PC with the TermPocket extension installed. Its windows appear here automatically.')));
@@ -347,6 +387,7 @@ export function createExplorer(wb) {
   }
   const loadProblems = debounce(async () => {
     if (!wb.windowId) return;
+    if (typeof wb.can === 'function' && !wb.can('diagnostics')) return;
     let list;
     try { list = await wb.call('diagnostics.list', {}); } catch { return; }
     const m = new Map();
@@ -448,7 +489,15 @@ export function createExplorer(wb) {
 
   async function newEntry(type, parentNode) {
     const parent = parentNode || targetFolder();
-    if (!parent) { notify('Open a folder in VS Code first.', { severity: 'info' }); return; }
+    if (!parent) {
+      if (VSC) { notify('Open a folder in VS Code first.', { severity: 'info' }); return; }
+      const app = wb.app || {};
+      const actions = [];
+      if (typeof app.clone === 'function') actions.push({ label: 'Clone Repository', run: () => runAppAction(() => app.clone()) });
+      if (typeof app.openFolder === 'function') actions.push({ label: 'Open Folder', run: () => runAppAction(() => app.openFolder()) });
+      notify('You have not yet opened a folder.', { severity: 'info', actions });
+      return;
+    }
     if (wb.activity.active !== 'explorer') wb.activity.show('explorer');
     if (foldersCollapsed) { foldersCollapsed = false; syncPanes(); }
     if (!parent.expanded || !parent.children) { toggle(parent, true); await loadChildren(parent); }
@@ -522,8 +571,15 @@ export function createExplorer(wb) {
       // never turn "New File" into "empty an existing file").
       if (await pathExists(full)) throw new Error(`A file or folder ${basename(full)} already exists at this location.`);
       if (type === 'dir') await wb.call('fs.mkdir', { path: full });
+      // The PC's own file services create only (baseHash null: E_CONFLICT when it appeared meanwhile).
+      else if (FILES) await wb.call('fs.write', { path: full, content: '', baseHash: null });
       else await wb.call('fs.write', { path: full, content: '' });
     } catch (err) {
+      if (err && err.code === 'E_CONFLICT') {
+        notify(`'${basename(full)}' already exists.`, { severity: 'error' });
+        render();
+        return;
+      }
       notify(`Unable to create ${type === 'dir' ? 'folder' : 'file'} '${basename(full)}': ${err.message}`, { severity: 'error' });
       render();
       return;
@@ -565,21 +621,38 @@ export function createExplorer(wb) {
     // Unsaved edits made HERE (Monaco) to the file or to files inside the folder are dropped with
     // their tabs: say so, like VS Code ("You are deleting a file with unsaved changes").
     const dirtyCount = wb.editors.dirtyUnder ? wb.editors.dirtyUnder(n.path).length : 0;
+    const bin = trashName(n.path);
     const choice = await dialog({
       message: dirtyCount
         ? (dir ? `You are deleting a folder with unsaved changes in ${dirtyCount} file${dirtyCount === 1 ? '' : 's'}. Do you want to continue?`
           : `You are deleting '${n.name}' with unsaved changes. Do you want to continue?`)
         : `Are you sure you want to delete '${n.name}'${dir ? ' and its contents' : ''}?`,
-      detail: dirtyCount ? 'Your changes will be lost if you don\'t save them. You can restore the file from the Recycle Bin.'
-        : 'You can restore this file from the Recycle Bin.',
-      buttons: ['Move to Recycle Bin', 'Cancel'], type: 'warning', cancelId: 1,
+      detail: dirtyCount ? `Your changes will be lost if you don't save them. You can restore the file from the ${bin}.`
+        : `You can restore this file from the ${bin}.`,
+      buttons: [`Move to ${bin}`, 'Cancel'], type: 'warning', cancelId: 1,
     });
     if (choice !== 0) { tree.focus({ preventScroll: true }); return; }
     try {
       await wb.call('fs.delete', { path: n.path, recursive: dir, useTrash: true });
     } catch (err) {
-      notify(`Failed to delete '${n.name}': ${err.message}`, { severity: 'error' });
-      return;
+      if (!(err && err.code === 'E_TRASH')) {
+        notify(`Failed to delete '${n.name}': ${err.message}`, { severity: 'error' });
+        return;
+      }
+      // The trash is not available for this path (network drive, …): permanent delete only when asked.
+      const reason = trashReason(err.message) || 'the trash is not available here';
+      const again = await dialog({
+        message: `Could not move '${n.name}' to the ${bin}: ${reason}. Delete it permanently?`,
+        detail: 'This cannot be undone.',
+        buttons: ['Delete Permanently', 'Cancel'], type: 'warning', cancelId: 1,
+      });
+      if (again !== 0) { tree.focus({ preventScroll: true }); return; }
+      try {
+        await wb.call('fs.delete', { path: n.path, recursive: dir, useTrash: false });
+      } catch (err2) {
+        notify(`Failed to delete '${n.name}': ${err2.message}`, { severity: 'error' });
+        return;
+      }
     }
     await wb.editors.closePath(n.path, { force: true });
     const rows = rowsCache.filter((r) => r.node);
@@ -594,6 +667,11 @@ export function createExplorer(wb) {
     if (!(await copyText(text))) notify('Could not copy to the clipboard.', { severity: 'warning' });
   }
   async function revealOnPc(n) {
+    // The desktop app reveals the item itself (selected in File Explorer / Finder); else the agent opens its folder.
+    if (wb.app && typeof wb.app.reveal === 'function') {
+      try { await wb.app.reveal(n.path); } catch (err) { notify(`Could not reveal '${n.name}': ${err && err.message ? err.message : String(err)}`, { severity: 'error' }); }
+      return;
+    }
     try {
       await wb.app.conn.request('sys.open', { target: isDir(n) ? n.path : n.path.replace(/[\\/][^\\/]+$/, '') });
       notify(`Opened ${isDir(n) ? n.name : 'the containing folder'} in File Explorer on the PC.`, { severity: 'info', timeout: 2500 });
@@ -614,8 +692,8 @@ export function createExplorer(wb) {
       { label: 'New Folder...', onSelect: () => newEntry('dir', dir ? n : n.parent) },
       !dir && { label: 'Open to the Side', disabled: true, onSelect: () => {} },
       !dir && 'sep',
-      !dir && { label: 'Open in VS Code on the PC', onSelect: () => openOnPc(n) },
-      { label: 'Reveal in File Explorer', kb: 'shift+alt+r', onSelect: () => revealOnPc(n) },
+      !dir && VSC && { label: 'Open in VS Code on the PC', onSelect: () => openOnPc(n) },
+      { label: VSC ? 'Reveal in File Explorer' : revealLabel(n.path), kb: 'shift+alt+r', onSelect: () => revealOnPc(n) },
       dir && term ? { label: 'Open in Integrated Terminal', onSelect: () => wb.commands.run(term, n.path) } : null,
       'sep',
       !dir && { label: 'Open Changes', disabled: !gitDeco.has(n.key), onSelect: () => wb.editors.open(n.path, { diffWith: 'HEAD', preview: false }) },
@@ -638,7 +716,7 @@ export function createExplorer(wb) {
       { label: 'New File...', onSelect: () => newEntry('file', r) },
       { label: 'New Folder...', onSelect: () => newEntry('dir', r) },
       'sep',
-      { label: 'Reveal in File Explorer', onSelect: () => revealOnPc(r) },
+      { label: VSC ? 'Reveal in File Explorer' : revealLabel(r.path), onSelect: () => revealOnPc(r) },
       { label: 'Copy Path', onSelect: () => copyPath(r) },
       'sep',
       { label: 'Refresh', onSelect: () => refresh() },
@@ -761,6 +839,37 @@ export function createExplorer(wb) {
   wb.onWorkspaceChange(() => { resetRoots(); loadProblems(); loadGit(); });
   wb.onVsc('diagnostics.changed', () => loadProblems());
   wb.onVsc('git.changed', () => loadGit());
+  // fs.changed (the PC's file services watch the folder): re-list the loaded folders that changed.
+  const changedDirs = new Set();
+  let changedAll = false;
+  const applyFsChanges = debounce(() => {
+    const all = changedAll;
+    const dirs = new Set(changedDirs);
+    changedAll = false;
+    changedDirs.clear();
+    if (!mounted) return;
+    if (all) { refresh(); return; }
+    const jobs = new Set();
+    for (const k of dirs) {
+      const n = nodes.get(k);
+      if (n && isDir(n) && (n.children || n.error)) jobs.add(n);
+    }
+    for (const n of jobs) loadChildren(n, { force: true });
+    if (jobs.size) loadGit();
+    renderOpenEditorsSoon();
+  }, 200);
+  wb.onVsc('fs.changed', (p) => {
+    if (!p || typeof p !== 'object') return;
+    if (p.overflow) changedAll = true;
+    for (const c of Array.isArray(p.changes) ? p.changes : []) {
+      if (!c || typeof c.path !== 'string' || !c.path) continue;
+      const parent = c.path.replace(/[\\/]+$/, '').replace(/[\\/][^\\/]*$/, '');
+      if (parent) changedDirs.add(pathKey(parent));
+      // A folder that changed itself (created / deleted / renamed): re-list it too when it is loaded.
+      changedDirs.add(pathKey(c.path));
+    }
+    applyFsChanges();
+  });
   wb.app.conn.on('ready', () => { if (mounted && shown) refresh(); });
   let lastActivePath = null;
   wb.editors.onActiveChange((a) => {

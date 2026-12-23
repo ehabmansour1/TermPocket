@@ -1,7 +1,8 @@
-# Rust workspace. Today it holds only the TermPocket Desktop app (Tauri 2); shared crates join later.
+# Rust workspace: the TermPocket Desktop app (Tauri 2) and the shared crates, which have started with
+# tp-services (the file services the app host runs in-process).
 [workspace]
 resolver = "2"
-members = ["apps/desktop/src-tauri"]
+members = ["apps/desktop/src-tauri", "crates/tp-services"]
 
 [workspace.package]
 edition = "2021"

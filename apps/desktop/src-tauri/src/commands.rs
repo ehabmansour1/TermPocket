@@ -1,10 +1,14 @@
 //! The commands the editor windows call through `window.__TAURI__.core.invoke`.
 //!
 //! Saved PCs and their pairing tokens (OS keychain), connecting a window to a machine, the host
-//! status, windows, the folder dialog, start at login, the legacy migration and quitting.
+//! status, windows, the folder dialog, opening a folder of this PC (the file services) and
+//! revealing its files, start at login, the legacy migration and quitting.
+
+use std::path::Path;
+use std::time::Duration;
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use termpocket_desktop_core::engine::HostStatus;
 use termpocket_desktop_core::machines::{self, Machine, MachineInput, TokenChange, LOCAL_ID};
@@ -19,6 +23,8 @@ const KEYRING_SERVICE: &str = "TermPocket Desktop";
 /// Longest workspace id a window accepts.
 const MAX_WS: usize = 128;
 const NOT_READY: &str = "TermPocket is still starting: try again in a moment";
+/// How long `folder_open` waits for a host that is still starting.
+const FOLDER_WAIT: Duration = Duration::from_secs(5);
 
 /// Where a window connects. The token stays in the window's memory.
 #[derive(Debug, Serialize)]
@@ -27,6 +33,14 @@ pub struct Connection {
     ws_url: String,
     token: String,
     name: String,
+}
+
+/// The folder `folder_open` opened: its workspace id and name.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderOpened {
+    pub ws: String,
+    pub name: String,
 }
 
 /// The result of a migration step, for the Welcome page.
@@ -164,6 +178,42 @@ pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
     };
     let path = picked.into_path().map_err(|e| e.to_string())?;
     Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+/// Opens (or focuses) the window of this PC's folder `path` (from pick_folder).
+#[tauri::command]
+pub async fn folder_open(app: AppHandle, path: String) -> Result<FolderOpened, String> {
+    if path.trim().is_empty() {
+        return Err("No folder was given".into());
+    }
+    let handle = app.clone();
+    let job = move || {
+        let host = handle.state::<Host>();
+        let opened = crate::open_in_services(&host, Path::new(&path), FOLDER_WAIT);
+        opened.map_err(crate::OpenError::message)
+    };
+    let opened = run_blocking(job).await??;
+    crate::wins::open(&app, LOCAL_ID, Some(&opened.ws))?;
+    Ok(FolderOpened {
+        ws: opened.ws,
+        name: opened.name,
+    })
+}
+
+/// Shows a file of an open workspace in Explorer / Finder.
+#[tauri::command]
+pub async fn reveal(app: AppHandle, ws: String, path: String) -> Result<(), String> {
+    check_ws(&ws)?;
+    let job = move || {
+        let host = app.state::<Host>();
+        let Some(services) = host.services.as_ref() else {
+            return Err(crate::NO_SERVICES.to_string());
+        };
+        let target = services.resolve_path(&ws, &path)?;
+        let revealed = tauri_plugin_opener::reveal_item_in_dir(&target);
+        revealed.map_err(|e| e.to_string())
+    };
+    run_blocking(job).await?
 }
 
 #[tauri::command]

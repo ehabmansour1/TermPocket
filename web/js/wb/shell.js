@@ -8,7 +8,9 @@
 // createWorkbench(rootEl, app, opts?) → wb (the shared workbench API, see web/js/wb/README in the
 // structured notes / web/README.md). opts.source is the source factory (source.js; default: a VS
 // Code window, source-vscode.js), opts.defaultView the side view shown first (default 'explorer'),
-// opts.onSettings what Manage › TermPocket Settings opens. wb.source / wb.can(cap) expose the source.
+// opts.onSettings what Manage › TermPocket Settings opens. wb.source / wb.can(cap) expose the source,
+// wb.workspaceInfo the open folder's WorkspaceInfo (or null), wb.state the per-folder state document
+// (shared through the PC with a host-backed source, else localStorage; see createStateStore).
 // Builder C's modules (palette, status bar, problems, terminal, SCM, search, panel helpers) are loaded at the hook point below; each exports register(wb) and
 // is optional: the shell works without any of them.
 //
@@ -119,6 +121,8 @@ export function createWorkbench(rootEl, app, opts = {}) {
     get window() { return source.window; },
     get windowKey() { return source.windowKey; },
     get workspace() { return source.workspace; },
+    /** The open folder's WorkspaceInfo (PROTOCOL §10.7) with the workspace source, else null. */
+    get workspaceInfo() { return source.info || null; },
     get visible() { return visible; },
     get root() { return root; },
     get overlay() { return overlay; },
@@ -129,6 +133,7 @@ export function createWorkbench(rootEl, app, opts = {}) {
     call: (m, p) => source.call(m, p || {}),
     onVsc: (ev, fn) => source.onEvent(ev, fn),
     activity: null,
+    state: null,
     panel: null,
     status: null,
     commands: null,
@@ -151,6 +156,10 @@ export function createWorkbench(rootEl, app, opts = {}) {
     hide,
     dispose,
   };
+
+  /* ------------------------------------------------------------------------- state */
+  // Before the editor service: it restores its tabs from wb.state.
+  wb.state = createStateStore(source, conn);
 
   /* ------------------------------------------------------------------- keys + commands */
   const bindings = []; // {combo, fn, opts}
@@ -609,11 +618,13 @@ export function createWorkbench(rootEl, app, opts = {}) {
     // windows; Open Folder / New Window / Welcome are registered by the desktop app).
     ['File', [
       ['explorer.newFile', 'New File...'], ['explorer.newFolder', 'New Folder...'], ['termpocket.newWindow', 'New Window'], 'sep',
-      ['workbench.action.files.openFolder', 'Open Folder...'], ['termpocket.openThroughVscode', 'Open through a VS Code Window...'],
-      ['termpocket.useWorkspaceSource', 'Back to This PC\'s Terminals'], 'sep',
+      ['workbench.action.files.openFolder', 'Open Folder...'], ['termpocket.cloneRepository', 'Clone Repository...'],
+      ['termpocket.openThroughVscode', 'Open through a VS Code Window...'],
+      ['termpocket.useWorkspaceSource', 'Back to This PC (Folders and Terminals)'], 'sep',
       ['workbench.action.files.save', 'Save'], ['workbench.action.files.saveAll', 'Save All'], 'sep',
       ['workbench.action.files.revert', 'Revert File'], ['workbench.action.closeActiveEditor', 'Close Editor'],
-      ['workbench.action.closeAllEditors', 'Close All Editors'], 'sep', ['workbench.action.switchWindow', 'Switch Window...'],
+      ['workbench.action.closeAllEditors', 'Close All Editors'], ['workbench.action.closeFolder', 'Close Folder'],
+      'sep', ['workbench.action.switchWindow', 'Switch Window...'],
       'sep', ['termpocket.closeWindow', 'Close Window'], ['termpocket.quit', 'Quit TermPocket'],
     ]],
     ['Edit', [
@@ -812,6 +823,7 @@ export function createWorkbench(rootEl, app, opts = {}) {
     window.removeEventListener('keydown', onKeyDown, true);
     for (const v of views.values()) { try { v.handle && v.handle.dispose && v.handle.dispose(); } catch { /* ignore */ } }
     for (const v of pviews.values()) { try { v.handle && v.handle.dispose && v.handle.dispose(); } catch { /* ignore */ } }
+    try { wb.state.dispose(); } catch { /* ignore */ }
     try { source.dispose(); } catch { /* ignore */ }
     root.remove();
   }
@@ -825,6 +837,169 @@ export function createWorkbench(rootEl, app, opts = {}) {
   renderTitle();
   window.addEventListener('resize', debounce(() => closeContextMenu(), 50));
   return wb;
+}
+
+/* ======================================================================================
+ * wb.state: a small key/value document per folder (tabs, view state, terminal order …).
+ *
+ *   { shared, ready, get(key), set(key, value), flush(), onChange(fn(keys, {device, self})) → off }
+ *
+ * With a source that has `state` (the workspace source with a folder, PROTOCOL §10.10) the document
+ * lives on the PC and is shared by every device that opens the folder: `set` coalesces and sends
+ * state.patch at most every 500 ms; remote state.changed events reload the changed keys. Without
+ * one it falls back to localStorage 'termpocket.wb.state.<windowKey>.<key>' (shared:false).
+ * ==================================================================================== */
+const STATE_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+const STATE_PATCH_MS = 500;
+
+function createStateStore(source, conn) {
+  const listeners = new Set();
+  const notifyChange = (keys, by) => {
+    if (!keys.length) return;
+    for (const fn of [...listeners]) { try { fn(keys, by); } catch (err) { console.error('[wb] state listener failed', err); } }
+  };
+  const checkKey = (key) => {
+    if (typeof key !== 'string' || !STATE_KEY.test(key)) throw new Error(`wb.state: invalid key "${key}"`);
+    return key;
+  };
+  const backed = source.state && typeof source.state.load === 'function' && typeof source.state.patch === 'function'
+    && source.can(CAPS.STATE);
+
+  if (!backed) {
+    const lsKey = (key) => `wb.state.${source.windowKey || '_'}.${key}`;
+    return {
+      shared: false,
+      ready: Promise.resolve(),
+      get: (key) => store.get(lsKey(checkKey(key)), undefined),
+      set(key, value) {
+        if (value === undefined) store.del(lsKey(checkKey(key)));
+        else store.set(lsKey(checkKey(key)), value);
+      },
+      flush: () => Promise.resolve(),
+      onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+      dispose() { listeners.clear(); },
+    };
+  }
+
+  const api = source.state;
+  let doc = {};
+  let rev = 0;
+  let disposed = false;
+  const pendingSet = new Map(); // key → value not sent yet
+  const pendingDel = new Set();
+  let timer = null;
+  let chain = Promise.resolve();
+  const offs = [];
+  const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  let loaded = false; // the document arrived from the PC at least once
+
+  async function reload(onlyKeys) {
+    let r;
+    try { r = await api.load(); } catch (err) { console.warn('[wb] state.get failed', err && err.message); return []; }
+    const next = r && r.doc && typeof r.doc === 'object' ? r.doc : {};
+    if (r && Number.isFinite(r.rev)) rev = Math.max(rev, r.rev);
+    loaded = true;
+    const keys = onlyKeys || [...new Set([...Object.keys(doc), ...Object.keys(next)])];
+    const changed = [];
+    for (const k of keys) {
+      if (pendingSet.has(k) || pendingDel.has(k)) continue; // a local change not sent yet wins
+      const before = JSON.stringify(doc[k]);
+      if (k in next) doc[k] = next[k]; else delete doc[k];
+      if (JSON.stringify(doc[k]) !== before) changed.push(k);
+    }
+    return changed;
+  }
+
+  const ready = (async () => {
+    try {
+      const r = await api.load();
+      if (r && r.doc && typeof r.doc === 'object') {
+        // Keys set before the document arrived stay as set.
+        for (const [k, v] of Object.entries(r.doc)) if (!pendingSet.has(k) && !pendingDel.has(k)) doc[k] = v;
+      }
+      if (r && Number.isFinite(r.rev)) rev = r.rev;
+      loaded = true;
+    } catch (err) {
+      console.warn('[wb] state.get failed', err && err.message);
+    }
+  })();
+
+  function send() {
+    clearTimeout(timer);
+    timer = null;
+    if (!pendingSet.size && !pendingDel.size) return chain;
+    const set = Object.fromEntries(pendingSet);
+    const del = [...pendingDel];
+    pendingSet.clear();
+    pendingDel.clear();
+    chain = chain.then(() => api.patch(set, del)).then((r) => {
+      if (r && Number.isFinite(r.rev)) rev = Math.max(rev, r.rev);
+    }, (err) => {
+      // Offline or refused: keep the change for the next attempt unless it was changed meanwhile.
+      console.warn('[wb] state.patch failed', err && err.message);
+      if (disposed || (err && err.code === 'E_TOOBIG')) return;
+      for (const [k, v] of Object.entries(set)) if (!pendingSet.has(k) && !pendingDel.has(k)) pendingSet.set(k, v);
+      for (const k of del) if (!pendingSet.has(k) && !pendingDel.has(k)) pendingDel.add(k);
+    });
+    return chain;
+  }
+  function schedule() {
+    if (timer || disposed) return;
+    timer = setTimeout(() => { send(); }, STATE_PATCH_MS);
+  }
+
+  offs.push(api.onChanged(async (p) => {
+    const by = p && p.by && typeof p.by === 'object' ? p.by : {};
+    const self = !!(conn.info && conn.info.clientId && by.client === conn.info.clientId);
+    const keys = Array.isArray(p && p.keys) ? p.keys.filter((k) => typeof k === 'string') : [];
+    if (p && Number.isFinite(p.rev)) rev = Math.max(rev, p.rev);
+    if (self) { notifyChange(keys, { device: String(by.device || ''), self: true }); return; }
+    await ready;
+    const changed = await reload(keys);
+    notifyChange(changed, { device: String(by.device || ''), self: false });
+  }));
+  let connected = false;
+  offs.push(conn.on('ready', async () => {
+    const again = connected;
+    connected = true;
+    if (pendingSet.size || pendingDel.size) send();
+    await ready;
+    if (!again && loaded) return;
+    // Changes made by other devices while this one was offline (or the first load failed).
+    notifyChange(await reload(null), { device: '', self: false });
+  }));
+  if (conn.online) connected = true;
+
+  return {
+    shared: true,
+    ready,
+    get: (key) => clone(doc[checkKey(key)]),
+    set(key, value) {
+      checkKey(key);
+      if (value === undefined) {
+        delete doc[key];
+        pendingSet.delete(key);
+        pendingDel.add(key);
+      } else {
+        const v = clone(value);
+        doc[key] = v;
+        pendingDel.delete(key);
+        pendingSet.set(key, v);
+      }
+      schedule();
+    },
+    /** Send what is pending now; resolves when the PC has it (or the attempt failed). */
+    flush: () => send().catch(() => {}),
+    onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    get rev() { return rev; },
+    dispose() {
+      if (pendingSet.size || pendingDel.size) send();
+      disposed = true;
+      clearTimeout(timer);
+      for (const off of offs.splice(0)) { try { off(); } catch { /* ignore */ } }
+      listeners.clear();
+    },
+  };
 }
 
 /** The TermPocket mark (the app icon: a pocket with ">_") for the title bar (static markup). */

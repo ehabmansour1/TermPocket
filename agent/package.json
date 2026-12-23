@@ -26,7 +26,8 @@
     "start": "node src/index.js",
     "vendor": "node scripts/vendor.js",
     "postinstall": "node scripts/vendor.js",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "test:conformance": "node --test --test-concurrency=1 test/conformance/*.test.mjs"
   },
   "dependencies": {
     "@lydell/node-pty": "^1.2.0-beta.18",

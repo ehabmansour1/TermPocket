@@ -5,7 +5,9 @@
 // `--managed` (the TermPocket desktop app's "engine", PROTOCOL.md §10): no banner or QR; stdout carries
 // only JSON status lines ({"t":"ready"|"relay"|"tailscale"|"pair"|"fatal", ...}), every log line goes to
 // stderr, and the agent exits when its stdin reaches EOF (the app went away) as well as on SIGTERM.
-// Exiting never ends the terminals: they live in the PTY host, which is a separate process.
+// The app writes control lines to stdin: `{"t":"svc","pipe","secret"}` connects the file services
+// (svcClient.js, PROTOCOL.md §10.12). Exiting never ends the terminals: they live in the PTY host, which
+// is a separate process.
 
 import './legacyEnv.js'; // first: old VSCONTROL_* variables → TERMPOCKET_* before anything reads them
 import fs from 'node:fs';
@@ -20,6 +22,7 @@ import { createVscodeHub } from './vscodeHub.js';
 import { loadRelayConfig, startRelayClient } from './relayClient.js';
 import { createLogRing } from './monitor.js';
 import { createDemoHelper, DEMO_IDENTITY, isDemo } from './demo.js';
+import { createSvcForwarder } from './svcClient.js';
 
 // ------------------------------------------------------------------------------------------------
 // Logging: concise timestamped lines. A logger is {info, warn, error, debug, child(scope)};
@@ -42,6 +45,9 @@ if (MANAGED) {
   console.info = toStderr;
   console.debug = toStderr;
 }
+
+/** Managed mode: stdin control lines are buffered up to this many characters (the tail is kept). */
+const STDIN_MAX_BUFFER = 64 * 1024;
 
 /** Set once the `ready` line went out: a `fatal` line is only sent for a failed start. */
 let managedReady = false;
@@ -298,7 +304,12 @@ async function main() {
   const system = tryCreate('system', createSystemHandlers, { config, log, helper });
   const screen = tryCreate('screen', createScreenHandlers, { config, log, helper });
 
-  const handlerSets = [pty, hub, system, screen].filter(Boolean);
+  // Managed mode: the desktop host's file services (workspace / fs / git / state / buffer), reached over
+  // its services pipe once the host writes the endpoint to our stdin (PROTOCOL.md §10.12). Created before
+  // the server, because it adds `ws` to the pty.* methods the server copies.
+  const svc = MANAGED ? createSvcForwarder({ log: log.child('svc'), registry, pty, hostname: os.hostname(), machineId: config.machineId, version: VERSION }) : null;
+
+  const handlerSets = [pty, hub, system, screen, svc].filter(Boolean);
   disposables.push(...handlerSets);
 
   // Local monitor (/status, /monitor): log tail, windows helper and (once started) the relay bridge.
@@ -311,6 +322,7 @@ async function main() {
     secrets: () => logRing.secrets,
   };
   const server = createAgentServer({ config, log: log.child('server'), handlerSets, registry, monitor });
+  svc?.setOnChange(() => registry.broadcast('features.changed', { features: server.features() }));
 
   let shuttingDown = false;
   async function shutdown(reason, code = 0) {
@@ -344,6 +356,24 @@ async function main() {
     else process.exit(code);
   }
 
+  /**
+   * A control line on stdin (managed mode). `{"t":"svc","pipe":"…","secret":"…"}`: the host's services
+   * endpoint; the secret is kept in memory only (and redacted from every log line). Anything else is ignored.
+   */
+  function onControlLine(line) {
+    let m = null;
+    try {
+      m = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!m || m.t !== 'svc' || !svc) return;
+    if (typeof m.pipe !== 'string' || !m.pipe || m.pipe.length > 300) return;
+    if (typeof m.secret !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(m.secret)) return;
+    logRing.addSecret(m.secret);
+    svc.start({ pipe: m.pipe, secret: m.secret });
+  }
+
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP']) {
     try {
       process.on(sig, () => shutdown(sig));
@@ -360,7 +390,20 @@ async function main() {
     // The app holds our stdin open; EOF (or a broken pipe) means it went away: stop, terminals keep running.
     process.stdin.on('end', () => shutdown('stdin closed'));
     process.stdin.on('error', () => shutdown('stdin error'));
-    process.stdin.on('data', () => {}); // nothing is read yet; drain so the pipe never fills up
+    // Control lines from the app (one JSON object per line): today only the services endpoint.
+    let pendingInput = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => {
+      pendingInput += chunk;
+      let nl;
+      while ((nl = pendingInput.indexOf('\n')) !== -1) {
+        const line = pendingInput.slice(0, nl).replace(/\r$/, '');
+        pendingInput = pendingInput.slice(nl + 1);
+        onControlLine(line);
+      }
+      // Never buffer without bound: keep the tail (a valid control line is far shorter).
+      if (pendingInput.length > STDIN_MAX_BUFFER) pendingInput = pendingInput.slice(-STDIN_MAX_BUFFER);
+    });
     process.stdin.resume();
     // Same for stdout: once the app stops reading, writing there fails with EPIPE.
     process.stdout.on('error', () => shutdown('stdout closed'));
@@ -422,7 +465,7 @@ async function main() {
   emit(tailscaleUrl ? { t: 'tailscale', state: 'on', url: tailscaleUrl } : { t: 'tailscale', state: 'off' });
   if (MANAGED) log.info(`listening on ${config.host}:${bound.port} (managed; config ${config.configPath})`);
   else printBanner(config, bound.port, detected);
-  log.info(`ready (features: ${['pty', 'vscode', system && 'sys', screen && 'screen', screen && 'input'].filter(Boolean).join(', ')})`);
+  log.info(`ready (features: ${server.features().join(', ')})`);
 }
 
 main().catch((err) => {

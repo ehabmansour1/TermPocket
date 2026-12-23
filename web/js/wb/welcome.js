@@ -1,8 +1,11 @@
-// Welcome page of the TermPocket desktop app's editor windows (blueprint §3, M1 subset), shown in
-// the editor area while no editor is open (Help › Welcome brings it back):
+// Welcome page of the TermPocket desktop app's editor windows (blueprint §3), shown in the editor
+// area while no editor is open (Help › Welcome brings it back):
 //
-//   Start      New Terminal · Open Folder… (next update) · Open through a VS Code Window… / Back to
-//              This PC's Terminals · New Window
+//   Start      New Terminal · Open Folder… · Clone Repository… · Open through a VS Code Window… /
+//              Back to This PC's Terminals · New Window
+//   Continue where you left off / Recent
+//              folders of this PC (workspace.recent): open on other devices, terminals running,
+//              Remove (workspace.forget)
 //   This PC    engine state, phone access (relay / Tailscale), Pair a device…, Start at sign-in,
 //              and the card that moves the previous TermPocket install into the app (Move / Not now /
 //              Revert)
@@ -15,8 +18,12 @@
 
 import { h, setChildren } from '../ui.js';
 import { ci, linkCss } from './base.js';
+import { cloneRepository, folderName } from './folders.js';
 
-const FOLDER_SOON = 'Opening folders comes in the next update of TermPocket.';
+// Shown only when the PC has no file services (the previous TermPocket install serves it, or an
+// older version): folders open through the services (PROTOCOL §10.7).
+const FOLDER_SOON = 'Update TermPocket to open folders.';
+const FOLDER_SOON_DETAIL = 'Opening folders needs the file services of the TermPocket app on that PC. If your previous TermPocket install still serves this PC, move it into the app (Welcome page).';
 
 /* ------------------------------------------------------------------ host status helpers */
 
@@ -89,30 +96,62 @@ function button(label, { primary = false, small = true, disabled = false, title,
 /* ------------------------------------------------------------------ side views without a folder */
 
 /**
- * Side views for a workbench without a folder (workspace source, M1): Explorer and Source Control
- * explain how to get one. onUseVscode: switch this window to "through a VS Code window".
+ * Side views for a workbench without a folder (workspace source): Explorer and Source Control
+ * explain how to get one. canOpenFolder: a boolean, or a function read on every render (the file
+ * services can connect after the window opened; the views re-render on features.changed).
+ * onUseVscode: switch this window to "through a VS Code window"; onClone: Clone Repository.
  */
-export function noFolderViews({ onOpenFolder, onUseVscode, canOpenFolder = false } = {}) {
-  const actions = () => h('div', { class: 'tpw-view-actions' },
-    button('Open Folder', { primary: true, small: false, disabled: !canOpenFolder, title: canOpenFolder ? null : FOLDER_SOON, onClick: () => onOpenFolder && onOpenFolder() }),
-    onUseVscode ? button('Open through a VS Code Window', { small: false, onClick: () => onUseVscode() }) : null);
+export function noFolderViews({ onOpenFolder, onUseVscode, onClone, canOpenFolder = false } = {}) {
+  const can = () => { try { return !!(typeof canOpenFolder === 'function' ? canOpenFolder() : canOpenFolder); } catch { return false; } };
+  const content = (lines) => {
+    const ok = can();
+    return h('div', { class: 'wb-view-message tpw-view' },
+      lines(ok).map((t) => h('p', null, t)),
+      h('div', { class: 'tpw-view-actions' },
+        button('Open Folder', { primary: true, small: false, disabled: !ok, title: ok ? null : `${FOLDER_SOON} ${FOLDER_SOON_DETAIL}`, onClick: () => onOpenFolder && onOpenFolder() }),
+        ok && onClone ? button('Clone Repository', { small: false, onClick: () => onClone() }) : null,
+        onUseVscode ? button('Open through a VS Code Window', { small: false, onClick: () => onUseVscode() }) : null));
+  };
   const view = (id, title, icon, order, kb, lines) => ({
     id, title, icon, order, kb,
-    mount(container) {
+    mount(container, ctx) {
       linkCss('./welcome.css');
-      container.append(h('div', { class: 'wb-view-message tpw-view' }, lines.map((t) => h('p', null, t)), actions()));
-      return {};
+      const render = () => setChildren(container, content(lines));
+      render();
+      let off = null;
+      try {
+        const conn = ctx && ctx.wb && ctx.wb.app && ctx.wb.app.conn;
+        if (conn) off = [conn.on('features.changed', render), conn.on('ready', render)];
+      } catch { off = null; }
+      return { show: render, dispose: () => { if (off) off.forEach((f) => f()); } };
     },
   });
   return [
-    view('explorer', 'Explorer', 'files', 0, 'ctrl+shift+e', [
+    view('explorer', 'Explorer', 'files', 0, 'ctrl+shift+e', (ok) => [
       'You have not yet opened a folder.',
-      canOpenFolder ? 'Open a folder of this PC to browse and edit its files.' : `${FOLDER_SOON} Until then, open through a VS Code window to browse and edit files.`,
+      ok ? 'Open a folder of this PC to browse and edit its files.' : `${FOLDER_SOON} Until then, open through a VS Code window to browse and edit files.`,
     ]),
-    view('scm', 'Source Control', 'source-control', 30, 'ctrl+shift+g', [
-      canOpenFolder ? 'Open a folder to use Source Control.' : 'Open a folder to use Source Control (coming in the next update) — or open through a VS Code window.',
+    view('scm', 'Source Control', 'source-control', 30, 'ctrl+shift+g', (ok) => [
+      ok ? 'Open a folder to use Source Control.' : `Open a folder to use Source Control (${FOLDER_SOON.replace(/\.$/, '')}), or open through a VS Code window.`,
     ]),
   ];
+}
+
+/* ------------------------------------------------------------------ clone */
+
+/**
+ * "Clone Repository…": the URL (validated: it is typed into a shell), the parent folder
+ * (pickFolder() → path|null), then `git clone -- <url>` in a new terminal, shown in the panel.
+ */
+export function cloneInTerminal(wb, { pickFolder, ws = null } = {}) {
+  return cloneRepository({
+    conn: wb.app.conn,
+    quickPick: (items, opts) => wb.quickPick(items, opts),
+    notify: (msg, opts) => wb.notify(msg, opts),
+    pickFolder,
+    ws,
+    onTerminal: () => { try { wb.panel.show('terminal', { focus: true }); } catch { /* no terminal panel */ } },
+  });
 }
 
 /* ------------------------------------------------------------------ status bar */
@@ -157,14 +196,20 @@ export function installMachineStatus(wb, bridge) {
  *   pairDevice(), migrationRun() → {ok, detail}, migrationDecline(), migrationRevert() → {ok, detail},
  *   autostartGet() → boolean, autostartSet(on),
  *   machinesList() → [{id, name, url, lastUsed, local}], machineSave(machine), machineDelete(id),
- *   openWindow(machineId), openFolder?(), openThroughVscode?(), backToTerminals?()
- * }  (every call may reject; errors are shown on the page)
+ *   openWindow(machineId), openFolder?(), openThroughVscode?(), backToTerminals?(),
+ *   deviceName?: string,                       this device's name ("open on" other devices)
+ *   recent?() → RecentEntry[], forget?(ws),    folders of the PC (workspace.recent / .forget)
+ *   openWorkspace?(ws), clone?()
+ * }  (every call may reject; errors are shown on the page). canOpenFolder may be a getter: the page
+ * re-renders on features.changed.
  */
 export function installWelcome(wb, bridge) {
   linkCss('./welcome.css');
   const page = h('div', { class: 'tpw', role: 'region', 'aria-label': 'Welcome', hidden: true });
   const closeBtn = h('button', { type: 'button', class: 'tpw-close', title: 'Close Welcome', 'aria-label': 'Close Welcome', onClick: () => hide() }, ci('close'));
-  const startCol = h('div', { class: 'tpw-col' });
+  const startSlot = h('div', { class: 'tpw-slot' });
+  const recentSlot = h('div', { class: 'tpw-slot' });
+  const startCol = h('div', { class: 'tpw-col' }, startSlot, recentSlot);
   const migSlot = h('div', { class: 'tpw-slot' });
   const pcSlot = h('div', { class: 'tpw-slot' });
   const machinesSlot = h('div', { class: 'tpw-slot' });
@@ -184,6 +229,9 @@ export function installWelcome(wb, bridge) {
   let machinesError = '';
   let adding = false;
   let addError = '';
+  let recent = null;        // RecentEntry[] | null (not loaded)
+  let recentError = '';
+  let recentSeq = 0;
 
   const hasEditors = () => { try { return wb.editors.tabs().length > 0; } catch { return false; } };
   function sync() {
@@ -202,19 +250,92 @@ export function installWelcome(wb, bridge) {
       onClick: () => { if (!disabled) onClick(); },
     }, ci(icon), h('span', { class: 'tpw-entry-text' }, h('span', { class: 'tpw-entry-label' }, label), sub ? h('span', { class: 'tpw-entry-sub' }, sub) : null)));
   }
+  const canOpen = () => { try { return !!bridge.canOpenFolder; } catch { return false; } };
   function renderStart() {
     const vscodeSource = bridge.source === 'vscode';
-    setChildren(startCol,
+    const can = canOpen();
+    setChildren(startSlot,
       h('h2', null, 'Start'),
       h('ul', { class: 'tpw-list' },
         entry('terminal', 'New Terminal', 'A shell on the PC that keeps running when this window closes', () => wb.commands.run('workbench.action.terminal.new')),
-        entry('folder-opened', 'Open Folder…', bridge.canOpenFolder ? null : 'Coming in the next update', () => bridge.openFolder && bridge.openFolder(),
-          { disabled: !bridge.canOpenFolder, title: bridge.canOpenFolder ? null : FOLDER_SOON }),
+        entry('folder-opened', 'Open Folder…', can ? null : FOLDER_SOON, () => run(bridge.openFolder && bridge.openFolder()),
+          { disabled: !can || !bridge.openFolder, title: can ? null : `${FOLDER_SOON} ${FOLDER_SOON_DETAIL}` }),
+        can && bridge.clone ? entry('source-control', 'Clone Repository…', 'git clone in a terminal of the PC', () => run(bridge.clone())) : null,
         vscodeSource
           ? (bridge.backToTerminals ? entry('vm', 'Back to This PC\'s Terminals', 'Leave the VS Code window and show all terminals of the PC', () => bridge.backToTerminals()) : null)
           : (bridge.openThroughVscode ? entry('window', 'Open through a VS Code Window…', 'Folders, files and Source Control of a VS Code window on the PC (needs the TermPocket extension)', () => bridge.openThroughVscode()) : null),
         entry('add', 'New Window', null, () => run(bridge.openWindow(bridge.machine.id)))),
       bridge.machine.local ? null : h('p', { class: 'tpw-note' }, 'This window is connected to ', h('b', null, bridge.machine.name || 'another PC'), '.'));
+  }
+
+  /* -------------------------------------------------------------- Recent folders */
+  async function loadRecentList() {
+    if (typeof bridge.recent !== 'function' || !canOpen()) { recent = null; recentError = ''; renderRecent(); return; }
+    const my = ++recentSeq;
+    try {
+      const list = await bridge.recent();
+      if (my !== recentSeq) return;
+      recent = Array.isArray(list) ? list.filter((e) => e && typeof e.ws === 'string') : [];
+      recentError = '';
+    } catch (err) {
+      if (my !== recentSeq) return;
+      recentError = errText(err);
+    }
+    renderRecent();
+  }
+  const myDevice = () => String(bridge.deviceName || '').toLowerCase();
+  /** Other devices that have this folder open now (room members, PROTOCOL §10.7). */
+  function otherDevices(e) {
+    const me = myDevice();
+    const names = (Array.isArray(e.openOn) ? e.openOn : [])
+      .map((o) => String((o && o.device) || '').trim())
+      .filter((d) => d && d.toLowerCase() !== me);
+    return [...new Set(names)];
+  }
+  const liveTerminals = (e) => (e.terminals && Number(e.terminals.live)) || 0;
+  function recentRow(e) {
+    const path = (Array.isArray(e.roots) && e.roots[0]) || '';
+    const others = otherDevices(e);
+    const live = liveTerminals(e);
+    const notes = [];
+    if (e.missing) notes.push('folder not found');
+    if (others.length) notes.push(`open on ${others.join(', ')}`);
+    if (live) notes.push(`${live} terminal${live === 1 ? '' : 's'} running`);
+    const label = e.name || folderName(path) || e.ws;
+    return h('li', null,
+      h('button', {
+        type: 'button', class: ['tpw-pc', 'tpw-folder', e.missing && 'missing'], title: path || label,
+        onClick: () => run(bridge.openWorkspace(e.ws)),
+      },
+      ci(e.missing ? 'warning' : 'folder'),
+      h('span', { class: 'tpw-entry-text' },
+        h('span', { class: 'tpw-entry-label' }, label),
+        h('span', { class: 'tpw-entry-sub' }, path),
+        notes.length ? h('span', { class: 'tpw-entry-sub tpw-folder-note' }, notes.join(' · ')) : null)),
+      typeof bridge.forget === 'function' ? h('button', {
+        type: 'button', class: 'tpw-icon-btn', title: `Remove ${label} from Recent`, 'aria-label': `Remove ${label} from Recent`,
+        onClick: async () => {
+          try { await bridge.forget(e.ws); } catch (err) { wb.notify(`Could not remove it: ${errText(err)}`, { severity: 'error' }); }
+          loadRecentList();
+        },
+      }, ci('close')) : null);
+  }
+  function renderRecent() {
+    if (typeof bridge.recent !== 'function' || !canOpen() || !bridge.openWorkspace) { setChildren(recentSlot); return; }
+    const nodes = [];
+    const list = recent || [];
+    const cont = list.filter((e) => !e.missing && (otherDevices(e).length || liveTerminals(e) > 0));
+    const rest = list.filter((e) => !cont.includes(e));
+    if (cont.length) {
+      nodes.push(h('h2', { class: 'tpw-h-gap' }, 'Continue where you left off'),
+        h('ul', { class: 'tpw-pcs tpw-recent' }, cont.slice(0, 5).map(recentRow)));
+    }
+    nodes.push(h('h2', { class: 'tpw-h-gap' }, 'Recent'));
+    if (recent === null && !recentError) nodes.push(h('p', { class: 'tpw-note' }, 'Loading…'));
+    else if (!rest.length && !cont.length) nodes.push(h('p', { class: 'tpw-note' }, 'Folders you open appear here.'));
+    if (recentError) nodes.push(h('p', { class: ['tpw-result', 'tone-err'] }, recentError));
+    if (rest.length) nodes.push(h('ul', { class: 'tpw-pcs tpw-recent' }, rest.slice(0, 10).map(recentRow)));
+    setChildren(recentSlot, nodes);
   }
 
   /* -------------------------------------------------------------- This PC */
@@ -400,6 +521,7 @@ export function installWelcome(wb, bridge) {
   }
   function render() {
     renderStart();
+    renderRecent();
     const st = bridge.machine.local ? bridge.status() : null;
     setChildren(migSlot, bridge.machine.local ? renderMigration(st) : null);
     setChildren(pcSlot, bridge.machine.local ? renderThisPc(st) : null);
@@ -408,10 +530,17 @@ export function installWelcome(wb, bridge) {
   }
 
   bridge.onStatus(() => { if (!page.hidden) render(); });
-  try { wb.app.conn.on('ready', () => { if (!page.hidden) render(); }); } catch { /* ignore */ }
+  try {
+    const conn = wb.app.conn;
+    conn.on('ready', () => { render(); loadRecentList(); });
+    // The file services connect after the engine: Open Folder / Recent appear then.
+    conn.on('features.changed', () => { render(); loadRecentList(); });
+    conn.on('workspace.changed', (p) => { if (p && !p.ws && p.reason === 'recent') loadRecentList(); });
+  } catch { /* ignore */ }
   wb.commands.register('workbench.action.openWelcome', 'Welcome', () => show(), { category: 'Help' });
   Promise.resolve().then(() => bridge.autostartGet()).then((v) => { autostart = !!v; render(); }, () => { autostart = null; render(); });
   loadMachines();
+  loadRecentList();
   render();
   sync();
   return { show, hide, render };

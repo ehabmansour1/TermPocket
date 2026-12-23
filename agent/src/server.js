@@ -448,7 +448,8 @@ function createAuthLimiter({ max, windowMs }) {
  * @param {object} opts
  * @param {object} opts.config            loaded config (§1)
  * @param {object} opts.log               logger with info/warn/error/debug
- * @param {object[]} opts.handlerSets     [{methods, onClientClose?, dispose?, handleVscodeConnection?}]
+ * @param {object[]} opts.handlerSets     [{methods, onClientClose?, dispose?, handleVscodeConnection?,
+ *                                        forward?(m) → fn|null, features?() → string[]}]
  * @param {object} [opts.registry]        phone registry (createPhoneRegistry); created if omitted
  * @param {string} [opts.webRoot]         static root (default: <repo>/web)
  * @param {number} [opts.authTimeoutMs]   first-message auth timeout (default 10 s)
@@ -487,10 +488,24 @@ export function createAgentServer({
   }
   const vscodeSet = sets.find((s) => typeof s.handleVscodeConnection === 'function') ?? null;
 
-  const features = ['pty', 'vscode'];
-  if (methods['sys.info']) features.push('sys');
-  if (methods['screen.start']) features.push('screen');
-  if (methods['input.mouse']) features.push('input');
+  /**
+   * Methods a set forwards elsewhere instead of listing them (the file services, PROTOCOL.md §10.6):
+   * `set.forward(m)` returns a handler `fn(p, client)` or null. Listed methods always win.
+   */
+  const forwardFor = (m) => {
+    for (const s of sets) {
+      const f = typeof s.forward === 'function' ? s.forward(m) : null;
+      if (f) return f;
+    }
+    return null;
+  };
+
+  const baseFeatures = ['pty', 'vscode'];
+  if (methods['sys.info']) baseFeatures.push('sys');
+  if (methods['screen.start']) baseFeatures.push('screen');
+  if (methods['input.mouse']) baseFeatures.push('input');
+  /** The base features plus the dynamic ones of the sets (`fs git workspace state buffer` while the services pipe is up). */
+  const allFeatures = () => [...baseFeatures, ...sets.flatMap((s) => (typeof s.features === 'function' ? s.features() : []))];
 
   // `auth` result (§4). PROTOCOL.md §10 "Protocol 2" adds `protocol` and `machineId` (additive: older
   // clients ignore them; a config without a machineId, e.g. a test fixture, leaves it null).
@@ -501,7 +516,7 @@ export function createAgentServer({
     hostname: isDemo() ? DEMO_IDENTITY.hostname : os.hostname(),
     platform: process.platform,
     user: isDemo() ? DEMO_IDENTITY.user : safeUsername(),
-    features: [...features],
+    features: allFeatures(),
   });
 
   const limiter = createAuthLimiter(rateLimit);
@@ -974,13 +989,13 @@ export function createAgentServer({
       // Authenticated — the RPC connection takes over from the next frame on (attached synchronously,
       // so frames that arrived in the same chunk are not lost).
       const conn = makeConn(ws, { log: logger, label: `${kind}:${remote}` });
-      if (kind === 'phone') acceptPhone(ws, conn, msg, p, remote, phoneVia(req));
+      if (kind === 'phone') acceptPhone(ws, conn, msg, p, remote, phoneVia(req), isDirectLoopbackNoProxy(req));
       else acceptVscode(ws, conn, msg, p, remote);
     }
     ws.on('message', onFirst);
   }
 
-  function acceptPhone(ws, conn, msg, p, remote, via = 'direct') {
+  function acceptPhone(ws, conn, msg, p, remote, via = 'direct', local = false) {
     const num = nextClientId++;
     // The monitor's self-test connects like a phone. It is recognised only by a one-time marker this
     // process issued, so no real client can hide from /status by picking a client name.
@@ -994,6 +1009,10 @@ export function createAgentServer({
       connectedAt: Date.now(),
       selftest,
       clientName: selftest ? 'selftest' : typeof p.client === 'string' ? p.client.slice(0, 40) : 'unknown',
+      /** Display name the device gave in `auth` ("DESKTOP-PC", "Phone"; PROTOCOL.md §10.6), or ''. */
+      device: cleanDevice(p.device),
+      /** A direct loopback socket with no proxy header (this PC itself). */
+      local: !!local,
       sendJson: (obj) => conn.sendJson(obj),
       sendBinary: (buf) => conn.sendBinary(buf),
       /** Pre-serialised text frame (used by broadcasts). */
@@ -1014,9 +1033,9 @@ export function createAgentServer({
       if (m === 'auth') {
         // Re-auth on an authenticated socket: harmless, answer the same info if the token is right.
         if (!tokenMatches(config.token, params?.token)) throw new Error('bad token');
-        return helloInfo();
+        return { ...helloInfo(), clientId: client.id };
       }
-      const fn = methods[m];
+      const fn = methods[m] ?? forwardFor(m);
       if (!fn) throw new Error(`unknown method: ${m}`);
       return fn(params && typeof params === 'object' ? params : {}, client);
     });
@@ -1036,7 +1055,7 @@ export function createAgentServer({
     });
 
     registry.add(client);
-    conn.respond(msg.id, true, helloInfo());
+    conn.respond(msg.id, true, { ...helloInfo(), clientId: client.id });
     logger.info(`phone connected: ip=${remote} via=${via} client=${JSON.stringify(client.clientName).slice(1, -1)}`);
   }
 
@@ -1085,6 +1104,8 @@ export function createAgentServer({
     httpServer,
     registry,
     methods,
+    /** Current `features` of the auth result (they change while the services pipe connects / drops). */
+    features: allFeatures,
     /** Mutable /status sources (index.js adds the relay once it has started). */
     monitor: monitorSources,
     /** Current /status snapshot as an object (not redacted; in-process use and tests). */
@@ -1135,6 +1156,20 @@ export function createAgentServer({
       vscodeWss.close();
     },
   };
+}
+
+/** A UTF-16 surrogate without its partner (not representable in UTF-8; the services host refuses it). */
+const LONE_SURROGATE_RE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+/**
+ * `auth.device`: a string, control characters and lone surrogates removed, trimmed, at most 64 characters
+ * (never cutting an emoji in half); else ''.
+ */
+export function cleanDevice(v) {
+  if (typeof v !== 'string') return '';
+  let s = v.replace(/[\x00-\x1f\x7f]/g, '').replace(LONE_SURROGATE_RE, '').trim().slice(0, 64);
+  if (/[\ud800-\udbff]$/.test(s)) s = s.slice(0, -1);
+  return s.trim();
 }
 
 function safeUsername() {

@@ -4,7 +4,8 @@
 //!   temp folder, then rename), so app updates never hit a locked `node.exe`. The Node ptyhost the
 //!   engine starts inherits `process.execPath`, so it runs from that copy too.
 //! - [`Supervisor`] starts `node agent/src/index.js --managed` with stdin kept open (closing it
-//!   stops the engine), parses the JSON status lines on stdout ([`parse_line`]), restarts it with
+//!   stops the engine; its first line is the file services' endpoint and secret, when the host
+//!   runs them), parses the JSON status lines on stdout ([`parse_line`]), restarts it with
 //!   a 1/2/5/30 s backoff, and reports every change to a listener. On Windows the engine runs in a
 //!   job object with `KILL_ON_JOB_CLOSE`, so it dies with the host. The ptyhost is started by the
 //!   engine through WMI, so it is outside that job: stopping the host never ends a terminal. The
@@ -14,7 +15,7 @@
 //!   `host-status` payload the windows get.
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
@@ -547,6 +548,9 @@ pub struct EngineSetup {
     pub source: Option<PathBuf>,
     /// The runtime copy's version (the bundled VERSION file).
     pub version: String,
+    /// The file services' handoff line (`{"t":"svc","pipe","secret"}` + newline), written to the
+    /// engine's stdin after every spawn. It holds the secret: never logged.
+    pub services_line: Option<String>,
 }
 
 /// Called with the new status after every change.
@@ -835,7 +839,16 @@ impl Supervisor {
         self.join_job(&child);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take();
+        // Every spawn (restarts too) learns where the file services listen. Never log the line.
+        let services_line = self.inner.setup.services_line.as_deref();
+        if let (Some(line), Some(pipe)) = (services_line, stdin.as_mut()) {
+            let sent = pipe.write_all(line.as_bytes()).and_then(|()| pipe.flush());
+            if let Err(e) = sent {
+                let why = format!("could not hand the services endpoint to the engine: {e}");
+                self.log(&why);
+            }
+        }
         {
             let mut shared = self.shared();
             if !shared.wanted {
@@ -1282,6 +1295,7 @@ mod tests {
             paths: Paths::under(&root),
             source: None,
             version: "0.2.0".into(),
+            services_line: None,
         };
         let engine = Supervisor::new(setup, Box::new(|_| {}));
         assert!(engine.start().is_err());

@@ -3,6 +3,8 @@
 // and "Changes" groups with VS Code's status letters and colours, per-file hover actions (Open File,
 // Discard Changes, Stage / Unstage), group actions (Stage All, Unstage All, Discard All), click →
 // diff editor against HEAD (wb.editors.open(path, {diffWith:'HEAD'})). Refreshes on git.changed.
+// On the PC's own file services (no VS Code window): "Initialize Repository" (git.init), a repo's
+// `error` (e.g. dubious ownership) shown instead of its changes, and longer timeouts.
 
 import { h, copyText } from '../ui.js';
 import {
@@ -11,14 +13,24 @@ import {
 } from './c-common.js';
 
 const CALL_TIMEOUT_MS = 20000;
+// The PC's file services stage in chunks and discard through the trash: they may take longer.
+const SVC_OP_TIMEOUT_MS = 60000;
+const COMMIT_TIMEOUT_MS = 40000;
 const REFRESH_DEBOUNCE_MS = 250;
 const STATUS_TITLE = {
   M: 'Modified', A: 'Index Added', D: 'Deleted', R: 'Renamed', C: 'Copied', U: 'Untracked', '!': 'Conflict',
 };
 
+/** A VS Code window (source-vscode.js), not the PC's own file services (backend.js). */
+const isVsc = (wb) => typeof wb.can !== 'function' || wb.can('vscode');
+
+/** Timeout of a mutating git call: 60 s on the PC's file services, else the 20 s default. */
+const opTimeout = (wb) => (isVsc(wb) ? CALL_TIMEOUT_MS : SVC_OP_TIMEOUT_MS);
+
 function callT(wb, m, p, ms = CALL_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`VS Code did not answer ${m} within ${Math.round(ms / 1000)} s`)), ms);
+    const who = isVsc(wb) ? 'VS Code' : 'The PC';
+    const t = setTimeout(() => reject(new Error(`${who} did not answer ${m} within ${Math.round(ms / 1000)} s`)), ms);
     Promise.resolve().then(() => wb.call(m, p)).then((r) => { clearTimeout(t); resolve(r); }, (e) => { clearTimeout(t); reject(e); });
   });
 }
@@ -49,7 +61,7 @@ export function gitModel(wb) {
       error = null;
     } catch (err) {
       if (my !== seq) return;
-      error = /unknown method/i.test(errText(err))
+      error = /unknown method/i.test(errText(err)) && isVsc(wb)
         ? 'update the TermPocket extension in this VS Code window to use Source Control here.'
         : errText(err);
     }
@@ -59,6 +71,8 @@ export function gitModel(wb) {
   const soon = () => { clearTimeout(timer); timer = setTimeout(refresh, REFRESH_DEBOUNCE_MS); };
 
   onVsc(wb, 'git.changed', () => soon());
+  // git.init (here or in another window of the folder) changes the folder's info.
+  onVsc(wb, 'workspace.changed', () => soon());
   try { wb.onWindowChange(() => { status = null; error = null; emit(); refresh(); }); } catch { /* ignore */ }
   try { if (wb.app && wb.app.conn) appOn(wb, wb.app.conn, 'ready', () => soon()); } catch { /* ignore */ }
 
@@ -70,6 +84,12 @@ export function gitModel(wb) {
     refresh,
     refreshSoon: soon,
     on(fn) { subs.add(fn); return () => subs.delete(fn); },
+    /** git.init in the folder (PC file services) → refreshed status. */
+    async init() {
+      const r = await callT(wb, 'git.init', {}, SVC_OP_TIMEOUT_MS);
+      await refresh();
+      return r;
+    },
     /** The repository that contains `path` (longest root wins), else the first one. */
     repoFor(path) {
       const p = String(path || '').toLowerCase().replace(/\//g, '\\');
@@ -87,6 +107,19 @@ export function gitModel(wb) {
 }
 
 /* ------------------------------------------------------------------ view */
+
+/** The OS's trash for a path on the PC: Recycle Bin for a Windows path, else Trash. */
+const trashName = (p) => (/^[A-Za-z]:|^\\\\/.test(String(p || '')) ? 'Recycle Bin' : 'Trash');
+
+/** The <reason> of an E_TRASH message "<path> cannot be moved to the trash here (<reason>); …". */
+function trashReason(message) {
+  const s = String(message || '');
+  const at = s.indexOf('trash here (');
+  if (at < 0) return '';
+  const rest = s.slice(at + 'trash here ('.length);
+  const end = rest.lastIndexOf(');') >= 0 ? rest.lastIndexOf(');') : rest.lastIndexOf(')');
+  return (end >= 0 ? rest.slice(0, end) : rest).trim();
+}
 
 function mountScm(wb, container, model, ctx) {
   ensureCss();
@@ -118,12 +151,19 @@ function mountScm(wb, container, model, ctx) {
   const tree = createTree({
     label: 'Source Control',
     roots: () => nodes,
-    rowClass: (n) => (n.kind === 'group' ? 'scm-group' : n.kind === 'repo' ? 'scm-repo' : 'scm-file'),
+    rowClass: (n) => (n.kind === 'group' ? 'scm-group' : n.kind === 'repo' ? 'scm-repo' : n.kind === 'repo-error' ? 'scm-repo-error' : 'scm-file'),
     renderRow: (n, row) => {
       if (n.kind === 'repo') {
+        const err = repoError(n.repo);
+        if (err) row.title = `${n.repo.name}: ${err}`;
         row.append(
           h('span', { class: 'wbc-label wbc-strong' }, n.repo.name),
-          h('span', { class: 'wbc-desc' }, branchText(n.repo)));
+          err ? h('span', { class: 'wbc-desc wbc-scm-repo-error' }, err) : h('span', { class: 'wbc-desc' }, branchText(n.repo)));
+        return;
+      }
+      if (n.kind === 'repo-error') {
+        row.title = n.text;
+        row.append(cicon('warning'), h('span', { class: 'wbc-label wbc-scm-repo-error' }, n.text));
         return;
       }
       if (n.kind === 'group') {
@@ -180,6 +220,13 @@ function mountScm(wb, container, model, ctx) {
     nodes = [];
     for (const r of repos) {
       const name = splitDirBase(r.root).base || r.root;
+      const err = repoError(r);
+      if (err) {
+        // Git refuses to read this repository (dubious ownership, broken .git): its text, no changes.
+        if (multi) nodes.push({ id: `r:${r.root}`, kind: 'repo', repo: { ...r, name }, children: [], expanded: true });
+        else nodes.push({ id: `e:${r.root}`, kind: 'repo-error', repo: r, text: err });
+        continue;
+      }
       const groups = [];
       const changes = Array.isArray(r.changes) ? r.changes : [];
       const conflicts = changes.filter((c) => c.conflict);
@@ -203,6 +250,11 @@ function mountScm(wb, container, model, ctx) {
     renderMessage();
   }
 
+  /** The text of a repository git refuses to read (Repo.error), else ''. */
+  function repoError(r) {
+    return r && typeof r.error === 'string' && r.error ? r.error : '';
+  }
+
   function fileNode(r, c, kind) {
     const rel = relativeTo(c.path, [r.root]);
     const { dir, base } = splitDirBase(rel);
@@ -218,7 +270,7 @@ function mountScm(wb, container, model, ctx) {
 
   function renderTop() {
     const r = currentRepo();
-    const show = !!(model.status && model.status.available && r);
+    const show = !!(model.status && model.status.available && r && !repoError(r));
     top.hidden = !show;
     titleActions.hidden = !show;
     if (!show) return;
@@ -231,17 +283,45 @@ function mountScm(wb, container, model, ctx) {
   }
 
   function renderMessage() {
+    const vsc = isVsc(wb);
     let text = '';
     let retry = false;
-    if (!wb.windowId) text = 'No VS Code window is selected.';
+    let init = false;
+    if (!wb.windowId) text = vsc ? 'No VS Code window is selected.' : 'Open a folder to use Source Control.';
     else if (model.error) { text = `Source Control is not available: ${model.error} `; retry = true; }
     else if (!model.status) { text = model.loading ? '' : 'Source Control has not loaded yet. '; retry = !model.loading; }
-    else if (!model.status.available) text = `Git is not available in this VS Code window${model.status.reason ? `: ${model.status.reason}` : '.'}`;
-    else if (!model.repos.length) text = 'The folder currently open doesn\'t have a Git repository.';
+    else if (!model.status.available) {
+      text = vsc ? `Git is not available in this VS Code window${model.status.reason ? `: ${model.status.reason}` : '.'}`
+        : String(model.status.reason || 'Git is not available.'); // the services' reason, verbatim
+    } else if (!model.repos.length) {
+      text = 'The folder currently open doesn\'t have a Git repository.';
+      init = !vsc && wb.can('git');
+    }
     msg.hidden = !text;
     // Every state ends in data, a message, or an error with Retry (never an endless blank / spinner).
-    msg.replaceChildren(text, retry ? h('button', { type: 'button', class: 'wbc-link', onClick: () => model.refresh() }, 'Retry') : '');
+    msg.replaceChildren(text,
+      retry ? h('button', { type: 'button', class: 'wbc-link', onClick: () => model.refresh() }, 'Retry') : '',
+      init ? h('div', { class: 'wbc-scm-init' }, initBtn) : '');
+    initBtn.disabled = initializing;
   }
+
+  let initializing = false;
+  const initBtn = h('button', { type: 'button', class: 'wbc-button', title: 'Initialize Repository' }, cicon('add', { size: 16 }), h('span', 'Initialize Repository'));
+  initBtn.addEventListener('click', async () => {
+    if (initializing) return;
+    initializing = true;
+    initBtn.disabled = true;
+    try {
+      await model.init();
+    } catch (err) {
+      reportError(err, 'Git: could not initialize the repository');
+      model.refreshSoon();
+    } finally {
+      initializing = false;
+      initBtn.disabled = false;
+      if (visible) rebuild();
+    }
+  });
 
   /* --------------------------------------------------------- actions */
 
@@ -311,13 +391,13 @@ function mountScm(wb, container, model, ctx) {
       detail: 'Staging marks the conflicts as resolved. Check that no conflict markers are left in the file.',
       primary: 'Stage', type: 'warning',
     }))) return undefined;
-    return runOp('Git: could not stage', () => callT(wb, 'git.stage', { paths }));
+    return runOp('Git: could not stage', () => callT(wb, 'git.stage', { paths }, opTimeout(wb)));
   }
 
   function unstage(list) {
     const paths = list.map((n) => n.c.path);
     if (!paths.length) return undefined;
-    return runOp('Git: could not unstage', () => callT(wb, 'git.unstage', { paths }));
+    return runOp('Git: could not unstage', () => callT(wb, 'git.unstage', { paths }, opTimeout(wb)));
   }
 
   async function discard(list) {
@@ -332,7 +412,7 @@ function mountScm(wb, container, model, ctx) {
       const n = files[0];
       if (n.c.status === 'U') {
         message = `Are you sure you want to DELETE the following untracked file: '${n.base}'?`;
-        detail = 'This is IRREVERSIBLE!\nThis file will be moved to the Recycle Bin when possible.';
+        detail = `This is IRREVERSIBLE!\nThis file will be moved to the ${trashName(n.c.path)} when possible.`;
         primary = 'Delete File';
       } else {
         message = `Are you sure you want to discard changes in '${n.base}'?`;
@@ -347,7 +427,19 @@ function mountScm(wb, container, model, ctx) {
       primary = untracked.length ? 'Discard All' : `Discard ${files.length} Files`;
     }
     if (!(await confirm({ message, detail, primary, type: 'warning' }))) return;
-    const r = await runOp('Git: could not discard changes', () => callT(wb, 'git.discard', { paths: files.map((n) => n.c.path) }));
+    const r = await runOp('Git: could not discard changes', async () => {
+      try {
+        return await callT(wb, 'git.discard', { paths: files.map((n) => n.c.path) }, opTimeout(wb));
+      } catch (err) {
+        // Untracked files go to the trash only: never offer a permanent delete here, just say why.
+        if (err && err.code === 'E_TRASH') {
+          const reason = trashReason(err.message);
+          const bin = trashName(files[0].c.path);
+          throw new Error(`untracked files could not be moved to the ${bin}${reason ? `: ${reason}` : ''}; they were not deleted.`);
+        }
+        throw err;
+      }
+    });
     if (r && Array.isArray(r.skipped) && r.skipped.length) {
       notify(`${r.skipped.length} file${r.skipped.length === 1 ? ' has' : 's have'} only staged changes and ${r.skipped.length === 1 ? 'was' : 'were'} not discarded: unstage first.`, 'warning');
     }
@@ -380,7 +472,7 @@ function mountScm(wb, container, model, ctx) {
     }
     const p = { message, all };
     if (model.repos.length > 1) p.root = r.root;
-    const res = await runOp('Git: commit failed', () => callT(wb, 'git.commit', p, 40000));
+    const res = await runOp('Git: commit failed', () => callT(wb, 'git.commit', p, COMMIT_TIMEOUT_MS));
     // The answer can come after git.changed already refreshed the view (VS Code runs its post-commit
     // work first): clear only the message that was committed, never one typed since.
     if (res && input.value.trim() === message) {

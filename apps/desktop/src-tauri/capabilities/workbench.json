@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "workbench",
-  "description": "The editor windows (wb-1, wb-2, ...), which load the app's own workbench.html: core APIs and events, window state, the folder dialog, the opener, and the app's own commands. The pairing window (label \"pair\") loads the engine's loopback /pair page and matches no capability, so it can call nothing.",
+  "description": "The editor windows, which load the app's own workbench.html: wb-<n> (no folder: Welcome, or a remote PC's VS Code) and wb-<machine>-<ws> (one window per folder). Core APIs and events, closing and destroying the window (the hot-exit close handler), window state, the folder dialog, the opener, and the app's own commands (opening a folder of this PC and revealing its files included). The pairing window (label \"pair\") loads the engine's loopback /pair page and matches no capability, so it can call nothing.",
   "windows": ["wb-*"],
   "permissions": [
     "core:default",
@@ -9,6 +9,7 @@
     "core:event:allow-unlisten",
     "core:window:allow-set-title",
     "core:window:allow-close",
+    "core:window:allow-destroy",
     "window-state:default",
     "dialog:allow-open",
     "opener:default",
@@ -20,6 +21,8 @@
     "allow-window-open",
     "allow-pair-open",
     "allow-pick-folder",
+    "allow-folder-open",
+    "allow-reveal",
     "allow-autostart-get",
     "allow-autostart-set",
     "allow-migration-run",

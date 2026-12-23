@@ -47,7 +47,8 @@ const OVERSCAN = 8;
 /** wb.call with a deadline (a stuck window must never leave the palette spinning forever). */
 function callT(wb, m, p, ms = CALL_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`VS Code did not answer ${m} within ${Math.round(ms / 1000)} s`)), ms);
+    const who = typeof wb.can === 'function' && !wb.can('vscode') ? 'The PC' : 'VS Code';
+    const t = setTimeout(() => reject(new Error(`${who} did not answer ${m} within ${Math.round(ms / 1000)} s`)), ms);
     Promise.resolve().then(() => wb.call(m, p)).then((r) => { clearTimeout(t); resolve(r); }, (e) => { clearTimeout(t); reject(e); });
   });
 }
@@ -505,7 +506,7 @@ function createQuickAccess(wb) {
     let message = '';
     let tone = '';
     if (!items.length) message = q ? 'No matching commands' : 'No commands';
-    if (remoteErr) { message = `Could not load VS Code's commands: ${remoteErr}`; tone = 'err'; }
+    if (remoteErr) { message = noVscode() ? `Could not load the commands: ${remoteErr}` : `Could not load VS Code's commands: ${remoteErr}`; tone = 'err'; }
     return { items, message, tone };
   }
 
@@ -633,7 +634,7 @@ function createQuickAccess(wb) {
       }
     }
     const entry = wid ? commandsCache.get(wid) : null;
-    const err = !wid ? 'no VS Code window is selected' : entry && entry.error && !entry.promise ? entry.error : null;
+    const err = !wid ? (noVscode() ? null : 'no VS Code window is selected') : entry && entry.error && !entry.promise ? entry.error : null;
     return { ...commandItems(query, entry ? entry.items : [], err), busy: !!(entry && entry.promise) };
   }
 
@@ -712,7 +713,11 @@ function createQuickAccess(wb) {
         if (m === 'commands') return commandsProvider(q.slice(1), ctl);
         if (m === 'line') return lineProvider(q.slice(1));
         if (m === 'symbol') {
-          return { items: [], message: 'Go to Symbol needs VS Code\'s language features, which are not available in this view. Use Ctrl+Shift+O in VS Code on the PC, or Ctrl+F to find text in the editor.' };
+          return {
+            items: [],
+            message: noVscode() ? 'Go to Symbol is not available here. Use Ctrl+F to find text in the editor.'
+              : 'Go to Symbol needs VS Code\'s language features, which are not available in this view. Use Ctrl+Shift+O in VS Code on the PC, or Ctrl+F to find text in the editor.',
+          };
         }
         if (m === 'help') return { items: HELP.map((x) => ({ key: x.desc, label: x.label, description: x.desc, keybinding: x.kb, prefix: x.prefix })) };
         return filesProvider(q);

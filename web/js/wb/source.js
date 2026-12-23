@@ -3,8 +3,8 @@
 //
 //   * source-vscode.js  — a VS Code window on the PC, relayed through vsc.call (the PWA's Code tab,
 //                         and the desktop app's "Open through a VS Code window");
-//   * backend.js        — createWorkspaceSource: the PC's own backend (M1: the durable pty.* terminals
-//                         of the machine, no folder yet; M2 adds fs/git/workspace/state).
+//   * backend.js        — createWorkspaceSource: the PC's own backend (the durable pty.* terminals of
+//                         the machine; with a folder also fs/git/workspace/state/buffer, PROTOCOL §10).
 //
 // A source is created by a factory `(host) => source`. The host is what the shell hands it:
 //   { conn, vs, app, S(key, def), W(key, value), notify, quickPick,
@@ -23,6 +23,12 @@
 //   switchWindow?()            the window switcher's quick pick
 //   modules?                   names of the optional workbench modules to load (default: all of C_MODULES)
 //   views?                     side bar views that replace the built-in ones (same spec as activity.register)
+//   info                       the open folder's WorkspaceInfo (PROTOCOL §10.7) or null (wb.workspaceInfo);
+//                              defaults to null
+//   state?                     the folder's shared state document (wb.state is built on it):
+//                                load() → Promise<{rev, doc}>
+//                                patch(set, del) → Promise<{rev}>   (set: {key: value}, del: [key])
+//                                onChanged(fn(p)) → off             (p = state.changed {ws, rev, keys, by})
 //   start() · onShow() · dispose()
 
 /** Capabilities a source can advertise (wb.can). */
@@ -34,6 +40,8 @@ export const CAPS = Object.freeze({
   DIAGNOSTICS: 'diagnostics', // Problems
   TERMINALS: 'terminals',     // terminals.* (VS Code shape)
   PTY: 'pty',                 // the machine's durable terminals (pty.*), listed in the terminal panel
+  STATE: 'state',             // a shared state document per folder (wb.state: tabs, view state, terminals)
+  BUFFERS: 'buffers',         // hot exit: unsaved editor contents backed up on the PC (buffer.*)
 });
 
 /** Error for a call the current source does not support (wb.call). */
@@ -64,5 +72,6 @@ export function resolveSource(spec, host) {
     if (!(k in out)) Object.defineProperty(out, k, { get: () => (k === 'windowKey' ? '' : null), enumerable: true });
   }
   if (!('workspace' in out)) Object.defineProperty(out, 'workspace', { get: () => ({ name: '', folders: [] }), enumerable: true });
+  if (!('info' in out)) Object.defineProperty(out, 'info', { get: () => null, enumerable: true });
   return out;
 }
