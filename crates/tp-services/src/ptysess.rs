@@ -1078,7 +1078,11 @@ fn plan_attach(
     let mut a = Map::new();
     a.insert("sid".to_string(), Value::from(id));
     if !st.v2 {
-        let shape = if want.viewer { Shape::Basic } else { Shape::Legacy };
+        let shape = if want.viewer {
+            Shape::Basic
+        } else {
+            Shape::Legacy
+        };
         return ("buffer", a, shape, epoch);
     }
     let Some(s) = st.sess.get_mut(id) else {
@@ -1088,7 +1092,11 @@ fn plan_attach(
     if !want.viewer || want.raw {
         a.insert("raw".to_string(), Value::Bool(true));
         s.subbed = true;
-        let shape = if want.viewer { Shape::Viewer } else { Shape::Legacy };
+        let shape = if want.viewer {
+            Shape::Viewer
+        } else {
+            Shape::Legacy
+        };
         return ("sub", a, shape, epoch);
     }
     if let Some(lines) = want.lines {

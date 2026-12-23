@@ -5,7 +5,10 @@
 //! dormant now (reason `restart` or `crash`); `schedule_auto_restore` then brings the restorable
 //! ones back (policy `all`): the shell in its last folder, and Claude resumed by typing
 //! `claude --resume <id>` into it. Only interactive shells and Claude are ever started again.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -50,7 +53,10 @@ pub(crate) struct Policy {
 
 impl Default for Policy {
     fn default() -> Policy {
-        Policy { restore_after_restart: RestoreMode::All, history_on_disk: true }
+        Policy {
+            restore_after_restart: RestoreMode::All,
+            history_on_disk: true,
+        }
     }
 }
 
@@ -70,8 +76,14 @@ fn parse_policy(text: &str) -> Policy {
         Some("ask") => RestoreMode::Ask,
         _ => RestoreMode::All,
     };
-    let history = v.get("historyOnDisk").and_then(Value::as_bool).unwrap_or(true);
-    Policy { restore_after_restart: mode, history_on_disk: history }
+    let history = v
+        .get("historyOnDisk")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    Policy {
+        restore_after_restart: mode,
+        history_on_disk: history,
+    }
 }
 
 pub(crate) fn write_policy(data: &Path, p: Policy) -> Result<(), String> {
@@ -82,7 +94,8 @@ pub(crate) fn write_policy(data: &Path, p: Policy) -> Result<(), String> {
     let v = json!({"v": 1, "restoreAfterRestart": mode, "historyOnDisk": p.history_on_disk});
     let file = policy_file(data);
     if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     tp_ipc::util::atomic_write(&file, v.to_string().as_bytes())
 }
@@ -95,7 +108,17 @@ pub(crate) fn write_policy(data: &Path, p: Policy) -> Result<(), String> {
 pub(crate) fn interactive_shell(shell: &str) -> bool {
     matches!(
         crate::procs::base_name(shell).as_str(),
-        "powershell" | "pwsh" | "cmd" | "bash" | "zsh" | "sh" | "dash" | "ksh" | "fish" | "nu" | "wsl"
+        "powershell"
+            | "pwsh"
+            | "cmd"
+            | "bash"
+            | "zsh"
+            | "sh"
+            | "dash"
+            | "ksh"
+            | "fish"
+            | "nu"
+            | "wsl"
     )
 }
 
@@ -114,9 +137,12 @@ pub(crate) fn kept_args(shell: &str, args: Option<&Value>) -> Option<Vec<String>
             &["-executionpolicy", "-workingdirectory"],
             true,
         ),
-        "bash" | "zsh" | "sh" | "dash" | "ksh" | "fish" | "nu" => {
-            only_flags(&list, &["-l", "--login", "-i", "--noprofile", "--norc"], &[], false)
-        }
+        "bash" | "zsh" | "sh" | "dash" | "ksh" | "fish" | "nu" => only_flags(
+            &list,
+            &["-l", "--login", "-i", "--noprofile", "--norc"],
+            &[],
+            false,
+        ),
         "wsl" => wsl_args_ok(&list),
         _ => false,
     };
@@ -170,8 +196,10 @@ fn shell_resolves(shell: &str) -> bool {
     } else {
         vec![String::new()]
     };
-    std::env::split_paths(&path)
-        .any(|dir| exts.iter().any(|e| dir.join(format!("{shell}{e}")).is_file()))
+    std::env::split_paths(&path).any(|dir| {
+        exts.iter()
+            .any(|e| dir.join(format!("{shell}{e}")).is_file())
+    })
 }
 
 /// Why a dormant session cannot be restarted, if it cannot.
@@ -183,7 +211,12 @@ fn not_restorable(meta: &Value) -> Option<&'static str> {
     if !shell_resolves(shell) {
         return Some("its shell no longer exists");
     }
-    if meta.get("restoreCount").and_then(Value::as_u64).unwrap_or(0) >= MAX_RESTORES {
+    if meta
+        .get("restoreCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        >= MAX_RESTORES
+    {
         return Some("it was restarted too often");
     }
     None
@@ -223,7 +256,10 @@ pub(crate) fn classify(meta: &Value, boot_id: &str) -> &'static str {
     if s(meta, "endReason") == Some("restart") {
         return "restart";
     }
-    let held_on = meta.get("holder").and_then(|h| s(h, "bootId")).unwrap_or("");
+    let held_on = meta
+        .get("holder")
+        .and_then(|h| s(h, "bootId"))
+        .unwrap_or("");
     if crate::boot::same_boot(held_on, boot_id) {
         "crash"
     } else {
@@ -236,7 +272,9 @@ fn ended_at(meta: &Value, alive: &Value) -> u64 {
     if let Some(t) = u(meta, "endedAt") {
         return t;
     }
-    let mut t = u(meta, "checkpointAt").unwrap_or(0).max(u(meta, "lastOutputAt").unwrap_or(0));
+    let mut t = u(meta, "checkpointAt")
+        .unwrap_or(0)
+        .max(u(meta, "lastOutputAt").unwrap_or(0));
     let holder_pid = meta.get("holder").and_then(|h| u(h, "pid"));
     if holder_pid.is_some() && holder_pid == u(alive, "pid") {
         t = t.max(u(alive, "at").unwrap_or(0));
@@ -312,7 +350,8 @@ pub(crate) fn scan_on_start(ctx: &Arc<Ctx>) -> Vec<String> {
             continue;
         };
         let Ok(meta) = serde_json::from_str::<Value>(&text) else {
-            ctx.log.warn(&format!("dormant: unreadable {}", file.display()));
+            ctx.log
+                .warn(&format!("dormant: unreadable {}", file.display()));
             continue;
         };
         if u(&meta, "v") != Some(1) || holder_alive(&meta) {
@@ -324,13 +363,17 @@ pub(crate) fn scan_on_start(ctx: &Arc<Ctx>) -> Vec<String> {
         let mut m = match serde_json::from_value::<SessionMeta>(meta) {
             Ok(m) => m,
             Err(e) => {
-                ctx.log.warn(&format!("dormant: cannot load {}: {e}", file.display()));
+                ctx.log
+                    .warn(&format!("dormant: cannot load {}: {e}", file.display()));
                 continue;
             }
         };
         // The uid names this folder (a copied or edited meta.json must not point elsewhere).
         if entry.file_name().to_string_lossy() != m.uid.as_str() {
-            ctx.log.warn(&format!("dormant: {} does not match its folder", file.display()));
+            ctx.log.warn(&format!(
+                "dormant: {} does not match its folder",
+                file.display()
+            ));
             continue;
         }
         if became {
@@ -344,7 +387,8 @@ pub(crate) fn scan_on_start(ctx: &Arc<Ctx>) -> Vec<String> {
                 .map_err(|e| e.to_string())
                 .and_then(|bytes| tp_ipc::util::atomic_write(&file, &bytes));
             if let Err(e) = written {
-                ctx.log.warn(&format!("dormant: cannot write {}: {e}", file.display()));
+                ctx.log
+                    .warn(&format!("dormant: cannot write {}: {e}", file.display()));
             }
         }
         let (id, uid) = (m.id.clone(), m.uid.clone());
@@ -370,7 +414,11 @@ pub(crate) fn schedule_auto_restore(ctx: &Arc<Ctx>, sids: Vec<String>) {
     }
     let mut picked: Vec<(u64, String, Value)> = Vec::new();
     for sid in sids {
-        let Some(v) = ctx.reg.meta(&sid).and_then(|m| serde_json::to_value(m).ok()) else {
+        let Some(v) = ctx
+            .reg
+            .meta(&sid)
+            .and_then(|m| serde_json::to_value(m).ok())
+        else {
             continue;
         };
         if auto_restore_due(&v, now(ctx)) {
@@ -384,22 +432,25 @@ pub(crate) fn schedule_auto_restore(ctx: &Arc<Ctx>, sids: Vec<String>) {
             .collect(),
     );
     let ctx2 = Arc::clone(ctx);
-    let spawned = std::thread::Builder::new().name("tp-ptyd-autorestore".into()).spawn(move || {
-        for (i, (sid, resume)) in plan.into_iter().enumerate() {
-            if i > 0 && i % 2 == 0 {
-                std::thread::sleep(Duration::from_secs(1));
+    let spawned = std::thread::Builder::new()
+        .name("tp-ptyd-autorestore".into())
+        .spawn(move || {
+            for (i, (sid, resume)) in plan.into_iter().enumerate() {
+                if i > 0 && i % 2 == 0 {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                if crate::adopt::draining() {
+                    return;
+                }
+                match restore_inner(&ctx2, &sid, resume) {
+                    Ok(_) => ctx2.log.info(&format!("dormant: {sid} restored")),
+                    Err(e) => ctx2.log.warn(&format!("dormant: {sid} not restored: {e}")),
+                }
             }
-            if crate::adopt::draining() {
-                return;
-            }
-            match restore_inner(&ctx2, &sid, resume) {
-                Ok(_) => ctx2.log.info(&format!("dormant: {sid} restored")),
-                Err(e) => ctx2.log.warn(&format!("dormant: {sid} not restored: {e}")),
-            }
-        }
-    });
+        });
     if let Err(e) = spawned {
-        ctx.log.error(&format!("dormant: cannot start auto-restore: {e}"));
+        ctx.log
+            .error(&format!("dormant: cannot start auto-restore: {e}"));
     }
 }
 
@@ -442,7 +493,10 @@ pub(crate) fn restore(ctx: &Arc<Ctx>, sid: &str) -> Result<proto::Meta2, String>
 }
 
 fn restore_inner(ctx: &Arc<Ctx>, sid: &str, allow_resume: bool) -> Result<proto::Meta2, String> {
-    let meta = ctx.reg.meta(sid).ok_or_else(|| format!("no such session: {sid}"))?;
+    let meta = ctx
+        .reg
+        .meta(sid)
+        .ok_or_else(|| format!("no such session: {sid}"))?;
     if crate::adopt::draining() {
         // Checked before the marker goes into the stream: a draining host starts nothing.
         return Err("pty host is draining".into());
@@ -459,14 +513,22 @@ fn restore_inner(ctx: &Arc<Ctx>, sid: &str, allow_resume: bool) -> Result<proto:
     let kind = claude::shell_kind(&shell);
     let last_cwd = crate::cwd::restore_cwd(&meta, &dir);
     let st = dormant_claude(&v);
-    let plan = st.as_ref().map(|c| resume_plan(ctx, sid, c, kind, allow_resume));
+    let plan = st
+        .as_ref()
+        .map(|c| resume_plan(ctx, sid, c, kind, allow_resume));
     let start_dir = start_folder(plan.as_ref(), st.as_ref(), last_cwd);
     // The marker (and a hint when Claude cannot be resumed) goes into the stream first: ring,
     // log, VT and subscribers, counted in seq.
     let reason = s(&v, "endReason").unwrap_or("crash");
     let ended = local_hhmm(u(&v, "endedAt").unwrap_or(0));
     let rows = u(&v, "rows").unwrap_or(30);
-    let mut text = marker(crate::snapshot::reset_preamble(), reason, &ended, &local_hhmm(now_ms()), rows);
+    let mut text = marker(
+        crate::snapshot::reset_preamble(),
+        reason,
+        &ended,
+        &local_hhmm(now_ms()),
+        rows,
+    );
     if let (Some(p), Some(c)) = (&plan, &st) {
         if let Some(h) = hint(p, c) {
             text.push_str(&h);
@@ -511,7 +573,9 @@ fn resume_plan(
     let due = allow_resume
         && folder_ok
         && kind != ShellKind::Other
-        && id.as_deref().is_some_and(|id| !resumed_elsewhere(ctx, sid, id));
+        && id
+            .as_deref()
+            .is_some_and(|id| !resumed_elsewhere(ctx, sid, id));
     if due {
         ResumePlan::Type
     } else {
@@ -529,7 +593,11 @@ fn start_folder(plan: Option<&ResumePlan>, st: Option<&ClaudeState>, last_cwd: P
 }
 
 fn hint(plan: &ResumePlan, c: &ClaudeState) -> Option<String> {
-    let folder = c.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let folder = c
+        .cwd
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let clean: String = folder.chars().filter(|ch| !ch.is_control()).collect();
     let line = match plan {
         ResumePlan::Type => return None,
@@ -591,36 +659,44 @@ pub(crate) fn type_when_ready(
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0);
-    let spawned = std::thread::Builder::new().name("tp-ptyd-type".into()).spawn(move || {
-        let deadline = std::time::Instant::now() + READY_MAX;
-        while std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-            if crate::cwd::cwd_file_written_since(&dir, spawned_at) {
-                break;
+    let spawned = std::thread::Builder::new()
+        .name("tp-ptyd-type".into())
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + READY_MAX;
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+                if crate::cwd::cwd_file_written_since(&dir, spawned_at) {
+                    break;
+                }
+                let last = ctx2
+                    .reg
+                    .meta(&sid)
+                    .and_then(|m| serde_json::to_value(m).ok())
+                    .and_then(|v| u(&v, "lastOutputAt"))
+                    .unwrap_or(0);
+                if last > spawned_ms && now_ms().saturating_sub(last) >= QUIET_MS {
+                    break;
+                }
             }
-            let last = ctx2
-                .reg
-                .meta(&sid)
-                .and_then(|m| serde_json::to_value(m).ok())
-                .and_then(|v| u(&v, "lastOutputAt"))
-                .unwrap_or(0);
-            if last > spawned_ms && now_ms().saturating_sub(last) >= QUIET_MS {
-                break;
+            if let Err(e) = ctx2.reg.type_text(&sid, &line) {
+                ctx2.log
+                    .warn(&format!("dormant: {sid}: cannot type the start line: {e}"));
             }
-        }
-        if let Err(e) = ctx2.reg.type_text(&sid, &line) {
-            ctx2.log.warn(&format!("dormant: {sid}: cannot type the start line: {e}"));
-        }
-    });
+        });
     if let Err(e) = spawned {
-        ctx.log.error(&format!("dormant: cannot start the typing thread: {e}"));
+        ctx.log
+            .error(&format!("dormant: cannot start the typing thread: {e}"));
     }
 }
 
 /// The restore marker (§5.3): reset preamble, the dim line, then `rows` blank lines that push
 /// the old screen into the scrollback before ConPTY's first `ESC[2J`.
 pub(crate) fn marker(preamble: &str, reason: &str, ended: &str, now: &str, rows: u64) -> String {
-    let what = if reason == "restart" { "Ended by restart" } else { "Ended unexpectedly" };
+    let what = if reason == "restart" {
+        "Ended by restart"
+    } else {
+        "Ended unexpectedly"
+    };
     let mut out = String::from(preamble);
     out.push_str(&format!("\r\n\x1b[2m\u{2500}\u{2500} {what} {ended} \u{b7} restarted {now} \u{2500}\u{2500}\x1b[22m\r\n"));
     for _ in 0..rows.min(500) {
@@ -662,7 +738,9 @@ fn mark_update(at: u64) -> MetaUpdate {
 /// writes, before anything gets killed), then note which Claude runs where (sticky rule).
 fn on_query_end(ctx: &Arc<Ctx>) {
     let at = now_ms();
-    let _ = ctx.ending.compare_exchange(0, at, Ordering::SeqCst, Ordering::SeqCst);
+    let _ = ctx
+        .ending
+        .compare_exchange(0, at, Ordering::SeqCst, Ordering::SeqCst);
     let live = ctx.reg.live();
     {
         let mut marked = MARKED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -679,7 +757,10 @@ fn on_query_end(ctx: &Arc<Ctx>) {
             }
         }
     }
-    ctx.log.info(&format!("end of session: {} terminal(s) marked", live.len()));
+    ctx.log.info(&format!(
+        "end of session: {} terminal(s) marked",
+        live.len()
+    ));
 }
 
 /// `WM_ENDSESSION(TRUE)` / SIGTERM, within 4 s: a checkpoint scan of every live session (it may
@@ -687,7 +768,9 @@ fn on_query_end(ctx: &Arc<Ctx>) {
 fn on_end_session(ctx: &Arc<Ctx>) {
     let started = std::time::Instant::now();
     let at = now_ms();
-    let _ = ctx.ending.compare_exchange(0, at, Ordering::SeqCst, Ordering::SeqCst);
+    let _ = ctx
+        .ending
+        .compare_exchange(0, at, Ordering::SeqCst, Ordering::SeqCst);
     let ending_at = ctx.ending.load(Ordering::SeqCst);
     let table = crate::procs::snapshot().ok();
     for l in ctx.reg.live() {
@@ -707,7 +790,10 @@ fn on_end_session(ctx: &Arc<Ctx>) {
         ctx.reg.update_meta(&l.sid, up);
     }
     ctx.reg.checkpoint_all(ctx);
-    ctx.log.info(&format!("end of session: saved in {} ms", started.elapsed().as_millis()));
+    ctx.log.info(&format!(
+        "end of session: saved in {} ms",
+        started.elapsed().as_millis()
+    ));
 }
 
 /// `WM_ENDSESSION(FALSE)`: the shutdown was cancelled; clear `ending` and the marks.
@@ -717,7 +803,11 @@ fn on_cancel_end(ctx: &Arc<Ctx>) {
     for sid in marked {
         ctx.reg.update_meta(
             &sid,
-            MetaUpdate { end_reason: Some(None), ended_at: Some(None), ..MetaUpdate::default() },
+            MetaUpdate {
+                end_reason: Some(None),
+                ended_at: Some(None),
+                ..MetaUpdate::default()
+            },
         );
     }
     ctx.log.info("end of session cancelled");
@@ -728,14 +818,16 @@ fn on_cancel_end(ctx: &Arc<Ctx>) {
 fn watch_test_trigger(ctx: &Arc<Ctx>) {
     let ctx2 = Arc::clone(ctx);
     let file = ctx.opts.data.join("ptyd").join(TEST_END_TRIGGER);
-    let _ = std::thread::Builder::new().name("tp-ptyd-test-end".into()).spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(100));
-        if std::fs::remove_file(&file).is_ok() {
-            on_query_end(&ctx2);
-            on_end_session(&ctx2);
-            let _ = std::fs::write(file.with_extension("done"), b"1");
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("tp-ptyd-test-end".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(100));
+            if std::fs::remove_file(&file).is_ok() {
+                on_query_end(&ctx2);
+                on_end_session(&ctx2);
+                let _ = std::fs::write(file.with_extension("done"), b"1");
+            }
+        });
 }
 
 #[cfg(windows)]
@@ -745,7 +837,10 @@ mod os {
 
     pub(super) fn local_hhmm(ms: u64) -> Option<String> {
         let ticks = ms.checked_add(11_644_473_600_000)?.checked_mul(10_000)?;
-        let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let ft = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
         let mut utc = SYSTEMTIME::default();
         let mut local = SYSTEMTIME::default();
         // SAFETY: plain Win32 conversions between our own structs.
@@ -794,9 +889,19 @@ mod tests {
         let other_boot = json!({"endReason": null, "holder": {"bootId": "w100"}});
         assert_eq!(classify(&other_boot, "w500"), "restart");
         let same = json!({"endReason": null, "holder": {"bootId": "w100"}});
-        assert_eq!(classify(&same, "w109"), "crash", "90 s clock shift = same boot");
-        assert_eq!(classify(&json!({"holder": {"bootId": "b1"}}), "b2"), "restart");
-        assert_eq!(classify(&json!({"holder": {"bootId": "b1"}}), "b1"), "crash");
+        assert_eq!(
+            classify(&same, "w109"),
+            "crash",
+            "90 s clock shift = same boot"
+        );
+        assert_eq!(
+            classify(&json!({"holder": {"bootId": "b1"}}), "b2"),
+            "restart"
+        );
+        assert_eq!(
+            classify(&json!({"holder": {"bootId": "b1"}}), "b1"),
+            "crash"
+        );
     }
 
     #[test]
@@ -812,35 +917,99 @@ mod tests {
     #[test]
     fn interactive_shell_table() {
         let none: Option<&Value> = None;
-        assert_eq!(kept_args("powershell.exe", none), None, "defaulted args stay defaulted");
-        let a = strs(&["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit"]);
-        assert_eq!(kept_args("PowerShell.exe", Some(&a)), Some(vec![
-            "-NoLogo".into(), "-NoProfile".into(), "-ExecutionPolicy".into(), "Bypass".into(), "-NoExit".into(),
-        ]));
-        assert_eq!(kept_args("pwsh", Some(&strs(&["-NoLogo", "-Command", "npm run deploy"]))), None);
+        assert_eq!(
+            kept_args("powershell.exe", none),
+            None,
+            "defaulted args stay defaulted"
+        );
+        let a = strs(&[
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-NoExit",
+        ]);
+        assert_eq!(
+            kept_args("PowerShell.exe", Some(&a)),
+            Some(vec![
+                "-NoLogo".into(),
+                "-NoProfile".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-NoExit".into(),
+            ])
+        );
+        assert_eq!(
+            kept_args(
+                "pwsh",
+                Some(&strs(&["-NoLogo", "-Command", "npm run deploy"]))
+            ),
+            None
+        );
         assert_eq!(kept_args("pwsh", Some(&strs(&["-File", "x.ps1"]))), None);
-        assert_eq!(kept_args("cmd.exe", Some(&strs(&["/k", "build.cmd"]))), None);
+        assert_eq!(
+            kept_args("cmd.exe", Some(&strs(&["/k", "build.cmd"]))),
+            None
+        );
         assert_eq!(kept_args("cmd.exe", Some(&strs(&[]))), None);
-        assert_eq!(kept_args("/bin/zsh", Some(&strs(&["-l"]))), Some(vec!["-l".into()]));
-        assert_eq!(kept_args("bash", Some(&strs(&["--login", "-i"]))), Some(vec!["--login".into(), "-i".into()]));
+        assert_eq!(
+            kept_args("/bin/zsh", Some(&strs(&["-l"]))),
+            Some(vec!["-l".into()])
+        );
+        assert_eq!(
+            kept_args("bash", Some(&strs(&["--login", "-i"]))),
+            Some(vec!["--login".into(), "-i".into()])
+        );
         assert_eq!(kept_args("bash", Some(&strs(&["-c", "make"]))), None);
         assert_eq!(kept_args("bash", Some(&strs(&["script.sh"]))), None);
-        assert_eq!(kept_args("wsl.exe", Some(&strs(&["-d", "Ubuntu"]))), Some(vec!["-d".into(), "Ubuntu".into()]));
-        assert_eq!(kept_args("wsl", Some(&strs(&["~"]))), Some(vec!["~".into()]));
+        assert_eq!(
+            kept_args("wsl.exe", Some(&strs(&["-d", "Ubuntu"]))),
+            Some(vec!["-d".into(), "Ubuntu".into()])
+        );
+        assert_eq!(
+            kept_args("wsl", Some(&strs(&["~"]))),
+            Some(vec!["~".into()])
+        );
         assert_eq!(kept_args("wsl", Some(&strs(&["--", "rm", "-rf"]))), None);
-        assert_eq!(kept_args("bash", Some(&Value::from("-l"))), None, "a string args is never kept");
-        for sh in ["powershell", "pwsh.exe", "cmd", "bash", "zsh", "sh", "dash", "ksh", "fish", "nu", "wsl"] {
+        assert_eq!(
+            kept_args("bash", Some(&Value::from("-l"))),
+            None,
+            "a string args is never kept"
+        );
+        for sh in [
+            "powershell",
+            "pwsh.exe",
+            "cmd",
+            "bash",
+            "zsh",
+            "sh",
+            "dash",
+            "ksh",
+            "fish",
+            "nu",
+            "wsl",
+        ] {
             assert!(interactive_shell(sh), "{sh}");
         }
         for prog in ["node", "npm", "ssh", "python.exe", "claude"] {
             assert!(!interactive_shell(prog), "{prog}");
         }
-        let node = json!({"shell": "node", "args": ["-e", "setInterval(()=>{},1e9)"], "restoreCount": 0});
+        let node =
+            json!({"shell": "node", "args": ["-e", "setInterval(()=>{},1e9)"], "restoreCount": 0});
         assert_eq!(not_restorable(&node), Some("it ran a program, not a shell"));
         let sh = if cfg!(windows) { "cmd.exe" } else { "sh" };
-        assert_eq!(not_restorable(&json!({"shell": sh, "restoreCount": 3})), None);
-        assert_eq!(not_restorable(&json!({"shell": sh, "restoreCount": 50})), Some("it was restarted too often"));
-        assert_eq!(not_restorable(&json!({"shell": "no-such-shell-xyz", "restoreCount": 0})), Some("it ran a program, not a shell"));
+        assert_eq!(
+            not_restorable(&json!({"shell": sh, "restoreCount": 3})),
+            None
+        );
+        assert_eq!(
+            not_restorable(&json!({"shell": sh, "restoreCount": 50})),
+            Some("it was restarted too often")
+        );
+        assert_eq!(
+            not_restorable(&json!({"shell": "no-such-shell-xyz", "restoreCount": 0})),
+            Some("it ran a program, not a shell")
+        );
         assert!(!shell_resolves("bash-that-does-not-exist-xyz"));
     }
 
@@ -857,10 +1026,17 @@ mod tests {
         assert_eq!(d["restorable"], true);
         assert_eq!(d["claude"], true);
         assert_eq!(d["endedAt"], 5);
-        assert!(dormant_json(&json!({"exited": true, "exitCode": 0, "endReason": "exit"}), &dir).is_none());
+        assert!(dormant_json(
+            &json!({"exited": true, "exitCode": 0, "endReason": "exit"}),
+            &dir
+        )
+        .is_none());
         assert!(dormant_json(&json!({"exited": false}), &dir).is_none());
         let killed = json!({"exited": true, "exitCode": null, "endReason": "killed"});
-        assert!(dormant_json(&killed, &dir).is_none(), "a kill is a real exit");
+        assert!(
+            dormant_json(&killed, &dir).is_none(),
+            "a kill is a real exit"
+        );
     }
 
     #[test]
@@ -873,10 +1049,16 @@ mod tests {
         assert!(auto_restore_due(&restart, now));
         let mut crash = base.clone();
         crash["endReason"] = json!("crash");
-        assert!(auto_restore_due(&crash, now), "first crash is restored once");
+        assert!(
+            auto_restore_due(&crash, now),
+            "first crash is restored once"
+        );
         crash["restoreCount"] = json!(1);
         crash["startedAt"] = json!(now - 60_000);
-        assert!(!auto_restore_due(&crash, now), "crashed again within 10 minutes");
+        assert!(
+            !auto_restore_due(&crash, now),
+            "crashed again within 10 minutes"
+        );
         crash["startedAt"] = json!(now - CRASH_GUARD_MS - 1);
         assert!(auto_restore_due(&crash, now));
         let mut prog = restart.clone();
@@ -917,12 +1099,27 @@ mod tests {
         assert!(h.ends_with("Type claude --resume to pick the conversation.\x1b[22m\r\n"));
         // Start folder: Claude's own folder when the resume is due, else lastCwd.
         let last = dir.join("last");
-        assert_eq!(start_folder(Some(&ResumePlan::Type), Some(&c), last.clone()), dir);
-        assert_eq!(start_folder(Some(&ResumePlan::Hint), Some(&c), last.clone()), last);
+        assert_eq!(
+            start_folder(Some(&ResumePlan::Type), Some(&c), last.clone()),
+            dir
+        );
+        assert_eq!(
+            start_folder(Some(&ResumePlan::Hint), Some(&c), last.clone()),
+            last
+        );
         assert_eq!(start_folder(None, None, last.clone()), last);
-        let no_cwd = ClaudeState { cwd: None, ..c.clone() };
-        assert_eq!(start_folder(Some(&ResumePlan::Type), Some(&no_cwd), last.clone()), last);
-        let gone = ClaudeState { cwd: Some(dir.join("gone-xyz")), ..c };
+        let no_cwd = ClaudeState {
+            cwd: None,
+            ..c.clone()
+        };
+        assert_eq!(
+            start_folder(Some(&ResumePlan::Type), Some(&no_cwd), last.clone()),
+            last
+        );
+        let gone = ClaudeState {
+            cwd: Some(dir.join("gone-xyz")),
+            ..c
+        };
         let h = hint(&ResumePlan::Gone, &gone).unwrap();
         assert!(h.contains("which no longer exists."));
     }
@@ -959,14 +1156,31 @@ mod tests {
     #[test]
     fn policy_parsing() {
         assert_eq!(parse_policy(""), Policy::default());
-        assert_eq!(parse_policy("{\"v\":1}").restore_after_restart, RestoreMode::All);
-        assert_eq!(parse_policy("{\"v\":1,\"restoreAfterRestart\":\"ask\"}").restore_after_restart, RestoreMode::Ask);
-        assert_eq!(parse_policy("\u{feff}{\"restoreAfterRestart\":\"ask\",\"historyOnDisk\":false}"),
-            Policy { restore_after_restart: RestoreMode::Ask, history_on_disk: false });
-        assert_eq!(parse_policy("{\"restoreAfterRestart\":\"bogus\"}").restore_after_restart, RestoreMode::All);
+        assert_eq!(
+            parse_policy("{\"v\":1}").restore_after_restart,
+            RestoreMode::All
+        );
+        assert_eq!(
+            parse_policy("{\"v\":1,\"restoreAfterRestart\":\"ask\"}").restore_after_restart,
+            RestoreMode::Ask
+        );
+        assert_eq!(
+            parse_policy("\u{feff}{\"restoreAfterRestart\":\"ask\",\"historyOnDisk\":false}"),
+            Policy {
+                restore_after_restart: RestoreMode::Ask,
+                history_on_disk: false
+            }
+        );
+        assert_eq!(
+            parse_policy("{\"restoreAfterRestart\":\"bogus\"}").restore_after_restart,
+            RestoreMode::All
+        );
         let d = std::env::temp_dir().join(format!("tp-ptyd-policy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        let p = Policy { restore_after_restart: RestoreMode::Ask, history_on_disk: true };
+        let p = Policy {
+            restore_after_restart: RestoreMode::Ask,
+            history_on_disk: true,
+        };
         write_policy(&d, p).unwrap();
         assert_eq!(read_policy(&d), p);
         let _ = std::fs::remove_dir_all(&d);

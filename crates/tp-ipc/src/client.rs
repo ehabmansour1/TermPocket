@@ -94,8 +94,14 @@ async fn run(name: &str, secret: &str, want: u8, timeout_ms: u64) -> Result<Sess
     };
     write(&mut stream, &hello).await?;
     let reply = read_json(&mut stream, PREAUTH_CAP).await?;
-    let sn = reply.get("nonce").and_then(Value::as_str).unwrap_or_default();
-    let got = reply.get("proof").and_then(Value::as_str).unwrap_or_default();
+    let sn = reply
+        .get("nonce")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let got = reply
+        .get("proof")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let is_hello = reply.get("t").and_then(Value::as_str) == Some("hello");
     if !is_hello || !valid_nonce(sn) || !ct_eq(got, &proof(secret, HOST_LABEL, &cn, sn)) {
         return Err(ClientErr::Auth);
@@ -105,7 +111,11 @@ async fn run(name: &str, secret: &str, want: u8, timeout_ms: u64) -> Result<Sess
         _ => 1,
     };
     let ours = proof(secret, CLIENT_LABEL, sn, &cn);
-    write(&mut stream, &format!("{{\"op\":\"auth\",\"proof\":\"{ours}\"}}\n")).await?;
+    write(
+        &mut stream,
+        &format!("{{\"op\":\"auth\",\"proof\":\"{ours}\"}}\n"),
+    )
+    .await?;
     let ready = match read_json(&mut stream, LINE_CAP).await {
         Ok(v) => v,
         // A host that refuses the proof closes the connection.

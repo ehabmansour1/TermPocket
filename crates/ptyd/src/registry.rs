@@ -2,7 +2,10 @@
 //!
 //! Lock order: registry → (released) → session → hub → connection. The registry lock is only
 //! held to find, insert or remove sessions, never while a session lock is taken.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -249,7 +252,12 @@ impl Inner {
                 self.bump(wanted);
                 wanted.to_string()
             }
-            Some(i) if self.sessions.get(i).is_some_and(|s| replaceable(s, created_at)) => {
+            Some(i)
+                if self
+                    .sessions
+                    .get(i)
+                    .is_some_and(|s| replaceable(s, created_at)) =>
+            {
                 self.sessions.remove(i);
                 self.bump(wanted);
                 wanted.to_string()
@@ -450,7 +458,10 @@ impl Registry {
             id: id.clone(),
             created_at: now,
             started_at: now,
-            title: req.title.clone().unwrap_or_else(|| shell::shell_title(&shell)),
+            title: req
+                .title
+                .clone()
+                .unwrap_or_else(|| shell::shell_title(&shell)),
             title_set: false,
             shell: shell.clone(),
             args: req.args.to_value(),
@@ -479,7 +490,11 @@ impl Registry {
         }
         ctx.log.info(&format!(
             "pty {id} started: {shell}{} in {}",
-            sess.lock().meta.pid.map(|p| format!(" (pid {p})")).unwrap_or_default(),
+            sess.lock()
+                .meta
+                .pid
+                .map(|p| format!(" (pid {p})"))
+                .unwrap_or_default(),
             req.cwd
         ));
         if req.profile == Profile::Claude {
@@ -514,7 +529,12 @@ impl Registry {
     }
 
     /// Starts a dormant session's shell again (§5.3 steps 3–4) in `cwd`.
-    pub(crate) fn respawn(&self, ctx: &Arc<Ctx>, sid: &str, cwd: &Path) -> Result<proto::Meta2, String> {
+    pub(crate) fn respawn(
+        &self,
+        ctx: &Arc<Ctx>,
+        sid: &str,
+        cwd: &Path,
+    ) -> Result<proto::Meta2, String> {
         if crate::adopt::draining() {
             return Err("pty host is draining".to_string());
         }
@@ -547,7 +567,11 @@ impl Registry {
             file: shell.clone(),
             args: Argv::List(args),
             cwd: cwd.to_string_lossy().into_owned(),
-            env: shell::build_env(&EnvSpec::Fresh(Vec::new()), &sess.uid, ctx.opts.test_path.as_deref()),
+            env: shell::build_env(
+                &EnvSpec::Fresh(Vec::new()),
+                &sess.uid,
+                ctx.opts.test_path.as_deref(),
+            ),
             cols,
             rows,
         };
@@ -560,7 +584,11 @@ impl Registry {
             st.restored = Some(proto::Restored {
                 ended_at: st.meta.ended_at.unwrap_or(0),
                 at: now,
-                reason: st.meta.end_reason.clone().unwrap_or_else(|| "crash".to_string()),
+                reason: st
+                    .meta
+                    .end_reason
+                    .clone()
+                    .unwrap_or_else(|| "crash".to_string()),
             });
             st.meta.pid = pid;
             st.meta.started_at = now;
@@ -591,7 +619,8 @@ impl Registry {
                 ctx.hub.emit(Some(&line), Some(&line), None);
             }
         }
-        ctx.log.info(&format!("pty {sid} restored: {shell} in {}", cwd.display()));
+        ctx.log
+            .info(&format!("pty {sid} restored: {shell} in {}", cwd.display()));
         Ok(sess.meta2())
     }
 
@@ -606,7 +635,10 @@ impl Registry {
             return;
         }
         let mut g = lock(&self.inner);
-        if g.sessions.iter().any(|s| s.sid == meta.id || s.uid == meta.uid) {
+        if g.sessions
+            .iter()
+            .any(|s| s.sid == meta.id || s.uid == meta.uid)
+        {
             return;
         }
         g.bump(&meta.id);
@@ -637,7 +669,10 @@ impl Registry {
         };
         let uid = match reused.map_or_else(new_uid, Ok) {
             Ok(u) => u,
-            Err(_) => format!("{:032x}", (u128::from(now_ms()) << 32) | u128::from(std::process::id())),
+            Err(_) => format!(
+                "{:032x}",
+                (u128::from(now_ms()) << 32) | u128::from(std::process::id())
+            ),
         };
         let local = lock(&self.inner).claim_id(&m.id, m.created_at);
         let dir = ctx.sessions_dir().join(&uid);
@@ -686,7 +721,11 @@ impl Registry {
             }),
             ..SessionMeta::default()
         };
-        let backend = if m.exited { Backend::None } else { Backend::Proxy(up) };
+        let backend = if m.exited {
+            Backend::None
+        } else {
+            Backend::Proxy(up)
+        };
         let mut st = State::new(meta, backend, node, true);
         st.ring = crate::ring::Ring::new(start);
         st.ring.push(seed_ring);
@@ -726,7 +765,9 @@ impl Registry {
     }
 
     pub(crate) fn type_text(&self, sid: &str, text: &str) -> Result<(), String> {
-        let ctx = self.ctx().ok_or_else(|| "pty host is shutting down".to_string())?;
+        let ctx = self
+            .ctx()
+            .ok_or_else(|| "pty host is shutting down".to_string())?;
         let sess = self
             .find(sid)
             .ok_or_else(|| format!("no such session: {sid}"))?;
@@ -814,22 +855,39 @@ impl Registry {
     // --------------------------------------------------------------------------------------------
 
     /// The exit watcher of a PTY session.
-    pub(crate) fn on_exit(&self, ctx: &Arc<Ctx>, sess: &Arc<Session>, code: Option<i32>, signal: Option<i32>) {
+    pub(crate) fn on_exit(
+        &self,
+        ctx: &Arc<Ctx>,
+        sess: &Arc<Session>,
+        code: Option<i32>,
+        signal: Option<i32>,
+    ) {
         let removed = sess.lock().removed;
         let reason = if removed { "killed" } else { "exit" };
         let code_text = code.map_or_else(|| "null".to_string(), |c| c.to_string());
-        ctx.log.info(&format!("pty {} exited ({code_text})", sess.sid));
+        ctx.log
+            .info(&format!("pty {} exited ({code_text})", sess.sid));
         let real = sess.record_exit(ctx, code, signal, reason);
         self.after_exit(ctx, sess, real);
     }
 
     /// An exit reported by an upstream host (`exit`) or a lost one (`crash`).
-    pub(crate) fn mark_exited(&self, sid: &str, code: Option<i32>, signal: Option<i32>, reason: &str) {
+    pub(crate) fn mark_exited(
+        &self,
+        sid: &str,
+        code: Option<i32>,
+        signal: Option<i32>,
+        reason: &str,
+    ) {
         let (Some(ctx), Some(sess)) = (self.ctx(), self.find_any(sid)) else {
             return;
         };
         let removed = sess.lock().removed;
-        let reason = if removed && reason == "exit" { "killed" } else { reason };
+        let reason = if removed && reason == "exit" {
+            "killed"
+        } else {
+            reason
+        };
         let real = sess.record_exit(&ctx, code, signal, reason);
         self.after_exit(&ctx, &sess, real);
     }
@@ -891,7 +949,8 @@ impl Registry {
         } else if let Some(up) = up {
             lock(&self.inner).dying.push(Arc::clone(&sess));
             if let Err(e) = up.kill() {
-                ctx.log.warn(&format!("pty {sid}: upstream kill failed: {e}"));
+                ctx.log
+                    .warn(&format!("pty {sid}: upstream kill failed: {e}"));
                 // No exit will come from that host: end it here.
                 let real = sess.record_exit(ctx, None, None, "killed");
                 self.after_exit(ctx, &sess, real);
@@ -936,7 +995,11 @@ impl Registry {
         let line = session::removed_line(sid);
         ctx.hub.emit(Some(&line), Some(&line), None);
         let dir = sess.dir.clone();
-        ctx.store.push(if delete_dir { Job::Remove { dir } } else { Job::Close { dir } });
+        ctx.store.push(if delete_dir {
+            Job::Remove { dir }
+        } else {
+            Job::Close { dir }
+        });
     }
 
     /// MAX_EXITED: the oldest real exits beyond 32 go (`removed`, folder deleted).
@@ -1042,8 +1105,8 @@ impl Registry {
             let next = match (found, prev) {
                 (Some(f), _) => Some(f),
                 (None, Some(p)) if p.running => {
-                    let fresh_profile =
-                        p.source == "profile" && now.saturating_sub(st.meta.started_at) < PROFILE_GRACE_MS;
+                    let fresh_profile = p.source == "profile"
+                        && now.saturating_sub(st.meta.started_at) < PROFILE_GRACE_MS;
                     Some(crate::claude::ClaudeState {
                         running: ending || fresh_profile,
                         ..p
@@ -1101,7 +1164,11 @@ impl Registry {
         let root = ctx.sessions_dir();
         let known: HashSet<String> = {
             let g = lock(&self.inner);
-            g.sessions.iter().chain(g.dying.iter()).map(|s| s.uid.clone()).collect()
+            g.sessions
+                .iter()
+                .chain(g.dying.iter())
+                .map(|s| s.uid.clone())
+                .collect()
         };
         if let Ok(entries) = std::fs::read_dir(&root) {
             for e in entries.flatten() {
@@ -1121,7 +1188,8 @@ impl Registry {
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|age| age >= ORPHAN_AGE);
                 if !readable && old {
-                    ctx.log.info(&format!("gc: removing the unfinished folder {name}"));
+                    ctx.log
+                        .info(&format!("gc: removing the unfinished folder {name}"));
                     let _ = std::fs::remove_dir_all(&path);
                 }
             }
@@ -1168,7 +1236,8 @@ impl Registry {
         let mut gone: HashSet<String> = HashSet::new();
         for (i, c) in dormant.iter().enumerate() {
             if i >= DORMANT_CAP || now.saturating_sub(c.ended) > DORMANT_MAX_AGE_MS {
-                ctx.log.info(&format!("gc: dormant {} removed (cap)", c.sid));
+                ctx.log
+                    .info(&format!("gc: dormant {} removed (cap)", c.sid));
                 self.remove(&c.sid, true);
                 gone.insert(c.sid.clone());
             }
@@ -1197,7 +1266,8 @@ impl Registry {
             }
             if c.class < 2 {
                 let size = crate::store::dir_size(&c.dir);
-                ctx.log.info(&format!("gc: {} removed (storage cap)", c.sid));
+                ctx.log
+                    .info(&format!("gc: {} removed (storage cap)", c.sid));
                 self.remove(&c.sid, true);
                 total = total.saturating_sub(size);
             } else if c.persist {
@@ -1271,7 +1341,8 @@ impl Registry {
             }
             if let Some(up) = up {
                 if let Err(e) = up.kill() {
-                    ctx.log.warn(&format!("shutdown: upstream kill of {} failed: {e}", s.sid));
+                    ctx.log
+                        .warn(&format!("shutdown: upstream kill of {} failed: {e}", s.sid));
                 }
             }
             if delete {
@@ -1377,12 +1448,35 @@ mod tests {
     fn meta_json_key_order() {
         let text = serde_json::to_string(&meta("p7", "ab")).unwrap();
         let keys = [
-            "\"v\"", "\"uid\"", "\"id\"", "\"createdAt\"", "\"startedAt\"", "\"title\"",
-            "\"titleSet\"", "\"shell\"", "\"args\"", "\"cwd\"", "\"cwdNow\"", "\"cols\"",
-            "\"rows\"", "\"profile\"", "\"mirrorWindowId\"", "\"exited\"", "\"exitCode\"",
-            "\"signal\"", "\"endedAt\"", "\"endReason\"", "\"seq\"", "\"lastOutputAt\"",
-            "\"checkpointAt\"", "\"holder\"", "\"proxyOf\"", "\"claude\"", "\"restoreCount\"",
-            "\"logs\"", "\"cleanEnd\"",
+            "\"v\"",
+            "\"uid\"",
+            "\"id\"",
+            "\"createdAt\"",
+            "\"startedAt\"",
+            "\"title\"",
+            "\"titleSet\"",
+            "\"shell\"",
+            "\"args\"",
+            "\"cwd\"",
+            "\"cwdNow\"",
+            "\"cols\"",
+            "\"rows\"",
+            "\"profile\"",
+            "\"mirrorWindowId\"",
+            "\"exited\"",
+            "\"exitCode\"",
+            "\"signal\"",
+            "\"endedAt\"",
+            "\"endReason\"",
+            "\"seq\"",
+            "\"lastOutputAt\"",
+            "\"checkpointAt\"",
+            "\"holder\"",
+            "\"proxyOf\"",
+            "\"claude\"",
+            "\"restoreCount\"",
+            "\"logs\"",
+            "\"cleanEnd\"",
         ];
         let mut at = 0;
         for k in keys {
@@ -1399,7 +1493,8 @@ mod tests {
 
     #[test]
     fn next_id_max_rule() {
-        let dir = std::env::temp_dir().join(format!("ptyd-reg-{}-{}", std::process::id(), now_ms()));
+        let dir =
+            std::env::temp_dir().join(format!("ptyd-reg-{}-{}", std::process::id(), now_ms()));
         std::fs::create_dir_all(dir.join("ptyd")).unwrap();
         std::fs::write(dir.join("ptyd").join("state.json"), r#"{"v":1,"nextId":9}"#).unwrap();
         let reg = Registry::new(5, dir.clone());

@@ -1,7 +1,10 @@
 //! Shells, their arguments and environments, and the JS coercions of `ptycore.js` (pipe v1 is
 //! reproduced byte for byte, so `clampInt`, `String(x)`, `trim()` and `slice(0, 200)` keep their
 //! JavaScript meaning).
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::path::Path;
 
@@ -80,20 +83,14 @@ impl Profile {
 fn js_space(c: char) -> bool {
     matches!(
         c,
-        '\t' | '\n'
-            | '\u{0b}'
-            | '\u{0c}'
-            | '\r'
-            | ' '
-            | '\u{a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-            | '\u{feff}'
+        '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
     )
 }
 
@@ -113,7 +110,14 @@ fn js_str_number(s: &str) -> f64 {
         "-Infinity" => return f64::NEG_INFINITY,
         _ => {}
     }
-    for (prefix, radix) in [("0x", 16), ("0X", 16), ("0o", 8), ("0O", 8), ("0b", 2), ("0B", 2)] {
+    for (prefix, radix) in [
+        ("0x", 16),
+        ("0X", 16),
+        ("0o", 8),
+        ("0O", 8),
+        ("0b", 2),
+        ("0B", 2),
+    ] {
         if let Some(digits) = t.strip_prefix(prefix) {
             return match u64::from_str_radix(digits, radix) {
                 Ok(n) if !digits.is_empty() => n as f64,
@@ -322,7 +326,9 @@ pub(crate) fn default_args(shell: &str, defaulted: bool) -> Vec<String> {
 /// them is allowed, else the defaults (which also bring the PowerShell integration back).
 pub(crate) fn restore_args(shell: &str, args: &Value) -> ArgsSpec {
     match crate::dormant::kept_args(shell, Some(args)) {
-        Some(list) if !list.is_empty() && list != default_args(shell, false) => ArgsSpec::List(list),
+        Some(list) if !list.is_empty() && list != default_args(shell, false) => {
+            ArgsSpec::List(list)
+        }
         _ => ArgsSpec::Default,
     }
 }
@@ -356,8 +362,7 @@ fn quote_arg(arg: &str, out: &mut String) {
     let lopsided = first_quote != last_quote;
     let no_enclosing = !first_quote && !last_quote;
     let has_space = arg.contains(' ') || arg.contains('\t');
-    let quote = arg.is_empty()
-        || (has_space && utf16_len(arg) > 1 && (lopsided || no_enclosing));
+    let quote = arg.is_empty() || (has_space && utf16_len(arg) > 1 && (lopsided || no_enclosing));
     if quote {
         out.push('"');
     }
@@ -543,7 +548,10 @@ unsafe fn parse_block(p: *const u16) -> Vec<(String, String)> {
         // SAFETY: `len` u16s were just read from `at`.
         let entry = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(at, len) });
         // A name may start with '=' (the per-drive folders): split at the first '=' after it.
-        let split = entry.get(1..).and_then(|rest| rest.find('=')).map(|i| i + 1);
+        let split = entry
+            .get(1..)
+            .and_then(|rest| rest.find('='))
+            .map(|i| i + 1);
         if let Some(i) = split {
             let key = entry.get(..i).unwrap_or_default().to_string();
             let value = entry.get(i + 1..).unwrap_or_default().to_string();
@@ -609,7 +617,10 @@ mod tests {
         assert_eq!(slice_utf16("ab😀c", 4), "ab😀");
         let long = "x".repeat(300);
         assert_eq!(clean_title(Some(&json!(long))).unwrap().len(), 200);
-        assert_eq!(clean_title(Some(&json!("  hi \u{feff}"))).as_deref(), Some("hi"));
+        assert_eq!(
+            clean_title(Some(&json!("  hi \u{feff}"))).as_deref(),
+            Some("hi")
+        );
         assert_eq!(clean_title(Some(&json!("   "))), None);
         assert_eq!(clean_title(Some(&json!(5))), None);
     }
@@ -654,10 +665,16 @@ mod tests {
         assert_eq!(args_to_command_line("x", &l(&["\"a b\""])), "x \\\"a b\\\"");
         assert_eq!(args_to_command_line("x", &l(&["\"a b"])), "x \"\\\"a b\"");
         assert_eq!(args_to_command_line("x", &l(&["a\\\"b"])), "x a\\\\\\\"b");
-        assert_eq!(args_to_command_line("x", &l(&["c:\\a b\\"])), "x \"c:\\a b\\\\\"");
+        assert_eq!(
+            args_to_command_line("x", &l(&["c:\\a b\\"])),
+            "x \"c:\\a b\\\\\""
+        );
         assert_eq!(args_to_command_line("x", &l(&["c:\\dir\\"])), "x c:\\dir\\");
         let line = Argv::Line("/c echo hi".to_string());
-        assert_eq!(args_to_command_line("my shell", &line), "\"my shell\" /c echo hi");
+        assert_eq!(
+            args_to_command_line("my shell", &line),
+            "\"my shell\" /c echo hi"
+        );
         let empty = Argv::Line(String::new());
         assert_eq!(args_to_command_line("my shell", &empty), "my shell");
     }
@@ -707,14 +724,33 @@ mod tests {
         let kept = json!(["-NoProfile", "-ExecutionPolicy", "Bypass"]);
         assert_eq!(
             restore_args(ps, &kept),
-            ArgsSpec::List(vec!["-NoProfile".into(), "-ExecutionPolicy".into(), "Bypass".into()])
+            ArgsSpec::List(vec![
+                "-NoProfile".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into()
+            ])
         );
-        assert_eq!(restore_args(ps, &json!(["-Command", "x"])), ArgsSpec::Default);
-        assert_eq!(restore_args("cmd.exe", &json!(["/k", "x"])), ArgsSpec::Default);
-        assert_eq!(restore_args("/bin/zsh", &json!(["-l"])), ArgsSpec::List(vec!["-l".into()]));
-        assert_eq!(restore_args("bash", &json!(["-c", "ls"])), ArgsSpec::Default);
+        assert_eq!(
+            restore_args(ps, &json!(["-Command", "x"])),
+            ArgsSpec::Default
+        );
+        assert_eq!(
+            restore_args("cmd.exe", &json!(["/k", "x"])),
+            ArgsSpec::Default
+        );
+        assert_eq!(
+            restore_args("/bin/zsh", &json!(["-l"])),
+            ArgsSpec::List(vec!["-l".into()])
+        );
+        assert_eq!(
+            restore_args("bash", &json!(["-c", "ls"])),
+            ArgsSpec::Default
+        );
         assert_eq!(restore_args("bash", &json!("-l")), ArgsSpec::Default);
         let wsl = json!(["-d", "Ubuntu"]);
-        assert_eq!(restore_args("wsl.exe", &wsl), ArgsSpec::List(vec!["-d".into(), "Ubuntu".into()]));
+        assert_eq!(
+            restore_args("wsl.exe", &wsl),
+            ArgsSpec::List(vec!["-d".into(), "Ubuntu".into()])
+        );
     }
 }

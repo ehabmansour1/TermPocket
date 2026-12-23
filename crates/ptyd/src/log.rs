@@ -1,6 +1,9 @@
 //! `<log-dir>/ptyd-<V>.log`: `ISO LEVEL [ptyd <pid>] msg`, rotated to `.1` at 1 MB. Never
 //! terminal content, never a secret. DEBUG lines only with `--debug`.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

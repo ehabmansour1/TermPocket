@@ -911,11 +911,7 @@ pub(crate) fn end_all(cfg: &EndCfg) -> Result<String, String> {
     }
 }
 
-fn end_all_now(
-    config_dir: &Path,
-    data_dir: &Path,
-    log: Option<&LogFn>,
-) -> Result<String, String> {
+fn end_all_now(config_dir: &Path, data_dir: &Path, log: Option<&LogFn>) -> Result<String, String> {
     let say = |line: &str| {
         if let Some(log) = log {
             log(&format!("terminals: {line}"));

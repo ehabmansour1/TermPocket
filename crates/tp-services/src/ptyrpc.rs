@@ -357,7 +357,11 @@ mod tests {
         assert_eq!(up, base.parent().unwrap().join("other").join("x"));
         let far = absolute(&base, Path::new("../../../../.."));
         assert_eq!(far.parent(), None);
-        let root = if cfg!(windows) { r"D:\elsewhere" } else { "/elsewhere" };
+        let root = if cfg!(windows) {
+            r"D:\elsewhere"
+        } else {
+            "/elsewhere"
+        };
         assert_eq!(absolute(&base, Path::new(root)), PathBuf::from(root));
     }
 

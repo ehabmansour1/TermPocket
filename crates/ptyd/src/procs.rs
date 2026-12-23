@@ -4,7 +4,10 @@
 //!
 //! Nothing here attaches ptyd to a console: `conlist` runs in a short-lived child process
 //! (`termpocket-ptyd conlist <pid>`), so a console that goes away can only end that helper.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -120,7 +123,11 @@ pub(crate) fn start_ms(s: &str) -> Option<u64> {
 
 /// The base name of a process or path, lowercased, without `.exe`.
 pub(crate) fn base_name(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_lowercase();
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .to_lowercase();
     match base.strip_suffix(".exe") {
         Some(b) => b.to_string(),
         None => base,
@@ -149,7 +156,12 @@ pub(crate) fn busy_in(t: &ProcTable, shell_pid: u32) -> (bool, Vec<String>) {
 fn program_names(kids: &[ProcInfo]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for k in kids {
-        let name = k.name.rsplit(['/', '\\']).next().unwrap_or(&k.name).to_string();
+        let name = k
+            .name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&k.name)
+            .to_string();
         if !name.is_empty() && !out.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
             out.push(name);
         }
@@ -375,7 +387,10 @@ mod os {
     }
 
     fn utf16(bytes: &[u8]) -> Vec<u16> {
-        bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+        bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
     }
 
     /// ProcessParameters of a 64-bit process (WoW64 processes are skipped: other offsets).
@@ -412,7 +427,12 @@ mod os {
             let name = String::from_utf16_lossy(raw.get(..len).unwrap_or(&[]));
             let pid = entry.th32ProcessID;
             let start = tp_ipc::util::process_start(pid).unwrap_or_default();
-            out.push(ProcInfo { pid, ppid: entry.th32ParentProcessID, name, start });
+            out.push(ProcInfo {
+                pid,
+                ppid: entry.th32ParentProcessID,
+                name,
+                start,
+            });
             // SAFETY: as above.
             ok = unsafe { Process32NextW(snap.0, &mut entry) }.is_ok();
         }
@@ -430,7 +450,12 @@ mod os {
         for _ in 0..3 {
             let mut buf = vec![0u64; words];
             let len = u32::try_from(words * 8).ok()?;
-            match query(&h, ProcessCommandLineInformation, buf.as_mut_ptr().cast(), len) {
+            match query(
+                &h,
+                ProcessCommandLineInformation,
+                buf.as_mut_ptr().cast(),
+                len,
+            ) {
                 Some(_) => {
                     let base = buf.as_ptr() as usize;
                     // SAFETY: `buf` is a live allocation of `words * 8` bytes.
@@ -519,7 +544,11 @@ mod os {
     use super::ProcInfo;
 
     fn cstr(chars: &[libc::c_char]) -> String {
-        let bytes: Vec<u8> = chars.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        let bytes: Vec<u8> = chars
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
@@ -563,7 +592,12 @@ mod os {
                 name = cstr(&info.pbi_comm);
             }
             let start = format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec);
-            out.push(ProcInfo { pid, ppid: info.pbi_ppid, name, start });
+            out.push(ProcInfo {
+                pid,
+                ppid: info.pbi_ppid,
+                name,
+                start,
+            });
         }
         Ok(out)
     }
@@ -583,7 +617,14 @@ mod os {
         let mut size: libc::size_t = 0;
         // SAFETY: a null buffer asks for the size only.
         let rc = unsafe {
-            libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0)
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
         };
         if rc != 0 || size < 4 {
             return None;
@@ -615,7 +656,11 @@ mod os {
         }
         let mut strings = Vec::new();
         while i < buf.len() {
-            let end = buf.get(i..)?.iter().position(|&b| b == 0).map_or(buf.len(), |p| i + p);
+            let end = buf
+                .get(i..)?
+                .iter()
+                .position(|&b| b == 0)
+                .map_or(buf.len(), |p| i + p);
             let s = String::from_utf8_lossy(buf.get(i..end)?).into_owned();
             if s.is_empty() && strings.len() >= argc {
                 break;
@@ -697,7 +742,12 @@ mod tests {
     use super::*;
 
     fn p(pid: u32, ppid: u32, name: &str, start: &str) -> ProcInfo {
-        ProcInfo { pid, ppid, name: name.into(), start: start.into() }
+        ProcInfo {
+            pid,
+            ppid,
+            name: name.into(),
+            start: start.into(),
+        }
     }
 
     #[test]
@@ -735,9 +785,22 @@ mod tests {
     #[test]
     fn command_line_split() {
         let v = split_command_line(r#""C:\Program Files\node.exe" a "b c" d\"e f\\"g h" \\\\"#);
-        assert_eq!(v, vec![r"C:\Program Files\node.exe", "a", "b c", "d\"e", r"f\g h", r"\\\\"]);
+        assert_eq!(
+            v,
+            vec![
+                r"C:\Program Files\node.exe",
+                "a",
+                "b c",
+                "d\"e",
+                r"f\g h",
+                r"\\\\"
+            ]
+        );
         let v = split_command_line("cmd.exe /d /s /c \"claude.cmd --resume x\"");
-        assert_eq!(v, vec!["cmd.exe", "/d", "/s", "/c", "claude.cmd --resume x"]);
+        assert_eq!(
+            v,
+            vec!["cmd.exe", "/d", "/s", "/c", "claude.cmd --resume x"]
+        );
         assert_eq!(split_command_line("a \"\" b"), vec!["a", "", "b"]);
     }
 
@@ -753,7 +816,9 @@ mod tests {
     #[test]
     fn descendants_include_a_spawned_child() {
         let mut child = if cfg!(windows) {
-            std::process::Command::new("cmd").args(["/c", "ping -n 5 127.0.0.1 >NUL"]).spawn()
+            std::process::Command::new("cmd")
+                .args(["/c", "ping -n 5 127.0.0.1 >NUL"])
+                .spawn()
         } else {
             std::process::Command::new("sleep").arg("5").spawn()
         }

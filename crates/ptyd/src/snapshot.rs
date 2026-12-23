@@ -6,7 +6,10 @@
 //! after characters whose width xterm.js may count differently); when the alternate screen is
 //! active, the primary cursor, `?1049h` and the alternate rows; the scroll region; origin mode and
 //! the cursor; the pen and charset; the modes; the cursor style.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -1018,7 +1021,9 @@ mod tests {
                  \x1b]8;id=open;https://pc.example.com/z\x1b\\open";
         let mut a = fed(60, 5, &[s.as_bytes()]);
         let (_, snap) = check(&mut a, "osc 8");
-        assert!(snap.vt.contains("\x1b]8;id=a1;https://pc.example.com/x\x1b\\link"));
+        assert!(snap
+            .vt
+            .contains("\x1b]8;id=a1;https://pc.example.com/x\x1b\\link"));
     }
 
     fn claude_classic() -> String {

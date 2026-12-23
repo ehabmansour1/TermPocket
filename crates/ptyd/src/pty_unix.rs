@@ -3,7 +3,10 @@
 //! = DEL. The reader owns the master and polls it together with a wake socket: after the
 //! process exits, the waiter wakes the reader, which drains what is buffered and stops (a
 //! grandchild that keeps the slave open must not hold the session forever).
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::fs::File;
 use std::io::{self, Read, Write};

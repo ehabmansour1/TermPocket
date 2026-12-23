@@ -2,7 +2,10 @@
 //! `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`, no inherited handles and a
 //! Unicode environment block. On exit, `ClosePseudoConsole` runs on its own thread while the
 //! reader drains to EOF (Windows 10 blocks it until the output pipe is empty).
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::ffi::c_void;
 use std::fs::File;

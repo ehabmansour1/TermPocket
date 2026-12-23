@@ -6,7 +6,10 @@
 //! snapshot-plus-enqueue of an attach reply, which is what makes I2 hold. Lock order:
 //! session → hub → connection. Nothing under a session lock touches the disk: finished log
 //! segments, meta and snapshots go to the store writer thread.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -150,7 +153,10 @@ impl InputQ {
                             g.bytes = g.bytes.saturating_sub(c.len());
                             break c;
                         }
-                        g = q2.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g = q2
+                            .cv
+                            .wait(g)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                 };
                 if w.write_all(&chunk).and_then(|()| w.flush()).is_err() {
@@ -219,11 +225,17 @@ pub(crate) fn exit_lines(sid: &str, code: Option<i32>, signal: Option<i32>) -> (
         js(sid),
         opt_num(code)
     );
-    (format!("{head}}}"), format!("{head},\"signal\":{}}}", opt_num(signal)))
+    (
+        format!("{head}}}"),
+        format!("{head},\"signal\":{}}}", opt_num(signal)),
+    )
 }
 
 pub(crate) fn pid_line(sid: &str, pid: u32) -> String {
-    format!("{{\"t\":\"evt\",\"ev\":\"pid\",\"sid\":{},\"pid\":{pid}}}", js(sid))
+    format!(
+        "{{\"t\":\"evt\",\"ev\":\"pid\",\"sid\":{},\"pid\":{pid}}}",
+        js(sid)
+    )
 }
 
 pub(crate) fn removed_line(sid: &str) -> String {
@@ -467,8 +479,10 @@ impl Session {
             raw,
         });
         if !accepted {
-            ctx.log
-                .debug(&format!("store busy: {} output not persisted (a seq gap)", self.sid));
+            ctx.log.debug(&format!(
+                "store busy: {} output not persisted (a seq gap)",
+                self.sid
+            ));
         }
     }
 
@@ -483,8 +497,16 @@ impl Session {
             (st.meta.cols, st.meta.rows, st.meta.seq, st.meta.clean_end)
         };
         let history = ctx.store.history();
-        let snap = if history { store::read_snapshot(&self.dir) } else { None };
-        let segs = if history { store::read_history(&self.dir) } else { Vec::new() };
+        let snap = if history {
+            store::read_snapshot(&self.dir)
+        } else {
+            None
+        };
+        let segs = if history {
+            store::read_history(&self.dir)
+        } else {
+            Vec::new()
+        };
         let mut vt = Vt::new(cols, rows, HISTORY_LINES);
         let from = snap.as_ref().map_or(0, |s| s.seq);
         if let Some(s) = &snap {
@@ -567,8 +589,10 @@ impl Session {
         self.answer_replies(ctx, st);
         if st.vt.as_ref().is_some_and(Vt::poisoned) && !st.poison_logged {
             st.poison_logged = true;
-            ctx.log
-                .warn(&format!("vt: {} poisoned by a panic; serving raw", self.sid));
+            ctx.log.warn(&format!(
+                "vt: {} poisoned by a panic; serving raw",
+                self.sid
+            ));
         }
         // Sniffer: title, cwd, bell, synchronized output.
         let out = st.sniff.feed(text.as_bytes());
@@ -596,7 +620,9 @@ impl Session {
             self.write_meta(ctx, st);
         }
         // Coalescer (D27).
-        let quiet = st.last_out.is_none_or(|t| now.duration_since(t) >= COALESCE);
+        let quiet = st
+            .last_out
+            .is_none_or(|t| now.duration_since(t) >= COALESCE);
         st.last_out = Some(now);
         st.pending.push_str(text);
         if out.sync_open {
@@ -864,7 +890,8 @@ impl Session {
         match &st.backend {
             Backend::Pty(p) if !exited => {
                 if let Err(e) = p.resize(cols, rows) {
-                    ctx.log.debug(&format!("pty {}: resize failed: {e}", self.sid));
+                    ctx.log
+                        .debug(&format!("pty {}: resize failed: {e}", self.sid));
                 }
             }
             Backend::Proxy(up) if !exited => up.resize(cols, rows),
@@ -910,7 +937,11 @@ impl Session {
     // --------------------------------------------------------------------------------------------
 
     /// Starts the reader, waiter and input threads of a freshly spawned PTY.
-    pub(crate) fn attach_pty(self: &Arc<Self>, ctx: &Arc<Ctx>, parts: PtyParts) -> Result<(), String> {
+    pub(crate) fn attach_pty(
+        self: &Arc<Self>,
+        ctx: &Arc<Ctx>,
+        parts: PtyParts,
+    ) -> Result<(), String> {
         let PtyParts {
             proc,
             reader,
@@ -966,7 +997,11 @@ impl Session {
         reason: &str,
     ) -> bool {
         let ending = ctx.ending.load(Ordering::SeqCst) != 0;
-        let reason = if ending && reason == "exit" { "restart" } else { reason };
+        let reason = if ending && reason == "exit" {
+            "restart"
+        } else {
+            reason
+        };
         let real = matches!(reason, "exit" | "killed");
         let mut g = self.lock();
         let st = &mut *g;
@@ -1058,7 +1093,8 @@ fn read_loop(sess: &Arc<Session>, ctx: &Arc<Ctx>, mut reader: Box<dyn Read + Sen
             Err(_) => break,
         };
         let text = utf8.feed(buf.get(..n).unwrap_or_default());
-        let pushed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sess.push(ctx, &text)));
+        let pushed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sess.push(ctx, &text)));
         if pushed.is_err() {
             ctx.log
                 .error(&format!("pty {}: output pipeline panicked", sess.sid));
@@ -1077,7 +1113,10 @@ pub(crate) fn maintain(sess: &Arc<Session>, ctx: &Ctx) {
     let mut g = sess.lock();
     let st = &mut *g;
     let now = Instant::now();
-    if st.seg_opened.is_some_and(|t| now.duration_since(t) >= SEG_IDLE) {
+    if st
+        .seg_opened
+        .is_some_and(|t| now.duration_since(t) >= SEG_IDLE)
+    {
         sess.close_segment(ctx, st);
     }
     if viewer {
@@ -1134,11 +1173,20 @@ mod tests {
     fn event_lines_match_node() {
         let (v1, v2) = exit_lines("p3", Some(0), None);
         assert_eq!(v1, r#"{"t":"evt","ev":"exit","sid":"p3","exitCode":0}"#);
-        assert_eq!(v2, r#"{"t":"evt","ev":"exit","sid":"p3","exitCode":0,"signal":null}"#);
+        assert_eq!(
+            v2,
+            r#"{"t":"evt","ev":"exit","sid":"p3","exitCode":0,"signal":null}"#
+        );
         let (v1, _) = exit_lines("p3", None, Some(9));
         assert_eq!(v1, r#"{"t":"evt","ev":"exit","sid":"p3","exitCode":null}"#);
-        assert_eq!(pid_line("p1", 42), r#"{"t":"evt","ev":"pid","sid":"p1","pid":42}"#);
-        assert_eq!(removed_line("p9"), r#"{"t":"evt","ev":"removed","sid":"p9"}"#);
+        assert_eq!(
+            pid_line("p1", 42),
+            r#"{"t":"evt","ev":"pid","sid":"p1","pid":42}"#
+        );
+        assert_eq!(
+            removed_line("p9"),
+            r#"{"t":"evt","ev":"removed","sid":"p9"}"#
+        );
         assert_eq!(js("a\u{1b}\"\n\u{2028}"), "\"a\\u001b\\\"\\n\u{2028}\"");
     }
 

@@ -5,7 +5,10 @@
 //! to one writer thread through a queue. Small jobs are always accepted; segments are refused
 //! while 16 MiB of them are queued, and the gap shows up as a `startSeq` jump in the next
 //! segment (D7). A write error turns persistence off for that session (logged once).
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -221,19 +224,40 @@ pub(crate) trait StoreHooks: Send + Sync {
 
 pub(crate) enum Job {
     /// Atomic `meta.json` write (fsynced by `atomic_write`).
-    Meta { dir: PathBuf, bytes: Vec<u8> },
-    Snapshot { dir: PathBuf, bytes: Vec<u8> },
-    Segment { dir: PathBuf, start: u64, raw: Vec<u8> },
+    Meta {
+        dir: PathBuf,
+        bytes: Vec<u8>,
+    },
+    Snapshot {
+        dir: PathBuf,
+        bytes: Vec<u8>,
+    },
+    Segment {
+        dir: PathBuf,
+        start: u64,
+        raw: Vec<u8>,
+    },
     /// fsync every open log (and `F_FULLFSYNC` once on macOS when `full`), then signal.
-    Flush { full: bool, done: std::sync::mpsc::Sender<()> },
+    Flush {
+        full: bool,
+        done: std::sync::mpsc::Sender<()>,
+    },
     /// Truncate the inactive log of a live session (GC step 3).
-    DropInactive { dir: PathBuf },
+    DropInactive {
+        dir: PathBuf,
+    },
     /// Delete `log.*` and `snapshot.json` (history off, D9).
-    DropHistory { dir: PathBuf },
+    DropHistory {
+        dir: PathBuf,
+    },
     /// Close the handles of a session and delete its folder.
-    Remove { dir: PathBuf },
+    Remove {
+        dir: PathBuf,
+    },
     /// Close the handles of a session (unloaded, or no longer written by us).
-    Close { dir: PathBuf },
+    Close {
+        dir: PathBuf,
+    },
 }
 
 #[derive(Default)]
@@ -337,21 +361,28 @@ fn writer_loop(inner: &Inner, hooks: &dyn StoreHooks) {
                     }
                     break job;
                 }
-                q = inner.cv.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+                q = inner
+                    .cv
+                    .wait(q)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         };
         match job {
             Job::Meta { dir, bytes } => {
                 if dir.is_dir() {
                     if let Err(e) = atomic_write(&dir.join(META_FILE), &bytes) {
-                        inner.log.warn(&format!("store: meta of {}: {e}", uid_of(&dir)));
+                        inner
+                            .log
+                            .warn(&format!("store: meta of {}: {e}", uid_of(&dir)));
                     }
                 }
             }
             Job::Snapshot { dir, bytes } => {
                 if inner.history.load(Ordering::SeqCst) && dir.is_dir() {
                     if let Err(e) = atomic_write(&dir.join(SNAPSHOT_FILE), &bytes) {
-                        inner.log.warn(&format!("store: snapshot of {}: {e}", uid_of(&dir)));
+                        inner
+                            .log
+                            .warn(&format!("store: snapshot of {}: {e}", uid_of(&dir)));
                     }
                 }
             }
@@ -387,7 +418,9 @@ fn writer_loop(inner: &Inner, hooks: &dyn StoreHooks) {
                 failed.remove(&dir);
                 if let Err(e) = std::fs::remove_dir_all(&dir) {
                     if dir.exists() {
-                        inner.log.warn(&format!("store: cannot remove {}: {e}", uid_of(&dir)));
+                        inner
+                            .log
+                            .warn(&format!("store: cannot remove {}: {e}", uid_of(&dir)));
                     }
                 }
             }
@@ -417,9 +450,15 @@ fn full_fsync(_file: Option<&File>) {}
 /// Opens the log of a session for appending: picks the file holding the newest segment, cuts a
 /// torn tail off it (before the first append after a load, §4.3) and lists both files.
 fn open_log(dir: &Path, start: u64) -> Result<LogState, String> {
-    let decoded: Vec<Decoded> = LOG_FILES.iter().map(|f| read_log_file(&dir.join(f))).collect();
+    let decoded: Vec<Decoded> = LOG_FILES
+        .iter()
+        .map(|f| read_log_file(&dir.join(f)))
+        .collect();
     let newest = |d: &Decoded| d.segments.last().map(|(s, _)| *s);
-    let active = match (decoded.first().and_then(newest), decoded.get(1).and_then(newest)) {
+    let active = match (
+        decoded.first().and_then(newest),
+        decoded.get(1).and_then(newest),
+    ) {
         (Some(a), Some(b)) if b > a => 1,
         (None, Some(_)) => 1,
         _ => 0,
@@ -539,7 +578,10 @@ fn append(
 fn drop_inactive(hooks: &dyn StoreHooks, open: &mut HashMap<PathBuf, LogState>, dir: &Path) {
     let Some(st) = open.get_mut(dir) else {
         // Not written by this process yet: the file without the newest segment goes.
-        let decoded: Vec<Decoded> = LOG_FILES.iter().map(|f| read_log_file(&dir.join(f))).collect();
+        let decoded: Vec<Decoded> = LOG_FILES
+            .iter()
+            .map(|f| read_log_file(&dir.join(f)))
+            .collect();
         let newest = |d: &Decoded| d.segments.last().map(|(s, _)| *s).unwrap_or(0);
         let (a, b) = (
             decoded.first().map(newest).unwrap_or(0),
@@ -636,7 +678,10 @@ mod tests {
     impl StoreHooks for Hooks {
         fn snapshot_bytes(&self, _uid: &str) -> Option<Vec<u8>> {
             self.snaps.fetch_add(1, Ordering::SeqCst);
-            let present: Vec<bool> = LOG_FILES.iter().map(|f| self.dir.join(f).exists()).collect();
+            let present: Vec<bool> = LOG_FILES
+                .iter()
+                .map(|f| self.dir.join(f).exists())
+                .collect();
             lock(&self.order).push(format!("snapshot {present:?}"));
             Some(b"{\"v\":1,\"seq\":1}".to_vec())
         }
@@ -671,17 +716,31 @@ mod tests {
         store.start(hooks.clone()).unwrap();
         // A jump (D7): the next segment starts far past the last one.
         let jump = 8 * 1024 * 1024;
-        assert!(store.push(Job::Segment { dir: dir.clone(), start: jump, raw: b"after".to_vec() }));
+        assert!(store.push(Job::Segment {
+            dir: dir.clone(),
+            start: jump,
+            raw: b"after".to_vec()
+        }));
         assert!(store.flush(false, Duration::from_secs(10)));
         let segs = read_history(&dir);
-        assert_eq!(segs, vec![(0, b"before".to_vec()), (jump, b"after".to_vec())]);
+        assert_eq!(
+            segs,
+            vec![(0, b"before".to_vec()), (jump, b"after".to_vec())]
+        );
         // Rotation: incompressible data past the 4 KiB cap.
         let raw = noise(5000, 0x2545_f491);
-        assert!(store.push(Job::Segment { dir: dir.clone(), start: jump + 5, raw }));
+        assert!(store.push(Job::Segment {
+            dir: dir.clone(),
+            start: jump + 5,
+            raw
+        }));
         assert!(store.flush(false, Duration::from_secs(10)));
         assert_eq!(hooks.snaps.load(Ordering::SeqCst), 1);
         let order = lock(&hooks.order).clone();
-        let snap_at = order.iter().position(|s| s.starts_with("snapshot")).unwrap();
+        let snap_at = order
+            .iter()
+            .position(|s| s.starts_with("snapshot"))
+            .unwrap();
         let logs_at = order.iter().rposition(|s| s.starts_with("logs")).unwrap();
         assert!(snap_at < logs_at, "{order:?}");
         // The snapshot was taken while log.1 did not exist yet (written before the switch).
@@ -694,9 +753,15 @@ mod tests {
 
     #[test]
     fn snapshot_file_order() {
-        let s = SnapshotFile { v: 1, seq: 3, ..SnapshotFile::default() };
+        let s = SnapshotFile {
+            v: 1,
+            seq: 3,
+            ..SnapshotFile::default()
+        };
         let text = serde_json::to_string(&s).unwrap();
-        assert!(text.starts_with("{\"v\":1,\"seq\":3,\"cols\":0,\"rows\":0,\"alt\":false,\"cursor\":"));
+        assert!(
+            text.starts_with("{\"v\":1,\"seq\":3,\"cols\":0,\"rows\":0,\"alt\":false,\"cursor\":")
+        );
         assert!(text.ends_with("\"lines\":0,\"title\":\"\",\"vt\":\"\"}"));
     }
 }

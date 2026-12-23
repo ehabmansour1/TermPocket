@@ -12,7 +12,10 @@
 //! As in `ptyhost.js`, a value that starts with `--` reads as `"true"`, and numbers use JS
 //! `Number(x) || default`. `--test-*` flags are ignored without `--test`. `--home` and `--data`
 //! are required: ptyd never derives the user's real folders by itself.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::path::PathBuf;
 

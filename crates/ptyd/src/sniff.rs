@@ -3,7 +3,10 @@
 //! outside OSC strings (attention) and DEC 2026 synchronized-update blocks.
 //!
 //! It keeps its own parser state, so an escape sequence split across two reads is still seen.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::time::{Duration, Instant};
 

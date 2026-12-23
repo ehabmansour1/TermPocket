@@ -205,7 +205,11 @@ mod win {
         let host_in_job = in_job(unsafe { GetCurrentProcess() });
         let mut why = Vec::new();
         // Breaking away is tried only when this process runs in a job itself.
-        let tries: &[bool] = if host_in_job { &[false, true] } else { &[false] };
+        let tries: &[bool] = if host_in_job {
+            &[false, true]
+        } else {
+            &[false]
+        };
         for &breakaway in tries {
             match create(&line, cwd, breakaway) {
                 Ok(Some(launched)) => return Ok(launched),
@@ -435,7 +439,9 @@ mod win {
             };
             let params = signature.SpawnInstance(0).map_err(text)?;
             let command = VARIANT::from(BSTR::from(line));
-            params.Put(w!("CommandLine"), 0, &command, 0).map_err(text)?;
+            params
+                .Put(w!("CommandLine"), 0, &command, 0)
+                .map_err(text)?;
             let folder = VARIANT::from(BSTR::from(dir));
             params
                 .Put(w!("CurrentDirectory"), 0, &folder, 0)

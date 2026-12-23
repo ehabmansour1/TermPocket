@@ -5,7 +5,10 @@
 //! It is held only while ptyd is primary (not draining) and no live Node host owns
 //! `ptyhost.json` (the `assertInfoFileFree` rule); a stale file is replaced. The file is removed on
 //! exit or on `adoptedBy`, only if its secret is still ours.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -102,11 +105,14 @@ fn step(ctx: &Arc<Ctx>, last_fail: &mut Option<u64>) {
     match take(ctx, &pipe, &file) {
         Ok(()) => {
             *last_fail = None;
-            ctx.log.info(&format!("legacy: serving old clients on {pipe}"));
+            ctx.log
+                .info(&format!("legacy: serving old clients on {pipe}"));
         }
         Err(e) => {
             if last_fail.is_none() {
-                ctx.log.warn(&format!("legacy: cannot hold {pipe}: {e}; retrying every minute"));
+                ctx.log.warn(&format!(
+                    "legacy: cannot hold {pipe}: {e}; retrying every minute"
+                ));
             }
             *last_fail = Some(now);
         }
@@ -130,8 +136,16 @@ fn take(ctx: &Arc<Ctx>, pipe: &str, file: &Path) -> Result<(), String> {
     if !info::read_legacy(file).is_some_and(|cur| cur.secret == secret) {
         return Err("ptyhost.json was taken by another host".into());
     }
-    let task = ctx.rt.spawn(crate::server::accept_loop(Arc::clone(ctx), listener, secret.clone()));
-    *lock(&FACE) = Some(Face { task, secret, file: file.to_path_buf() });
+    let task = ctx.rt.spawn(crate::server::accept_loop(
+        Arc::clone(ctx),
+        listener,
+        secret.clone(),
+    ));
+    *lock(&FACE) = Some(Face {
+        task,
+        secret,
+        file: file.to_path_buf(),
+    });
     Ok(())
 }
 
@@ -155,7 +169,10 @@ mod tests {
         let own = 100;
         assert!(may_take(None, own), "no file");
         assert!(may_take(Some((own, true)), own), "our own file");
-        assert!(!may_take(Some((200, true)), own), "a live foreign host (another pipe) → refuse");
+        assert!(
+            !may_take(Some((200, true)), own),
+            "a live foreign host (another pipe) → refuse"
+        );
         assert!(may_take(Some((200, false)), own), "stale file → replaced");
     }
 
@@ -171,7 +188,10 @@ mod tests {
         let owner = current_owner(&file);
         assert_eq!(owner, Some((2_147_483_646, false)));
         assert!(may_take(owner, std::process::id()));
-        let live = format!(r#"{{"pid": {}, "pipe": "p", "secret": "s", "startedAt": 1, "version": "1.0.0", "protocol": 1}}"#, std::process::id());
+        let live = format!(
+            r#"{{"pid": {}, "pipe": "p", "secret": "s", "startedAt": 1, "version": "1.0.0", "protocol": 1}}"#,
+            std::process::id()
+        );
         std::fs::write(&file, live).unwrap();
         assert!(may_take(current_owner(&file), std::process::id()));
         assert!(!may_take(current_owner(&file), std::process::id() + 1));

@@ -1,6 +1,9 @@
 //! Requests on the terminal-host pipe: every v1 op exactly as `ptycore.js`/`ptyhost.js` answer
 //! it (§3.1), and the v2 ops of §3.4 on connections that negotiated `protocol: 2`.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::sync::Arc;
 
@@ -245,7 +248,14 @@ pub(crate) async fn dispatch(ctx: &Arc<Ctx>, conn: &Arc<Conn>, msg: Value) {
             if if_idle {
                 let (_, live, _, _) = ctx.reg.counts();
                 if live > 0 || ctx.hub.count() > 1 {
-                    reply(ctx, conn, id.as_ref(), &op, Err("pty host is busy".into()), false);
+                    reply(
+                        ctx,
+                        conn,
+                        id.as_ref(),
+                        &op,
+                        Err("pty host is busy".into()),
+                        false,
+                    );
                     return;
                 }
             }
@@ -346,7 +356,10 @@ fn run_blocking(ctx: &Arc<Ctx>, conn: &Arc<Conn>, op: &str, a: &Value) -> OpResu
                 _ => {}
             }
             // `historyOnDisk` absent → true (§3.4).
-            p.history_on_disk = a.get("historyOnDisk").and_then(Value::as_bool).unwrap_or(true);
+            p.history_on_disk = a
+                .get("historyOnDisk")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             crate::dormant::write_policy(&ctx.opts.data, p)?;
             let on = p.history_on_disk && !ctx.opts.no_history;
             if ctx.store.history() != on {
@@ -532,12 +545,16 @@ mod tests {
             rt.handle().clone(),
             fake_spawn,
         );
-        ctx.store.start(Arc::new(Hooks(Arc::downgrade(&ctx)))).unwrap();
+        ctx.store
+            .start(Arc::new(Hooks(Arc::downgrade(&ctx))))
+            .unwrap();
         (rt, ctx, root)
     }
 
     fn lines(out: &str) -> Vec<Value> {
-        out.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        out.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
     }
 
     #[test]
@@ -563,11 +580,31 @@ mod tests {
         // A failed start and the exact v1 errors.
         let bad = json!({"id": "x", "op": "spawn", "shell": "missing"});
         rt.block_on(dispatch(&ctx, &conn, bad));
-        rt.block_on(dispatch(&ctx, &conn, json!({"id": 2, "op": "input", "sid": "p9", "d": "x"})));
-        rt.block_on(dispatch(&ctx, &conn, json!({"id": 3, "op": "input", "sid": "p1"})));
-        rt.block_on(dispatch(&ctx, &conn, json!({"id": 4, "op": "input", "sid": "p1", "d": "x"})));
-        rt.block_on(dispatch(&ctx, &conn, json!({"id": 5, "op": "resize", "sid": "p1", "cols": "x", "rows": 3})));
-        rt.block_on(dispatch(&ctx, &conn, json!({"id": 6, "op": "sub", "sid": "p1"})));
+        rt.block_on(dispatch(
+            &ctx,
+            &conn,
+            json!({"id": 2, "op": "input", "sid": "p9", "d": "x"}),
+        ));
+        rt.block_on(dispatch(
+            &ctx,
+            &conn,
+            json!({"id": 3, "op": "input", "sid": "p1"}),
+        ));
+        rt.block_on(dispatch(
+            &ctx,
+            &conn,
+            json!({"id": 4, "op": "input", "sid": "p1", "d": "x"}),
+        ));
+        rt.block_on(dispatch(
+            &ctx,
+            &conn,
+            json!({"id": 5, "op": "resize", "sid": "p1", "cols": "x", "rows": 3}),
+        ));
+        rt.block_on(dispatch(
+            &ctx,
+            &conn,
+            json!({"id": 6, "op": "sub", "sid": "p1"}),
+        ));
         rt.block_on(dispatch(&ctx, &conn, json!({"op": "nope"})));
         let out = lines(&conn.take_output());
         let errs: Vec<&str> = out.iter().filter_map(|l| l["e"].as_str()).collect();
@@ -617,7 +654,10 @@ mod tests {
 
     #[test]
     fn res_lines() {
-        assert_eq!(res_ok(&json!(1), "true"), r#"{"t":"res","id":1,"ok":true,"r":true}"#);
+        assert_eq!(
+            res_ok(&json!(1), "true"),
+            r#"{"t":"res","id":1,"ok":true,"r":true}"#
+        );
         assert_eq!(
             res_err(&json!("a"), "no such session: p1"),
             r#"{"t":"res","id":"a","ok":false,"e":"no such session: p1"}"#
@@ -625,13 +665,19 @@ mod tests {
         assert!(!truthy(Some(&json!(0))));
         assert!(!truthy(Some(&json!(""))));
         assert!(truthy(Some(&json!("C:\\"))));
-        let r = spawn_req(&json!({"shell": "", "args": "-l", "cwd": 0, "rows": 9999, "mirrorWindowId": ""}), false);
+        let r = spawn_req(
+            &json!({"shell": "", "args": "-l", "cwd": 0, "rows": 9999, "mirrorWindowId": ""}),
+            false,
+        );
         assert_eq!(r.shell, None);
         assert_eq!(r.args, ArgsSpec::Line("-l".to_string()));
         assert_eq!(r.rows, 500);
         assert_eq!(r.cols, 120);
         assert_eq!(r.mirror_window_id, None);
-        let r = spawn_req(&json!({"profile": "claude", "shell": "bash", "env": {"A": "1"}}), true);
+        let r = spawn_req(
+            &json!({"profile": "claude", "shell": "bash", "env": {"A": "1"}}),
+            true,
+        );
         assert_eq!(r.profile, Profile::Claude);
         assert_eq!(r.shell, None);
         assert!(matches!(r.env, EnvSpec::Fresh(ref v) if v.is_empty()));

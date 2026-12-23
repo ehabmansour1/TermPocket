@@ -4,7 +4,10 @@
 //! decides whether a terminal comes back. The end-session hook marks held sessions before the
 //! shells are killed at a shutdown or sign-out: Windows, a hidden top-level window that sees
 //! `WM_QUERYENDSESSION`/`WM_ENDSESSION`; macOS, SIGTERM read on a thread through a self-pipe.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 /// Two boot ids are the same boot when their boot times differ by at most this (a clock
 /// correction at logon moves `now − ticks`).
@@ -91,7 +94,9 @@ mod os {
             return;
         }
         // Best effort (§5.1): without the window, a shutdown is labelled "crash" and still restored.
-        let _ = std::thread::Builder::new().name("tp-ptyd-endsession".into()).spawn(run);
+        let _ = std::thread::Builder::new()
+            .name("tp-ptyd-endsession".into())
+            .spawn(run);
     }
 
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -188,7 +193,14 @@ mod os {
         let tv_ptr: *mut libc::timeval = &mut tv;
         // SAFETY: the buffer is `size` bytes of our own memory.
         let rc = unsafe {
-            libc::sysctl(mib.as_mut_ptr(), 2, tv_ptr.cast(), &mut size, std::ptr::null_mut(), 0)
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                tv_ptr.cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
         };
         if rc != 0 {
             return "m0".into();
@@ -220,24 +232,26 @@ mod os {
             unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
         }
         TERM_FD.store(write_fd, Ordering::Relaxed);
-        let spawned = std::thread::Builder::new().name("tp-ptyd-sigterm".into()).spawn(move || {
-            let mut b = [0u8; 1];
-            loop {
-                // SAFETY: reading one byte into our own buffer.
-                let n = unsafe { libc::read(read_fd, b.as_mut_ptr().cast(), 1) };
-                if n == 1 {
-                    break;
+        let spawned = std::thread::Builder::new()
+            .name("tp-ptyd-sigterm".into())
+            .spawn(move || {
+                let mut b = [0u8; 1];
+                loop {
+                    // SAFETY: reading one byte into our own buffer.
+                    let n = unsafe { libc::read(read_fd, b.as_mut_ptr().cast(), 1) };
+                    if n == 1 {
+                        break;
+                    }
+                    if n == 0 {
+                        return;
+                    }
                 }
-                if n == 0 {
-                    return;
+                if let Some(h) = HOOKS.get() {
+                    super::run_guarded(h.query.as_ref());
+                    super::run_guarded(h.end.as_ref());
                 }
-            }
-            if let Some(h) = HOOKS.get() {
-                super::run_guarded(h.query.as_ref());
-                super::run_guarded(h.end.as_ref());
-            }
-            std::process::exit(0);
-        });
+                std::process::exit(0);
+            });
         if spawned.is_err() {
             return;
         }

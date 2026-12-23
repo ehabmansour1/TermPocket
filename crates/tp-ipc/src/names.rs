@@ -57,7 +57,11 @@ pub fn node_legacy_pipe_for(config_dir: &str, user: &str) -> String {
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let dir = if config_dir.is_empty() { "." } else { config_dir };
+    let dir = if config_dir.is_empty() {
+        "."
+    } else {
+        config_dir
+    };
     let resolved = node_path_resolve(dir, &cwd);
     let h = h16(user, &resolved);
     if cfg!(windows) {
@@ -286,8 +290,14 @@ mod tests {
             assert!(a.len() <= SOCKET_PATH_MAX || a.contains("tp-ptyd-2.0.0-"));
         }
         let base = Path::new("/data");
-        assert_eq!(ptyd_info(base, "2.0.0"), base.join("ptyd").join("ptyd-2.0.0.json"));
-        assert_eq!(ptyd_lock(base, "2.0.0"), base.join("ptyd").join("ptyd-2.0.0.lock"));
+        assert_eq!(
+            ptyd_info(base, "2.0.0"),
+            base.join("ptyd").join("ptyd-2.0.0.json")
+        );
+        assert_eq!(
+            ptyd_lock(base, "2.0.0"),
+            base.join("ptyd").join("ptyd-2.0.0.lock")
+        );
         assert!(!current_user().is_empty());
     }
 }

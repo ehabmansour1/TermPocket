@@ -5,7 +5,10 @@
 //!
 //! Text typed into a shell is injection-checked: ids must be UUIDs, control characters drop a
 //! flag, and a shell we cannot quote for gets nothing typed (R20).
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -71,7 +74,13 @@ const CARRIED: [(&str, bool); 11] = [
 ];
 
 /// argv of a non-interactive Claude (print mode, SDK children).
-const NON_INTERACTIVE: [&str; 5] = ["-p", "--print", "--output-format", "--input-format", "--sdk-url"];
+const NON_INTERACTIVE: [&str; 5] = [
+    "-p",
+    "--print",
+    "--output-format",
+    "--input-format",
+    "--sdk-url",
+];
 
 /// `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$` after lowercasing.
 pub(crate) fn valid_uuid(s: &str) -> Option<String> {
@@ -79,7 +88,10 @@ pub(crate) fn valid_uuid(s: &str) -> Option<String> {
     let groups: Vec<&str> = l.split('-').collect();
     let lens = [8, 4, 4, 4, 12];
     let ok = groups.len() == 5
-        && groups.iter().zip(lens).all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()));
+        && groups
+            .iter()
+            .zip(lens)
+            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()));
     ok.then_some(l)
 }
 
@@ -93,7 +105,10 @@ fn flag_of(arg: &str) -> &str {
 
 /// The Claude arguments of a process's argv: after the `cli.js` for `node …`, else after argv[0].
 fn claude_args(argv: &[String]) -> &[String] {
-    let pos = argv.iter().position(|a| is_claude_script(a)).map_or(1, |p| p + 1);
+    let pos = argv
+        .iter()
+        .position(|a| is_claude_script(a))
+        .map_or(1, |p| p + 1);
     argv.get(pos..).unwrap_or(&[])
 }
 
@@ -109,7 +124,9 @@ fn is_claude(p: &ProcInfo, argv: &[String], image: Option<&Path>) -> bool {
         return true;
     }
     let versions = "/.local/share/claude/versions/";
-    let image = image.map(|i| i.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let image = image
+        .map(|i| i.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
     if image.contains(versions) || first.replace('\\', "/").contains(versions) {
         return true;
     }
@@ -124,7 +141,10 @@ fn interactive(args: &[String]) -> bool {
 /// A process between the shell and Claude that only starts Claude.
 fn is_launcher(p: &ProcInfo, argv: &[String]) -> bool {
     match procs::base_name(&p.name).as_str() {
-        "cmd" => argv.iter().skip(1).any(|a| a.to_lowercase().contains("claude")),
+        "cmd" => argv
+            .iter()
+            .skip(1)
+            .any(|a| a.to_lowercase().contains("claude")),
         "node" | "npx" | "bun" | "bunx" | "env" => true,
         "sh" | "bash" | "zsh" => argv.iter().any(|a| a == "-c"),
         _ => false,
@@ -243,7 +263,9 @@ fn user_quit_between(hook_text: &str, seen_at: u64, ending_at: u64) -> bool {
     };
     v.get("event").and_then(Value::as_str) == Some("SessionEnd")
         && v.get("reason").and_then(Value::as_str) == Some("prompt_input_exit")
-        && v.get("at").and_then(Value::as_u64).is_some_and(|at| at >= seen_at && at < ending_at)
+        && v.get("at")
+            .and_then(Value::as_u64)
+            .is_some_and(|at| at >= seen_at && at < ending_at)
 }
 
 fn sticky_applies(seen_at: u64, ending_at: u64) -> bool {
@@ -255,7 +277,10 @@ fn sticky_applies(seen_at: u64, ending_at: u64) -> bool {
 pub(crate) fn detect(t: &ProcTable, shell_pid: u32, session_dir: &Path) -> Option<ClaudeState> {
     let mut argv_cache: HashMap<u32, Vec<String>> = HashMap::new();
     let mut argv_of = |pid: u32| -> Vec<String> {
-        argv_cache.entry(pid).or_insert_with(|| procs::command_line(pid).unwrap_or_default()).clone()
+        argv_cache
+            .entry(pid)
+            .or_insert_with(|| procs::command_line(pid).unwrap_or_default())
+            .clone()
     };
     for k in t.descendants(shell_pid) {
         let argv = argv_of(k.pid);
@@ -335,7 +360,10 @@ fn parse_hook(text: &str, start_ms: u64) -> Option<Hook> {
     }
     match v.get("event").and_then(Value::as_str)? {
         "SessionStart" => {
-            let id = v.get("sessionId").and_then(Value::as_str).and_then(valid_uuid)?;
+            let id = v
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .and_then(valid_uuid)?;
             let cwd = v.get("cwd").and_then(Value::as_str).map(PathBuf::from);
             Some(Hook::Start { id, cwd })
         }
@@ -355,7 +383,8 @@ fn read_pid_file(k: &ProcInfo) -> Option<(String, Option<PathBuf>)> {
     }
     dirs.push(crate::cwd::home_dir().join(".claude"));
     dirs.iter().find_map(|d| {
-        let text = std::fs::read_to_string(d.join("sessions").join(format!("{}.json", k.pid))).ok()?;
+        let text =
+            std::fs::read_to_string(d.join("sessions").join(format!("{}.json", k.pid))).ok()?;
         parse_pid_file(&text, k)
     })
 }
@@ -379,7 +408,10 @@ fn parse_pid_file(text: &str, k: &ProcInfo) -> Option<(String, Option<PathBuf>)>
     if !fresh {
         return None;
     }
-    let id = v.get("sessionId").and_then(Value::as_str).and_then(valid_uuid)?;
+    let id = v
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .and_then(valid_uuid)?;
     let cwd = v.get("cwd").and_then(Value::as_str).map(PathBuf::from);
     Some((id, cwd))
 }
@@ -410,11 +442,18 @@ pub(crate) fn from_json(v: &Value) -> Option<ClaudeState> {
     let args = v
         .get("args")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     Some(ClaudeState {
         running: v.get("running").and_then(Value::as_bool)?,
-        session_id: v.get("sessionId").and_then(Value::as_str).and_then(valid_uuid),
+        session_id: v
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .and_then(valid_uuid),
         source,
         args,
         cwd: v.get("cwd").and_then(Value::as_str).map(PathBuf::from),
@@ -488,7 +527,11 @@ fn quoted_flags(kind: ShellKind, args: &[String]) -> Vec<String> {
 /// `"<exe>" hook claude --dir "<session dir>"`, one double-quoted string with `/` separators (R13).
 pub(crate) fn settings_json(exe: &Path, session_dir: &Path) -> Value {
     let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
-    let command = format!("\"{}\" hook claude --dir \"{}\"", slash(exe), slash(session_dir));
+    let command = format!(
+        "\"{}\" hook claude --dir \"{}\"",
+        slash(exe),
+        slash(session_dir)
+    );
     let entry = json!([{"hooks": [{"type": "command", "command": command}]}]);
     json!({"hooks": {"SessionStart": entry.clone(), "SessionEnd": entry}})
 }
@@ -554,7 +597,9 @@ pub(crate) fn resume_line(
 /// `<dir>/claude.json`. Always exits 0 and never writes to stdout: a hook must not disturb Claude.
 pub(crate) fn run_hook(args: &[String]) -> i32 {
     let mut input = String::new();
-    let _ = std::io::stdin().take(MAX_HOOK_INPUT).read_to_string(&mut input);
+    let _ = std::io::stdin()
+        .take(MAX_HOOK_INPUT)
+        .read_to_string(&mut input);
     let _ = write_hook(args, &input, tp_ipc::util::now_ms());
     0
 }
@@ -606,7 +651,12 @@ mod tests {
     }
 
     fn proc_(pid: u32, ppid: u32, name: &str, start: &str) -> ProcInfo {
-        ProcInfo { pid, ppid, name: name.into(), start: start.into() }
+        ProcInfo {
+            pid,
+            ppid,
+            name: name.into(),
+            start: start.into(),
+        }
     }
 
     #[test]
@@ -619,45 +669,114 @@ mod tests {
 
     #[test]
     fn argv_parsing() {
-        assert_eq!(argv_session_id(&strings(&["--session-id", ID])).as_deref(), Some(ID));
+        assert_eq!(
+            argv_session_id(&strings(&["--session-id", ID])).as_deref(),
+            Some(ID)
+        );
         assert_eq!(argv_session_id(&strings(&["-r", ID])).as_deref(), Some(ID));
-        assert_eq!(argv_session_id(&strings(&[&format!("--resume={ID}")])).as_deref(), Some(ID));
+        assert_eq!(
+            argv_session_id(&strings(&[&format!("--resume={ID}")])).as_deref(),
+            Some(ID)
+        );
         assert_eq!(argv_session_id(&strings(&["--continue"])), None);
         assert_eq!(argv_session_id(&strings(&["--resume"])), None);
         assert_eq!(argv_session_id(&strings(&["--resume", "not-a-uuid"])), None);
-        let node = strings(&["node", "C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js", "-r", ID]);
+        let node = strings(&[
+            "node",
+            "C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js",
+            "-r",
+            ID,
+        ]);
         assert_eq!(claude_args(&node), &strings(&["-r", ID])[..]);
-        assert_eq!(claude_args(&strings(&["claude", "--model", "opus"])), &strings(&["--model", "opus"])[..]);
+        assert_eq!(
+            claude_args(&strings(&["claude", "--model", "opus"])),
+            &strings(&["--model", "opus"])[..]
+        );
     }
 
     #[test]
     fn carried_flags_table() {
         let args = strings(&[
-            "--model", "opus", "--add-dir", "..", "--add-dir=../b", "--dangerously-skip-permissions",
-            "--verbose", "--permission-mode", "plan", "--mcp-config", "x.json", "--plugin-dir", "p",
-            "--agent", "a", "--allowedTools", "Bash", "--allowed-tools", "Edit", "--disallowedTools",
-            "Web", "--disallowed-tools", "Read", "--settings", "s.json", "--continue", "--model",
-            "bad\u{1b}[2J", "--agent", "x\ny", "--resume", ID,
+            "--model",
+            "opus",
+            "--add-dir",
+            "..",
+            "--add-dir=../b",
+            "--dangerously-skip-permissions",
+            "--verbose",
+            "--permission-mode",
+            "plan",
+            "--mcp-config",
+            "x.json",
+            "--plugin-dir",
+            "p",
+            "--agent",
+            "a",
+            "--allowedTools",
+            "Bash",
+            "--allowed-tools",
+            "Edit",
+            "--disallowedTools",
+            "Web",
+            "--disallowed-tools",
+            "Read",
+            "--settings",
+            "s.json",
+            "--continue",
+            "--model",
+            "bad\u{1b}[2J",
+            "--agent",
+            "x\ny",
+            "--resume",
+            ID,
         ]);
         let got = carried_flags(&args);
         assert_eq!(
             got,
             strings(&[
-                "--model", "opus", "--add-dir", "..", "--add-dir", "../b",
-                "--dangerously-skip-permissions", "--permission-mode", "plan", "--mcp-config", "x.json",
-                "--plugin-dir", "p", "--agent", "a", "--allowedTools", "Bash", "--allowed-tools", "Edit",
-                "--disallowedTools", "Web", "--disallowed-tools", "Read",
+                "--model",
+                "opus",
+                "--add-dir",
+                "..",
+                "--add-dir",
+                "../b",
+                "--dangerously-skip-permissions",
+                "--permission-mode",
+                "plan",
+                "--mcp-config",
+                "x.json",
+                "--plugin-dir",
+                "p",
+                "--agent",
+                "a",
+                "--allowedTools",
+                "Bash",
+                "--allowed-tools",
+                "Edit",
+                "--disallowedTools",
+                "Web",
+                "--disallowed-tools",
+                "Read",
             ])
         );
-        assert!(carried_flags(&strings(&["--model", "a\u{85}b"])).is_empty(), "C1 control");
+        assert!(
+            carried_flags(&strings(&["--model", "a\u{85}b"])).is_empty(),
+            "C1 control"
+        );
     }
 
     #[test]
     fn quoting_per_shell() {
         use ShellKind::*;
         assert_eq!(quote(PowerShell, "it's").as_deref(), Some("'it''s'"));
-        assert_eq!(quote(PowerShell, "a\u{2018}b\u{201B}").as_deref(), Some("'a\u{2018}\u{2018}b\u{201B}\u{201B}'"));
-        assert_eq!(quote(PowerShell, "a\u{2019}\u{201A}").as_deref(), Some("'a\u{2019}\u{2019}\u{201A}\u{201A}'"));
+        assert_eq!(
+            quote(PowerShell, "a\u{2018}b\u{201B}").as_deref(),
+            Some("'a\u{2018}\u{2018}b\u{201B}\u{201B}'")
+        );
+        assert_eq!(
+            quote(PowerShell, "a\u{2019}\u{201A}").as_deref(),
+            Some("'a\u{2019}\u{2019}\u{201A}\u{201A}'")
+        );
         assert_eq!(quote(Cmd, "C:\\a b").as_deref(), Some("\"C:\\a b\""));
         assert_eq!(quote(Cmd, "%PATH%"), None);
         assert_eq!(quote(Cmd, "a!b"), None);
@@ -668,7 +787,10 @@ mod tests {
         assert_eq!(quote(Fish, "a\\b"), None);
         assert_eq!(quote(Posix, "a\u{3}b"), None, "control characters");
         assert_eq!(quote(Other, "x"), None);
-        assert_eq!(shell_kind("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"), PowerShell);
+        assert_eq!(
+            shell_kind("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+            PowerShell
+        );
         assert_eq!(shell_kind("pwsh"), PowerShell);
         assert_eq!(shell_kind("CMD.EXE"), Cmd);
         assert_eq!(shell_kind("/bin/zsh"), Posix);
@@ -690,12 +812,22 @@ mod tests {
     #[test]
     fn resume_and_profile_lines() {
         let d = temp("lines");
-        let exe = PathBuf::from(if cfg!(windows) { r"C:\Users\A B\termpocket-ptyd.exe" } else { "/A B/ptyd" });
+        let exe = PathBuf::from(if cfg!(windows) {
+            r"C:\Users\A B\termpocket-ptyd.exe"
+        } else {
+            "/A B/ptyd"
+        });
         let st = ClaudeState {
             running: true,
             session_id: Some(ID.into()),
             source: "pidfile",
-            args: strings(&["--model", "opus", "--add-dir", "%TEMP%", "--dangerously-skip-permissions"]),
+            args: strings(&[
+                "--model",
+                "opus",
+                "--add-dir",
+                "%TEMP%",
+                "--dangerously-skip-permissions",
+            ]),
             cwd: None,
         };
         let line = resume_line(ShellKind::Cmd, &st, &d, &exe).unwrap();
@@ -706,18 +838,29 @@ mod tests {
         );
         let line = resume_line(ShellKind::PowerShell, &st, &d, &exe).unwrap();
         assert!(line.starts_with(&format!("claude --resume {ID} --model 'opus' --add-dir '%TEMP%' --dangerously-skip-permissions --settings '")));
-        assert!(resume_line(ShellKind::Other, &st, &d, &exe).is_none(), "unknown shell: nothing typed");
-        let bad = ClaudeState { session_id: Some("../etc".into()), ..st.clone() };
+        assert!(
+            resume_line(ShellKind::Other, &st, &d, &exe).is_none(),
+            "unknown shell: nothing typed"
+        );
+        let bad = ClaudeState {
+            session_id: Some("../etc".into()),
+            ..st.clone()
+        };
         assert!(resume_line(ShellKind::Posix, &bad, &d, &exe).is_none());
         let (line, id) = profile_line(ShellKind::Posix, &d, &exe).unwrap();
         assert!(valid_uuid(&id).is_some());
-        assert!(line.starts_with(&format!("claude --session-id {id} --settings '")) && line.ends_with("'\r"));
+        assert!(
+            line.starts_with(&format!("claude --session-id {id} --settings '"))
+                && line.ends_with("'\r")
+        );
         assert!(profile_line(ShellKind::Other, &d, &exe).is_err());
     }
 
     #[test]
     fn settings_shape() {
-        let exe = PathBuf::from(r"C:\Users\A B\AppData\Local\TermPocketData\runtime\ptyd-2.0.0\termpocket-ptyd.exe");
+        let exe = PathBuf::from(
+            r"C:\Users\A B\AppData\Local\TermPocketData\runtime\ptyd-2.0.0\termpocket-ptyd.exe",
+        );
         let dir = PathBuf::from(r"C:\Users\A B\AppData\Local\TermPocketData\sessions\abc");
         let v = settings_json(&exe, &dir);
         for ev in ["SessionStart", "SessionEnd"] {
@@ -742,51 +885,108 @@ mod tests {
             proc_(11, 10, "node.exe", "110"),
         ]);
         let claude_node = proc_(11, 10, "node.exe", "110");
-        let argv = strings(&["node", "/x/@anthropic-ai/claude-code/cli.js", "--model", "opus"]);
+        let argv = strings(&[
+            "node",
+            "/x/@anthropic-ai/claude-code/cli.js",
+            "--model",
+            "opus",
+        ]);
         assert!(is_claude(&claude_node, &argv, None));
         assert!(interactive(claude_args(&argv)));
-        for flag in ["-p", "--print", "--output-format=stream-json", "--input-format", "--sdk-url"] {
+        for flag in [
+            "-p",
+            "--print",
+            "--output-format=stream-json",
+            "--input-format",
+            "--sdk-url",
+        ] {
             let mut a = argv.clone();
             a.push(flag.into());
             assert!(!interactive(claude_args(&a)), "{flag}");
         }
-        assert!(!is_claude(&proc_(5, 1, "node.exe", "1"), &strings(&["node", "app.js"]), None));
+        assert!(!is_claude(
+            &proc_(5, 1, "node.exe", "1"),
+            &strings(&["node", "app.js"]),
+            None
+        ));
         let mac = Path::new("/Users/u/.local/share/claude/versions/2.1.357");
-        assert!(is_claude(&proc_(6, 1, "2.1.357", "1"), &strings(&["2.1.357"]), Some(mac)));
+        assert!(is_claude(
+            &proc_(6, 1, "2.1.357", "1"),
+            &strings(&["2.1.357"]),
+            Some(mac)
+        ));
         // Launchers: cmd running claude.cmd, sh -c; a dev server (node app.js) is not one.
-        assert!(is_launcher(&proc_(1, 0, "cmd.exe", "1"), &strings(&["cmd.exe", "/c", "claude.cmd"])));
-        assert!(!is_launcher(&proc_(1, 0, "cmd.exe", "1"), &strings(&["cmd.exe", "/c", "build.cmd"])));
-        assert!(is_launcher(&proc_(1, 0, "bash", "1"), &strings(&["bash", "-c", "claude"])));
-        assert!(!is_launcher(&proc_(1, 0, "python.exe", "1"), &strings(&["python", "x.py"])));
+        assert!(is_launcher(
+            &proc_(1, 0, "cmd.exe", "1"),
+            &strings(&["cmd.exe", "/c", "claude.cmd"])
+        ));
+        assert!(!is_launcher(
+            &proc_(1, 0, "cmd.exe", "1"),
+            &strings(&["cmd.exe", "/c", "build.cmd"])
+        ));
+        assert!(is_launcher(
+            &proc_(1, 0, "bash", "1"),
+            &strings(&["bash", "-c", "claude"])
+        ));
+        assert!(!is_launcher(
+            &proc_(1, 0, "python.exe", "1"),
+            &strings(&["python", "x.py"])
+        ));
         assert_eq!(t.chain_to(11, 10).map(|c| c.len()), Some(0));
     }
 
     #[test]
     fn hook_and_pid_file_parsing() {
         let start = 1_766_400_000_000u64;
-        let hook = format!(r#"{{"event":"SessionStart","sessionId":"{ID}","cwd":"/w","at":{}}}"#, start - 1000);
+        let hook = format!(
+            r#"{{"event":"SessionStart","sessionId":"{ID}","cwd":"/w","at":{}}}"#,
+            start - 1000
+        );
         assert!(matches!(parse_hook(&hook, start), Some(Hook::Start { .. })));
-        let old = format!(r#"{{"event":"SessionStart","sessionId":"{ID}","at":{}}}"#, start - 5000);
-        assert!(parse_hook(&old, start).is_none(), "written before this Claude started");
-        let end = format!(r#"{{"event":"SessionEnd","sessionId":"{ID}","reason":"other","at":{}}}"#, start + 10);
+        let old = format!(
+            r#"{{"event":"SessionStart","sessionId":"{ID}","at":{}}}"#,
+            start - 5000
+        );
+        assert!(
+            parse_hook(&old, start).is_none(),
+            "written before this Claude started"
+        );
+        let end = format!(
+            r#"{{"event":"SessionEnd","sessionId":"{ID}","reason":"other","at":{}}}"#,
+            start + 10
+        );
         assert!(matches!(parse_hook(&end, start), Some(Hook::End)));
 
         // Fixture with the keys Claude Code 2.1.357 writes.
         let (k, file) = if cfg!(windows) {
             let k = proc_(4242, 1, "claude.exe", "134100000000000000");
-            let f = format!(r#"{{"pid":4242,"sessionId":"{ID}","cwd":"C:\\w","startedAt":1766400000000,"procStart":"134100000000000000","version":"2.1.357","kind":"interactive","entrypoint":"cli","status":"idle","updatedAt":1766400000500}}"#);
+            let f = format!(
+                r#"{{"pid":4242,"sessionId":"{ID}","cwd":"C:\\w","startedAt":1766400000000,"procStart":"134100000000000000","version":"2.1.357","kind":"interactive","entrypoint":"cli","status":"idle","updatedAt":1766400000500}}"#
+            );
             (k, f)
         } else {
             let k = proc_(4242, 1, "claude", "1766400000.000000");
-            let f = format!(r#"{{"pid":4242,"sessionId":"{ID}","cwd":"/w","startedAt":1766400000100,"procStart":"x","version":"2.1.357","kind":"interactive","entrypoint":"cli","status":"busy","updatedAt":1766400000500}}"#);
+            let f = format!(
+                r#"{{"pid":4242,"sessionId":"{ID}","cwd":"/w","startedAt":1766400000100,"procStart":"x","version":"2.1.357","kind":"interactive","entrypoint":"cli","status":"busy","updatedAt":1766400000500}}"#
+            );
             (k, f)
         };
         let (id, cwd) = parse_pid_file(&file, &k).unwrap();
         assert_eq!(id, ID);
         assert!(cwd.is_some());
-        let other = ProcInfo { pid: 4243, ..k.clone() };
+        let other = ProcInfo {
+            pid: 4243,
+            ..k.clone()
+        };
         assert!(parse_pid_file(&file, &other).is_none(), "another pid");
-        let reused = ProcInfo { start: if cfg!(windows) { "134100000000000001".into() } else { "1766400100.000000".into() }, ..k };
+        let reused = ProcInfo {
+            start: if cfg!(windows) {
+                "134100000000000001".into()
+            } else {
+                "1766400100.000000".into()
+            },
+            ..k
+        };
         assert!(parse_pid_file(&file, &reused).is_none(), "pid reuse");
     }
 
@@ -794,33 +994,71 @@ mod tests {
     fn proc_start_check_against_our_own_process() {
         let me = std::process::id();
         let start = tp_ipc::util::process_start(me).unwrap();
-        let k = ProcInfo { pid: me, ppid: 0, name: "x".into(), start: start.clone() };
+        let k = ProcInfo {
+            pid: me,
+            ppid: 0,
+            name: "x".into(),
+            start: start.clone(),
+        };
         let ms = procs::start_ms(&start).unwrap();
-        let f = format!(r#"{{"pid":{me},"sessionId":"{ID}","procStart":"{start}","startedAt":{ms}}}"#);
+        let f =
+            format!(r#"{{"pid":{me},"sessionId":"{ID}","procStart":"{start}","startedAt":{ms}}}"#);
         assert!(parse_pid_file(&f, &k).is_some());
     }
 
     #[test]
     fn sticky_end_rule() {
         let d = PathBuf::from("sticky-test-session");
-        let st = ClaudeState { running: true, session_id: Some(ID.into()), source: "argv", args: vec![], cwd: None };
+        let st = ClaudeState {
+            running: true,
+            session_id: Some(ID.into()),
+            source: "argv",
+            args: vec![],
+            cwd: None,
+        };
         remember(&d, &st);
         let now = tp_ipc::util::now_ms();
-        assert_eq!(end_state(&d, None, now + 5_000), Some(st.clone()), "seen 5 s before ending");
-        assert_eq!(end_state(&d, None, now + 60_000), None, "seen long before ending");
-        let current = ClaudeState { session_id: None, ..st.clone() };
-        assert_eq!(end_state(&d, Some(current.clone()), now + 60_000), Some(current));
+        assert_eq!(
+            end_state(&d, None, now + 5_000),
+            Some(st.clone()),
+            "seen 5 s before ending"
+        );
+        assert_eq!(
+            end_state(&d, None, now + 60_000),
+            None,
+            "seen long before ending"
+        );
+        let current = ClaudeState {
+            session_id: None,
+            ..st.clone()
+        };
+        assert_eq!(
+            end_state(&d, Some(current.clone()), now + 60_000),
+            Some(current)
+        );
         assert!(sticky_applies(1000, 11_000));
         assert!(!sticky_applies(1000, 11_001));
         assert!(!sticky_applies(1000, 0));
         forget(&d);
         assert_eq!(end_state(&d, None, now), None);
         // The user quit Claude before the shutdown: the sticky state does not resume it.
-        let quit = format!(r#"{{"event":"SessionEnd","reason":"prompt_input_exit","at":{}}}"#, now + 2000);
+        let quit = format!(
+            r#"{{"event":"SessionEnd","reason":"prompt_input_exit","at":{}}}"#,
+            now + 2000
+        );
         assert!(user_quit_between(&quit, now, now + 5_000));
-        assert!(!user_quit_between(&quit, now, now + 500), "after ending began: shutdown, not the user");
-        assert!(!user_quit_between(&quit, now + 3000, now + 5_000), "Claude ran again after the quit");
-        let killed = format!(r#"{{"event":"SessionEnd","reason":"other","at":{}}}"#, now + 2000);
+        assert!(
+            !user_quit_between(&quit, now, now + 500),
+            "after ending began: shutdown, not the user"
+        );
+        assert!(
+            !user_quit_between(&quit, now + 3000, now + 5_000),
+            "Claude ran again after the quit"
+        );
+        let killed = format!(
+            r#"{{"event":"SessionEnd","reason":"other","at":{}}}"#,
+            now + 2000
+        );
         assert!(!user_quit_between(&killed, now, now + 5_000));
         assert!(!user_quit_between("", now, now + 5_000));
         let dir = std::env::temp_dir().join(format!("tp-ptyd-claude-quit-{}", std::process::id()));
@@ -840,12 +1078,15 @@ mod tests {
     fn hook_subcommand() {
         let d = temp("hook");
         let dir = d.to_string_lossy().replace('\\', "/");
-        let input = format!(r#"{{"session_id":"{ID}","transcript_path":"/t.jsonl","cwd":"/w","hook_event_name":"SessionStart","source":"startup"}}"#);
+        let input = format!(
+            r#"{{"session_id":"{ID}","transcript_path":"/t.jsonl","cwd":"/w","hook_event_name":"SessionStart","source":"startup"}}"#
+        );
         let args = strings(&["claude", "--dir", &dir]);
         assert!(write_hook(&args, &input, 5).is_none(), "no meta.json yet");
         std::fs::write(d.join("meta.json"), "{}").unwrap();
         assert!(write_hook(&args, &input, 5).is_some());
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(d.join(HOOK_FILE)).unwrap()).unwrap();
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(d.join(HOOK_FILE)).unwrap()).unwrap();
         assert_eq!(v["event"], "SessionStart");
         assert_eq!(v["sessionId"], ID);
         assert_eq!(v["at"], 5);
@@ -855,8 +1096,16 @@ mod tests {
         let bad = d.parent().unwrap().parent().unwrap().to_path_buf();
         std::fs::write(bad.join("meta.json"), "{}").unwrap();
         let _ = std::fs::remove_file(bad.join(HOOK_FILE));
-        assert!(write_hook(&strings(&["claude", "--dir", &bad.to_string_lossy()]), &input, 5).is_none());
-        assert!(!bad.join(HOOK_FILE).exists(), "a folder outside sessions/ gets nothing");
+        assert!(write_hook(
+            &strings(&["claude", "--dir", &bad.to_string_lossy()]),
+            &input,
+            5
+        )
+        .is_none());
+        assert!(
+            !bad.join(HOOK_FILE).exists(),
+            "a folder outside sessions/ gets nothing"
+        );
         let _ = std::fs::remove_dir_all(&bad);
     }
 }

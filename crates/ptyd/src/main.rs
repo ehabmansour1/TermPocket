@@ -4,7 +4,10 @@
 //! redirected handles (pipes, files).
 
 #![windows_subsystem = "windows"]
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 // One malformed escape sequence must never end every terminal: the VT model and every session
 // reader run inside catch_unwind, which needs unwinding (build with `--profile release-ptyd`).

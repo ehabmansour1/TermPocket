@@ -4,7 +4,10 @@
 //! last 1 MiB as chunks of valid UTF-8, each tagged with the seq of its first byte; a jump in
 //! seq (an unclean end, a paused log writer) shows up as a chunk that does not start where the
 //! previous one ended, and no delta ever spans it.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::collections::VecDeque;
 

@@ -224,7 +224,11 @@ mod tests {
         assert!(!path.exists());
 
         let legacy = dir.join("ptyhost.json");
-        std::fs::write(&legacy, b"\xEF\xBB\xBF{\"pid\":3,\"pipe\":\"q\",\"secret\":\"s\"}").unwrap();
+        std::fs::write(
+            &legacy,
+            b"\xEF\xBB\xBF{\"pid\":3,\"pipe\":\"q\",\"secret\":\"s\"}",
+        )
+        .unwrap();
         let read = read_legacy(&legacy).unwrap();
         assert_eq!((read.pid, read.protocol), (3, 1));
         std::fs::remove_dir_all(&dir).unwrap();

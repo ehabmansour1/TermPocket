@@ -9,7 +9,10 @@
 //! The scroll region is private inside alacritty, so a small second parser ([`Margins`]) mirrors
 //! alacritty's DECSTBM rules for the snapshot (§4.6 step 3). An [`OscGuard`] keeps both parsers'
 //! OSC buffers bounded.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, PoisonError};

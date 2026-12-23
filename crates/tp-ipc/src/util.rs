@@ -375,7 +375,10 @@ pub fn process_start(pid: u32) -> Option<String> {
 #[cfg(target_os = "macos")]
 pub fn process_start(pid: u32) -> Option<String> {
     let info = bsd_info(pid)?;
-    Some(format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec))
+    Some(format!(
+        "{}.{:06}",
+        info.pbi_start_tvsec, info.pbi_start_tvusec
+    ))
 }
 
 #[cfg(target_os = "macos")]

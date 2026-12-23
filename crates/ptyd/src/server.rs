@@ -1,7 +1,10 @@
 //! The ptyd process (§3.1-8): instance lock, pipe, info file, connections with the v1/v2
 //! handshake, the outbound queues (§3.7), and the background ticks (checkpoint, scan, GC,
 //! heartbeat, idle exit).
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -78,12 +81,18 @@ impl Conn {
         let pending = o.buf.len() + o.held.len() + o.inflight + line.len() + 1;
         if pending > OUT_CAP {
             drop(o);
-            self.log
-                .warn(&format!("connection {}: client too slow; closing it", self.id));
+            self.log.warn(&format!(
+                "connection {}: client too slow; closing it",
+                self.id
+            ));
             self.close_hard();
             return;
         }
-        let target = if o.paused && !now { &mut o.held } else { &mut o.buf };
+        let target = if o.paused && !now {
+            &mut o.held
+        } else {
+            &mut o.buf
+        };
         target.extend_from_slice(line.as_bytes());
         target.push(b'\n');
         drop(o);
@@ -233,16 +242,12 @@ impl Hub {
     /// Can a client answer terminal queries for this session (any v1 connection, or a v2
     /// connection subscribed to it)?
     pub(crate) fn viewer(&self, sid: &str) -> bool {
-        lock(&self.conns)
-            .iter()
-            .any(|c| !c.v2 || c.subscribed(sid))
+        lock(&self.conns).iter().any(|c| !c.v2 || c.subscribed(sid))
     }
 
     /// Is any v2 connection subscribed to this session?
     pub(crate) fn subscribed(&self, sid: &str) -> bool {
-        lock(&self.conns)
-            .iter()
-            .any(|c| c.v2 && c.subscribed(sid))
+        lock(&self.conns).iter().any(|c| c.v2 && c.subscribed(sid))
     }
 
     fn close_all(&self) {
@@ -341,7 +346,8 @@ async fn connection(ctx: Arc<Ctx>, stream: Stream, secret: Arc<str>) {
         let authm = read_msg(&mut rd, frame::PREAUTH_CAP).await?;
         let expected = auth::proof(&secret, auth::CLIENT_LABEL, &sn, &cn);
         let given = authm.get("proof").and_then(Value::as_str).unwrap_or("");
-        if authm.get("op").and_then(Value::as_str) != Some("auth") || !auth::ct_eq(&expected, given) {
+        if authm.get("op").and_then(Value::as_str) != Some("auth") || !auth::ct_eq(&expected, given)
+        {
             ctx.log.warn("pty host: client failed to authenticate");
             return None;
         }
@@ -423,12 +429,14 @@ fn prepare_sessions_dir(ctx: &Ctx) {
     let dir = ctx.sessions_dir();
     let fresh = !dir.exists();
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        ctx.log.error(&format!("cannot create the sessions folder: {e}"));
+        ctx.log
+            .error(&format!("cannot create the sessions folder: {e}"));
         return;
     }
     if fresh {
         if let Err(e) = util::protect_dir(&dir) {
-            ctx.log.warn(&format!("cannot protect the sessions folder: {e}"));
+            ctx.log
+                .warn(&format!("cannot protect the sessions folder: {e}"));
         }
         exclude_from_backup(&dir);
     }
@@ -576,7 +584,10 @@ pub(crate) fn run(args: &[String]) -> i32 {
         }
     };
     if let Err(e) = std::fs::create_dir_all(opts.data.join("ptyd")) {
-        eprintln!("termpocket-ptyd: cannot create {}: {e}", opts.data.display());
+        eprintln!(
+            "termpocket-ptyd: cannot create {}: {e}",
+            opts.data.display()
+        );
         return 1;
     }
     // The lock comes first: a second instance exits before it touches any session or upstream.
@@ -592,7 +603,11 @@ pub(crate) fn run(args: &[String]) -> i32 {
     if let Some(v1) = &opts.v1_info {
         if let Some(i) = info::read_legacy(v1) {
             if i.pid != std::process::id() && util::pid_alive(i.pid) {
-                log.error(&format!("{} belongs to the live host {}", v1.display(), i.pid));
+                log.error(&format!(
+                    "{} belongs to the live host {}",
+                    v1.display(),
+                    i.pid
+                ));
                 return 4;
             }
         }

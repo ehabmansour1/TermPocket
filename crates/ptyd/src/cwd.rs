@@ -1,7 +1,10 @@
 //! cwd sources (spec §4.7, D16): the PowerShell integration that writes `$PWD` to `<session>/cwd`,
 //! the process cwd (Windows PEB / macOS `proc_pidinfo`), and the folder a restore starts in.
 //! OSC 7 / 9;9 / 633 come from the sniffer (WP3); the registry keeps whichever source is newest.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +32,10 @@ pub(crate) fn probe_enabled() -> bool {
 
 /// Is `shell` Windows PowerShell or pwsh (basename, case-insensitive, `.exe` optional)?
 pub(crate) fn is_powershell(shell: &str) -> bool {
-    matches!(crate::procs::base_name(shell).as_str(), "powershell" | "pwsh")
+    matches!(
+        crate::procs::base_name(shell).as_str(),
+        "powershell" | "pwsh"
+    )
 }
 
 /// The default args with the PowerShell integration (§4.7): `-NoLogo -NoExit -Command <S>`.
@@ -38,7 +44,10 @@ pub(crate) fn integration_args(shell: &str, session_dir: &Path) -> Option<Vec<St
     if !is_powershell(shell) {
         return None;
     }
-    let file = session_dir.join(CWD_FILE).to_string_lossy().replace('\'', "''");
+    let file = session_dir
+        .join(CWD_FILE)
+        .to_string_lossy()
+        .replace('\'', "''");
     let script = format!(
         "$global:__tpF='{file}';$global:__tpL='';$global:__tpP=$function:prompt;\
          function global:prompt{{try{{$l=$executionContext.SessionState.Path.CurrentLocation;\
@@ -46,7 +55,12 @@ pub(crate) fn integration_args(shell: &str, session_dir: &Path) -> Option<Vec<St
          {{$global:__tpL=$l.ProviderPath;[IO.File]::WriteAllText($global:__tpF,$l.ProviderPath)}}}}\
          catch{{}};& $global:__tpP}}"
     );
-    Some(vec!["-NoLogo".into(), "-NoExit".into(), "-Command".into(), script])
+    Some(vec![
+        "-NoLogo".into(),
+        "-NoExit".into(),
+        "-Command".into(),
+        script,
+    ])
 }
 
 /// The validated current folder of a process: absolute, an existing directory, ≤ 32 767 units
@@ -111,7 +125,10 @@ pub(crate) fn restore_cwd(meta: &SessionMeta, session_dir: &Path) -> PathBuf {
 /// [`restore_cwd`] over the meta.json value (the dormant scan reads metas as JSON).
 pub(crate) fn restore_cwd_of(meta: &serde_json::Value, session_dir: &Path) -> PathBuf {
     let file = read_cwd_file(session_dir).map(|(d, _)| d);
-    let now = meta.get("cwdNow").and_then(|v| v.as_str()).map(str::to_string);
+    let now = meta
+        .get("cwdNow")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let start = meta.get("cwd").and_then(|v| v.as_str()).map(str::to_string);
     for c in [file, now, start].into_iter().flatten() {
         let p = PathBuf::from(&c);
@@ -148,12 +165,19 @@ mod tests {
 
     #[test]
     fn powershell_integration_string() {
-        let dir = PathBuf::from(if cfg!(windows) { r"C:\Users\O'Neil\x" } else { "/Users/O'Neil/x" });
+        let dir = PathBuf::from(if cfg!(windows) {
+            r"C:\Users\O'Neil\x"
+        } else {
+            "/Users/O'Neil/x"
+        });
         let args = integration_args("C:\\Windows\\PowerShell.EXE", &dir).unwrap();
         assert_eq!(&args[..3], &["-NoLogo", "-NoExit", "-Command"]);
         let s = &args[3];
         let file = dir.join(CWD_FILE).to_string_lossy().replace('\'', "''");
-        assert!(s.starts_with(&format!("$global:__tpF='{file}';$global:__tpL='';")), "{s}");
+        assert!(
+            s.starts_with(&format!("$global:__tpF='{file}';$global:__tpL='';")),
+            "{s}"
+        );
         assert!(s.contains("O''Neil"));
         assert!(!s.contains('"'));
         assert!(!s.contains('\n'));
@@ -169,8 +193,15 @@ mod tests {
         let ours = process_cwd(std::process::id()).unwrap();
         let std_cwd = std::env::current_dir().unwrap();
         let norm = |p: &Path| {
-            let s = p.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
-            if cfg!(windows) { s.to_lowercase() } else { s }
+            let s = p
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_string();
+            if cfg!(windows) {
+                s.to_lowercase()
+            } else {
+                s
+            }
         };
         let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         assert_eq!(norm(&real(&ours)), norm(&real(&std_cwd)));
@@ -189,7 +220,11 @@ mod tests {
         let meta = serde_json::json!({"cwd": c.to_string_lossy(), "cwdNow": b.to_string_lossy()});
         assert_eq!(restore_cwd_of(&meta, &session), b);
         std::fs::write(session.join(CWD_FILE), a.to_string_lossy().as_bytes()).unwrap();
-        assert_eq!(restore_cwd_of(&meta, &session), b, "a missing folder in the file is skipped");
+        assert_eq!(
+            restore_cwd_of(&meta, &session),
+            b,
+            "a missing folder in the file is skipped"
+        );
         std::fs::create_dir_all(&a).unwrap();
         assert_eq!(restore_cwd_of(&meta, &session), a);
         clear_cwd_file(&session);

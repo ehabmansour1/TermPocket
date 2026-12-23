@@ -175,7 +175,10 @@ mod tests {
         let mut long = vec![b'x'; PREAUTH_CAP];
         long.push(b'\n');
         let got = read_all(&long, PREAUTH_CAP);
-        assert_eq!(got[0].as_ref().unwrap().as_ref().unwrap().len(), PREAUTH_CAP);
+        assert_eq!(
+            got[0].as_ref().unwrap().as_ref().unwrap().len(),
+            PREAUTH_CAP
+        );
         let too_long = vec![b'x'; 64 * 1024];
         assert_eq!(read_all(&too_long, PREAUTH_CAP)[0], Err(ReadErr::TooLong));
         let mut big = vec![b'y'; LINE_CAP];
@@ -188,14 +191,23 @@ mod tests {
 
     #[test]
     fn lone_surrogates_are_scrubbed() {
-        assert_eq!(scrub_lone_surrogates(r#"{"d":"\ud83d"}"#), r#"{"d":"\ufffd"}"#);
-        assert_eq!(scrub_lone_surrogates(r#"{"d":"\udc00x"}"#), r#"{"d":"\ufffdx"}"#);
+        assert_eq!(
+            scrub_lone_surrogates(r#"{"d":"\ud83d"}"#),
+            r#"{"d":"\ufffd"}"#
+        );
+        assert_eq!(
+            scrub_lone_surrogates(r#"{"d":"\udc00x"}"#),
+            r#"{"d":"\ufffdx"}"#
+        );
         let pair = r#"{"d":"\ud83d\ude00"}"#;
         assert!(matches!(scrub_lone_surrogates(pair), Cow::Borrowed(_)));
         let escaped = r#"{"d":"\\ud83d"}"#;
         assert_eq!(scrub_lone_surrogates(escaped), escaped);
         let mixed = r#"["\ud83d\ude00","\ud83d","\u0041"]"#;
-        assert_eq!(scrub_lone_surrogates(mixed), r#"["\ud83d\ude00","\ufffd","\u0041"]"#);
+        assert_eq!(
+            scrub_lone_surrogates(mixed),
+            r#"["\ud83d\ude00","\ufffd","\u0041"]"#
+        );
         let v: serde_json::Value = serde_json::from_str(&scrub_lone_surrogates(mixed)).unwrap();
         assert_eq!(v[1], "\u{fffd}");
         assert_eq!(v[0], "\u{1f600}");

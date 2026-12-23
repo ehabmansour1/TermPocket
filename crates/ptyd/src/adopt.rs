@@ -7,7 +7,10 @@
 //!
 //! The receiving side (`adoptedBy`) puts an older ptyd into **drain** (§6.5-2).
 //! ptyd never writes, renames or deletes `ptyhost.json` while a Node host lives.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -142,12 +145,14 @@ impl Upstream {
 
     /// Forwarded without an id (order is kept by the single writer).
     pub(crate) fn input(&self, d: &str) {
-        self.host.send(&json!({"op": "input", "sid": self.sid, "d": d}));
+        self.host
+            .send(&json!({"op": "input", "sid": self.sid, "d": d}));
     }
 
     /// Forwarded without an id; the upstream `meta` event updates cols and rows.
     pub(crate) fn resize(&self, c: u16, r: u16) {
-        self.host.send(&json!({"op": "resize", "sid": self.sid, "cols": c, "rows": r}));
+        self.host
+            .send(&json!({"op": "resize", "sid": self.sid, "cols": c, "rows": r}));
     }
 
     /// Forwarded with an id (a kill the user asked for). Never blocks the caller: the upstream
@@ -185,7 +190,9 @@ static DONE: Mutex<Vec<(u32, Option<String>)>> = Mutex::new(Vec::new());
 static RESCAN_SOON: AtomicBool = AtomicBool::new(false);
 
 fn known(pid: u32, start: &Option<String>) -> bool {
-    lock(&HOSTS).iter().any(|h| h.pid == pid && &h.start == start)
+    lock(&HOSTS)
+        .iter()
+        .any(|h| h.pid == pid && &h.start == start)
         || lock(&DONE).iter().any(|(p, s)| *p == pid && s == start)
 }
 
@@ -251,7 +258,9 @@ pub(crate) fn start(ctx: &Arc<Ctx>) {
 /// Is `pid` a Node ptyhost (Windows: `node.exe` running `ptyhost.js`, as migrate.rs classifies)?
 fn is_node_ptyhost(pid: u32) -> bool {
     let argv = crate::procs::command_line(pid).unwrap_or_default();
-    let runs_host = argv.iter().any(|a| a.replace('\\', "/").ends_with("ptyhost.js"));
+    let runs_host = argv
+        .iter()
+        .any(|a| a.replace('\\', "/").ends_with("ptyhost.js"));
     if !cfg!(windows) {
         return runs_host;
     }
@@ -276,12 +285,26 @@ async fn scan_node(ctx: &Arc<Ctx>) {
     let sess = match client::handshake(&li.pipe, &li.secret, 1, HANDSHAKE_MS).await {
         Ok(s) => s,
         Err(e) => {
-            ctx.log.warn(&format!("adopt: cannot connect to the Node terminal host {}: {}", li.pid, conn_err(&e)));
+            ctx.log.warn(&format!(
+                "adopt: cannot connect to the Node terminal host {}: {}",
+                li.pid,
+                conn_err(&e)
+            ));
             return;
         }
     };
-    ctx.log.info(&format!("adopt: Node terminal host {} on {}", li.pid, li.pipe));
-    let host = connect_host(ctx, sess.stream, "node".into(), li.version.clone(), li.pid, start);
+    ctx.log.info(&format!(
+        "adopt: Node terminal host {} on {}",
+        li.pid, li.pipe
+    ));
+    let host = connect_host(
+        ctx,
+        sess.stream,
+        "node".into(),
+        li.version.clone(),
+        li.pid,
+        start,
+    );
     import_ready(ctx, &host, &sess.ready).await;
 }
 
@@ -302,11 +325,17 @@ async fn scan_older(ctx: &Arc<Ctx>) {
             Ok(s) if s.protocol >= 2 => s,
             Ok(_) => continue,
             Err(e) => {
-                ctx.log.warn(&format!("adopt: cannot connect to ptyd {} ({}): {}", pi.version, pi.pid, conn_err(&e)));
+                ctx.log.warn(&format!(
+                    "adopt: cannot connect to ptyd {} ({}): {}",
+                    pi.version,
+                    pi.pid,
+                    conn_err(&e)
+                ));
                 continue;
             }
         };
-        ctx.log.info(&format!("adopt: ptyd {} ({})", pi.version, pi.pid));
+        ctx.log
+            .info(&format!("adopt: ptyd {} ({})", pi.version, pi.pid));
         let kind = format!("ptyd:{}", pi.version);
         let host = connect_host(ctx, sess.stream, kind, pi.version.clone(), pi.pid, start);
         let req = json!({"op": "adoptedBy", "pid": std::process::id(), "version": own});
@@ -387,7 +416,11 @@ async fn import_ready(ctx: &Arc<Ctx>, host: &Arc<UpHost>, ready: &Value) {
     if let Some(n) = ready.get("nextId").and_then(Value::as_u64) {
         ctx.reg.next_id(n);
     }
-    let sessions = ready.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+    let sessions = ready
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     for s in &sessions {
         request_import(host, s);
     }
@@ -417,7 +450,10 @@ fn request_import(host: &Arc<UpHost>, s: &Value) {
     let live = s.get("exited").and_then(Value::as_bool) == Some(false)
         && s.get("dormant").is_none_or(Value::is_null);
     if live {
-        host.request(json!({"op": "sub", "sid": sid, "adopt": true}), Pending::Import(sid));
+        host.request(
+            json!({"op": "sub", "sid": sid, "adopt": true}),
+            Pending::Import(sid),
+        );
     } else {
         lock(&host.importing).remove(&sid);
     }
@@ -451,11 +487,17 @@ pub(crate) fn reusable(ctx: &Ctx, up: &Upstream, created_at: u64) -> Option<(Str
         if !same {
             return None;
         }
-        let uid = m.get("uid").and_then(Value::as_str).filter(|u| valid_uid(u))?;
+        let uid = m
+            .get("uid")
+            .and_then(Value::as_str)
+            .filter(|u| valid_uid(u))?;
         if e.file_name().to_string_lossy() != uid {
             return None;
         }
-        Some((uid.to_string(), m.get("seq").and_then(Value::as_u64).unwrap_or(0)))
+        Some((
+            uid.to_string(),
+            m.get("seq").and_then(Value::as_u64).unwrap_or(0),
+        ))
     })
 }
 
@@ -480,26 +522,41 @@ fn import_reply(ctx: &Arc<Ctx>, host: &Arc<UpHost>, up_sid: &str, r: &Value) {
             return;
         }
     };
-    let uid = session.get("uid").and_then(Value::as_str).filter(|u| valid_uid(u));
+    let uid = session
+        .get("uid")
+        .and_then(Value::as_str)
+        .filter(|u| valid_uid(u));
     let up = Upstream {
         host: Arc::clone(host),
         sid: up_sid.to_string(),
-        uid: if host.is_node() { None } else { uid.map(str::to_string) },
+        uid: if host.is_node() {
+            None
+        } else {
+            uid.map(str::to_string)
+        },
     };
     let local = if host.is_node() {
         let buffer = r.get("buffer").and_then(Value::as_str).unwrap_or("");
-        let created = session.get("createdAt").and_then(Value::as_u64).unwrap_or(0);
+        let created = session
+            .get("createdAt")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let stored = reusable(ctx, &up, created).map(|(_, seq)| seq);
         let seq = import_seq(stored, buffer);
         ctx.reg.insert_proxied(ctx, m, up, buffer, None, seq)
     } else {
         let d = r.get("d").and_then(Value::as_str).unwrap_or("");
-        let seq = r.get("seq").and_then(Value::as_u64).unwrap_or(d.len() as u64);
-        let snap: Option<proto::Snapshot> =
-            r.get("snapshot").and_then(|s| serde_json::from_value(s.clone()).ok());
+        let seq = r
+            .get("seq")
+            .and_then(Value::as_u64)
+            .unwrap_or(d.len() as u64);
+        let snap: Option<proto::Snapshot> = r
+            .get("snapshot")
+            .and_then(|s| serde_json::from_value(s.clone()).ok());
         ctx.reg.insert_proxied(ctx, m, up, d, snap.as_ref(), seq)
     };
-    ctx.log.info(&format!("adopt: {} {up_sid} → {local}", host.kind));
+    ctx.log
+        .info(&format!("adopt: {} {up_sid} → {local}", host.kind));
     lock(&host.map).insert(up_sid.to_string(), local);
 }
 
@@ -534,7 +591,10 @@ fn session_metas(data: &Path) -> Vec<(String, Value)> {
             let text = std::fs::read_to_string(e.path().join("meta.json")).ok()?;
             let v: Value = serde_json::from_str(&text).ok()?;
             // The uid names the folder it was read from, and nothing else (no path from a file).
-            let uid = v.get("uid").and_then(Value::as_str).filter(|u| valid_uid(u))?;
+            let uid = v
+                .get("uid")
+                .and_then(Value::as_str)
+                .filter(|u| valid_uid(u))?;
             if e.file_name().to_string_lossy() != uid {
                 return None;
             }
@@ -565,11 +625,16 @@ fn on_reply(ctx: &Arc<Ctx>, host: &Arc<UpHost>, v: &Value) {
     };
     let ok = v.get("ok").and_then(Value::as_bool) == Some(true);
     let r = v.get("r").cloned().unwrap_or(Value::Null);
-    let e = v.get("e").and_then(Value::as_str).unwrap_or("terminal host error").to_string();
+    let e = v
+        .get("e")
+        .and_then(Value::as_str)
+        .unwrap_or("terminal host error")
+        .to_string();
     match p {
         Pending::Kill(up_sid) => {
             if !ok {
-                ctx.log.warn(&format!("adopt: {} refused kill {up_sid}: {e}", host.kind));
+                ctx.log
+                    .warn(&format!("adopt: {} refused kill {up_sid}: {e}", host.kind));
                 end_killed(ctx, host, &up_sid);
             }
         }
@@ -585,14 +650,20 @@ fn on_reply(ctx: &Arc<Ctx>, host: &Arc<UpHost>, v: &Value) {
         }
         Pending::List => {
             host.listing.store(false, Ordering::SeqCst);
-            for s in r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default() {
+            for s in r
+                .get("sessions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+            {
                 request_import(host, &s);
             }
         }
         Pending::DrainStatus => drain_node(ctx, host, ok, &r),
         Pending::DrainShutdown => {
             if ok {
-                ctx.log.info(&format!("adopt: ptyd {} drained and stopped", host.version));
+                ctx.log
+                    .info(&format!("adopt: ptyd {} drained and stopped", host.version));
                 host.close();
                 forget_host(host);
                 load_left_behind(ctx, host);
@@ -658,13 +729,26 @@ fn on_event(ctx: &Arc<Ctx>, host: &Arc<UpHost>, v: &Value) {
                 .get("exitCode")
                 .and_then(Value::as_i64)
                 .and_then(proto::exit_code_of);
-            let signal = v.get("signal").and_then(Value::as_i64).and_then(|c| i32::try_from(c).ok());
+            let signal = v
+                .get("signal")
+                .and_then(Value::as_i64)
+                .and_then(|c| i32::try_from(c).ok());
             ctx.reg.mark_exited(&local, code, signal, "exit");
             maybe_drain(ctx, host);
         }
         "pid" => {
-            if let Some(pid) = v.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()) {
-                ctx.reg.update_meta(&local, MetaUpdate { pid: Some(pid), ..MetaUpdate::default() });
+            if let Some(pid) = v
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|p| u32::try_from(p).ok())
+            {
+                ctx.reg.update_meta(
+                    &local,
+                    MetaUpdate {
+                        pid: Some(pid),
+                        ..MetaUpdate::default()
+                    },
+                );
             }
         }
         "meta" => {
@@ -678,12 +762,19 @@ fn on_event(ctx: &Arc<Ctx>, host: &Arc<UpHost>, v: &Value) {
 
 /// The fields an upstream `meta` event may change.
 fn meta_update_of(s: &Value) -> MetaUpdate {
-    let dim = |k: &str| s.get(k).and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok());
+    let dim = |k: &str| {
+        s.get(k)
+            .and_then(Value::as_u64)
+            .and_then(|n| u16::try_from(n).ok())
+    };
     MetaUpdate {
         title: s.get("title").and_then(Value::as_str).map(str::to_string),
         cols: dim("cols"),
         rows: dim("rows"),
-        pid: s.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()),
+        pid: s
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok()),
         mirror_window_id: s
             .get("mirrorWindowId")
             .map(|m| m.as_str().map(str::to_string)),
@@ -709,7 +800,10 @@ fn maybe_drain(ctx: &Arc<Ctx>, host: &Arc<UpHost>) {
     if host.is_node() {
         host.request(json!({"op": "status"}), Pending::DrainStatus);
     } else {
-        host.request(json!({"op": "shutdown", "keepStore": true, "ifIdle": true}), Pending::DrainShutdown);
+        host.request(
+            json!({"op": "shutdown", "keepStore": true, "ifIdle": true}),
+            Pending::DrainShutdown,
+        );
     }
 }
 
@@ -724,7 +818,10 @@ fn drain_node(ctx: &Arc<Ctx>, host: &Arc<UpHost>, ok: bool, r: &Value) {
     let live = r.get("live").and_then(Value::as_u64);
     let clients = r.get("clients").and_then(Value::as_u64);
     if ok && live == Some(0) && clients == Some(1) {
-        ctx.log.info(&format!("adopt: Node terminal host {} has no terminals left; stopping it", host.pid));
+        ctx.log.info(&format!(
+            "adopt: Node terminal host {} has no terminals left; stopping it",
+            host.pid
+        ));
         host.request(json!({"op": "shutdown"}), Pending::Ignore);
     } else if ok && live.is_some_and(|n| n > 0) {
         // Node still runs terminals the mirror does not show as live: a missed import, a spawn by
@@ -735,7 +832,10 @@ fn drain_node(ctx: &Arc<Ctx>, host: &Arc<UpHost>, ok: bool, r: &Value) {
         }
         return;
     } else {
-        ctx.log.info(&format!("adopt: leaving the Node terminal host {} to idle out", host.pid));
+        ctx.log.info(&format!(
+            "adopt: leaving the Node terminal host {} to idle out",
+            host.pid
+        ));
     }
     host.close();
     forget_host(host);
@@ -776,7 +876,10 @@ async fn on_lost(ctx: &Arc<Ctx>, host: &Arc<UpHost>) {
         ctx.reg.mark_exited(l, None, None, "killed");
     }
     if gone {
-        ctx.log.warn(&format!("adopt: {} {} is gone; its terminals are dormant", host.kind, host.pid));
+        ctx.log.warn(&format!(
+            "adopt: {} {} is gone; its terminals are dormant",
+            host.kind, host.pid
+        ));
         let mut dormant = Vec::new();
         for l in mapped.into_iter().filter(|l| live.contains(l)) {
             ctx.reg.mark_exited(&l, None, None, "crash");
@@ -784,7 +887,10 @@ async fn on_lost(ctx: &Arc<Ctx>, host: &Arc<UpHost>) {
         }
         crate::dormant::schedule_auto_restore(ctx, dormant);
     } else {
-        ctx.log.warn(&format!("adopt: lost {} {}; adopting it again", host.kind, host.pid));
+        ctx.log.warn(&format!(
+            "adopt: lost {} {}; adopting it again",
+            host.kind, host.pid
+        ));
         for l in mapped.into_iter().filter(|l| live.contains(l)) {
             ctx.reg.remove(&l, false);
         }
@@ -813,7 +919,10 @@ fn load_left_behind(ctx: &Arc<Ctx>, host: &Arc<UpHost>) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         for (id, meta) in session_metas(&ctx2.opts.data) {
-            let holder = meta.get("holder").and_then(|h| h.get("pid")).and_then(Value::as_u64);
+            let holder = meta
+                .get("holder")
+                .and_then(|h| h.get("pid"))
+                .and_then(Value::as_u64);
             let exited = meta.get("exited").and_then(Value::as_bool) == Some(true);
             if holder != Some(u64::from(pid)) || !exited || ctx2.reg.meta(&id).is_some() {
                 continue;
@@ -847,8 +956,13 @@ pub(crate) fn draining() -> bool {
 /// `adoptedBy {pid, version}`: enter drain, release the legacy face, and unload the dormant and
 /// exited sessions, whose sids are returned (`{released}`); their folders are the adopter's now.
 pub(crate) fn on_adopted_by(ctx: &Arc<Ctx>, pid: u32, version: &str) -> Vec<String> {
-    *lock(&DRAIN) = Some(Drain { adopter_pid: pid, adopter_start: util::process_start(pid) });
-    ctx.log.info(&format!("adopt: adopted by ptyd {version} ({pid}); draining"));
+    *lock(&DRAIN) = Some(Drain {
+        adopter_pid: pid,
+        adopter_start: util::process_start(pid),
+    });
+    ctx.log.info(&format!(
+        "adopt: adopted by ptyd {version} ({pid}); draining"
+    ));
     crate::legacy::release(ctx);
     let live: HashSet<String> = ctx.reg.live().into_iter().map(|l| l.sid).collect();
     let mut released = Vec::new();
@@ -869,29 +983,34 @@ fn start_watchdog(ctx: &Arc<Ctx>) {
         return;
     }
     let ctx2 = Arc::clone(ctx);
-    let spawned = std::thread::Builder::new().name("tp-ptyd-drain".into()).spawn(move || {
-        let mut gone_since: Option<u64> = None;
-        loop {
-            std::thread::sleep(Duration::from_secs(2));
-            let adopter = lock(&DRAIN).as_ref().map(|d| (d.adopter_pid, d.adopter_start.clone()));
-            let Some((pid, start)) = adopter else {
-                gone_since = None;
-                continue;
-            };
-            let alive = util::pid_alive(pid) && util::process_start(pid) == start;
-            if alive {
-                gone_since = None;
-                continue;
+    let spawned = std::thread::Builder::new()
+        .name("tp-ptyd-drain".into())
+        .spawn(move || {
+            let mut gone_since: Option<u64> = None;
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let adopter = lock(&DRAIN)
+                    .as_ref()
+                    .map(|d| (d.adopter_pid, d.adopter_start.clone()));
+                let Some((pid, start)) = adopter else {
+                    gone_since = None;
+                    continue;
+                };
+                let alive = util::pid_alive(pid) && util::process_start(pid) == start;
+                if alive {
+                    gone_since = None;
+                    continue;
+                }
+                let now = util::now_ms();
+                let since = *gone_since.get_or_insert(now);
+                if now.saturating_sub(since) >= ADOPTER_GRACE_MS {
+                    *lock(&DRAIN) = None;
+                    gone_since = None;
+                    ctx2.log
+                        .warn("adopt: the adopting ptyd is gone; leaving drain (primary again)");
+                }
             }
-            let now = util::now_ms();
-            let since = *gone_since.get_or_insert(now);
-            if now.saturating_sub(since) >= ADOPTER_GRACE_MS {
-                *lock(&DRAIN) = None;
-                gone_since = None;
-                ctx2.log.warn("adopt: the adopting ptyd is gone; leaving drain (primary again)");
-            }
-        }
-    });
+        });
     if spawned.is_err() {
         WATCHDOG.store(false, Ordering::SeqCst);
     }
@@ -970,11 +1089,17 @@ mod tests {
     #[test]
     fn ptyd_import_requests_sub_adopt_for_live_sessions_only() {
         let (host, mut rx) = fake_host("ptyd:1.9.0");
-        request_import(&host, &json!({"id": "p1", "exited": false, "dormant": null}));
+        request_import(
+            &host,
+            &json!({"id": "p1", "exited": false, "dormant": null}),
+        );
         let sent: Value = serde_json::from_str(rx.try_recv().unwrap().trim()).unwrap();
         assert_eq!(sent["op"], "sub");
         assert_eq!(sent["adopt"], true);
-        request_import(&host, &json!({"id": "p2", "exited": true, "dormant": {"reason": "restart"}}));
+        request_import(
+            &host,
+            &json!({"id": "p2", "exited": true, "dormant": {"reason": "restart"}}),
+        );
         assert!(rx.try_recv().is_err());
         assert!(!lock(&host.importing).contains("p2"));
     }
@@ -982,16 +1107,30 @@ mod tests {
     #[test]
     fn upstream_forwarding_shapes() {
         let (host, mut rx) = fake_host("node");
-        let up = Upstream { host: Arc::clone(&host), sid: "p4".into(), uid: None };
+        let up = Upstream {
+            host: Arc::clone(&host),
+            sid: "p4".into(),
+            uid: None,
+        };
         up.input("ls\r");
         up.resize(80, 24);
         up.set_meta(Some("T"), Some(None));
-        let lines: Vec<Value> =
-            (0..3).map(|_| serde_json::from_str(rx.try_recv().unwrap().trim()).unwrap()).collect();
+        let lines: Vec<Value> = (0..3)
+            .map(|_| serde_json::from_str(rx.try_recv().unwrap().trim()).unwrap())
+            .collect();
         assert_eq!(lines[0], json!({"op": "input", "sid": "p4", "d": "ls\r"}));
-        assert_eq!(lines[1], json!({"op": "resize", "sid": "p4", "cols": 80, "rows": 24}));
-        assert_eq!(lines[2], json!({"op": "meta", "sid": "p4", "title": "T", "mirrorWindowId": null}));
-        assert!(lines.iter().all(|l| l.get("id").is_none()), "no id: no reply");
+        assert_eq!(
+            lines[1],
+            json!({"op": "resize", "sid": "p4", "cols": 80, "rows": 24})
+        );
+        assert_eq!(
+            lines[2],
+            json!({"op": "meta", "sid": "p4", "title": "T", "mirrorWindowId": null})
+        );
+        assert!(
+            lines.iter().all(|l| l.get("id").is_none()),
+            "no id: no reply"
+        );
         assert_eq!(up.kind(), "node");
         assert_eq!(up.host_process(), (1, None));
         // kill carries an id (its refusal must end the session) and never blocks.
@@ -999,7 +1138,9 @@ mod tests {
         let kill: Value = serde_json::from_str(rx.try_recv().unwrap().trim()).unwrap();
         assert_eq!(kill["op"], "kill");
         assert!(kill["id"].is_u64());
-        assert!(matches!(lock(&host.pending).get(&kill["id"].as_u64().unwrap()), Some(Pending::Kill(s)) if s == "p4"));
+        assert!(
+            matches!(lock(&host.pending).get(&kill["id"].as_u64().unwrap()), Some(Pending::Kill(s)) if s == "p4")
+        );
         drop(rx);
         assert!(up.kill().is_err(), "connection gone");
     }
@@ -1016,8 +1157,14 @@ mod tests {
             sid: "p1".into(),
             uid: Some("0123456789abcdef0123456789abcdef".into()),
         };
-        assert_eq!(up.uid.clone().filter(|u| valid_uid(u)).as_deref(), Some("0123456789abcdef0123456789abcdef"));
-        let bad = Upstream { uid: Some("..\\x".into()), ..up };
+        assert_eq!(
+            up.uid.clone().filter(|u| valid_uid(u)).as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        let bad = Upstream {
+            uid: Some("..\\x".into()),
+            ..up
+        };
         assert_eq!(bad.uid.filter(|u| valid_uid(u)), None);
     }
 }

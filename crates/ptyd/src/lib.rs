@@ -10,7 +10,10 @@
 //! - [`vt`], [`snapshot`], [`sniff`]: the terminal model (WP3).
 //! - [`adopt`], [`legacy`], [`dormant`], [`boot`], [`procs`], [`cwd`], [`claude`]: WP2.
 
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 mod adopt;
 mod boot;
