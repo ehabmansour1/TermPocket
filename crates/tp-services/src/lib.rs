@@ -19,6 +19,7 @@ mod error;
 mod fs;
 mod git;
 mod github;
+mod gitclone;
 mod gitlog;
 mod gitnet;
 mod gitnew;
@@ -38,6 +39,7 @@ mod shells;
 mod state;
 mod svccore;
 mod sync;
+mod syncauto;
 mod syncfmt;
 mod syncget;
 mod syncgit;
@@ -164,6 +166,7 @@ pub fn start(cfg: Config) -> Result<Services, String> {
         rt.shutdown_background();
         return Err(e);
     }
+    syncauto::start(&core);
     let shared = Arc::new(secret.clone());
     rt.spawn(pipe::accept_loop(Arc::clone(&core), listener, shared));
     core.log(&format!("listening on {pipe}"));

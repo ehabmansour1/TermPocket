@@ -88,6 +88,15 @@ html, body {
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
 }
+/* macOS (html.os-mac: the desktop app, or the workbench in a Mac browser): the system fonts first. */
+html.os-mac {
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, Menlo, Monaco, "SF Mono", monospace;
+}
+html.os-mac, html.os-mac body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
 
 body {
   overflow: hidden;
@@ -682,6 +691,10 @@ body[data-tab="screen"]:not(.has-view) .toasts { bottom: calc(var(--tabbar-h) + 
 .term-fallback { margin: 0; padding: 6px 8px; color: #d7dce5; font-size: 13px; line-height: 1.25; white-space: pre-wrap; word-break: break-all; }
 .term-wrap .xterm { height: 100%; }
 .term-wrap.fixed .xterm { height: auto; }
+/* A desktop viewer of another device's size (termview.js): the whole grid centred, its edge drawn.
+   The wrap keeps the terminal background around it. */
+.term-wrap.fixed.letterbox:not([hidden]) { display: flex; align-items: center; justify-content: center; }
+.term-wrap.fixed.letterbox .xterm { box-shadow: 0 0 0 1px #2b2b2b; }
 .term-wrap .xterm-viewport { background: var(--term-bg) !important; }
 .term-overlay {
   position: absolute; inset: 0;
@@ -867,6 +880,9 @@ body.kbd-open .cmdline { padding-bottom: 6px; }
 .banner.vst-note.vst-slim .icon-btn.sm { width: 24px; height: 24px; }
 
 /* --------------------------------------------- desktop: VS Code's integrated terminal look */
+/* The desktop terminal font of a Mac (ui.js termFont) for the .vs-look texts below. */
+html.os-mac { --term-font: Menlo, Monaco, 'SF Mono', ui-monospace, 'Courier New', monospace; }
+html.os-mac .vs-look { --vsc-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif; }
 /* termview.js / vsterm.js add .vs-look on desktop (Terminals tab tabs + workbench TERMINAL panel):
    Dark Modern #181818, Consolas 14 px (set on the xterm), no card outline, 20 px left gutter. */
 .vs-look { --term-bg: #181818; background: #181818; }
@@ -876,8 +892,8 @@ body.kbd-open .cmdline { padding-bottom: 6px; }
 }
 .vs-look .view-titles { display: flex; align-items: center; gap: 10px; padding: 0; min-width: 0; }
 .vs-look .title-row { flex: none; max-width: 50%; }
-.vs-look .view-title { font: 400 13px 'Segoe UI', system-ui, sans-serif; color: #cccccc; }
-.vs-look .view-sub { margin: 0; font: 12px 'Segoe UI', system-ui, sans-serif; color: #9d9d9d; min-width: 0; }
+.vs-look .view-title { font: 400 13px var(--vsc-font, 'Segoe UI', system-ui, sans-serif); color: #cccccc; }
+.vs-look .view-sub { margin: 0; font: 12px var(--vsc-font, 'Segoe UI', system-ui, sans-serif); color: #9d9d9d; min-width: 0; }
 .vs-look .view-head .vst-bar { padding: 0; background: none; border: 0; gap: 6px; flex: none; }
 .vs-look .view-head .vst-seg .seg-btn { min-height: 24px; padding: 0 9px; font-size: 12px; }
 .vs-look .view-head .vst-zoom .icon-btn.sm { width: 26px; height: 26px; }
@@ -914,8 +930,8 @@ body.kbd-open .cmdline { padding-bottom: 6px; }
 .vs-look .exec-head { padding: 4px 8px; color: #cccccc; }
 .vs-look .exec-head:hover { background: rgba(90, 93, 94, 0.2); }
 .vs-look .exec-prompt { color: #9d9d9d; }
-.vs-look .exec-cmd { font: 13px Consolas, 'Courier New', monospace; color: #cccccc; font-weight: 400; }
-.vs-look .exec-out { border-top: 0; padding: 2px 8px 8px 24px; font: 13px/1.35 Consolas, 'Courier New', monospace; color: #cccccc; }
+.vs-look .exec-cmd { font: 13px var(--term-font, Consolas, 'Courier New', monospace); color: #cccccc; font-weight: 400; }
+.vs-look .exec-out { border-top: 0; padding: 2px 8px 8px 24px; font: 13px/1.35 var(--term-font, Consolas, 'Courier New', monospace); color: #cccccc; }
 .toggle:disabled { opacity: 0.45; cursor: default; }
 
 .mode-toggle.alt { border-color: rgba(122, 167, 255, 0.4); background: var(--info-soft); color: var(--info); }

@@ -52,6 +52,10 @@
   --wbc-status-hover: rgba(255, 255, 255, 0.12);
   --wbc-remote-bg: #0078d4;
 }
+/* macOS (html.os-mac): Menlo, never Cascadia or Consolas first. */
+html.os-mac {
+  --wbc-mono: Menlo, Monaco, "SF Mono", "Courier New", monospace;
+}
 
 /* ------------------------------------------------------------------ shared */
 
@@ -305,6 +309,9 @@
 .wbc-term-pane .view-head, .wbc-term-pane .vst-bar { display: none !important; }
 .wbc-term-pane { --term-bg: #181818; }
 .wbc-term-pane .term-wrap { background: #181818; padding: 0 0 0 20px !important; }
+/* A viewer of another device's size (termview.js): the whole grid, centred, its edge drawn. */
+.wbc-term-pane .term-wrap.fixed.letterbox:not([hidden]) { display: flex; align-items: center; justify-content: center; }
+.wbc-term-pane .term-wrap.fixed.letterbox .xterm { box-shadow: 0 0 0 1px #2b2b2b; }
 .wbc-term-pane .vst-wrap .xterm-screen { outline: 0; }
 .wbc-term-pane .xterm .xterm-viewport { background: #181818 !important; }
 .wbc-term-pane .xterm-viewport::-webkit-scrollbar { width: 10px; }

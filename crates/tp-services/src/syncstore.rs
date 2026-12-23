@@ -1288,6 +1288,9 @@ fn fetch(core: &Arc<Core>, only: Option<&BTreeSet<String>>, reason: &str) {
         ));
     }
     announce_changes(core, &done.streams);
+    if done.records > 0 {
+        crate::syncauto::after_fetch(core);
+    }
 }
 
 /// Epoch check (§7.1 step 2) and the list of repositories to fetch (seen in the last 30 days).
@@ -1647,7 +1650,8 @@ fn announce(core: &Core) -> bool {
     }
 }
 
-/// The 2-minute fetch of computers without relay pushes.
+/// The 2-minute fetch of computers without relay pushes (while a folder window is open or a
+/// folder is linked for auto-sync).
 fn poll(core: &Arc<Core>) {
     let net = syncnet::net_state(core);
     if net.push || net.state != "ok" || loaded_key(core).is_none() {
@@ -1656,6 +1660,11 @@ fn poll(core: &Arc<Core>) {
     let open = core.loaded().iter().any(|w| core.room_size(&w.ws) > 0);
     if open {
         request_fetch(core, "timer");
+        return;
+    }
+    let linked = crate::syncauto::linked_tags(core);
+    if !linked.is_empty() {
+        queue_fetch(core, Some(linked), "timer");
     }
 }
 

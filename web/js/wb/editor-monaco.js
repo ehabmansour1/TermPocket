@@ -21,7 +21,7 @@
 //   once when the window loses focus); this client's backups come back silently, another device's
 //   are offered (Restore / Discard) when the file is opened.
 
-import { h, setChildren, store, debounce, basename, copyText, fmtBytes, relTime } from '../ui.js';
+import { h, setChildren, store, debounce, basename, copyText, fmtBytes, relTime, OS } from '../ui.js';
 import { registerDirtySource } from '../editor.js';
 import * as connModule from '../conn.js';
 import { ci, fileIcon, notify, dialog, progressBar, pathKey, relativeTo, kbBoxes, MONACO_BASE, contextMenu, actionBtn } from './base.js';
@@ -408,6 +408,17 @@ export function createEditorService(wb, part) {
   const diffOrig = new Map(); // tab key → {model, state, error}
   const activeListeners = new Set();
   const tabsListeners = new Set();
+  // wb.editors.onDirtyChange (H5): the set of unsaved documents changed; one call per animation frame.
+  const dirtyListeners = new Set();
+  let dirtyRaf = 0;
+  function dirtyChanged() {
+    if (dirtyRaf || !dirtyListeners.size) return;
+    dirtyRaf = requestAnimationFrame(() => {
+      dirtyRaf = 0;
+      const paths = currentDirtyDocs().map((d) => d.path);
+      for (const fn of [...dirtyListeners]) { try { fn(paths); } catch (err) { console.error(err); } }
+    });
+  }
   let monaco = null;
   let codeEditor = null;
   let diffEditor = null;
@@ -692,6 +703,7 @@ export function createEditorService(wb, part) {
       if (dirty) for (const t of grp(d.winKey).tabs) if (t.preview && t.path && pathKey(t.path) === pathKey(d.path)) t.preview = false;
       if (!dirty) d.diskChanged = false;
       renderTabsSoon();
+      dirtyChanged();
     }
     if (dirty) scheduleBackup(d);
     emitActiveSoon();
@@ -945,11 +957,15 @@ export function createEditorService(wb, part) {
   }
 
   function baseOptions() {
+    // VS Code's editor font per OS: Menlo 12/18 on a Mac, Consolas 14/19 on Windows, Droid Sans Mono on Linux.
+    const font = OS === 'mac'
+      ? { fontFamily: "Menlo, Monaco, 'Courier New', monospace", fontSize: 12, lineHeight: 18 }
+      : OS === 'linux'
+        ? { fontFamily: "'Droid Sans Mono', 'monospace', monospace", fontSize: 14, lineHeight: 19 }
+        : { fontFamily: "Consolas, 'Courier New', monospace", fontSize: 14, lineHeight: 19 };
     return {
       theme: THEME,
-      fontFamily: "Consolas, 'Courier New', monospace",
-      fontSize: 14,
-      lineHeight: 19,
+      ...font,
       letterSpacing: 0,
       automaticLayout: true,
       minimap: { enabled: minimap, renderCharacters: true, showSlider: 'mouseover', scale: 1 },
@@ -1203,6 +1219,7 @@ export function createEditorService(wb, part) {
     if (monaco && d.model && !d.model.isDisposed()) monaco.editor.setModelMarkers(d.model, 'vscode', []);
     if (d.model) d.model.dispose();
     docs.delete(d.key);
+    if (d.dirty) dirtyChanged();
   }
 
   async function closeMany(keys) {
@@ -2074,6 +2091,10 @@ export function createEditorService(wb, part) {
     backupAll,
     /** Number of documents with unsaved changes in this window. */
     dirtyCount: () => currentDirtyDocs().length,
+    /** H5: absolute paths of this window's documents with unsaved changes (as isDirty takes them). */
+    dirtyPaths: () => currentDirtyDocs().map((d) => d.path),
+    /** H5: fn(paths) when the set of unsaved documents changes (one call per animation frame) → off. */
+    onDirtyChange(fn) { dirtyListeners.add(fn); return () => { dirtyListeners.delete(fn); }; },
     closeActive: () => { const g = grp(); return g.activeKey ? closeTab(g.activeKey) : Promise.resolve(true); },
     /** Close every tab of a path (after delete); force = drop unsaved edits. */
     async closePath(path, { force = false } = {}) {
@@ -2102,6 +2123,7 @@ export function createEditorService(wb, part) {
           d.path = np;
           d.key = docKey(np);
           docs.set(d.key, d);
+          if (d.dirty) dirtyChanged();
           // The backup of unsaved text is keyed by path: move it with the file.
           if (d.dirty && buffersOn()) {
             const pending = d.backupPending;

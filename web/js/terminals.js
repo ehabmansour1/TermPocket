@@ -2,7 +2,7 @@
 
 import {
   h, btn, iconBtn, toast, toastError, actionSheet, sheet, confirmDialog, promptDialog, setChildren,
-  emptyState, spinner, pill, relTime, store, basename, shortPath, layerOpen, resizer, clamp,
+  emptyState, spinner, pill, relTime, store, basename, shortPath, layerOpen, resizer, clamp, termFontKey, termFontSize,
 } from './ui.js';
 import { icon } from './icons.js';
 import { openTermView, confirmTerminalKill, hasFeature } from './termview.js';
@@ -552,8 +552,8 @@ export function createTerminalsTab(panel, app) {
 
   function estimateSize() {
     if (isDesktop()) {
-      // Desktop terminals use VS Code's look (termview.js): Consolas 14 px, line height 1.
-      const fs = Number(store.get('termFontSizeDesk', 14)) || 14;
+      // Desktop terminals use VS Code's look (termview.js): Consolas 14 px (Menlo 12 on a Mac), line height 1.
+      const fs = Number(store.get(termFontKey(), termFontSize())) || termFontSize();
       const r = (deck ? deck.el.querySelector('.deck-panes') : main).getBoundingClientRect();
       if (r.width > 200 && r.height > 120) {
         return {

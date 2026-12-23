@@ -33,7 +33,16 @@ const LINE_CAP: usize = 24 * 1024 * 1024;
 /// At most this many calls run at once per link.
 const MAX_INFLIGHT: usize = 64;
 /// The features of the `ready` line (plus `pty2` while the terminal host is termpocket-ptyd).
-const FEATURES: [&str; 6] = ["fs", "git", "workspace", "state", "buffer", "sync"];
+const FEATURES: [&str; 8] = [
+    "fs",
+    "git",
+    "workspace",
+    "state",
+    "buffer",
+    "sync",
+    "syncAuto",
+    "gitClone",
+];
 /// A client id is at most this long: a phone ("c12") or a VS Code window's pseudo client
 /// `vs:<windowId>` (a UUID; the engine caps window ids at 200 characters), never cut.
 const CLIENT_ID_MAX: usize = 256;
@@ -107,6 +116,7 @@ where
         touch_recent(&core);
     }
     crate::ptysess::on_link_closed(&core, link);
+    crate::syncauto::forget_holds(&core, link, None);
     core.log(&format!("engine link {link} closed"));
 }
 
@@ -437,6 +447,7 @@ fn on_client_closed(ctx: &LinkCtx, msg: &Value) {
         touch_recent(&ctx.core);
     }
     crate::ptysess::on_client_closed(&ctx.core, ctx.link, &id);
+    crate::syncauto::forget_holds(&ctx.core, ctx.link, Some(id.as_str()));
 }
 
 /// The engine's client id ("c12", "vs:<windowId>"), cut to [`CLIENT_ID_MAX`] characters.
@@ -608,6 +619,8 @@ mod tests {
             assert_eq!(ready["protocol"], 1);
             assert_eq!(ready["features"], json!(FEATURES));
             assert_eq!(ready["features"][5], "sync");
+            assert_eq!(ready["features"][6], "syncAuto");
+            assert_eq!(ready["features"][7], "gitClone");
             assert!(ready.get("ptyWs").is_none());
             assert_eq!(ready["pty"]["mode"], "none");
             assert!(ready["pty"]["pid"].is_null());
@@ -789,14 +802,14 @@ mod tests {
         core.host.connect(host.clone(), status("ptyd", "2.0.0", 42));
         announce(&core);
         let line = features_of(&mut rx);
-        assert_eq!(line["features"][6], "pty2");
+        assert_eq!(line["features"][8], "pty2");
         let pty = json!({"mode": "ptyd", "pid": 42, "version": "2.0.0", "startedAt": 7});
         assert_eq!(line["pty"], pty);
         // Nothing changed: nothing is sent.
         announce(&core);
         assert!(rx.try_recv().is_err());
         let ready: Value = serde_json::from_str(&ready_line(&core).unwrap()).unwrap();
-        assert_eq!(ready["features"][6], "pty2");
+        assert_eq!(ready["features"][8], "pty2");
         assert_eq!(ready["pty"], pty);
         // The Node host (basic mode): no pty2.
         core.host.connect(host, status("node", "1.0.0", 43));

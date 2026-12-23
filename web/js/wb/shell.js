@@ -1,22 +1,28 @@
 // A VS Code-like workbench (Dark Modern): the PWA's desktop Code tab (one VS Code window at a time)
 // and the TermPocket desktop app's editor windows (apps/desktop/ui/workbench.js).
 //
-//   title bar   app icon · menu bar · window switcher | ← → · command center | layout toggles
+//   title bar   app icon · menu bar | place chip (desktop app: wb.titlebar.setPlace) · ← → ·
+//               command center | window switcher · layout toggles
 //   activity bar (Explorer + registered views) · side bar host · editor part (tabs, breadcrumbs,
 //   Monaco) · panel (registered views: Problems, Terminal …) · status bar (registered items)
 //
 // createWorkbench(rootEl, app, opts?) → wb (the shared workbench API, see web/js/wb/README in the
 // structured notes / web/README.md). opts.source is the source factory (source.js; default: a VS
 // Code window, source-vscode.js), opts.defaultView the side view shown first (default 'explorer'),
-// opts.onSettings what Manage › TermPocket Settings opens. wb.source / wb.can(cap) expose the source,
+// opts.onSettings what Manage › TermPocket Settings opens, opts.placeKey ('<machineId>/<ws or ->',
+// desktop app) keeps the side bar and panel layout per place (layoutGet / layoutSet; the PWA has no
+// place: one layout). wb.source / wb.can(cap) expose the source,
 // wb.workspaceInfo the open folder's WorkspaceInfo (or null), wb.state the per-folder state document
 // (shared through the PC with a host-backed source, else localStorage; see createStateStore).
 // Builder C's modules (palette, status bar, problems, terminal, SCM, search, panel helpers) are loaded at the hook point below; each exports register(wb) and
 // is optional: the shell works without any of them.
 //
+// Keys: on a Mac ⌘ is 'ctrl' in every binding (base.js comboOf), so ⌘ shortcuts also work while a
+// terminal has focus (⌘C / ⌘V / ⌘X stay the browser's copy and paste); the Control key reaches the shell.
+//
 // Remote strings are rendered with textContent only (h() children).
 
-import { h, setChildren, store, clamp, debounce, resizer } from '../ui.js';
+import { h, setChildren, store, clamp, debounce, resizer, OS } from '../ui.js';
 import {
   linkCss, linkMonacoCss, ci, iconText, fileIcon, comboOf, normCombo, kbLabel, contextMenu, closeContextMenu,
   dialog, notify, quickPick, setOverlayRoot, actionBtn, pathKey,
@@ -38,10 +44,56 @@ const PANEL_MIN = 80;
 const S = (k, d) => store.get(`wb.${k}`, d);
 const W = (k, v) => store.set(`wb.${k}`, v);
 
+/** The layout kept per place (§ per-place layout): side bar and panel. */
+export const LAYOUT_KEYS = ['activeView', 'sidebarVisible', 'sideW', 'activePanel', 'panelVisible', 'panelH'];
+const LAYOUT_PLACES = 50; // wb.layout.index: the places whose layout is kept (most recent first)
+
+/**
+ * A layout value of a place: wb.layout.<placeKey>.<k>, else the global wb.<k>, else d.
+ * st: {get(key, def), set(key, value), del(key)} (ui.js store). placeKey null: the global value.
+ */
+export function layoutGet(st, placeKey, k, d) {
+  if (placeKey) {
+    const v = st.get(`wb.layout.${placeKey}.${k}`, undefined);
+    if (v !== undefined && v !== null) return v;
+  }
+  return st.get(`wb.${k}`, d);
+}
+
+/**
+ * Store a layout value: the global wb.<k> (the default of places never seen) and, with a place, its
+ * own wb.layout.<placeKey>.<k>. The place moves to the front of wb.layout.index; the layout of places
+ * beyond LAYOUT_PLACES is deleted.
+ */
+export function layoutSet(st, placeKey, k, v) {
+  st.set(`wb.${k}`, v);
+  if (!placeKey) return;
+  st.set(`wb.layout.${placeKey}.${k}`, v);
+  const prev = st.get('wb.layout.index', []);
+  const index = (Array.isArray(prev) ? prev : []).filter((x) => typeof x === 'string' && x && x !== placeKey);
+  index.unshift(placeKey);
+  while (index.length > LAYOUT_PLACES) {
+    const old = index.pop();
+    for (const key of LAYOUT_KEYS) st.del(`wb.layout.${old}.${key}`);
+  }
+  st.set('wb.layout.index', index);
+}
+
+/** Bindings that stay the browser's on a Mac while a terminal has focus (⌘C, ⌘V …; the viewer's zoom). */
+const MAC_TERMINAL_OWN = new Set(['ctrl+c', 'ctrl+v', 'ctrl+x', 'ctrl+a', 'ctrl+z', 'ctrl+=', 'ctrl+-', 'ctrl+0']);
+
 export function createWorkbench(rootEl, app, opts = {}) {
   linkCss('./wb.css');
   linkMonacoCss();
   const { conn, vs } = app;
+  // html.os-<os> drives the Mac font stacks (wb.css); the desktop app sets it at boot, the PWA here.
+  try {
+    const cl = document.documentElement.classList;
+    if (![...cl].some((c) => c.startsWith('os-'))) cl.add(`os-${OS}`);
+  } catch { /* no document */ }
+  const placeKey = typeof opts.placeKey === 'string' && opts.placeKey ? opts.placeKey : null;
+  const L = (k, d) => layoutGet(store, placeKey, k, d);
+  const LW = (k, v) => layoutSet(store, placeKey, k, v);
 
   /* ------------------------------------------------------------------------------ state */
   let visible = false;
@@ -63,9 +115,10 @@ export function createWorkbench(rootEl, app, opts = {}) {
   const navFwd = actionBtn('arrow-right', 'Go Forward', () => run('workbench.action.navigateForward'), { kb: 'alt+right', cls: 'wb-tb-nav' });
   const tSidebar = actionBtn('layout-sidebar-left', 'Toggle Primary Side Bar', () => run('workbench.action.toggleSidebarVisibility'), { kb: 'ctrl+b' });
   const tPanel = actionBtn('layout-panel', 'Toggle Panel', () => run('workbench.action.togglePanel'), { kb: 'ctrl+j' });
+  const tbCenter = h('div', { class: 'wb-tb-center' }, navBack, navFwd, commandCenter);
   const titlebar = h('header', { class: 'wb-titlebar' },
     h('div', { class: 'wb-tb-left' }, h('span', { class: 'wb-tb-appicon', 'aria-hidden': 'true' }, appLogo()), menubar),
-    h('div', { class: 'wb-tb-center' }, navBack, navFwd, commandCenter),
+    tbCenter,
     h('div', { class: 'wb-tb-right' }, winBtn, h('span', { class: 'wb-tb-sep' }), tSidebar, tPanel));
 
   // Activity bar + side bar
@@ -158,6 +211,37 @@ export function createWorkbench(rootEl, app, opts = {}) {
     dispose,
   };
 
+  /* ------------------------------------------------------------------------- title bar */
+  // The place chip ("WINDOWS-PC › my-repo", desktop app switcher), left of ← →. A narrow window
+  // hides its detail first, then shortens the label (wb.css container queries on the title bar).
+  let placeBtn = null;
+  let placeClick = null;
+  wb.titlebar = {
+    /** setPlace({icon, label, detail?, title?, tone?: 'warn'|'err'|'busy', onClick?}) or null (removed). */
+    setPlace(p) {
+      if (!p) {
+        if (placeBtn) placeBtn.remove();
+        placeBtn = null;
+        placeClick = null;
+        return;
+      }
+      if (!placeBtn) {
+        placeBtn = h('button', { type: 'button', class: 'wb-tb-place' });
+        placeBtn.addEventListener('click', () => { if (placeClick) placeClick(); });
+        tbCenter.insertBefore(placeBtn, navBack);
+      }
+      placeClick = typeof p.onClick === 'function' ? p.onClick : null;
+      placeBtn.className = ['wb-tb-place', ['warn', 'err', 'busy'].includes(p.tone) ? `tone-${p.tone}` : ''].filter(Boolean).join(' ');
+      placeBtn.title = p.title ? String(p.title) : '';
+      placeBtn.setAttribute('aria-label', String(p.title || p.label || ''));
+      setChildren(placeBtn,
+        p.icon ? ci(p.icon) : null,
+        h('span', { class: 'wb-tb-place-label' }, String(p.label || '')),
+        p.detail ? h('span', { class: 'wb-tb-place-detail' }, String(p.detail)) : null,
+        ci('chevron-down'));
+    },
+  };
+
   /* ------------------------------------------------------------------------- state */
   // Before the editor service: it restores its tabs from wb.state.
   wb.state = createStateStore(source, conn);
@@ -178,7 +262,10 @@ export function createWorkbench(rootEl, app, opts = {}) {
   const cmdListeners = new Set();
   wb.commands = {
     register(id, title, fn, { keybinding, category, terminal, input, hidden, checked } = {}) {
-      const unbind = keybinding ? [].concat(keybinding).map((k) => wb.keys.bind(k, () => { runCmd(id); }, { terminal, input })) : [];
+      const kbs = keybinding ? [].concat(keybinding) : [];
+      // VS Code on a Mac: Toggle Terminal is also ⌃` (the Control key is 'meta' there, base.js comboOf).
+      if (OS === 'mac' && kbs.some((k) => normCombo(k) === 'ctrl+`')) kbs.push('meta+`');
+      const unbind = kbs.map((k) => wb.keys.bind(k, () => { runCmd(id); }, { terminal, input }));
       const entry = { id, title, category: category || '', keybinding: Array.isArray(keybinding) ? keybinding[0] : keybinding || '', fn, hidden: !!hidden, checked: typeof checked === 'function' ? checked : null, local: true };
       commands.set(id, entry);
       for (const l of cmdListeners) try { l(); } catch { /* ignore */ }
@@ -221,7 +308,9 @@ export function createWorkbench(rootEl, app, opts = {}) {
     for (let i = bindings.length - 1; i >= 0; i--) {
       const b = bindings[i];
       if (b.combo !== combo) continue;
-      if (inTerm && !b.opts.terminal && !TERMINAL_PASS.has(combo)) continue;
+      // On a Mac a ⌘ shortcut (combo 'ctrl+…') never goes to the shell: it works from a terminal too.
+      if (inTerm && !b.opts.terminal && !TERMINAL_PASS.has(combo)
+        && !(OS === 'mac' && combo.startsWith('ctrl+') && !MAC_TERMINAL_OWN.has(combo))) continue;
       if (inInput && !b.opts.input && !/^(ctrl\+|f\d|alt\+)/.test(combo)) continue;
       let r;
       try { r = b.fn(e); } catch (err) { console.error('[wb] key handler failed', combo, err); }
@@ -287,9 +376,9 @@ export function createWorkbench(rootEl, app, opts = {}) {
 
   /* -------------------------------------------------------------- activity bar + sidebar */
   const views = new Map(); // id → {spec, btn, container, handle, actions}
-  let activeView = S('activeView', defaultView);
-  let sidebarVisible = S('sidebarVisible', true) !== false;
-  root.style.setProperty('--wb-side-w', `${clamp(Number(S('sideW', 300)) || 300, SIDEBAR_MIN, 900)}px`);
+  let activeView = L('activeView', defaultView);
+  let sidebarVisible = L('sidebarVisible', true) !== false;
+  root.style.setProperty('--wb-side-w', `${clamp(Number(L('sideW', 300)) || 300, SIDEBAR_MIN, 900)}px`);
 
   wb.activity = {
     /** register({id, title, icon, order, mount(container, ctx) → {show, hide, dispose}, action?, kb?}) */
@@ -320,7 +409,7 @@ export function createWorkbench(rootEl, app, opts = {}) {
       const prev = views.get(activeView);
       if (prev && prev !== item && prev.handle) { try { prev.handle.hide && prev.handle.hide(); } catch (err) { console.error(err); } if (prev.container) prev.container.hidden = true; }
       activeView = id;
-      W('activeView', id);
+      LW('activeView', id);
       sideTitle.textContent = item.spec.title;
       setChildren(sideActions, item.actions);
       if (!item.container) {
@@ -368,7 +457,7 @@ export function createWorkbench(rootEl, app, opts = {}) {
   }
   function setSidebarVisible(on, { noShow = false } = {}) {
     sidebarVisible = !!on;
-    W('sidebarVisible', sidebarVisible);
+    LW('sidebarVisible', sidebarVisible);
     root.classList.toggle('no-sidebar', !sidebarVisible);
     setChildren(tSidebar, ci(sidebarVisible ? 'layout-sidebar-left' : 'layout-sidebar-left-off'));
     const item = views.get(activeView);
@@ -394,15 +483,15 @@ export function createWorkbench(rootEl, app, opts = {}) {
   resizer(sideSash, {
     get: () => sidebar.getBoundingClientRect().width,
     set: (w) => root.style.setProperty('--wb-side-w', `${Math.round(w)}px`),
-    min: SIDEBAR_MIN, max: 900, onEnd: (w) => W('sideW', Math.round(w)),
+    min: SIDEBAR_MIN, max: 900, onEnd: (w) => LW('sideW', Math.round(w)),
   });
 
   /* ------------------------------------------------------------------------------ panel */
   const pviews = new Map(); // id → {spec, tab, container, handle, actions}
-  let activePanel = S('activePanel', 'terminal');
-  let panelVisible = S('panelVisible', true) !== false;
+  let activePanel = L('activePanel', 'terminal');
+  let panelVisible = L('panelVisible', true) !== false;
   let panelMaxed = false;
-  root.style.setProperty('--wb-panel-h', `${clamp(Number(S('panelH', 260)) || 260, PANEL_MIN, 2000)}px`);
+  root.style.setProperty('--wb-panel-h', `${clamp(Number(L('panelH', 260)) || 260, PANEL_MIN, 2000)}px`);
 
   wb.panel = {
     /** register({id, title, order, badge?:()=>string, mount(container, ctx) → {show, hide, dispose}}) */
@@ -452,7 +541,7 @@ export function createWorkbench(rootEl, app, opts = {}) {
       if (prev.container) prev.container.hidden = true;
     }
     activePanel = id;
-    W('activePanel', id);
+    LW('activePanel', id);
     for (const [pid, v] of pviews) {
       v.tab.classList.toggle('checked', pid === id);
       v.tab.setAttribute('aria-selected', String(pid === id));
@@ -485,7 +574,7 @@ export function createWorkbench(rootEl, app, opts = {}) {
   function syncPanelEmpty() { panelEl.classList.toggle('is-empty', pviews.size === 0); }
   function setPanelVisible(on, { focus = false } = {}) {
     panelVisible = !!on;
-    W('panelVisible', panelVisible);
+    LW('panelVisible', panelVisible);
     root.classList.toggle('no-panel', !panelVisible);
     if (!panelVisible && panelMaxed) togglePanelMax(false);
     setChildren(tPanel, ci(panelVisible ? 'layout-panel' : 'layout-panel-off'));
@@ -509,7 +598,7 @@ export function createWorkbench(rootEl, app, opts = {}) {
     axis: 'y', invert: true,
     get: () => panelEl.getBoundingClientRect().height,
     set: (px) => { if (panelMaxed) togglePanelMax(false); root.style.setProperty('--wb-panel-h', `${Math.round(px)}px`); },
-    min: PANEL_MIN, max: 2000, onEnd: (px) => W('panelH', Math.round(px)),
+    min: PANEL_MIN, max: 2000, onEnd: (px) => LW('panelH', Math.round(px)),
   });
   panelEl.addEventListener('dblclick', (e) => { if (e.target === panelTabs || e.target.closest('.wb-panel-title') === e.target) togglePanelMax(); });
 
@@ -616,10 +705,11 @@ export function createWorkbench(rootEl, app, opts = {}) {
   /* --------------------------------------------------------------------------- menu bar */
   const MENUS = [
     // Entries whose command is not registered are left out (e.g. Switch Window for a source without
-    // windows; Open Folder / New Window / Welcome are registered by the desktop app).
+    // windows; Open Folder / Open Recent / Welcome are registered by the desktop app).
     ['File', [
-      ['explorer.newFile', 'New File...'], ['explorer.newFolder', 'New Folder...'], ['termpocket.newWindow', 'New Window'], 'sep',
-      ['workbench.action.files.openFolder', 'Open Folder...'], ['termpocket.cloneRepository', 'Clone Repository...'],
+      ['explorer.newFile', 'New File...'], ['explorer.newFolder', 'New Folder...'], 'sep',
+      ['workbench.action.files.openFolder', 'Open Folder...'], ['workbench.action.openRecent', 'Open Recent...'],
+      ['termpocket.cloneRepository', 'Clone Repository...'],
       ['termpocket.newRepository', 'New Repository...'],
       ['termpocket.openThroughVscode', 'Open through a VS Code Window...'],
       ['termpocket.useWorkspaceSource', 'Back to This PC (Folders and Terminals)'], 'sep',

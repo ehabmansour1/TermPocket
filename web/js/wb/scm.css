@@ -32,12 +32,14 @@
 .wbc-scm-pane.collapsed:not(:hover):not(:focus-within) .wbc-scm-pane-actions { visibility: hidden; }
 .wbc-scm-pane-actions .wbc-action { width: 22px; height: 22px; }
 
-/* the Graph's filter ("Auto" / "All") */
+/* the Graph's History Item Reference Picker (VS Code's .scm-graph-history-item-picker: branch icon + "Auto") */
 .wbc-scm-filter {
-  display: inline-flex; align-items: center; gap: 2px; height: 22px; padding: 0 4px; margin: 0 2px 0 0;
+  display: inline-flex; align-items: center; height: 22px; padding: 0 3px; margin: 0 2px 0 0;
   border: 0; border-radius: 5px; background: transparent; color: var(--wbc-fg); cursor: pointer;
-  font: 11px var(--wbc-font); font-weight: 400; outline: none;
+  font: 11px var(--wbc-font); font-weight: normal; line-height: 16px; outline: none;
 }
+.wbc-scm-filter .wbc-ci { color: inherit; }
+.wbc-scm-filter-name { max-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 2px; }
 .wbc-scm-filter:hover { background: var(--wbc-toolbar-hover); }
 .wbc-scm-filter:focus-visible { outline: 1px solid var(--wbc-focus); outline-offset: -1px; }
 
@@ -80,28 +82,49 @@
 .wbc-scm-graph-msg .wbc-link { color: #4daafc; cursor: pointer; background: none; border: 0; padding: 0; font: inherit; }
 .wbc-scm-graph-msg .wbc-link:hover { text-decoration: underline; }
 
-.wbc-row.scm-commit { padding-left: 4px !important; gap: 0; }
-.wbc-scm-graph-svg { flex: none; display: block; margin-right: 4px; overflow: visible; }
-.wbc-scm-graph-svg .wbc-scm-dot-hole { fill: var(--wbc-bg); }
-.wbc-row.selected .wbc-scm-graph-svg .wbc-scm-dot-hole { fill: var(--wbc-sel-inactive); }
-.wbc-tree:focus .wbc-row.selected .wbc-scm-graph-svg .wbc-scm-dot-hole,
-.wbc-tree:focus-within .wbc-row.selected .wbc-scm-graph-svg .wbc-scm-dot-hole { fill: var(--wbc-sel); }
-.wbc-row:hover:not(.selected) .wbc-scm-graph-svg .wbc-scm-dot-hole { fill: var(--wbc-hover); }
-.wbc-row.scm-commit .wbc-scm-subject { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.wbc-row.scm-commit.is-head .wbc-scm-subject { font-weight: 600; }
-.wbc-row.scm-commit .wbc-scm-author { flex: 0 10 auto; min-width: 0; margin-left: 6px; overflow: hidden; text-overflow: ellipsis; color: var(--wbc-fg-dim); font-size: 12px; }
-.wbc-scm-refs { flex: none; display: flex; align-items: center; gap: 3px; margin-left: auto; padding-left: 6px; }
-.wbc-scm-ref {
-  display: inline-flex; align-items: center; gap: 2px; height: 18px; max-width: 120px; padding: 0 6px 0 3px;
-  border-radius: 9px; font-size: 11px; line-height: 18px; color: #1f1f1f; background: var(--wbc-badge-bg);
-}
-.wbc-scm-ref.compact { padding: 0 2px; }
-.wbc-scm-ref .wbc-ci { flex: none; }
-.wbc-scm-ref-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.wbc-scm-ref.head { background: #59a4f9; }
-.wbc-scm-ref.remote { background: #b180d7; }
-.wbc-scm-ref.tag, .wbc-scm-ref.branch { background: var(--wbc-badge-bg); color: var(--wbc-badge-fg); }
-.wbc-row.scm-commit-more .wbc-label { color: #4daafc; }
+/* A history item row (VS Code's .history-item): the graph, the subject with the author dimmed, the
+   ref labels. VS Code's rows start after the tree's twistie (8 px indent + 16 px + 6 px). */
+.wbc-row.scm-commit, .wbc-row.scm-commit-more { padding-left: 30px !important; gap: 0; }
+.wbc-scm-graph-svg { flex: none; display: block; height: 22px; overflow: visible; }
+.wbc-scm-item-label { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; overflow: hidden; white-space: nowrap; }
+.wbc-scm-item-label .wbc-scm-subject { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.wbc-scm-item-label .wbc-scm-author { flex: 0 10 auto; min-width: 0; margin-left: 0.5em; overflow: hidden; text-overflow: ellipsis; font-size: 0.9em; opacity: 0.7; white-space: pre; }
+.wbc-scm-item-label.history-item-current .wbc-scm-subject { font-weight: 600; }
+.wbc-scm-item-label.history-item-current .wbc-scm-author { font-weight: 600; }
+
+/* The graph's circles (VS Code's scm.css): a ring of the list's background around each circle, so
+   lines stop short of it; the HEAD circle's hole and the dashed circle of Incoming / Outgoing
+   Changes take the row's background too. */
+.wbc-scm-graph-svg.graph circle { stroke: var(--wbc-bg); }
+.wbc-scm-graph-svg.graph.current circle:last-child,
+.wbc-scm-graph-svg.graph.incoming-changes circle:last-child,
+.wbc-scm-graph-svg.graph.outgoing-changes circle:last-child { fill: var(--wbc-bg); }
+.wbc-row:hover .wbc-scm-graph-svg.graph.current circle:last-child,
+.wbc-row:hover .wbc-scm-graph-svg.graph.incoming-changes circle:last-child,
+.wbc-row:hover .wbc-scm-graph-svg.graph.outgoing-changes circle:last-child { fill: var(--wbc-hover); }
+.wbc-row:hover .wbc-scm-graph-svg.graph circle:first-of-type { stroke: transparent; }
+.wbc-row:hover .wbc-scm-graph-svg.graph circle:nth-of-type(2) { stroke: var(--wbc-hover); }
+.wbc-row.selected .wbc-scm-graph-svg.graph circle:first-of-type { stroke: transparent !important; }
+.wbc-row.selected .wbc-scm-graph-svg.graph circle:nth-of-type(2) { stroke: var(--wbc-sel-inactive); }
+.wbc-row.selected .wbc-scm-graph-svg.graph.incoming-changes circle:last-child,
+.wbc-row.selected .wbc-scm-graph-svg.graph.outgoing-changes circle:last-child,
+.wbc-row.selected .wbc-scm-graph-svg.graph.current circle:last-child { fill: var(--wbc-sel-inactive); }
+.wbc-tree:focus-within .wbc-row.selected .wbc-scm-graph-svg.graph circle:nth-of-type(2) { stroke: var(--wbc-sel); }
+.wbc-tree:focus-within .wbc-row.selected .wbc-scm-graph-svg.graph.incoming-changes circle:last-child,
+.wbc-tree:focus-within .wbc-row.selected .wbc-scm-graph-svg.graph.outgoing-changes circle:last-child,
+.wbc-tree:focus-within .wbc-row.selected .wbc-scm-graph-svg.graph.current circle:last-child { fill: var(--wbc-sel); }
+/* the lanes going on under the last row fade out (VS Code's load-more placeholder) */
+.wbc-scm-graph-svg.placeholder { -webkit-mask-image: linear-gradient(black, transparent); mask-image: linear-gradient(black, transparent); }
+
+/* ref labels (VS Code's .label-container > .label): the first coloured ref with its name, the
+   others as icons (with a count), coloured like the ref's lane */
+.wbc-scm-refs { flex: none; display: flex; align-items: center; gap: 4px; margin-left: 4px; }
+.wbc-scm-ref { display: flex; align-items: center; border-radius: 10px; line-height: 18px; height: 18px; }
+.wbc-scm-ref .wbc-scm-ref-icon { flex: none; color: inherit !important; padding: 1px; width: 16px; height: 16px; line-height: 16px; text-align: center; }
+.wbc-scm-ref .wbc-scm-ref-icon.git-branch { padding: 3px; width: 12px; height: 12px; line-height: 12px; }
+.wbc-scm-ref-name { font-size: 12px; padding-right: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100px; }
+.wbc-scm-ref-count { font-size: 12px; padding-left: 4px; }
+.wbc-row.scm-commit-more .wbc-scm-more { flex: 1 1 auto; text-align: center; color: #4daafc; }
 
 @media (prefers-reduced-motion: reduce) {
   .wbc-scm-pane-actions .wbc-action.busy .wbc-ci,

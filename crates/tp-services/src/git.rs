@@ -914,8 +914,9 @@ fn status_value(w: &Workspace) -> Value {
 // ---- git.changed ---------------------------------------------------------------------------
 
 /// After file activity (watch.rs): at most one status run per second, then `git.changed` if
-/// the output changed. Nothing while nobody has the workspace open.
+/// the output changed. Nothing while nobody has the workspace open (auto-sync hears of it first).
 pub(crate) fn on_activity(core: &Arc<Core>, w: &Arc<Workspace>) {
+    crate::syncauto::on_activity(core, w);
     if core.room_size(&w.ws) == 0 {
         return;
     }
@@ -940,6 +941,7 @@ fn forget_misses(w: &Workspace) {
 
 /// After a mutation: no debounce.
 pub(crate) fn on_activity_now(core: &Arc<Core>, w: &Arc<Workspace>) {
+    crate::syncauto::on_activity(core, w);
     if core.room_size(&w.ws) == 0 {
         return;
     }

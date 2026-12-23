@@ -25,7 +25,11 @@
 // Shaping also honours a ZWNJ / ZWJ that xterm keeps in the cell before it (Persian "می‌خواهم").
 // mode 'visual': the program already sent visual order (Claude Code on a Windows host, or a program
 //   that set BDSM explicit with CSI 8 l). Nothing moves; each run of Arabic letters is only joined,
-//   reading right to left.
+//   reading right to left. Brackets stay as sent (the program has drawn its own line; mirroring
+//   again would flip a bracket it already mirrored), as in a cell renderer such as VS Code's.
+//   Claude Code 2.x through ConPTY draws "السلام عليكم abc" as " abc مكيلع مالسلا" and
+//   "echo مرحبا بالعالم 123" as "echo 123 ملاعلاب ابحرم"; laid out 'implicit' they would be reversed
+//   a second time.
 // mode 'off': layoutRow returns null.
 //
 // Shaping uses the Arabic presentation forms (U+FB50–FDFF, U+FE70–FEFF), one glyph per cell, so the

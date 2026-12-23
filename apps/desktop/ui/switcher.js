@@ -1,0 +1,293 @@
+// TermPocket desktop app — the switcher of the one editor window: the place chip in the title bar
+// ("WINDOWS-PC › my-repo", left of ← →) and File › Open Recent... (Ctrl+R, ⌘R on a Mac). Both open
+// one quick pick:
+//
+//   recently opened   this device's last places (localStorage termpocket.places.v1, written by
+//                     workbench.js on every boot of a place), the current one first ("current"),
+//                     with fresh notes: "2 terminals running", "open on PHONE", "needs attention"
+//   This Mac — NAME   this computer's folders (workspace.recent through app.thisComputer, from any
+//                     window), a missing one greyed, "Open Folder on This Mac…"
+//   <PC> · <status>   one section per saved PC (the window's own PC first): its folders (cached at
+//                     once, then probed: pcs.js probePc, at most 2 at a time, not a PC whose pairing
+//                     was rejected, not again within 10 s), "<PC> (no folder)"; an offline PC's rows
+//                     are greyed ("offline since 12:40") and choosing one says how to wake it
+//   actions           Add a PC…, Clone Repository…, New Repository…
+//
+// Choosing a place calls app.switchTo (workbench.js): the window switches in place. Remote strings
+// are rendered as text only (base.js quickPick builds rows with h()).
+
+import { store } from './js/ui.js';
+import { kbLabel } from './js/wb/base.js';
+import { folderName } from './js/wb/folders.js';
+import { cacheGet, offlineText, routeLabel, trimRecent } from './js/routes.js';
+import { probePc, mergePlaces, placeLabel, PLACES_KEY, PLACES_SHOWN } from './js/wb/pcs.js';
+
+const PROBE_PARALLEL = 2;
+const PROBE_GAP_MS = 10000;  // a PC is not probed again within this time
+const PC_ROWS_MAX = 10;      // folders listed per PC
+const LOCAL_ID = 'local';
+
+const errText = (err) => (err && err.message) || String(err || 'Unknown error');
+const isLocalEntry = (m) => !!m && (m.local === true || m.id === LOCAL_ID);
+const pathOf = (e) => (e && Array.isArray(e.roots) && typeof e.roots[0] === 'string' ? e.roots[0] : '');
+/** "offline since 12:40" (offlineText without the PC's name). */
+const offlineSince = (name, seen) => {
+  const t = offlineText(name, seen);
+  const m = / is (offline.*)$/.exec(t);
+  return m ? m[1] : 'offline';
+};
+
+/** When each saved PC was last probed from the switcher (shared by every pick of this page). */
+const probedAt = new Map();
+
+/**
+ * installSwitcher({wb, app, bridge, invoke}): the title bar's place chip and the command
+ * workbench.action.openRecent. bridge (workbench.js): machine, place(), machineState(),
+ * onMachineState(fn), routeKind, deviceName, deviceId, recent?(), machinesList(), machineConnect(),
+ * openFolder(), openLocalFolder(), addPc(), clone(), newRepo(), canOpenFolder.
+ */
+export function installSwitcher({ wb, app, bridge }) {
+  const tip = `Switch Folder or PC (${kbLabel('ctrl+r')})`;
+  const conn = app.conn;
+  let picking = false;
+
+  /* ---------------------------------------------------------------- the chip */
+  function renderChip() {
+    const place = { ...bridge.place() };
+    if (!place.pcName) place.pcName = bridge.machine.local ? app.thisComputerName() : (bridge.machine.name || 'PC');
+    let tone = null;
+    let detail = '';
+    if (!bridge.machine.local) {
+      const ms = typeof bridge.machineState === 'function' ? bridge.machineState() : null;
+      if (ms && ms.state === 'rejected') { tone = 'err'; detail = 'pairing rejected'; }
+      else if (ms && ms.state === 'offline') { tone = 'err'; detail = offlineSince(place.pcName, ms.since); }
+      else if (ms && ms.state === 'connecting') { tone = 'busy'; detail = 'connecting…'; }
+      else if (bridge.routeKind === 'relay') { tone = 'warn'; detail = routeLabel('relay'); }
+      else if (bridge.routeKind === 'tailscale') detail = routeLabel('tailscale');
+    }
+    wb.titlebar.setPlace({
+      icon: bridge.machine.local ? 'device-desktop' : 'remote',
+      label: placeLabel(place),
+      detail,
+      title: tip,
+      tone,
+      onClick: () => { openPicker().catch((err) => wb.notify(errText(err), { severity: 'error' })); },
+    });
+  }
+  if (wb.titlebar && typeof wb.titlebar.setPlace === 'function') {
+    renderChip();
+    if (typeof bridge.onMachineState === 'function') bridge.onMachineState(() => renderChip());
+    conn.on('ready', () => renderChip());
+    conn.on('status', () => renderChip());
+  }
+
+  wb.commands.register('workbench.action.openRecent', 'Open Recent...', () => {
+    openPicker().catch((err) => wb.notify(errText(err), { severity: 'error' }));
+  }, { category: 'File', keybinding: 'ctrl+r' });
+
+  /* ---------------------------------------------------------------- the pick */
+  async function openPicker() {
+    if (picking) return;
+    picking = true;
+    try {
+      await runPicker();
+    } finally {
+      picking = false;
+    }
+  }
+
+  async function runPicker() {
+    const current = { ...bridge.place() };
+    const ownId = bridge.machine.id;
+    const thisName = app.thisComputerName();
+    if (!current.pcName) current.pcName = bridge.machine.local ? thisName : (bridge.machine.name || 'PC');
+    let saved = null;            // machines_list without this computer
+    let localRecent = null;      // this computer's workspace.recent
+    let localError = '';
+    let ownRecent = null;        // the window's PC (another PC): workspace.recent over this window's socket
+    const states = new Map();    // id → probePc result
+    const checking = new Set();
+    let ctl = null;
+    // Item values are stable strings (the quick pick keeps the focused row across updates when the
+    // value and label are the same); what they stand for is in `picks`, rebuilt with the items.
+    const picks = new Map();
+    const valueOf = (key, data) => { picks.set(key, data); return key; };
+
+    const statusOf = (id) => {
+      if (id === LOCAL_ID) return { state: 'online', since: null };
+      if (id === ownId && !bridge.machine.local) {
+        const ms = bridge.machineState();
+        return { state: ms.state === 'online' ? 'online' : ms.state, since: ms.since || null, route: bridge.routeKind };
+      }
+      const cached = cacheGet(id) || {};
+      const st = states.get(id);
+      if (st) return { state: st.status, since: st.lastSeen || cached.lastSeen || null, route: st.routeKind || cached.route || null };
+      if (cached.rejected) return { state: 'rejected', since: null };
+      if (checking.has(id)) return { state: 'checking', since: cached.lastSeen || null, route: cached.route || null };
+      return { state: 'unknown', since: cached.lastSeen || null, route: cached.route || null };
+    };
+    const savedName = (id) => {
+      if (id === LOCAL_ID) return thisName;
+      const m = (saved || []).find((x) => x.id === id);
+      return (m && String(m.name || '').slice(0, 64)) || (id === ownId ? bridge.machine.name : '') || '';
+    };
+    const recentOf = (id) => {
+      if (id === LOCAL_ID) return localRecent;
+      if (id === ownId && !bridge.machine.local && ownRecent) return ownRecent;
+      const st = states.get(id);
+      if (st && Array.isArray(st.recent)) return st.recent;
+      const cached = cacheGet(id);
+      return cached && Array.isArray(cached.recent) ? trimRecent(cached.recent) : null;
+    };
+    const blocked = (id) => {
+      const s = statusOf(id);
+      return s.state === 'offline' || s.state === 'rejected';
+    };
+    const blockedText = (id) => {
+      const s = statusOf(id);
+      return s.state === 'rejected' ? 'pairing rejected' : offlineSince(savedName(id) || 'PC', s.since);
+    };
+
+    function placeItem(p, { current: isCurrent = false, sec = 'p' } = {}) {
+      const pcName = savedName(p.machineId) || p.pcName || 'PC';
+      const off = blocked(p.machineId);
+      const notes = Array.isArray(p.notes) ? p.notes : [];
+      const label = p.ws ? (p.name || folderName(p.path) || 'Folder') : `${pcName} (no folder)`;
+      const desc = [p.ws ? pcName : '', isCurrent ? 'current' : '', off ? blockedText(p.machineId) : '', p.missing ? '(missing)' : ''].filter(Boolean).join(' · ');
+      return {
+        label,
+        description: desc,
+        detail: [p.path, ...notes].filter(Boolean).join(' · ') || undefined,
+        icon: p.ws ? 'folder' : (p.machineId === LOCAL_ID ? 'device-desktop' : 'remote'),
+        disabled: off || !!p.missing,
+        value: valueOf(`${sec}:${p.machineId}/${p.ws || '-'}`,
+          { kind: 'place', machineId: p.machineId, ws: p.ws || null, name: p.name || '', path: p.path || '', pcName, current: isCurrent, off, missing: !!p.missing }),
+      };
+    }
+
+    function build() {
+      picks.clear();
+      const items = [];
+      // 1. recently opened
+      const fresh = new Map();
+      const ids = new Set([LOCAL_ID, ownId, ...(saved || []).map((m) => m.id)]);
+      for (const id of ids) { const r = recentOf(id); if (r) fresh.set(id, r); }
+      const rows = mergePlaces(store.get(PLACES_KEY, []), fresh, current, {
+        max: PLACES_SHOWN, myDeviceId: bridge.deviceId || null, myDevice: bridge.deviceName || '',
+      });
+      if (rows.length) {
+        items.push({ type: 'separator', label: 'recently opened' });
+        for (const r of rows) items.push(placeItem(r, { current: r.current, sec: 'r' }));
+      }
+      // 2. this computer
+      items.push({ type: 'separator', label: `${app.thisComputerLabel()} — ${thisName}` });
+      if (localError) items.push({ label: localError, icon: 'warning', disabled: true, value: valueOf('none', { kind: 'none' }) });
+      for (const e of (localRecent || []).slice(0, PC_ROWS_MAX)) {
+        items.push(placeItem({ machineId: LOCAL_ID, ws: e.ws, name: e.name, path: pathOf(e), pcName: thisName, missing: !!e.missing }, { sec: 'l' }));
+      }
+      if (!(current.machineId === LOCAL_ID && !current.ws)) items.push(placeItem({ machineId: LOCAL_ID, ws: null, pcName: thisName }, { sec: 'l' }));
+      items.push({ label: `Open Folder on ${app.thisComputerLabel()}…`, icon: 'folder-opened', value: valueOf('localFolder', { kind: 'localFolder' }) });
+      // 3. one section per saved PC, the window's own first
+      const pcs = (saved || []).slice().sort((a, b) => (b.id === ownId ? 1 : 0) - (a.id === ownId ? 1 : 0));
+      for (const m of pcs) {
+        const name = savedName(m.id) || 'PC';
+        const s = statusOf(m.id);
+        let state;
+        if (s.state === 'online') state = routeLabel(s.route) || 'online';
+        else if (s.state === 'offline') state = offlineSince(name, s.since);
+        else if (s.state === 'rejected') state = 'pairing rejected';
+        else if (s.state === 'checking' || s.state === 'connecting') state = 'checking…';
+        else state = '';
+        items.push({ type: 'separator', label: state ? `${name} · ${state}` : name });
+        for (const e of (recentOf(m.id) || []).slice(0, PC_ROWS_MAX)) {
+          items.push(placeItem({ machineId: m.id, ws: e.ws, name: e.name, path: pathOf(e), pcName: name, missing: !!e.missing }));
+        }
+        if (!(current.machineId === m.id && !current.ws)) items.push(placeItem({ machineId: m.id, ws: null, pcName: name }));
+        if (m.id === ownId && !bridge.machine.local) items.push({ label: `Open Folder on ${name}…`, icon: 'folder-opened', value: valueOf('pcFolder', { kind: 'pcFolder' }) });
+      }
+      // 4. actions
+      items.push({ type: 'separator', label: '' });
+      items.push({ label: 'Add a PC…', icon: 'add', value: valueOf('addPc', { kind: 'addPc' }) });
+      items.push({ label: 'Clone Repository…', icon: 'source-control', value: valueOf('clone', { kind: 'clone' }) });
+      items.push({ label: 'New Repository…', icon: 'repo', value: valueOf('newRepo', { kind: 'newRepo' }) });
+      return items;
+    }
+    const update = () => { if (ctl && !ctl.closed) ctl.setItems(build()); };
+
+    const picked = wb.quickPick(build(), {
+      placeholder: 'Switch to a folder or PC (type to filter)',
+      matchOnDescription: true,
+      onOpen: (c) => { ctl = c; },
+    });
+
+    // Fresh data, while the pick is open.
+    Promise.resolve().then(() => bridge.machinesList()).then((list) => {
+      saved = (Array.isArray(list) ? list : []).filter((m) => m && typeof m.id === 'string' && !isLocalEntry(m));
+      update();
+      probeAll();
+    }, (err) => { saved = []; console.warn('[termpocket] switcher: machines_list', errText(err)); update(); });
+    const localCall = bridge.machine.local && typeof bridge.recent === 'function'
+      ? Promise.resolve().then(() => bridge.recent())
+      : app.thisComputer.call('workspace.recent', { max: 20 }, { timeout: 15000 });
+    localCall.then((list) => {
+      localRecent = (Array.isArray(list) ? list : []).filter((e) => e && typeof e.ws === 'string');
+      update();
+    }, (err) => { localError = errText(err); update(); });
+    if (!bridge.machine.local && conn.online && typeof bridge.recent === 'function') {
+      Promise.resolve().then(() => bridge.recent()).then((list) => { ownRecent = trimRecent(list); update(); }, () => {});
+    }
+
+    function probeAll() {
+      const queue = (saved || []).filter((m) => {
+        if (m.id === ownId && !bridge.machine.local) return false; // this window's own socket answers
+        if ((cacheGet(m.id) || {}).rejected) return false;
+        const at = probedAt.get(m.id) || 0;
+        return Date.now() - at >= PROBE_GAP_MS;
+      });
+      let running = 0;
+      const pump = () => {
+        while (running < PROBE_PARALLEL && queue.length && !(ctl && ctl.closed)) {
+          const m = queue.shift();
+          running++;
+          probedAt.set(m.id, Date.now());
+          checking.add(m.id);
+          probePc({ bridge, id: m.id, machine: m, deviceName: bridge.deviceName })
+            .then((r) => { if (r) states.set(m.id, r); }, (err) => console.warn('[termpocket] switcher probe', errText(err)))
+            .finally(() => { checking.delete(m.id); running--; update(); pump(); });
+        }
+        if (running) update();
+      };
+      pump();
+    }
+
+    const it = await picked;
+    const v = it && typeof it.value === 'string' ? picks.get(it.value) : null;
+    if (!v) return;
+    switch (v.kind) {
+      case 'place': {
+        if (v.current) return;
+        if (v.off) {
+          const s = statusOf(v.machineId);
+          wb.notify(s.state === 'rejected'
+            ? `${v.pcName} rejected the pairing of this computer. Pair it again on the Welcome page (PCs).`
+            : `${v.pcName} is offline. Wake it (or start TermPocket on it) to open its folders.`, { severity: 'info' });
+          return;
+        }
+        if (v.missing) {
+          wb.notify(`${v.path || v.name || 'That folder'} no longer exists on ${v.pcName}.`, { severity: 'warning' });
+          return;
+        }
+        await app.switchTo(v.machineId, v.ws, { name: v.name, pcName: v.pcName });
+        return;
+      }
+      case 'localFolder': await bridge.openLocalFolder(); return;
+      case 'pcFolder': await bridge.openFolder(); return;
+      case 'addPc': bridge.addPc(); return;
+      case 'clone': await bridge.clone(); return;
+      case 'newRepo': await bridge.newRepo(); return;
+      default:
+    }
+  }
+
+  return { render: renderChip, open: () => openPicker() };
+}

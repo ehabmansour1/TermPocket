@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -120,6 +120,10 @@ pub struct Core {
     pub(crate) sync: crate::syncstore::SyncCore,
     /// GitHub (git.github.*): the host's keychain, the saved token, the last status.
     pub(crate) github: crate::github::GhState,
+    /// Auto-sync (syncauto.rs): the links, the unsaved-editor holds, the worker state (a leaf
+    /// lock), and the worker's wake-up.
+    pub(crate) auto: Mutex<crate::syncauto::AutoState>,
+    pub(crate) auto_wake: Condvar,
 }
 
 impl Core {
@@ -145,6 +149,8 @@ impl Core {
             stopping: AtomicBool::new(false),
             sync: crate::syncstore::SyncCore::new(),
             github: crate::github::GhState::default(),
+            auto: Mutex::default(),
+            auto_wake: Condvar::new(),
         };
         if let Some(line) = warning {
             core.log(&line);

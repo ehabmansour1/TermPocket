@@ -12,12 +12,16 @@
 // streams with chips and Compare / Get / Get All / Dismiss / Undo Get, the conflict dialog, the
 // branch banner, Get directly from an online PC, and the empty / error lines. sync.js is loaded
 // through loadSyncLib(), so the PWA (which has no Upload/Get) never imports it. Its set-up hints
-// live in the view's "..." menu (Turn On Upload/Get…, Upload/Get Status…), never above Changes.
+// live in the view's "..." menu (Turn On Upload/Get…, Upload/Get Status…), never above Changes. The
+// desktop app also loads autosync.js (Continue on This Mac…, Stop Syncing with <PC> in that menu).
 // Layout as VS Code's: two resizable sections, "Changes" (message box, the Commit split button —
 // Commit, Commit (Amend), Commit & Push, Commit & Sync, Stage All & Commit — and the change groups)
-// and "Graph" (git.log drawn by gitgraph.js, with Auto / All Branches, Go to Current, Fetch, Pull,
-// Push, Refresh). The Graph, Amend and the network actions need the PC's file services with git.log:
-// a VS Code window or an older PC ("unknown method") has no Graph section.
+// and "Graph" (VS Code's Source Control Graph: git.log drawn by gitgraph.js, a port of VS Code's
+// scmHistory.ts, with its Incoming / Outgoing Changes rows and ref labels; the title has the History
+// Item Reference Picker — Auto, All or chosen refs from git.refs, saved per repository — Go to
+// Current History Item, Fetch, Pull, Push / Publish Branch, Refresh). The Graph, Amend and the
+// network actions need the PC's file services with git.log: a VS Code window or an older PC
+// ("unknown method") has no Graph section.
 
 import { h, copyText, clamp } from '../ui.js';
 import {
@@ -25,7 +29,12 @@ import {
   activityIcon, relativeTo, splitDirBase, errText, local, notify, reportError, confirm, once, appOn, loadSyncLib,
 } from './c-common.js';
 import { repoSupported } from './newrepo.js';
-import { computeGraph, rowPaths, badgesOf, commitTooltip, laneColor, laneX, LANE_WIDTH, ROW_HEIGHT } from './gitgraph.js';
+import { quickPickMany } from './base.js';
+import {
+  toViewModels, graphShapes, placeholderShapes, historyItemOf, graphColorMap, badgesOf, commitTooltip, laneColor,
+  filterLabel as filterText, normalizeFilter, shortRefName, SWIMLANE_HEIGHT, LABEL_FOREGROUND,
+  DEFAULT_LABEL_FOREGROUND, DEFAULT_LABEL_BACKGROUND,
+} from './gitgraph.js';
 
 const CALL_TIMEOUT_MS = 20000;
 // The PC's file services stage in chunks and discard through the trash: they may take longer.
@@ -759,20 +768,28 @@ function mountScm(wb, container, model, ctx, sx) {
   const changesPane = h('section', { class: 'wbc-scm-pane changes', 'aria-label': 'Changes' }, changesHead.el,
     h('div', { class: 'wbc-scm-pane-body' }, top, msg, syncMsg, pubMsg, banner, scroller));
 
-  let graphAll = !!local.get('scmGraphAll', false);
-  const filterLabel = h('span');
-  const filterBtn = h('button', { type: 'button', class: 'wbc-scm-filter' }, cicon('git-branch', { size: 14 }), filterLabel);
+  // The history item reference filter of each repository (VS Code's scm.graphView.referencesFilter):
+  // 'auto' (the current branch, its upstream and its base) | 'all' | [full ref names]. An older
+  // build's "Show All Branches" becomes 'all'.
+  const graphFilters = local.get('scmGraphFilters', null) || (local.get('scmGraphAll', false) ? { '*': 'all' } : {});
+  const filterLabelEl = h('span', { class: 'wbc-scm-filter-name' });
+  const filterBtn = h('button', { type: 'button', class: 'wbc-scm-filter', 'aria-label': 'History Item Reference Picker' },
+    cicon('git-branch', { size: 16 }), filterLabelEl);
   filterBtn.addEventListener('mousedown', (e) => e.preventDefault());
-  filterBtn.addEventListener('click', (e) => { e.stopPropagation(); graphFilterMenu(filterBtn); });
+  filterBtn.addEventListener('click', (e) => { e.stopPropagation(); pickHistoryItemRefs(); });
+  const revealBtn = actionBtn('target', 'Go to Current History Item', () => revealHead());
+  // VS Code's Git extension: Fetch, Pull, and Push (Publish Branch while the branch has no upstream).
   const netBtns = {
     fetch: actionBtn('repo-fetch', 'Fetch', () => net('fetch')),
     pull: actionBtn('repo-pull', 'Pull', () => net('pull')),
     push: actionBtn('repo-push', 'Push', () => net('push')),
+    publish: actionBtn('cloud-upload', 'Publish Branch', () => net('push')),
   };
+  netBtns.publish.hidden = true;
   const graphHead = paneHeader('Graph', [
     filterBtn,
-    actionBtn('target', 'Go to Current History Item', () => revealHead()),
-    netBtns.fetch, netBtns.pull, netBtns.push,
+    revealBtn,
+    netBtns.fetch, netBtns.pull, netBtns.push, netBtns.publish,
     actionBtn('refresh', 'Refresh', () => loadGraph({ force: true })),
     actionBtn('ellipsis', 'More Actions...', (e) => graphMenu(e.currentTarget)),
   ], () => { graphOpen = !graphOpen; savePanes(); applyLayout(); if (graphOpen) loadGraph(); });
@@ -828,7 +845,11 @@ function mountScm(wb, container, model, ctx, sx) {
   // The Graph: supported null (not asked yet) | true | false ("unknown method": the section stays hidden).
   const graph = {
     supported: null, commits: [], more: false, loading: false, error: '', key: '', seq: 0,
-    head: null, upstream: null, layout: null,
+    head: null, upstream: null, branch: null,
+    // git.log's refs: current (headRef), upstream, base, the merge base of HEAD and its upstream,
+    // the filter it used ('auto' | 'all' | [ids]) and the refs of that filter.
+    headRef: null, upstreamRef: null, baseRef: null, mergeBase: null, filter: 'auto', filterRefs: [],
+    viewModels: [], refsSupported: null,
   };
   let netBusy = '';
   let graphNodes = [];
@@ -1559,8 +1580,24 @@ function mountScm(wb, container, model, ctx, sx) {
 
   /* --------------------------------------------------------- Graph */
 
+  /** The reference filter of a repository: 'auto' | 'all' | [full ref names]. */
+  function filterFor(root) {
+    const v = root && Object.hasOwn(graphFilters, root) ? graphFilters[root] : graphFilters['*'];
+    return normalizeFilter(v);
+  }
+  function setFilter(root, filter) {
+    if (!root) return;
+    const v = normalizeFilter(filter);
+    delete graphFilters[root];
+    if (v !== 'auto' || graphFilters['*']) graphFilters[root] = v;
+    // Keep the 40 repositories changed last.
+    const keys = Object.keys(graphFilters).filter((k) => k !== '*');
+    for (const k of keys.slice(0, Math.max(0, keys.length - 40))) delete graphFilters[k];
+    local.set('scmGraphFilters', graphFilters);
+  }
+
   /** What the Graph shows for a repository: reloaded when it changes (a commit, a fetch, a switch). */
-  const graphKey = (r) => (r ? [r.root, r.commit, r.branch, r.upstream, r.ahead, r.behind, graphAll].join('\n') : '');
+  const graphKey = (r) => (r ? [r.root, r.commit, r.branch, r.upstream, r.ahead, r.behind, JSON.stringify(filterFor(r.root))].join('\n') : '');
 
   /** git.log of the current repository → graph.*; `more`: the next page. */
   async function loadGraph({ force = false, more = false } = {}) {
@@ -1583,9 +1620,12 @@ function mountScm(wb, container, model, ctx, sx) {
     graph.loading = true;
     graph.key = key;
     renderGraphMsg();
-    const p = { limit: GRAPH_PAGE, all: graphAll };
+    const filter = filterFor(r.root);
+    const p = { limit: GRAPH_PAGE };
+    if (filter === 'all') p.all = true;
+    else if (Array.isArray(filter)) p.refs = filter;
     if (model.repos.length > 1) p.root = r.root;
-    if (more) p.skip = graph.commits.length;
+    if (more) p.skip = graph.commits.filter((c) => c && c.hash).length;
     try {
       const res = await callT(wb, 'git.log', p, GRAPH_TIMEOUT_MS);
       if (my !== graph.seq) return;
@@ -1596,8 +1636,12 @@ function mountScm(wb, container, model, ctx, sx) {
         graph.commits = [...graph.commits, ...list.filter((c) => !seen.has(c.hash))];
       } else graph.commits = list;
       graph.more = !!(res && res.more);
-      graph.head = res && typeof res.head === 'string' ? res.head : null;
-      graph.upstream = res && typeof res.upstream === 'string' ? res.upstream : null;
+      readRefs(res, filter);
+      // Chosen refs that are gone: git.log fell back to Auto, and so does the stored filter.
+      if (Array.isArray(filter) && graph.filter === 'auto') {
+        setFilter(r.root, 'auto');
+        graph.key = graphKey(r);
+      }
       graph.error = '';
     } catch (err) {
       if (my !== graph.seq) return;
@@ -1609,71 +1653,109 @@ function mountScm(wb, container, model, ctx, sx) {
     renderTop();
   }
 
+  const isRef = (x) => !!(x && typeof x === 'object' && typeof x.id === 'string' && x.id && typeof x.revision === 'string');
+  /** The refs of a git.log answer (an older PC answers only head / branch / upstream). */
+  function readRefs(res, asked) {
+    const str = (v) => (typeof v === 'string' && v ? v : null);
+    graph.head = str(res && res.head);
+    graph.branch = str(res && res.branch);
+    graph.upstream = str(res && res.upstream);
+    graph.mergeBase = str(res && res.mergeBase);
+    graph.filter = normalizeFilter(res && res.filter);
+    if (res && isRef(res.headRef)) {
+      graph.headRef = res.headRef;
+      graph.upstreamRef = isRef(res.upstreamRef) ? res.upstreamRef : null;
+      graph.baseRef = isRef(res.baseRef) ? res.baseRef : null;
+      graph.filterRefs = Array.isArray(res.refs) ? res.refs.filter(isRef) : [];
+      return;
+    }
+    // Older PC: HEAD's branch, its upstream at the commit that carries it, no base / merge base.
+    graph.headRef = graph.head ? { id: graph.branch ? `refs/heads/${graph.branch}` : graph.head, name: graph.branch || graph.head, revision: graph.head } : null;
+    const upCommit = graph.upstream
+      ? graph.commits.find((c) => Array.isArray(c.refs) && c.refs.some((x) => x && x.kind === 'remote' && x.name === graph.upstream))
+      : null;
+    graph.upstreamRef = upCommit ? { id: `refs/remotes/${graph.upstream}`, name: graph.upstream, revision: upCommit.hash } : null;
+    graph.baseRef = null;
+    graph.filterRefs = [graph.headRef, graph.upstreamRef].filter(Boolean);
+    graph.filter = asked === 'all' ? 'all' : 'auto';
+  }
+
   const graphTree = createTree({
     label: 'Graph',
     roots: () => graphNodes,
     twistieless: true,
-    rowClass: (n) => (n.kind === 'more' ? 'scm-commit-more' : ['scm-commit', n.commit.hash === graph.head ? 'is-head' : '']),
+    rowClass: (n) => (n.kind === 'more' ? 'scm-commit-more'
+      : ['scm-commit', n.vm.kind === 'HEAD' && 'is-head', n.kind === 'changes' && 'scm-commit-virtual']),
     renderRow: (n, row) => {
       if (n.kind === 'more') {
         row.title = 'Load More Commits';
-        row.append(h('span', { class: 'wbc-label' }, graph.loading ? 'Loading…' : 'Load More…'));
+        row.append(graphSvg(placeholderShapes(n.columns), ['placeholder']),
+          h('span', { class: 'wbc-label wbc-scm-more' }, graph.loading ? 'Loading…' : 'Load More…'));
         return;
       }
-      const c = n.commit;
-      row.title = commitTooltip(c);
-      const badges = badgesOf(c, { upstream: graph.upstream }).map(refBadge);
+      const vm = n.vm;
+      const item = vm.historyItem;
+      const current = vm.kind === 'HEAD';
+      if (n.kind === 'changes') {
+        const ref = vm.kind === 'incoming-changes' ? graph.upstreamRef : graph.headRef;
+        row.title = `${item.subject}${ref ? ` (${ref.name})` : ''}`;
+      } else row.title = commitTooltip(item.commit);
+      const kindClass = current ? 'current' : vm.kind === 'incoming-changes' ? 'incoming-changes' : vm.kind === 'outgoing-changes' ? 'outgoing-changes' : '';
       row.append(
-        graphSvg(n.row, c.hash === graph.head),
-        h('span', { class: 'wbc-label wbc-scm-subject' }, String(c.subject || '')),
-        c.author ? h('span', { class: 'wbc-desc wbc-scm-author' }, String(c.author)) : null,
-        badges.length ? h('span', { class: 'wbc-scm-refs' }, ...badges) : null);
+        graphSvg(graphShapes(vm), ['graph', kindClass]),
+        h('span', { class: ['wbc-scm-item-label', current && 'history-item-current'] },
+          h('span', { class: 'wbc-label wbc-scm-subject' }, item.subject),
+          item.author ? h('span', { class: 'wbc-scm-author' }, item.author) : null),
+        refBadges(item.references));
     },
     onOpen: (n) => { if (n.kind === 'more') loadGraph({ more: true }); },
-    onContext: (n, e) => { if (n.kind === 'commit') commitRowMenu(n.commit, e.clientX, e.clientY); },
+    onContext: (n, e) => { if (n.kind === 'commit') commitRowMenu(n.vm.historyItem.commit, e.clientX, e.clientY); },
   });
   graphScroller.append(graphTree.el);
   graphScroller.addEventListener('scroll', () => {
-    // Near the end: the next page (VS Code loads more as the list scrolls).
-    if (graph.more && !graph.loading && graphScroller.scrollTop + graphScroller.clientHeight > graphScroller.scrollHeight - 3 * ROW_HEIGHT) {
+    // Near the end: the next page (VS Code's scm.graph.pageOnScroll).
+    if (graph.more && !graph.loading && graphScroller.scrollTop + graphScroller.clientHeight > graphScroller.scrollHeight - 3 * SWIMLANE_HEIGHT) {
       loadGraph({ more: true });
     }
   }, { passive: true });
 
-  const REF_ICON = { head: 'target', remote: 'cloud', tag: 'tag', branch: 'git-branch' };
-  function refBadge(b) {
-    return h('span', { class: ['wbc-scm-ref', b.kind, b.compact ? 'compact' : ''], title: b.name },
-      cicon(REF_ICON[b.kind] || 'git-branch', { size: 14 }), b.compact ? null : h('span', { class: 'wbc-scm-ref-name' }, b.name));
+  /** The labels of a row (VS Code: the first coloured ref with its name, the others as icons). */
+  function refBadges(references) {
+    const badges = badgesOf(references);
+    if (!badges.length) return null;
+    return h('span', { class: 'wbc-scm-refs' }, ...badges.map((b) => {
+      const bg = b.color ? laneColor(b.color) : DEFAULT_LABEL_BACKGROUND;
+      const fg = b.color ? LABEL_FOREGROUND : DEFAULT_LABEL_FOREGROUND;
+      return h('span', { class: 'wbc-scm-ref', title: b.names.join(', '), style: { color: fg, backgroundColor: bg } },
+        b.count > 1 ? h('span', { class: 'wbc-scm-ref-count' }, String(b.count)) : null,
+        cicon(b.icon, { size: b.icon === 'git-branch' ? 12 : 16, cls: `wbc-scm-ref-icon ${b.icon}` }),
+        b.description ? h('span', { class: 'wbc-scm-ref-name' }, b.name) : null);
+    }));
   }
 
-  /** The graph cell of a row: its lines and the commit's dot (a ring for a merge, a target for HEAD). */
-  function graphSvg(r, isHead) {
-    const width = Math.max(1, r.width) * LANE_WIDTH + 2;
+  /** A row's graph (graphShapes / placeholderShapes) as SVG: 1 px lines, VS Code's circles. */
+  function graphSvg(shape, classes) {
     const svg = document.createElementNS(SVG_NS, 'svg');
-    svg.setAttribute('class', 'wbc-scm-graph-svg');
-    svg.setAttribute('width', String(width));
-    svg.setAttribute('height', String(ROW_HEIGHT));
-    svg.setAttribute('viewBox', `0 0 ${width} ${ROW_HEIGHT}`);
+    svg.setAttribute('class', ['wbc-scm-graph-svg', ...classes].filter(Boolean).join(' '));
+    svg.setAttribute('width', String(shape.width));
+    svg.setAttribute('height', String(shape.height));
     svg.setAttribute('aria-hidden', 'true');
-    const el = (tag, attrs) => {
+    const el = (tag, attrs, style) => {
       const node = document.createElementNS(SVG_NS, tag);
       for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+      if (style) Object.assign(node.style, style);
       svg.append(node);
       return node;
     };
-    for (const p of rowPaths(r)) el('path', { d: p.d, stroke: p.color, 'stroke-width': 2, fill: 'none' });
-    const color = laneColor(r.color);
-    const cx = laneX(r.col);
-    const cy = ROW_HEIGHT / 2;
-    if (isHead) {
-      el('circle', { cx, cy, r: 5, fill: color, class: 'wbc-scm-dot-ring' });
-      el('circle', { cx, cy, r: 3, class: 'wbc-scm-dot-hole' });
-      el('circle', { cx, cy, r: 1.5, fill: color });
-    } else if (r.merge) {
-      el('circle', { cx, cy, r: 4, fill: color });
-      el('circle', { cx, cy, r: 2, class: 'wbc-scm-dot-hole' });
-    } else {
-      el('circle', { cx, cy, r: 4, fill: color });
+    for (const p of shape.paths) {
+      el('path', { d: p.d, fill: 'none', 'stroke-width': '1px', 'stroke-linecap': 'round' }, { stroke: laneColor(p.color) });
+    }
+    for (const c of shape.circles || []) {
+      const style = { strokeWidth: `${c.strokeWidth}px` };
+      if (c.fill) style.fill = laneColor(c.fill);
+      if (c.stroke) style.stroke = laneColor(c.stroke);
+      if (c.dash) style.strokeDasharray = c.dash;
+      el('circle', { cx: c.cx, cy: c.cy, r: c.r }, style);
     }
     return svg;
   }
@@ -1687,43 +1769,121 @@ function mountScm(wb, container, model, ctx, sx) {
     graphPane.classList.toggle('loading', graph.loading || !!netBusy);
   }
 
+  /** The current ref is one of the filter's refs ("Go to Current History Item" is enabled). */
+  const headInFilter = () => !!graph.headRef && (graph.filter === 'all' || graph.filterRefs.some((x) => x.id === graph.headRef.id));
+
   function renderGraph() {
     const r = currentRepo();
     const show = !isVsc(wb) && graph.supported !== false && !!(model.status && model.status.available && r && !repoError(r));
     if (graphPane.hidden === show) { graphPane.hidden = !show; applyLayout(); }
-    filterLabel.textContent = graphAll ? 'All' : 'Auto';
-    filterBtn.title = graphAll ? 'History Item Reference: All Branches' : 'History Item Reference: Auto (the current branch and its upstream)';
+    const filter = r ? filterFor(r.root) : 'auto';
+    const names = Array.isArray(filter)
+      ? filter.map((id) => (graph.filterRefs.find((x) => x.id === id) || {}).name || shortRefName(id))
+      : [graph.headRef, graph.upstreamRef, graph.baseRef].filter(Boolean).map((x) => x.name);
+    const ft = filterText(filter, names);
+    filterLabelEl.textContent = ft.label;
+    filterBtn.title = ft.title;
+    revealBtn.disabled = !headInFilter();
+    const publish = canNet() && !!graph.branch && !graph.upstream;
+    netBtns.push.hidden = publish;
+    netBtns.publish.hidden = !publish;
     for (const [op, b] of Object.entries(netBtns)) {
       b.disabled = !!netBusy || graph.supported !== true;
-      b.classList.toggle('busy', netBusy === op || (netBusy === 'sync' && (op === 'pull' || op === 'push')));
+      const busyOp = op === 'publish' ? 'push' : op;
+      b.classList.toggle('busy', netBusy === busyOp || (netBusy === 'sync' && (busyOp === 'pull' || busyOp === 'push')));
     }
-    const upstreamHash = graph.upstream
-      ? (graph.commits.find((c) => Array.isArray(c.refs) && c.refs.some((x) => x && x.kind === 'remote' && x.name === graph.upstream)) || {}).hash || null
-      : null;
-    graph.layout = computeGraph(graph.commits, { head: graph.head, upstream: upstreamHash });
-    const byHash = new Map(graph.layout.rows.map((row) => [row.hash, row]));
-    graphNodes = graph.commits.filter((c) => byHash.has(c.hash)).map((c) => ({ id: `c:${c.hash}`, kind: 'commit', commit: c, row: byHash.get(c.hash) }));
-    if (graph.more) graphNodes.push({ id: 'more', kind: 'more' });
+    // The colour map: current / upstream / base, then the filter's other refs ("All": every ref).
+    const refs = graph.filter === 'all'
+      ? graph.commits.flatMap((c) => historyItemOf(c).references)
+      : graph.filterRefs;
+    const colorMap = graphColorMap({ currentRef: graph.headRef, remoteRef: graph.upstreamRef, baseRef: graph.baseRef, refs });
+    const inFilter = (ref) => !!ref && (graph.filter === 'all' || graph.filterRefs.some((x) => x.id === ref.id));
+    graph.viewModels = toViewModels(graph.commits.map(historyItemOf), {
+      colorMap,
+      currentRef: graph.headRef,
+      remoteRef: graph.upstreamRef,
+      baseRef: graph.baseRef,
+      addIncoming: inFilter(graph.upstreamRef),
+      addOutgoing: inFilter(graph.headRef),
+      mergeBase: graph.mergeBase,
+    });
+    graphNodes = graph.viewModels.map((vm) => {
+      const virtual = vm.kind === 'incoming-changes' || vm.kind === 'outgoing-changes';
+      return { id: virtual ? vm.historyItem.id : `c:${vm.historyItem.id}`, kind: virtual ? 'changes' : 'commit', vm };
+    });
+    if (graph.more) {
+      const last = graph.viewModels[graph.viewModels.length - 1];
+      graphNodes.push({ id: 'more', kind: 'more', columns: last ? last.outputSwimlanes : [] });
+    }
     graphTree.render();
     renderGraphMsg();
   }
 
   /** Go to Current History Item: HEAD's row. */
   function revealHead() {
-    if (!graph.head) return;
+    if (!graph.head || !headInFilter()) return;
     const id = `c:${graph.head}`;
     if (!graphTree.row(id)) { notify('The current commit is not in the loaded history.', 'info'); return; }
     graphTree.setFocus(id);
     graphTree.focus();
   }
 
-  function graphFilterMenu(anchor) {
-    const rect = anchor.getBoundingClientRect();
-    const set = (v) => { if (graphAll === v) return; graphAll = v; local.set('scmGraphAll', v); loadGraph({ force: true }); };
-    contextMenu(rect.left, rect.bottom + 2, [
-      { label: 'Auto', checked: !graphAll, onSelect: () => set(false) },
-      { label: 'All Branches', checked: graphAll, onSelect: () => set(true) },
-    ]);
+  /**
+   * History Item Reference Picker (VS Code's HistoryItemRefPicker): All, Auto, then the branches,
+   * remote branches and tags (git.refs) to pick one or more of. Saved per repository.
+   */
+  async function pickHistoryItemRefs() {
+    const r = currentRepo();
+    if (!r || isVsc(wb)) return;
+    const filter = filterFor(r.root);
+    const allItem = { id: 'all', label: 'All', description: 'All history item references' };
+    const autoItem = { id: 'auto', label: 'Auto', description: 'Current history item reference(s)' };
+    let refs = [];
+    if (graph.refsSupported !== false) {
+      try {
+        const p = model.repos.length > 1 ? { root: r.root } : {};
+        const res = await callT(wb, 'git.refs', p, GRAPH_TIMEOUT_MS);
+        graph.refsSupported = true;
+        refs = res && Array.isArray(res.refs) ? res.refs.filter((x) => x && typeof x.id === 'string' && x.id) : [];
+      } catch (err) {
+        if (unknownMethod(err)) graph.refsSupported = false;
+        else { reportError(err, 'Git: the references could not be read'); return; }
+      }
+    }
+    const CATEGORY = { branch: 'branches', remote: 'remote branches', tag: 'tags' };
+    const ICON = { branch: 'git-branch', remote: 'cloud', tag: 'tag' };
+    const refItems = refs.map((x) => ({
+      id: x.id, label: String(x.name || shortRefName(x.id)), icon: cicon(ICON[x.kind] || 'git-branch'), ref: x, category: CATEGORY[x.kind] || 'branches',
+    }));
+    const chosen = Array.isArray(filter) ? new Set(filter) : new Set();
+    allItem.picked = filter === 'all';
+    autoItem.picked = filter === 'auto';
+    const picked = refItems.filter((it) => chosen.has(it.id));
+    for (const it of picked) it.picked = true;
+    const rest = refItems.filter((it) => !chosen.has(it.id));
+    // The chosen refs come right after All and Auto, then the others by category.
+    const items = [allItem, autoItem];
+    if (picked.length) items.push({ type: 'separator', label: '' }, ...picked);
+    let cat = null;
+    for (const it of rest) {
+      if (it.category !== cat) { cat = it.category; items.push({ type: 'separator', label: cat }); }
+      items.push(it);
+    }
+    const result = await quickPickMany(items, {
+      placeholder: 'Select one/more history item references to view, type to filter',
+      // All / Auto exclude the rest; picking a ref drops them.
+      onSelectionChange: (added, selected) => {
+        if (added.length && (added[0] === allItem || added[0] === autoItem)) return [added[0]];
+        return selected.filter((it) => it !== allItem && it !== autoItem);
+      },
+    });
+    if (!result || !result.length) return;
+    let next;
+    if (result.length === 1 && result[0] === allItem) next = 'all';
+    else if (result.length === 1 && result[0] === autoItem) next = 'auto';
+    else next = result.filter((it) => it.ref).map((it) => it.id);
+    setFilter(r.root, next);
+    loadGraph({ force: true });
   }
 
   function netItems() {
@@ -1740,7 +1900,7 @@ function mountScm(wb, container, model, ctx, sx) {
   function graphMenu(anchor) {
     const rect = anchor.getBoundingClientRect();
     contextMenu(rect.left, rect.bottom + 2, [
-      { label: 'Show All Branches', checked: graphAll, onSelect: () => { graphAll = !graphAll; local.set('scmGraphAll', graphAll); loadGraph({ force: true }); } },
+      { label: 'History Item Reference Picker…', onSelect: () => pickHistoryItemRefs() },
       'sep',
       ...netItems(),
       'sep',
@@ -1862,6 +2022,9 @@ function mountScm(wb, container, model, ctx, sx) {
         { label: 'Undo Get', disabled: !(sr.lastGet && sr.lastGet.undoable), onSelect: () => ops.undoGet() });
     }
     items.push(...syncMenuItems(repo, sr));
+    // Continue on This Mac… / Stop Syncing with <peer> (autosync.js, desktop app only).
+    const auto = sx.auto && typeof sx.auto.menuItems === 'function' ? sx.auto.menuItems() : [];
+    if (auto.length) items.push('sep', ...auto);
     const remote = netItems();
     if (remote.length) items.push('sep', ...remote);
     items.push('sep',
@@ -1968,7 +2131,7 @@ function registerImpl(wb) {
   // Upload / Get (desktop app only): sync.js and its model, loaded on demand.
   // sx.ready resolves (to sx, or null in the PWA) once sync.js is set up; views may mount before that.
   let readyDone = null;
-  const sx = { lib: null, model: null, ops: null, ready: new Promise((resolve) => { readyDone = resolve; }) };
+  const sx = { lib: null, model: null, ops: null, auto: null, ready: new Promise((resolve) => { readyDone = resolve; }) };
   sx.ops = syncOps(wb, sx);
   const badge = () => {
     let n = model.repos.reduce((s, r) => s + (Array.isArray(r.changes) ? r.changes.length : 0), 0);
@@ -2007,6 +2170,13 @@ function registerImpl(wb) {
       const r = (a && a.path ? model.repoFor(a.path) : null) || model.repos[0] || null;
       return publishRepo(wb, r ? r.root : null);
     }, { category: 'Git', hidden: true });
+  }
+
+  // Continue on This Mac and auto-sync (desktop app only; a failure leaves Source Control as it is).
+  if (wb.app && wb.app.syncKey && !isVsc(wb)) {
+    import('./autosync.js')
+      .then((m) => { sx.auto = m.register(wb); })
+      .catch((err) => console.warn('[wb] auto-sync', err));
   }
 
   loadSyncLib(wb).then((lib) => {

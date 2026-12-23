@@ -194,7 +194,7 @@ The same `TermPocket` program has a few modes, chosen before any window opens:
 |---|---|
 | `TermPocket` | Opens a window. If TermPocket is already running, the running copy opens (or focuses) it; otherwise this copy becomes the host and opens a window. |
 | `TermPocket --background` | Becomes the host with no window (used by Start at login). |
-| `TermPocket open <folder>` | Opens (or focuses) the window of that folder of this PC. A relative folder is taken from the directory the command runs in. |
+| `TermPocket open <folder>` | Shows that folder of this PC in the editor window (switching it in place). A relative folder is taken from the directory the command runs in. |
 | `TermPocket migrate --dry-run` | Writes the move report and exits. Changes nothing. |
 | `TermPocket migrate --revert` | Moves back to the old install and exits. |
 
@@ -257,7 +257,7 @@ and skips the copy when one exists whose `MANIFEST.sha256` is identical.
 ### Commands the windows call
 
 Pages call these with `window.__TAURI__.core.invoke(name, args)` (arguments in camelCase). Every
-window gets `window.__TP_BOOT__ = {machineId, ws, device, titleBar}` before its scripts run (`device` is
+window gets `window.__TP_BOOT__ = {machineId, ws, device, titleBar, os, dynamic}` before its scripts run (`device` is
 this PC's name, the one other devices see; `titleBar` is how the window is framed: `custom` on Windows,
 where the window has no native frame and the page draws minimize / maximize / close in its own title
 bar, `overlay` on macOS, where the traffic lights sit in that title bar, else `native`).
@@ -269,10 +269,12 @@ bar, `overlay` on macOS, where the traffic lights sit in that title bar, else `n
 | `machine_delete` | `{id}` | `null` (also removes the token) |
 | `machine_connect` | `{id}` | `{wsUrl, token, name}` (the token stays in memory) |
 | `host_status` | none | `{engine, port, machineId, relay, tailscale, pairUrl, migration}` |
-| `window_open` | `{machineId, ws?}` | `null` |
+| `window_open` | `{machineId, ws?}` | `null` (shows that place in the one editor window, `wb-main`: focuses it, switches it in place with a `tp-switch` event `{machineId, ws}`, or opens it) |
+| `window_switch` | `{machineId, ws?}` | `null` (the calling window shows that place from its next page load; the page reloads itself next) |
+| `window_boot` | none | `{machineId, ws, device, titleBar, os}` (asked once per page load; `__TP_BOOT__` is the fallback) |
 | `pair_open` | none | `null` (opens the engine's loopback `/pair` page in its own window) |
 | `pick_folder` | none | a path or `null` |
-| `folder_open` | `{path}` | `{ws, name}` (opens or focuses that folder's window; this PC only) |
+| `folder_open` | `{path}` | `{ws, name}` (opens that folder in the file services; the page then switches the window to it; this PC only) |
 | `reveal` | `{ws, path}` | `null` (shows the file of that workspace in File Explorer / Finder) |
 | `autostart_get` / `autostart_set` | none / `{enabled}` | `boolean` / `null` |
 | `migration_run` / `migration_decline` / `migration_revert` | none | `{ok, detail}` / `null` / `{ok, detail}` |

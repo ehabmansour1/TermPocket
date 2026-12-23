@@ -40,14 +40,15 @@ export const SVC_NS = new Set(['workspace', 'fs', 'git', 'state', 'buffer', 'syn
 /** Methods of a forwarded namespace that the engine answers itself. */
 const SVC_LOCAL = new Set(['pty.list']);
 /**
- * Features the auth result adds while the services pipe is connected. `sync` (M4), `pty2` (M5: the app's
- * terminal host is termpocket-ptyd) and `ptyTitle` (the terminal host sends program titles and takes
- * `pty.rename {reset}`, §10.17) are added on top only while the connected host advertises them, in its
- * `ready.features` or a later `{"t":"features"}` line (an older host never does).
+ * Features the auth result adds while the services pipe is connected. `sync` (M4), `syncAuto` (auto-sync:
+ * sync.link / links / auto / hold), `gitClone` (git.clone), `pty2` (M5: the app's terminal host is
+ * termpocket-ptyd) and `ptyTitle` (the terminal host sends program titles and takes `pty.rename {reset}`,
+ * §10.17) are added on top only while the connected host advertises them, in its `ready.features` or a
+ * later `{"t":"features"}` line (an older host never does).
  */
 export const SVC_FEATURES = ['fs', 'git', 'workspace', 'state', 'buffer'];
 /** Host features passed on to the clients. */
-const SVC_DYNAMIC = ['sync', 'pty2', 'ptyTitle'];
+const SVC_DYNAMIC = ['sync', 'syncAuto', 'gitClone', 'pty2', 'ptyTitle'];
 
 /** Proof the HOST returns for the engine's hello: label "termpocket-svc", engine nonce then host nonce. */
 export const svcProof = (s, cn, sn) => handshakeProof(s, 'termpocket-svc', cn, sn);
@@ -71,16 +72,21 @@ export const SVC_CALL_TIMEOUT_MS = 30_000;
 export const SVC_PTY_START_TIMEOUT_MS = 25_000;
 /** git.* calls: the clients wait up to 65 s for stage/unstage/discard, so the engine waits longer. */
 export const SVC_GIT_TIMEOUT_MS = 70_000;
-/** sync.upload / apply / undo / export / import (they move files through the relay). */
+/** git.clone: the host lets a clone run up to 30 minutes. */
+export const SVC_CLONE_TIMEOUT_MS = 31 * 60_000;
+/** sync.upload / apply / undo / export / import / auto (they move files through the relay). */
 export const SVC_SYNC_LONG_TIMEOUT_MS = 150_000;
 /** sync.status / sync.preview (they may fetch from the relay or run a merge first). */
 export const SVC_SYNC_STATUS_TIMEOUT_MS = 60_000;
 
-const SYNC_LONG = new Set(['sync.upload', 'sync.apply', 'sync.undo', 'sync.export', 'sync.import']);
+const SYNC_LONG = new Set([
+  'sync.upload', 'sync.apply', 'sync.undo', 'sync.export', 'sync.import', 'sync.auto',
+]);
 
 /** How long the engine waits for the services to answer method `m` (the workbench waits 10 s longer). */
 export function timeoutFor(m) {
   if (typeof m !== 'string') return SVC_CALL_TIMEOUT_MS;
+  if (m === 'git.clone') return SVC_CLONE_TIMEOUT_MS;
   if (m.startsWith('git.')) return SVC_GIT_TIMEOUT_MS;
   if (m === 'pty.create' || m === 'pty.restore') return SVC_PTY_START_TIMEOUT_MS;
   if (SYNC_LONG.has(m)) return SVC_SYNC_LONG_TIMEOUT_MS;

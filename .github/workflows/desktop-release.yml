@@ -27,6 +27,16 @@ jobs:
       TAG: ${{ github.ref_name }}
       SHA: ${{ github.sha }}
     steps:
+      # D28: the release is refused when crates/ptyd or crates/tp-ipc changed since the previous
+      # desktop-v* tag but PTYD_VERSION did not grow (installed apps would keep the old terminal host).
+      # The Desktop run below counts as done even when its own check failed, so it is repeated here.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: PTYD_VERSION raised since the previous release (D28)
+        run: node tools/check-ptyd-version.mjs --ci
+
       - name: Wait for the Desktop build of this commit
         id: run
         run: |

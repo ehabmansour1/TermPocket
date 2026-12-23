@@ -482,6 +482,17 @@ describe('services forwarder (fake host)', () => {
     assert.ok(!svc.features().includes('pty2'));
   });
 
+  test('the features line: syncAuto and gitClone are passed on while the host has them', async () => {
+    b.events.length = 0;
+    fake.send({ t: 'features', features: [...SVC_FEATURES, 'sync', 'syncAuto', 'gitClone'] });
+    const on = await b.waitEvent('features.changed', (p) => p.features.includes('syncAuto'));
+    assert.ok(on.p.features.includes('gitClone'));
+    assert.ok(svc.features().includes('syncAuto'));
+    fake.send({ t: 'features', features: [...SVC_FEATURES] });
+    await b.waitEvent('features.changed', (p) => !p.features.includes('syncAuto'));
+    assert.ok(!svc.features().includes('gitClone'));
+  });
+
   test('a closed socket is reported to the host', async () => {
     const c = await client();
     const id = c.info.clientId;
@@ -655,7 +666,10 @@ describe('services forwarder: Upload/Get transport (feature sync)', () => {
   });
 
   test('timeoutFor: sync.* writes 150 s, status/preview 60 s, git.* 70 s, the rest 30 s; sync.* is forwarded', () => {
-    for (const m of ['sync.upload', 'sync.apply', 'sync.undo', 'sync.export', 'sync.import']) assert.equal(timeoutFor(m), 150_000, m);
+    for (const m of ['sync.upload', 'sync.apply', 'sync.undo', 'sync.export', 'sync.import', 'sync.auto']) assert.equal(timeoutFor(m), 150_000, m);
+    // Auto-sync's other calls are quick; a clone may run 30 minutes at the host.
+    for (const m of ['sync.link', 'sync.links', 'sync.hold']) assert.equal(timeoutFor(m), 30_000, m);
+    assert.equal(timeoutFor('git.clone'), 31 * 60_000);
     assert.equal(timeoutFor('sync.status'), 60_000);
     assert.equal(timeoutFor('sync.preview'), 60_000);
     assert.equal(timeoutFor('git.commit'), 70_000);

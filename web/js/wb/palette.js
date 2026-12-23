@@ -12,7 +12,7 @@
 //
 // Installed with wb.setQuickInput(). Remote strings only reach the DOM as text nodes.
 
-import { h, basename } from '../ui.js';
+import { h, basename, OS } from '../ui.js';
 import {
   ensureCss, useShell, cicon, fileIcon, fuzzyScore, highlighted, keybindingLabel, registerCommand, bindKey,
   windowFolders, relativeTo, local, splitDirBase, errText, reportError, confirm,
@@ -250,7 +250,8 @@ function openWidget(spec) {
 
   const comboOfKey = (e) => {
     const parts = [];
-    if (e.ctrlKey) parts.push('ctrl');
+    // On a Mac ⌘ is 'ctrl' (as base.js comboOf): ⌘C / ⌘V / ⌘A edit the box.
+    if (OS === 'mac' ? e.metaKey : e.ctrlKey) parts.push('ctrl');
     if (e.shiftKey) parts.push('shift');
     if (e.altKey) parts.push('alt');
     const k = /^Key[A-Z]$/.test(e.code) ? e.code.slice(3).toLowerCase() : String(e.key || '').toLowerCase();

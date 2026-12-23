@@ -1,4 +1,6 @@
 // The PCs card and "Continue where you left off" of the desktop app's Welcome page (M3 spec §8.1).
+// The app has one window: "Open" switches this window to that PC or folder (bridge.openWindow /
+// openWorkspace → app.switchTo).
 //
 //   PCs       every saved PC except the window's own (This PC is listed in windows of another PC):
 //             status dot (online · checking · offline · rejected · not checked), route badge
@@ -9,21 +11,25 @@
 //             Advanced: the M2 form (address + token) for PCs without pairing codes. A 38-character
 //             computer code (M4 §12.7) also carries the sync key: only its first 10 characters go to
 //             pair.exchange; after the pairing the last 28 set this computer's sync key (asking before
-//             replacing another one) and the PC enrols this computer on its server (syncnet.enroll)
+//             replacing another one) and the PC enrols this computer on its server (syncnet.enroll).
+//             After the pairing the window switches to the new PC only when it shows no folder;
+//             otherwise "WINDOWS-PC was added." offers Open
 //   Continue  folders of all PCs that are open on another device or have terminals running;
 //             an offline PC's cached folders greyed under "DESKTOP-PC is offline since 12:40"
 //
 // PCs are checked with short probe sockets (routes.js, D20): when the card is shown, on window
 // focus and every 60 s while it is visible, at most two at a time, never a PC whose pairing was
-// rejected (until it is paired again). Everything OS-level goes through `bridge` (workbench.js).
-// Remote strings are rendered as text only (h() children); tokens never leave memory.
+// rejected (until it is paired again). probePc() is that check alone (the title bar switcher,
+// apps/desktop/ui/switcher.js, uses it too); placeLabel / addPlace / mergePlaces are the switcher's
+// pure helpers (tested in agent/test/onewindow.test.mjs). Everything OS-level goes through `bridge`
+// (workbench.js). Remote strings are rendered as text only (h() children); tokens never leave memory.
 
 import { h, setChildren } from '../ui.js';
 import { ci } from './base.js';
 import { folderName } from './folders.js';
 import {
   MACHINE_RE, pickRoute, tryRoute, routeVerdict, filterRoutes, relayHealth, httpOrigin, routeWsUrl,
-  cacheGet, cachePut, cacheDrop, trimRecent, mergeContinue, offlineText,
+  cacheGet, cachePut, cacheDrop, trimRecent, mergeContinue, offlineText, othersOpenOn,
 } from '../routes.js';
 import { normalizeCode, formatCode, parsePairLink, pairSocketUrl, exchangeCode } from '../pairing-client.js';
 import { splitCode, codeProblem, pairWithCode, syncCodeKid, kidText } from './sync.js';
@@ -56,6 +62,165 @@ function button(label, { primary = false, disabled = false, title, icon, onClick
 function routesOf(r) {
   if (r && Array.isArray(r.routes) && r.routes.length) return r.routes;
   return r && typeof r.wsUrl === 'string' && r.wsUrl ? [{ kind: 'manual', wsUrl: r.wsUrl }] : [];
+}
+
+/** A saved PC with a route besides its typed address (Tailscale, the relay; This PC itself). */
+function hasNonManualRoute(m) {
+  if (isLocalEntry(m)) return true;
+  const r = m.routes && typeof m.routes === 'object' ? m.routes : {};
+  return !!(r.tailscale || r.relay);
+}
+
+/**
+ * Check one saved PC with a short probe socket (routes.js, D20) and update its cache (lastSeen,
+ * route, recent, rejected). → {status: 'online'|'offline'|'rejected', detail, routeKind?, lastSeen?,
+ * recent?} (a key that is missing keeps its previous value), or null when `cancelled()` became true
+ * or the PC is not saved. machine: its machines_list entry (else it is looked up); onChecking(): the
+ * probe starts its sockets (the card shows "checking…").
+ */
+export async function probePc({ bridge, id, deviceName, machine = null, onChecking = null, cancelled = () => false }) {
+  let m = machine;
+  if (!m) {
+    const list = await bridge.machinesList();
+    m = (Array.isArray(list) ? list : []).find((x) => x && x.id === id) || null;
+  }
+  if (!m || cancelled()) return null;
+  const cached = cacheGet(id) || {};
+  if (cached.rejected && !isLocalEntry(m)) return { status: 'rejected' };
+  const pausedAt = Number(cached.manualRejectedAt) || 0;
+  const manualPaused = pausedAt > 0 && Date.now() - pausedAt >= 0 && Date.now() - pausedAt < MANUAL_REJECTED_PAUSE_MS;
+  // Only a typed address, and it refused the pairing: "Pairing rejected — Pair again" (not cached
+  // as rejected: the address is not verified, D20; checked again after the pause).
+  const refusedAtAddress = () => ({ status: 'rejected', detail: 'address', lastSeen: cached.lastSeen || null });
+  if (manualPaused && !hasNonManualRoute(m)) return refusedAtAddress();
+  if (typeof onChecking === 'function') onChecking();
+  let r;
+  try {
+    r = await bridge.machineConnect(id, { probe: true });
+  } catch (err) {
+    return { status: 'offline', detail: errText(err), lastSeen: cached.lastSeen || null };
+  }
+  const savedMid = typeof m.machineId === 'string' && MACHINE_RE.test(m.machineId) ? m.machineId : null;
+  const mid = r && typeof r.machineId === 'string' && MACHINE_RE.test(r.machineId) ? r.machineId : savedMid;
+  const raced = routesOf(r).filter((x) => !(manualPaused && x.kind === 'manual'));
+  if (!raced.length) return refusedAtAddress();
+  const res = await pickRoute(raced, {
+    token: r && r.token, device: cleanName(deviceName) || 'Computer', machineId: mid, probe: true,
+    after: (call, info) => (featuresOf(info).includes('workspace') ? call('workspace.recent', { max: 20 }, 8000) : undefined),
+  });
+  if (cancelled()) return null;
+  const verdict = routeVerdict(res);
+  // A typed address that refused the pairing is left out of the next probes for a while (the
+  // race can also be won by another route meanwhile: pickRoute reports the failures it saw).
+  const manualRefused = (res.failed || []).some((f) => f && f.manualRejected);
+  if (manualRefused) cachePut(id, { manualRejectedAt: Date.now() });
+  if (verdict === 'offline' && manualRefused && !hasNonManualRoute(m)) return refusedAtAddress();
+  if (verdict === 'ok') {
+    const now = Date.now();
+    const out = { status: 'online', routeKind: res.route.kind, lastSeen: now, detail: '' };
+    const patch = { lastSeen: now, route: res.route.kind, rejected: undefined };
+    if (res.route.kind === 'manual') patch.manualRejectedAt = undefined;
+    if (Array.isArray(res.value)) {
+      out.recent = trimRecent(res.value);
+      patch.recent = res.value;
+    }
+    cachePut(id, patch);
+    return out;
+  }
+  if (verdict === 'rejected' || verdict === 'revoked') {
+    if (!isLocalEntry(m)) cachePut(id, { rejected: true });
+    return { status: 'rejected', detail: verdict };
+  }
+  let seen = cached.lastSeen || null;
+  const relayRoute = routesOf(r).find((x) => x.kind === 'relay');
+  const relayOrigin = httpOrigin(m.routes && m.routes.relay) || (relayRoute ? httpOrigin(relayRoute.wsUrl) : null);
+  if (relayOrigin && mid) {
+    const health = await relayHealth(relayOrigin, mid);
+    if (health && health.lastSeen && (!seen || health.lastSeen > seen)) seen = health.lastSeen;
+  }
+  return { status: 'offline', detail: failureText(res.failed), lastSeen: seen };
+}
+
+/* ------------------------------------------------------------------ places (title bar switcher) */
+
+/** localStorage termpocket.places.v1: this device's recently opened places, newest first. */
+export const PLACES_KEY = 'places.v1';
+export const PLACES_MAX = 30;
+/** Recent places the switcher lists. */
+export const PLACES_SHOWN = 8;
+
+const placeId = (p) => `${p.machineId}\n${p.ws || ''}`;
+
+/** "WINDOWS-PC › my-repo", or "WINDOWS-PC" for a PC without a folder (its Welcome). */
+export function placeLabel(place) {
+  if (!place || typeof place !== 'object') return '';
+  const pc = cleanName(place.pcName) || 'PC';
+  if (!place.ws) return pc;
+  const name = String(place.name || '').trim() || folderName(String(place.path || '')) || 'folder';
+  return `${pc} › ${name}`;
+}
+
+/** A clean place {machineId, ws, name, path, pcName, at}, or null when it has no machineId. */
+function cleanPlace(p) {
+  if (!p || typeof p !== 'object' || typeof p.machineId !== 'string' || !p.machineId) return null;
+  const ws = typeof p.ws === 'string' && /^[0-9a-f]{16}$/.test(p.ws) ? p.ws : null;
+  return {
+    machineId: p.machineId.slice(0, 64),
+    ws,
+    name: ws ? String(p.name || '').slice(0, 256) : '',
+    path: ws ? String(p.path || '').slice(0, 1024) : '',
+    pcName: cleanName(p.pcName),
+    at: Number(p.at) > 0 ? Number(p.at) : 0,
+  };
+}
+
+/** The MRU list with `place` first (one entry per PC and folder), at most max. Pure. */
+export function addPlace(list, place, { max = PLACES_MAX, now = Date.now() } = {}) {
+  const p = cleanPlace({ ...place, at: now });
+  const rest = (Array.isArray(list) ? list : []).map(cleanPlace).filter(Boolean);
+  if (!p) return rest.slice(0, max);
+  return [p, ...rest.filter((x) => placeId(x) !== placeId(p))].slice(0, max);
+}
+
+/**
+ * The switcher's Recent rows: the current place first ("current"), then the MRU, at most `max`.
+ * recentByPc (Map or object: machineId → RecentEntry[], fresh workspace.recent data) adds the notes
+ * ("2 terminals running", "open on PHONE", "needs attention"), newer names and paths, and `missing`.
+ * Row: {machineId, ws, name, path, pcName, current, missing, notes: string[]}.
+ */
+export function mergePlaces(mru, recentByPc, current, { max = PLACES_SHOWN, myDeviceId = null, myDevice = '' } = {}) {
+  const fresh = (id) => {
+    if (!recentByPc) return null;
+    const v = recentByPc instanceof Map ? recentByPc.get(id) : recentByPc[id];
+    return Array.isArray(v) ? v : null;
+  };
+  const rows = [];
+  const seen = new Set();
+  const cur = cleanPlace(current);
+  const all = [cur, ...(Array.isArray(mru) ? mru : []).map(cleanPlace)].filter(Boolean);
+  for (const p of all) {
+    if (rows.length >= max) break;
+    const key = placeId(p);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const row = { ...p, current: !!cur && key === placeId(cur), missing: false, notes: [] };
+    const list = p.ws ? fresh(p.machineId) : null;
+    const e = list ? list.find((x) => x && x.ws === p.ws) : null;
+    if (e) {
+      if (typeof e.name === 'string' && e.name) row.name = e.name;
+      const path = Array.isArray(e.roots) && typeof e.roots[0] === 'string' ? e.roots[0] : '';
+      if (path) row.path = path;
+      row.missing = !!e.missing;
+      const t = e.terminals && typeof e.terminals === 'object' ? e.terminals : {};
+      const live = Number(t.live) || 0;
+      if (live > 0) row.notes.push(`${live} terminal${live === 1 ? '' : 's'} running`);
+      const others = othersOpenOn(e.openOn, { myDeviceId, myDevice });
+      if (others.length) row.notes.push(`open on ${others.join(', ')}`);
+      if (Number(t.attention) > 0) row.notes.push('needs attention');
+    }
+    rows.push(row);
+  }
+  return rows;
 }
 
 /** A short text for the failures of a probe. */
@@ -103,7 +268,8 @@ function pairErrorText(err, origin) {
  * createPcs({wb, bridge, onChange?}) → {card(), continueRows(), continueData(), refresh(), startAdd(prefill?),
  *   repair(id), setOwnRecent(list), relayCandidates(), useSameRelay(id), dispose()}
  * bridge (workbench.js): machine {id, name, local}, deviceName, deviceId, status(), machinesList(),
- *   machineSave(input), machineDelete(id), machineConnect(id, {probe}), openWindow(id, ws?),
+ *   machineSave(input), machineDelete(id), machineConnect(id, {probe}), openWindow(id, ws?) (switches
+ *   this window), hasFolder?() (this window shows a folder),
  *   forgetRemote(id), relayShare(id), relaySet(p), repaired?(id).
  * onChange() is called when the list, the probes or Continue changed (the Welcome page re-renders
  * its Continue section and This PC card; card() itself updates in place).
@@ -204,7 +370,7 @@ export function createPcs({ wb, bridge, onChange = () => {} } = {}) {
     const dotTitle = { online: 'online', connecting: 'checking', offline: 'offline', rejected: 'pairing rejected', unchecked: 'not checked' }[status] || status;
     return h('li', { class: 'tpw-pcrow' },
       h('button', {
-        type: 'button', class: 'tpw-pc', title: `Open ${name} in a new window${st.detail && status === 'offline' ? `\n${st.detail}` : ''}`,
+        type: 'button', class: 'tpw-pc', title: `Switch this window to ${name}${st.detail && status === 'offline' ? `\n${st.detail}` : ''}`,
         onClick: () => run(bridge.openWindow(m.id)),
       },
       h('span', { class: ['tpw-dot', `st-${status}`], title: dotTitle, 'aria-label': dotTitle }),
@@ -224,7 +390,7 @@ export function createPcs({ wb, bridge, onChange = () => {} } = {}) {
   function renderList() {
     const nodes = [];
     if (shown === null) nodes.push(h('p', { class: 'tpw-note' }, 'Loading…'));
-    else if (!shown.length && !add) nodes.push(h('p', { class: 'tpw-note' }, 'Other PCs with TermPocket can be opened in their own window. Add one with a pairing code from that PC (tray › Pair a device…).'));
+    else if (!shown.length && !add) nodes.push(h('p', { class: 'tpw-note' }, 'Other PCs with TermPocket can be opened in this window. Add one with a pairing code from that PC (tray › Pair a device…).'));
     if (listError) nodes.push(h('p', { class: ['tpw-result', 'tone-err'] }, listError));
     if (shown && shown.length) nodes.push(h('ul', { class: 'tpw-pcs' }, shown.map(pcRow)));
     const o = offer;
@@ -274,88 +440,18 @@ export function createPcs({ wb, bridge, onChange = () => {} } = {}) {
     }
   }
 
-  /** A saved PC with a route besides its typed address (Tailscale, the relay; This PC itself). */
-  function hasNonManualRoute(m) {
-    if (isLocalEntry(m)) return true;
-    const r = m.routes && typeof m.routes === 'object' ? m.routes : {};
-    return !!(r.tailscale || r.relay);
-  }
-
+  /** One probe (probePc), its result written into the card's state. */
   async function probeOne(id) {
     const m = (shown || []).find((x) => x.id === id);
     if (!m || disposed) return;
     const st = stateOf(id);
-    const cached = cacheGet(id) || {};
-    if (cached.rejected && !isLocalEntry(m)) { st.status = 'rejected'; changed(); return; }
-    const pausedAt = Number(cached.manualRejectedAt) || 0;
-    const manualPaused = pausedAt > 0 && Date.now() - pausedAt >= 0 && Date.now() - pausedAt < MANUAL_REJECTED_PAUSE_MS;
-    // Only a typed address, and it refused the pairing: "Pairing rejected — Pair again" (not cached
-    // as rejected: the address is not verified, D20; checked again after the pause).
-    const refusedAtAddress = () => {
-      st.status = 'rejected';
-      st.detail = 'address';
-      st.lastSeen = cached.lastSeen || null;
-      changed();
-    };
-    if (manualPaused && !hasNonManualRoute(m)) { refusedAtAddress(); return; }
-    if (st.status !== 'online') { st.status = 'connecting'; changed(); }
-    let r;
-    try {
-      r = await bridge.machineConnect(id, { probe: true });
-    } catch (err) {
-      st.status = 'offline';
-      st.detail = errText(err);
-      st.lastSeen = cached.lastSeen || null;
-      changed();
-      return;
-    }
-    const savedMid = typeof m.machineId === 'string' && MACHINE_RE.test(m.machineId) ? m.machineId : null;
-    const mid = r && typeof r.machineId === 'string' && MACHINE_RE.test(r.machineId) ? r.machineId : savedMid;
-    const raced = routesOf(r).filter((x) => !(manualPaused && x.kind === 'manual'));
-    if (!raced.length) { refusedAtAddress(); return; }
-    const res = await pickRoute(raced, {
-      token: r && r.token, device: deviceName(), machineId: mid, probe: true,
-      after: (call, info) => (featuresOf(info).includes('workspace') ? call('workspace.recent', { max: 20 }, 8000) : undefined),
+    const r = await probePc({
+      bridge, id, machine: m, deviceName: deviceName(),
+      onChecking: () => { if (st.status !== 'online') { st.status = 'connecting'; changed(); } },
+      cancelled: () => disposed,
     });
-    if (disposed) return;
-    const verdict = routeVerdict(res);
-    // A typed address that refused the pairing is left out of the next probes for a while (the
-    // race can also be won by another route meanwhile: pickRoute reports the failures it saw).
-    const manualRefused = (res.failed || []).some((f) => f && f.manualRejected);
-    if (manualRefused) cachePut(id, { manualRejectedAt: Date.now() });
-    if (verdict === 'offline' && manualRefused && !hasNonManualRoute(m)) {
-      refusedAtAddress();
-      return;
-    }
-    if (verdict === 'ok') {
-      const now = Date.now();
-      st.status = 'online';
-      st.routeKind = res.route.kind;
-      st.lastSeen = now;
-      st.detail = '';
-      const patch = { lastSeen: now, route: res.route.kind, rejected: undefined };
-      if (res.route.kind === 'manual') patch.manualRejectedAt = undefined;
-      if (Array.isArray(res.value)) {
-        st.recent = trimRecent(res.value);
-        patch.recent = res.value;
-      }
-      cachePut(id, patch);
-    } else if (verdict === 'rejected' || verdict === 'revoked') {
-      st.status = 'rejected';
-      st.detail = verdict;
-      if (!isLocalEntry(m)) cachePut(id, { rejected: true });
-    } else {
-      st.status = 'offline';
-      st.detail = failureText(res.failed);
-      let seen = cached.lastSeen || null;
-      const relayRoute = routesOf(r).find((x) => x.kind === 'relay');
-      const relayOrigin = httpOrigin(m.routes && m.routes.relay) || (relayRoute ? httpOrigin(relayRoute.wsUrl) : null);
-      if (relayOrigin && mid) {
-        const health = await relayHealth(relayOrigin, mid);
-        if (health && health.lastSeen && (!seen || health.lastSeen > seen)) seen = health.lastSeen;
-      }
-      st.lastSeen = seen;
-    }
+    if (!r || disposed) return;
+    for (const k of ['status', 'detail', 'routeKind', 'lastSeen', 'recent']) if (r[k] !== undefined) st[k] = r[k];
     changed();
   }
 
@@ -701,10 +797,20 @@ export function createPcs({ wb, bridge, onChange = () => {} } = {}) {
     if (repairId && typeof bridge.repaired === 'function') {
       try { bridge.repaired(repairId); } catch (err) { console.warn('[termpocket] repaired hook', err); }
     }
-    wb.notify(repairId ? `${pcName} is paired again.` : `${pcName} was added. Its window opens now.`, { severity: 'info', timeout: 5000 });
+    // One window: switch to the new PC only when this window shows no folder; else offer Open.
+    const hasFolder = typeof bridge.hasFolder === 'function' ? !!bridge.hasFolder() : !!wb.workspaceInfo;
+    const switchNow = !!id && !hasFolder;
+    if (repairId) wb.notify(`${pcName} is paired again.`, { severity: 'info', timeout: 5000 });
+    else if (switchNow) wb.notify(`${pcName} was added. Opening it now.`, { severity: 'info', timeout: 5000 });
+    else {
+      wb.notify(`${pcName} was added.`, {
+        severity: 'info', timeout: 10000,
+        actions: id ? [{ label: 'Open', run: () => run(bridge.openWindow(id)) }] : [],
+      });
+    }
     if (bridge.machine.local && relayOff() && routes.relay && id) offer = { id, name: pcName };
     await refresh({ force: true });
-    if (id) run(bridge.openWindow(id));
+    if (switchNow) run(bridge.openWindow(id));
     return { id, name: pcName };
   }
 

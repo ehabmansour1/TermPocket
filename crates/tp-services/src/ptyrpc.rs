@@ -11,7 +11,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use crate::error::{SvcError, SvcResult};
 use crate::ptyhost::{args, config_flag, config_text, home_dir, Hook, HostErr, Reply};
-use crate::ptysess::{self, clamp_js, cut_utf16, id_param, no_such, pty_error, Responder};
+use crate::ptysess::{self, clamp_js, cut_utf16, id_param, no_such, pty_error, Creator, Responder};
 use crate::svccore::{Caller, Core};
 use crate::util::{display, read_json};
 
@@ -52,7 +52,7 @@ pub(crate) fn inline(
 pub(crate) fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
     match m {
         "pty.list" => Ok(list(core, p)),
-        "pty.create" => create(core, p),
+        "pty.create" => create(core, p, caller),
         "pty.kill" => ptysess::kill(core, &id_param(p)),
         "pty.rename" => ptysess::rename(core, p),
         "pty.assign" => assign(core, p),
@@ -115,8 +115,10 @@ fn list(core: &Core, p: &Value) -> Value {
     ptysess::list(core, ws)
 }
 
-/// `pty.create {shell?, args?, cwd?, cols?, rows?, title?, ws?, profile?, vscodeWindowId?}`.
-fn create(core: &Arc<Core>, p: &Value) -> SvcResult {
+/// `pty.create {shell?, args?, cwd?, cols?, rows?, title?, ws?, profile?, vscodeWindowId?}`. The
+/// caller's device is the terminal's creator (its size rank 1, §7.2); host-internal calls create
+/// none.
+fn create(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     let ws = match p.get("ws") {
         None | Some(Value::Null) => None,
         Some(Value::String(ws)) if ws.is_empty() => None,
@@ -188,9 +190,10 @@ fn create(core: &Arc<Core>, p: &Value) -> SvcResult {
     if !config_flag(core, "terminalShellIntegration") {
         spawn.insert("integration".to_string(), Value::Bool(false));
     }
+    let creator = (!caller.client.is_empty()).then(|| Creator::of(caller));
     let hook: Hook = Box::new(move |core: &Arc<Core>, reply: &Reply| {
         if let Ok(meta) = reply {
-            ptysess::spawned(core, meta, ws.as_deref(), window.as_deref());
+            ptysess::spawned(core, meta, ws.as_deref(), window.as_deref(), creator);
         }
     });
     let meta = core.host.call("spawn", spawn, SPAWN_WAIT, Some(hook));
@@ -450,6 +453,63 @@ mod tests {
         assert_eq!(e.code, "E_UNSUPPORTED");
         // The pre-M5 resize still works.
         assert_eq!(call(&core, "pty.resize", &size, &me).unwrap(), json!(true));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_records_the_creator_and_unknown_claim_modes_take() {
+        let (core, base) = crate::svccore::test_core("ptyrpc-creator");
+        let (tx, mut host) = unbounded_channel::<String>();
+        let status = crate::ptyhost::Status {
+            mode: "ptyd",
+            version: "2.0.0".to_string(),
+            pid: 7,
+            started_at: 1,
+        };
+        let gen = core.host.connect(tx, status);
+        ptysess::on_host_ready(&core, true, &json!({"pid": 7, "sessions": []}));
+        let remote = |link: u64, client: &str, device_id: &str| Caller {
+            local: false,
+            device_id: device_id.to_string(),
+            ..Caller::test(link, client)
+        };
+        // pty.create waits for the host's answer: it runs on another thread.
+        let worker = {
+            let core = core.clone();
+            let mac = remote(2, "c2", "d_mac");
+            std::thread::spawn(move || call(&core, "pty.create", &json!({}), &mac))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let spawn_id = loop {
+            assert!(std::time::Instant::now() < deadline, "no spawn request");
+            let Ok(line) = host.try_recv() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let frame: Value = serde_json::from_str(line.trim()).unwrap();
+            if frame["op"] == "spawn" {
+                break frame["id"].as_u64().unwrap();
+            }
+        };
+        let meta = json!({"id": "p1", "title": "shell", "shell": "sh", "cwd": "/", "cols": 80,
+            "rows": 24, "pid": 42, "createdAt": 1000, "exited": false});
+        let res = json!({"t": "res", "id": spawn_id, "ok": true, "r": meta});
+        crate::ptyhost::on_line(&core, gen, &res);
+        let s = worker.join().unwrap().unwrap();
+        assert_eq!(s["size"]["creator"]["deviceId"], "d_mac");
+        assert_eq!(s["size"]["policy"], "rank");
+
+        // An unknown mode is a plain claim: even a viewer takes the size.
+        let phone = remote(4, "c4", "d_phone");
+        let bogus = json!({"id": "p1", "cols": 90, "rows": 20, "mode": "bogus"});
+        let s = call(&core, "pty.claimSize", &bogus, &phone).unwrap();
+        assert_eq!(s["size"]["owner"]["clientId"], "c4");
+        assert_eq!(s["size"]["owner"]["rank"], 0);
+        let auto = json!({"id": "p1", "cols": 70, "rows": 20, "mode": "auto"});
+        let other = remote(5, "c5", "d_tablet");
+        let s = call(&core, "pty.claimSize", &auto, &other).unwrap();
+        assert_eq!(s["size"]["owner"]["clientId"], "c4");
+        assert_eq!(s["cols"], 90);
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -58,6 +58,12 @@
   color-scheme: dark;
   isolation: isolate;
 }
+/* macOS (html.os-mac, set by the desktop app at boot or by createWorkbench): VS Code's Mac fonts,
+   never Segoe or Consolas first. The px sizes stay (VS Code on a Mac uses the same ones). */
+html.os-mac .wb {
+  --vsc-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  --vsc-mono: Menlo, Monaco, "SF Mono", "Courier New", monospace;
+}
 .wb *, .wb *::before, .wb *::after { box-sizing: border-box; }
 :where(.wb) button { font: inherit; color: inherit; background: none; border: 0; margin: 0; padding: 0; cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .wb button:focus-visible, .wb [tabindex]:focus-visible { outline: 1px solid var(--vsc-focus); outline-offset: -1px; }
@@ -138,6 +144,29 @@
   background: var(--vsc-badge-bg); color: var(--vsc-badge-fg); text-align: center;
 }
 .wb-tb-nav { opacity: 0.9; }
+/* the place chip (desktop app, switcher.js): "WINDOWS-PC › my-repo", left of ← → */
+.wb-tb-place {
+  display: inline-flex; align-items: center; gap: 5px; flex: 0 1 auto; min-width: 0;
+  height: 22px; max-width: 280px; margin-right: 6px; padding: 0 8px;
+  border: 0; border-radius: 5px; background: rgba(255, 255, 255, 0.05);
+  color: #cccccc; font: 12px var(--vsc-font); cursor: pointer;
+}
+.wb-tb-place:hover { background: rgba(255, 255, 255, 0.1); }
+.wb-tb-place .wb-ci { font-size: 14px; width: 14px; height: 14px; flex: none; }
+.wb-tb-place .wb-ci-chevron-down { font-size: 12px; width: 12px; height: 12px; opacity: 0.8; }
+.wb-tb-place-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.wb-tb-place-detail { color: #9d9d9d; white-space: nowrap; flex: none; }
+/* another PC's state dot: connecting · offline · relay */
+.wb-tb-place[class*="tone-"] .wb-tb-place-label::before {
+  content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; vertical-align: 1px;
+}
+.wb-tb-place.tone-warn .wb-tb-place-label::before { background: #cca700; }
+.wb-tb-place.tone-err .wb-tb-place-label::before { background: #f14c4c; }
+.wb-tb-place.tone-busy .wb-tb-place-label::before { background: #3794ff; }
+/* a narrow window: the detail goes first, then the label gets shorter */
+@container (max-width: 1000px) { .wb-tb-place-detail { display: none; } }
+@container (max-width: 760px) { .wb-tb-place { max-width: 160px; } }
+@container (max-width: 560px) { .wb-tb-place { max-width: 110px; } }
 .wb-cc {
   display: flex; align-items: center; justify-content: center; gap: 6px;
   width: clamp(160px, 38cqw, 600px); height: 24px; margin-left: 6px; padding: 0 10px;
@@ -539,6 +568,10 @@
 .wb-qi-row { padding: 0 11px; border-radius: 3px; cursor: pointer; min-height: 22px; display: flex; flex-direction: column; justify-content: center; }
 .wb-qi-row.has-detail { padding-top: 2px; padding-bottom: 2px; }
 .wb-qi-row.focused { background: var(--vsc-sel); color: #ffffff; }
+/* a row that cannot open now (an offline PC, a missing folder): greyed, still selectable */
+.wb-qi-row.disabled { color: var(--vsc-fg-dim); }
+.wb-qi-row.disabled .wb-ci { opacity: 0.6; }
+.wb-qi-row.disabled.focused { color: #d0d0d0; }
 .wb-qi-row-main { display: flex; align-items: center; gap: 6px; height: 22px; white-space: nowrap; min-width: 0; }
 .wb-qi-label { overflow: hidden; text-overflow: ellipsis; flex: none; max-width: 100%; }
 .wb-qi-desc { font-size: 0.9em; opacity: 0.7; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
@@ -547,6 +580,22 @@
 .wb-qi-empty { padding: 4px 11px; color: var(--vsc-fg); font-size: 13px; }
 .wb-hl { color: var(--vsc-highlight); font-weight: 700; }
 .wb-qi-row.focused .wb-hl { color: #ffffff; }
+/* multi-select quick pick (quickPickMany): checkboxes, separators, OK */
+.wb-qi-many .wb-qi-inputbox { gap: 6px; }
+.wb-qi-ok {
+  flex: none; height: 26px; padding: 0 10px; border: 0; border-radius: 2px; cursor: pointer;
+  font: 13px var(--vsc-font); color: #ffffff; background: #0078d4;
+}
+.wb-qi-ok:hover { background: #026ec1; }
+.wb-qi-check {
+  flex: none; width: 16px; height: 16px; display: flex; align-items: center; justify-content: center;
+  border: 1px solid #3c3c3c; border-radius: 3px; background: #313131; color: #cccccc; box-sizing: border-box;
+}
+.wb-qi-check.checked { border-color: #0078d4; }
+.wb-qi-check .wb-ci { font-size: 14px; }
+.wb-qi-sep { display: flex; justify-content: flex-end; align-items: center; height: 22px; margin-top: 4px; padding: 0 11px; border-top: 1px solid #3c3c3c; }
+.wb-qi-sep.first { border-top: 0; margin-top: 0; }
+.wb-qi-sep-label { font-size: 12px; color: #9d9d9d; }
 
 /* ---------------------------------------------------------------- editor notification (WP6) */
 /* Another device's unsaved changes for the active file: "Unsaved changes from <device>, <ago>". */

@@ -31,7 +31,7 @@
 // the choice in config.json (pty.setDefaultShell); "+" itself starts the default shell. An older PC without
 // pty.shells keeps the plain menu.
 
-import { h, store, clamp, resizer, debounce, VSCODE_TERM_THEME, VSCODE_TERM_FONT, VSCODE_TERM_FONT_SIZE, VSCODE_TERM_LOOK } from '../ui.js';
+import { h, store, clamp, resizer, debounce, VSCODE_TERM_THEME, VSCODE_TERM_LOOK, OS, termFont, termFontSize, termFontKey } from '../ui.js';
 import { openTermView, hasFeature } from '../termview.js';
 import {
   endedText, isRestorable, sessionLabel, renamePrefill, canResetName, shellChoices, newTerminalItems, defaultShellPicks,
@@ -48,6 +48,24 @@ const TABS_W_KEY = 'wbTermTabsW';
 const MIRROR_TIP_KEY = 'wbTermMirrorTip'; // the one-time "make new terminals phone-visible" tip was shown
 const CALL_TIMEOUT_MS = 15000;
 const CREATE_TIMEOUT_MS = 30000; // terminals.create: pty.create {ws} resolves the workspace first
+const CREATED_MAX = 200;         // termpocket.ptyCreated.<uid>: the terminals this device created (newest kept)
+
+/**
+ * Remember that this device created the terminal `uid` (store termpocket.ptyCreated.<uid> = 1, at
+ * most CREATED_MAX, the oldest dropped). An older PC (no size ranks) lets the creator own the size.
+ */
+function noteCreated(uid) {
+  if (typeof uid !== 'string' || !uid) return;
+  const prev = store.get('ptyCreated.index', []);
+  const list = (Array.isArray(prev) ? prev : []).filter((u) => typeof u === 'string' && u && u !== uid);
+  list.push(uid);
+  while (list.length > CREATED_MAX) store.del(`ptyCreated.${list.shift()}`);
+  store.set(`ptyCreated.${uid}`, 1);
+  store.set('ptyCreated.index', list);
+}
+const createdHere = (uid) => typeof uid === 'string' && !!uid && store.get(`ptyCreated.${uid}`, 0) === 1;
+/** The Zoom to Fit key a viewer handles in the terminal (termview.js desktopKeys). */
+const zoomFitKey = () => (OS === 'mac' ? '⌘0' : 'Ctrl+0');
 const OTHERS_KEY = 'wbTermOthersCollapsed';
 const NARROW_W = 80;
 const SHELLS_TIMEOUT_MS = 5000;
@@ -139,11 +157,15 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     vs: app.vs,
     getSession: (id) => sessions.find((s) => s.id === id) || sessionOfOther(id),
     get windowsPty() { return app.windowsPty; },
-    // VS Code's terminal look: Dark Modern colours, the editor font (terminal.integrated.fontFamily
-    // falls back to it on Windows) at 14 px, line height 1, a steady block cursor.
+    // VS Code's terminal look: Dark Modern colours, the editor font of the OS (Consolas 14 px on
+    // Windows, Menlo 12 px on a Mac; ui.js termFont), line height 1, a steady block cursor.
     look: 'vscode',
     termTheme: VSCODE_TERM_THEME,
-    termFont: VSCODE_TERM_FONT,
+    termFont: termFont(),
+    // Size owners on a PC without size ranks (termview.js): this window is on the terminal's PC, or
+    // this device created the terminal.
+    local: !!(app && app.local),
+    createdHere,
     // The Live view's "reload this window" confirmation, in VS Code's modal style.
     confirm: ({ title, message, confirmText }) => confirm({ message: title, detail: message, primary: confirmText, type: 'info' }),
     // "Open a phone-visible terminal" (Live view notice): create a mirrored one here and switch to it.
@@ -580,17 +602,18 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   /* ---------------------------------------------------------------- actions */
 
   /**
-   * The terminal grid that fits the panel at the desktop terminal font (Consolas 14 px, line height
-   * 1; termview.js): sent with terminals.create so the shell starts at its final size. null while
-   * the panel has no size.
+   * The terminal grid that fits the panel at the desktop terminal font of this OS (Consolas 14 px,
+   * Menlo 12 px on a Mac, line height 1; termview.js): sent with terminals.create so the shell starts
+   * at its final size (and this device, its creator, keeps it). null while the panel has no size.
    */
   function paneSize() {
     const r = main.getBoundingClientRect();
     if (r.width < 120 || r.height < 60) return null;
-    const fs = clamp(Number(store.get('termFontSizeDesk', VSCODE_TERM_FONT_SIZE)) || VSCODE_TERM_FONT_SIZE, 8, 28);
+    const def = termFontSize();
+    const fs = clamp(Number(store.get(termFontKey(), def)) || def, 8, 28);
     const probe = h('span', {
       'aria-hidden': 'true',
-      style: { position: 'absolute', left: '-9999px', top: '0', visibility: 'hidden', whiteSpace: 'pre', font: `${fs}px ${VSCODE_TERM_FONT}`, lineHeight: 'normal' },
+      style: { position: 'absolute', left: '-9999px', top: '0', visibility: 'hidden', whiteSpace: 'pre', font: `${fs}px ${termFont()}`, lineHeight: 'normal' },
     }, 'W'.repeat(32));
     document.body.append(probe);
     const cell = probe.getBoundingClientRect();
@@ -649,6 +672,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     if (size) { p.cols = size.cols; p.rows = size.rows; }
     try {
       const r = await callT(wb, 'terminals.create', p, CREATE_TIMEOUT_MS);
+      if (r && r.session && typeof r.session === 'object') noteCreated(r.session.uid);
       if (r && r.tid) {
         pendingSelect = r.tid;
         if (!v2) fitOnOpen.add(r.tid);
@@ -854,7 +878,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       }
     }
     if ((t.isMirror || t.pty) && v && v.api && v.api.fit) {
-      items.push('sep', { label: 'Fit Terminal to Panel', onSelect: () => { select(t.tid); v.api.fit(); } });
+      items.push('sep', { label: 'Fit Terminal to This Window', onSelect: () => { select(t.tid); v.api.fit(); } });
+      if (v.api.viewing) items.push({ label: 'Zoom to Fit', kbd: zoomFitKey(), onSelect: () => { select(t.tid); v.api.zoomToFit(); } });
       if (v.api.setFont) {
         items.push({ label: 'Increase Font Size', onSelect: () => v.api.setFont(v.api.fontSize + 1) },
           { label: 'Decrease Font Size', onSelect: () => v.api.setFont(v.api.fontSize - 1) });
@@ -892,7 +917,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       { label: 'Move to this Folder', onSelect: () => moveHere(t) },
       ...restartItems(t),
     ];
-    if (v && v.api && v.api.fit) items.push('sep', { label: 'Fit Terminal to Panel', onSelect: () => { select(t.tid); v.api.fit(); } });
+    if (v && v.api && v.api.fit) items.push('sep', { label: 'Fit Terminal to This Window', onSelect: () => { select(t.tid); v.api.fit(); } });
+    if (v && v.api && v.api.viewing) items.push({ label: 'Zoom to Fit', kbd: zoomFitKey(), onSelect: () => { select(t.tid); v.api.zoomToFit(); } });
     // ⋯ on another folder's open terminal: the same shared Arabic/RTL setting as tabMenu.
     if (v && v.api) items.push('sep', { label: RTL_MENU_LABEL.replace('display', 'Display'), checked: getRtlSetting() !== 'off', onSelect: () => { toggleRtlSetting(); } });
     items.push(...policyItems(policy));
@@ -1064,6 +1090,12 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     createTerminal,
     selectDefaultShell,
     killActive() { if (activeTid) killTerminal(activeTid); },
+    /** Fit Terminal to This Window: resize the active terminal to this panel (pty.claimSize force). */
+    fitActive() {
+      const v = activeTid && views.get(activeTid);
+      if (v && v.api && v.api.fit) v.api.fit();
+      else notify('No terminal to fit.', 'info');
+    },
     renameActive() { const t = findTerm(activeTid); if (t) renameTerminal(t); },
     showActiveOnPc() { const t = terms.find((x) => x.tid === activeTid); if (t && vsc) showOnPc(t); },
     next(delta = 1) {
@@ -1136,6 +1168,8 @@ function registerImpl(wb) {
   }
   registerCommand(wb, 'workbench.action.terminal.focus', 'Focus Terminal', () => { show(); focusTerminal(); }, { category: 'Terminal' });
   registerCommand(wb, 'workbench.action.terminal.kill', 'Kill the Active Terminal Instance', () => { if (view) view.killActive(); }, { category: 'Terminal' });
+  // Size ranks (termview.js): the other devices then scale the terminal to their windows.
+  registerCommand(wb, 'workbench.action.terminal.fitToWindow', 'Fit Terminal to This Window', () => { show(); if (view) view.fitActive(); }, { category: 'Terminal' });
   registerCommand(wb, 'workbench.action.terminal.rename', 'Rename...', () => { if (view) view.renameActive(); }, { category: 'Terminal' });
   registerCommand(wb, 'workbench.action.terminal.focusNext', 'Focus Next Terminal Group', () => { if (view) { show(); view.next(1); } }, { category: 'Terminal' });
   registerCommand(wb, 'workbench.action.terminal.focusPrevious', 'Focus Previous Terminal Group', () => { if (view) { show(); view.next(-1); } }, { category: 'Terminal' });

@@ -5,10 +5,17 @@
 //   import { attachRtl, rtlModeFor, getRtlSetting, setRtlSetting, toggleRtlSetting,
 //            RTL_MENU_LABEL, RTL_TOOLTIP } from './rtlview.js';
 //
-//   const rtl = attachRtl(term, { getMode, screenEl });   // right after term.open(host)
-//     getMode()  → 'implicit' | 'visual' | 'off', read on every pass. Optional; the default follows
-//                  the setting only ('off', else 'implicit'). termview passes:
-//                    () => rtlModeFor({ windowsHost: !!ctx.windowsPty, claudeRunning: !!session.claude?.running })
+//   const rtl = attachRtl(term, { getMode, windowsHost, screenEl });   // right after term.open(host)
+//     getMode(hints) → 'implicit' | 'visual' | 'off', read on every pass. Optional; the default
+//                  follows the setting only ('off', else 'implicit'). `hints` = { claudeTitle,
+//                  claudeScreen }: what the overlay saw of Claude Code (its OSC 0/2 title, its
+//                  footer under the cursor). termview passes:
+//                    (hints) => rtlModeFor(rtlInputs({ windowsPty: ctx.windowsPty, session, hints }))
+//                  (rtlInputs also hands the host's claude.running to the overlay: once the host
+//                  saw Claude run and then stop, the title hint is dropped.)
+//     windowsHost → boolean or () => boolean: the PC is Windows. Optional; default xterm's
+//                  `windowsPty` option. With it, a Claude hint alone turns 'implicit' into 'visual'
+//                  (Claude Code on Windows sends visual order; reordering it again reverses it).
 //     screenEl   → the terminal's `.xterm-screen` element. Optional; found under term.element.
 //   rtl.refresh()   after a font, theme or fit change, and when getMode() may answer differently
 //                   (for example claude.running changed). Cheap: unchanged rows are kept.
@@ -22,7 +29,11 @@
 //                                       (other tabs follow through the storage event).
 //   toggleRtlSetting() → new value      for the ⋯ menu item RTL_MENU_LABEL (tooltip RTL_TOOLTIP).
 //   onRtlSettingChange(fn) → off()      notified with the new value.
-//   rtlModeFor({ setting?, windowsHost, claudeRunning }) → mode, the rule of spec B.4.
+//   rtlModeFor({ setting?, windowsHost, claudeRunning, claudeHint? }) → mode, the rule of spec B.4.
+//   rtlInputs({ windowsPty, session, hints }) → the rtlModeFor inputs of a view (isWindowsSession,
+//                                       claudeRunningIn); windowsPtyOf(sysInfo, platform) → xterm's
+//                                       windowsPty option (null off Windows; a Mac's "Darwin" is not
+//                                       Windows); isClaudeTitle(title), screenSays(rows).
 //
 // How it works. On each `term.onRender({start,end})` every rendered row is read through the
 // public buffer API and tested with hasRtl(); a row without RTL text has no overlay and costs one
@@ -39,6 +50,12 @@
 // - Resize, scroll, font and theme changes: rows are re-laid out (onRender covers scrolling).
 // - BDSM: CSI 8 l (explicit, visual order) forces mode 'visual'; CSI 8 h and RIS go back. The
 //   handlers only record the state and return false, so xterm still sees the sequences.
+// - Claude Code: on a Windows host it sends visual order (base direction from the first strong
+//   letter, letters unshaped), so its rows are 'visual': joined right to left, nothing moves. The
+//   host's claude.running decides; a Claude title or Claude's footer under the cursor also does,
+//   and a shell prompt on the cursor row ends the title hint.
+// - xterm's own rows (no overlay) draw their cells in buffer order (unicode-bidi: bidi-override),
+//   never the browser's BiDi.
 // - Mode 'off': every overlay is removed and the view is a no-op.
 // Limits: rows are laid out one by one and left-aligned (a wrapped line is separate paragraphs);
 // explicit BiDi embeddings are ignored; clicks in full-screen programs and selections use logical
@@ -112,12 +129,107 @@ function hookStorage() {
 /**
  * The display mode for one terminal (spec B.4): 'off' when the setting is off; 'visual' when the
  * host is Windows and Claude Code runs in the session (it reorders its own output); else 'implicit'.
+ * `claudeHint` is what the overlay itself saw of Claude (the hints object attachRtl hands to
+ * getMode, or a boolean): a Claude title (OSC 0/2) or Claude's footer under the cursor. It counts
+ * like claudeRunning, for hosts that do not detect Claude (an older ptyd, Claude started from Git
+ * Bash before ptyd 2.0.1). Read only when needed.
  */
-export function rtlModeFor({ setting, windowsHost, claudeRunning } = {}) {
+export function rtlModeFor({ setting, windowsHost, claudeRunning, claudeHint } = {}) {
   const s = setting === undefined ? readSetting() : setting;
   if (s === 'off' || s === false) return 'off';
-  if (windowsHost && claudeRunning) return 'visual';
+  if (windowsHost && (claudeRunning || hinted(claudeHint))) return 'visual';
   return 'implicit';
+}
+
+const hinted = (h) => h === true || !!(h && typeof h === 'object' && (h.claudeTitle || h.claudeScreen));
+
+/* ------------------------------------------------------------------ host and Claude detection */
+
+/**
+ * xterm's `windowsPty` option for a sys.info reply, or null when the PC is not Windows.
+ * `platform` (conn.info.platform: 'win32' | 'darwin' | 'linux') decides when it is known; else
+ * sys.info.os must start with "Win" ("Windows 11 Pro", "Windows_NT"; a host that sends no os is
+ * an old Windows-only one). A Mac reports "Darwin Kernel Version …", which a bare /win/ matched.
+ */
+export function windowsPtyOf(sysInfo, platform) {
+  if (!sysInfo || typeof sysInfo !== 'object') return null;
+  const plat = String(platform || sysInfo.platform || '');
+  const os = String(sysInfo.os || '');
+  const windows = plat ? plat === 'win32' : (!os || /^\s*win/i.test(os));
+  if (!windows) return null;
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(String(sysInfo.release || ''));
+  return m ? { backend: 'conpty', buildNumber: Number(m[3]) } : null;
+}
+
+/**
+ * Does a Session (PROTOCOL §10.17) run on a Windows host? For views that open before sys.info has
+ * answered: a ConPTY name (`conpty`, Windows hosts only), a drive-letter cwd, or a Windows shell.
+ */
+export function isWindowsSession(s) {
+  if (!s || typeof s !== 'object') return false;
+  if (typeof s.conpty === 'string' && s.conpty) return true;
+  const drive = /^[A-Za-z]:[\\/]/;
+  if (drive.test(String(s.cwdNow || '')) || drive.test(String(s.cwd || ''))) return true;
+  const sh = String(s.shell || '');
+  return drive.test(sh) || /\.(exe|cmd|bat)$/i.test(sh);
+}
+
+/**
+ * Does the host say Claude Code runs in this Session? A host that keeps a Claude record for the
+ * session (`claude` is an object) is believed; only without one does the program's title count
+ * (PowerShell keeps "Claude Code" as its title after Claude exits).
+ */
+export function claudeRunningIn(s) {
+  if (!s || typeof s !== 'object' || s.exited) return false;
+  if (s.claude && typeof s.claude === 'object') return !!s.claude.running;
+  return /^claude(\s+code)?$/i.test(String(s.programTitle || '').trim());
+}
+
+/**
+ * The inputs of rtlModeFor for a terminal view: `windowsPty` (the app's, from sys.info), the
+ * Session, and the hints attachRtl passes to getMode.
+ *   getMode: (hints) => rtlModeFor(rtlInputs({ windowsPty: ctx.windowsPty, session, hints }))
+ * It also tells the overlay what the host says (hints.noteHost): once the host has seen Claude
+ * run in the view and then says it stopped, the title hint is dropped (PowerShell keeps Claude's
+ * title after it exits, and a custom prompt is not recognised as a shell prompt).
+ */
+export function rtlInputs({ windowsPty, session, hints } = {}) {
+  const claudeRunning = claudeRunningIn(session);
+  // Only the host's own Claude record (not a program title) tells the overlay Claude has exited.
+  const record = session && typeof session === 'object' && session.claude && typeof session.claude === 'object';
+  if (record && hints && typeof hints.noteHost === 'function') {
+    try { hints.noteHost(!!session.claude.running); } catch { /* ignore */ }
+  }
+  return {
+    windowsHost: !!windowsPty || isWindowsSession(session),
+    claudeRunning,
+    claudeHint: hints,
+  };
+}
+
+// Claude Code's window titles: "✳ <topic>" when idle, a Braille spinner frame ("⠐ <topic>") while it
+// works, "Claude Code" at start.
+const CLAUDE_TITLE_RE = /^\s*(?:[\u2800-\u28FF\u2722-\u273D]\uFE0F?\s|claude(?:\s+code)?(?:\s|$))/i;
+/** Does this OSC 0/2 title come from Claude Code? */
+export function isClaudeTitle(title) {
+  return CLAUDE_TITLE_RE.test(String(title || ''));
+}
+
+// Claude Code's footer, drawn under its input row (where the cursor is).
+const CLAUDE_FOOTER_RE = /\? for shortcuts|esc to interrupt|shift\+tab to cycle|\u23F5\u23F5|\u23F8 plan mode|bypass permissions on|accept edits on/i;
+// A shell prompt on the cursor row: PowerShell "PS C:\x> ", cmd "C:\x>", Git Bash "$ ".
+const SHELL_PROMPT_RE = /^(?:PS )?[A-Za-z]:\\[^>]*>|^\$(?:\s|$)/;
+
+/**
+ * What the rows from the cursor down say: 'claude' when Claude's footer is there (Claude keeps the
+ * cursor in its input row, the footer below it; after Claude exits the shell prompt is under the
+ * footer, so it no longer counts), 'shell' when the cursor row is a shell prompt, else null.
+ * `rows` are the texts of the cursor row and the rows after it.
+ */
+export function screenSays(rows) {
+  if (!Array.isArray(rows) || !rows.length) return null;
+  for (const r of rows) if (CLAUDE_FOOTER_RE.test(String(r || ''))) return 'claude';
+  return SHELL_PROMPT_RE.test(String(rows[0] || '')) ? 'shell' : null;
 }
 
 /* ------------------------------------------------------------------ colours */
@@ -236,7 +348,14 @@ const CSS = `
   font-kerning:none;font-variant-ligatures:none;letter-spacing:0}
 .tp-rtl-row>span{position:absolute;top:0;height:100%;text-align:center;overflow:visible}
 .tp-rtl-cursor{position:absolute;top:0;height:100%;box-sizing:border-box;text-align:center;overflow:hidden}
+.tp-rtl-term .xterm-rows>div,.tp-rtl-term .xterm-rows span{unicode-bidi:bidi-override;direction:ltr;
+  font-feature-settings:"init" 0,"medi" 0,"fina" 0}
 `;
+// The last rule: a row of xterm's own (no overlay: a selected row, mode 'off', or between the write
+// and the overlay pass) draws its cells in buffer order, as a cell renderer (VS Code's) does. Without
+// it the browser runs its own BiDi inside each span and reverses Arabic, which turns Claude Code's
+// visual-order text back into logical order. Contextual forms are off there, so the letters stand
+// alone instead of joining in the wrong direction.
 
 function injectCss(doc) {
   if (!doc || !doc.head || doc.getElementById('tp-rtl-css')) return;
@@ -253,11 +372,14 @@ const hasParam = (params, n) => Array.isArray(params) && params.some((p) => p ==
 /**
  * Attach the RTL overlay to an opened xterm.js Terminal.
  * @param {object} term  xterm.js 6 Terminal (after term.open()).
- * @param {{ getMode?: () => 'implicit'|'visual'|'off', screenEl?: HTMLElement }} [opts]
- * @returns {{ refresh(): void, dispose(): void, readonly mode: string, readonly bdsmExplicit: boolean }}
+ * @param {{ getMode?: (hints: { claudeTitle: boolean, claudeScreen: boolean }) => 'implicit'|'visual'|'off',
+ *   windowsHost?: boolean | (() => boolean), screenEl?: HTMLElement }} [opts]
+ * @returns {{ refresh(): void, dispose(): void, readonly mode: string, readonly bdsmExplicit: boolean,
+ *   readonly hints: { claudeTitle: boolean, claudeScreen: boolean } }}
  */
 export function attachRtl(term, opts = {}) {
   const getMode = typeof opts.getMode === 'function' ? opts.getMode : () => rtlModeFor({ windowsHost: false });
+  const windowsHostOpt = opts.windowsHost;
   const subs = [];
   /** y → { el, key, hid } */
   const rows = new Map();
@@ -266,6 +388,8 @@ export function attachRtl(term, opts = {}) {
   let screen = opts.screenEl || null;
   let lastMode = 'off';
   let bdsmExplicit = false;
+  let claudeTitle = false;   // the last OSC 0/2 title was Claude Code's
+  let claudeScreen = false;  // Claude's footer under the cursor at the last pass
   let cursorHidden = false;
   let paletteFor = null;
   let themeKey = '\u0000';
@@ -286,10 +410,27 @@ export function attachRtl(term, opts = {}) {
       subs.push(parser.registerCsiHandler({ prefix: '?', final: 'l' }, (p) => { if (hasParam(p, 25)) cursorHidden = true; return false; }));
       subs.push(parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => { cursorHidden = false; return false; }));
       if (typeof parser.registerEscHandler === 'function') {
-        subs.push(parser.registerEscHandler({ final: 'c' }, () => { bdsmExplicit = false; cursorHidden = false; schedule(); return false; }));
+        subs.push(parser.registerEscHandler({ final: 'c' }, () => {
+          bdsmExplicit = false; cursorHidden = false; claudeTitle = false; schedule(); return false;
+        }));
       }
     } catch { /* an older parser: BDSM is not tracked */ }
+    if (typeof parser.registerOscHandler === 'function') {
+      // Window titles (OSC 0 and 2): Claude Code names the window "✳ <topic>" (spinner frames
+      // while it works). Recorded only; xterm still handles the title.
+      const onTitle = (data) => {
+        const was = claudeTitle;
+        claudeTitle = isClaudeTitle(data);
+        if (claudeTitle !== was) schedule();
+        return false;
+      };
+      for (const id of [0, 2]) {
+        try { subs.push(parser.registerOscHandler(id, onTitle)); } catch { /* ignore */ }
+      }
+    }
   }
+  // xterm's own rows draw cells in buffer order (see CSS).
+  try { if (term.element && term.element.classList) term.element.classList.add('tp-rtl-term'); } catch { /* ignore */ }
 
   on('onRender', (e) => pass(e ? e.start : 0, e ? e.end : term.rows - 1));
   on('onResize', () => schedule());
@@ -303,10 +444,57 @@ export function attachRtl(term, opts = {}) {
     raf = rq(() => { raf = 0; pass(0, term.rows - 1); });
   }
 
+  /** A Windows host: opts.windowsHost (boolean or function), else xterm's windowsPty option. */
+  function windowsHost() {
+    try {
+      const w = typeof windowsHostOpt === 'function' ? windowsHostOpt() : windowsHostOpt;
+      if (w !== undefined && w !== null) return !!w;
+    } catch { /* ignore */ }
+    return !!(term.options && term.options.windowsPty);
+  }
+
+  /** Look at the cursor row and the rows under it (Claude's input row and footer). */
+  function scanScreen() {
+    try {
+      const buf = term.buffer.active;
+      if (buf.type === 'alternate') return null;
+      const y0 = buf.baseY + buf.cursorY;
+      const texts = [];
+      for (let y = y0; y < Math.min(y0 + 8, buf.length); y++) {
+        const line = buf.getLine(y);
+        texts.push(line ? line.translateToString(true) : '');
+      }
+      return screenSays(texts);
+    } catch { return null; }
+  }
+
+  let hostSawClaude = false; // the host said Claude runs (getMode → rtlInputs → noteHost)
+  const hints = {
+    get claudeTitle() { return claudeTitle; },
+    get claudeScreen() { return claudeScreen; },
+  };
+  // Not enumerable: the hints stay { claudeTitle, claudeScreen } for callers that copy them.
+  Object.defineProperty(hints, 'noteHost', {
+    value(running) {
+      if (running) { hostSawClaude = true; return; }
+      if (hostSawClaude) { hostSawClaude = false; claudeTitle = false; } // the host saw Claude exit
+    },
+  });
+
   function effectiveMode() {
+    // The screen is read once per pass, and only where it can matter: a Windows host.
+    claudeScreen = false;
+    if (windowsHost()) {
+      const said = scanScreen();
+      claudeScreen = said === 'claude';
+      if (said === 'shell') claudeTitle = false; // Claude has exited; PowerShell keeps its title
+    }
     let m;
-    try { m = getMode(); } catch { m = 'implicit'; }
+    try { m = getMode(hints); } catch { m = 'implicit'; }
     if (m !== 'off' && m !== 'visual') m = 'implicit';
+    // Claude Code on a Windows host sends visual order: never reorder it again, even when the
+    // host does not know Claude runs (getMode written before the hints existed).
+    if (m === 'implicit' && (claudeTitle || claudeScreen) && windowsHost()) m = 'visual';
     if (m !== 'off' && bdsmExplicit) m = 'visual';
     return m;
   }
@@ -540,9 +728,12 @@ export function attachRtl(term, opts = {}) {
       clearAll();
       if (layer) layer.remove();
       layer = null;
+      try { if (term.element && term.element.classList) term.element.classList.remove('tp-rtl-term'); } catch { /* ignore */ }
     },
     get mode() { return lastMode; },
     get bdsmExplicit() { return bdsmExplicit; },
+    /** What the overlay saw of Claude Code: { claudeTitle, claudeScreen } (live getters). */
+    get hints() { return hints; },
     /** Rows that currently have an overlay (viewport row indices), for tests and debugging. */
     get rows() { return [...rows.keys()].sort((a, b) => a - b); },
   };

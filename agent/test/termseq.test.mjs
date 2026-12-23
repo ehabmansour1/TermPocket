@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  createSeqGate, hhmm, endedText, restoredText, isRestorable, ownerLabel,
+  createSeqGate, hhmm, endedText, restoredText, isRestorable, ownerLabel, creatorLabel,
   sessionLabel, sessionTooltip, renamePrefill, canResetName,
 } from '../../web/js/termseq.js';
 
@@ -151,6 +151,10 @@ test('termseq: labels', () => {
   assert.equal(ownerLabel({ kind: 'vscode', windowId: 'w1', device: 'DESKTOP-PC' }), 'VS Code on DESKTOP-PC');
   assert.equal(ownerLabel({ kind: 'client', clientId: 'c1' }), 'another device');
   assert.equal(ownerLabel(null), '');
+  assert.equal(creatorLabel({ deviceId: 'd_mac', device: 'MACBOOK' }), 'MACBOOK');
+  assert.equal(creatorLabel({ deviceId: 'd_mac', device: ' ' }), 'another device');
+  assert.equal(creatorLabel(null), '');
+  assert.equal(creatorLabel('MACBOOK'), '');
 });
 
 test('termseq: sessionLabel — the user\'s name, then the program title, then the shell', () => {

@@ -154,16 +154,23 @@ terminal shows *Restarted after restart at 09:14* under its name.
   come back too.
 - **Remove** forgets a terminal and its saved output for good.
 
-**Sizes.** One device sets a terminal's size at a time, so the phone and the laptop no longer fight over it.
+**Sizes.** A terminal has one size at a time, and each screen fits it to itself, so devices no longer fight
+over it.
 
-- A laptop or desktop window sets the size when you click into the terminal.
-- The phone shows the terminal at the size the other device set, scaled down to fit (very wide terminals
-  scroll sideways). The line under the name says **Size set by LAPTOP-B · Fit here**; **Fit here** (or
-  menu › **Fit to this phone**) resizes the terminal to the phone once. The laptop takes the size back when
-  you click into it there.
-- Menu › **Control size from this phone** makes the phone set the size whenever you use that terminal
-  (remembered per terminal).
+- The PC a terminal runs on sets its size while it has the terminal open. Otherwise the device that created
+  the terminal sets it.
+- Every other screen shows the whole terminal, scaled to fit and centred. Your font setting is the largest
+  it gets. **+** / **−** (Ctrl+= / Ctrl+−) zoom in and out, and **Zoom to Fit** (Ctrl+0) returns to the
+  whole terminal. Zooming never changes the terminal itself.
+- **Fit Terminal to This Window** (the *Sized by WINDOWS-PC* chip, the tab menu, the palette) resizes it for
+  your window; the other devices then scale it. The PC takes it back when you use the terminal there.
+- The phone is unchanged: it shows the terminal at the size the other device set, scaled down to fit (very
+  wide terminals scroll sideways). The line under the name says **Size set by LAPTOP-B · Fit here**;
+  **Fit here** (or menu › **Fit to this phone**) resizes the terminal to the phone once. Menu › **Control
+  size from this phone** makes the phone set the size whenever you use that terminal (remembered per
+  terminal).
 - The terminal list shows who sets a terminal's size (`size: LAPTOP-B`).
+- Update TermPocket on every computer: an older app still resizes a terminal when you click into it.
 
 **New Claude terminal.** The new-terminal sheet has a **Claude** choice (laptop: the panel's **∨** menu ›
 **New Claude Terminal**). It opens a shell that starts Claude Code in it; after a restart it resumes that
@@ -267,6 +274,38 @@ the title bar.
   and before answering, so you see current changes.
 - Files that are not valid UTF-8 open read-only; untitled documents can be edited but not saved from the
   phone (that would open a Save As dialog on the PC).
+
+### One window: switching folders and PCs
+
+The TermPocket app has one window. It shows one place at a time: this computer or another PC, with one of
+its folders or its Welcome page. Everything that opens something (Open Folder, Recent, Continue, PCs ›
+Open, New Repository, the tray's *Open TermPocket*, the Dock on a Mac, `TermPocket open <folder>`) switches
+that window in place, like VS Code's *Open Recent*.
+
+- **The place chip** in the title bar, left of ← →, shows where you are: `WINDOWS-PC › my-repo`. Another PC
+  gets a dot while it is connecting, offline or reached through the relay. Click it, or press **Ctrl+R**
+  (**⌘R** on a Mac; File › **Open Recent...**).
+- **The list**, in this order: your recently opened places (the current one first, with notes such as
+  *2 terminals running* or *open on PHONE*); this computer's folders and **Open Folder on This Mac…** (This
+  PC on Windows); one section per saved PC with its folders and *WINDOWS-PC (no folder)*; then **Add a
+  PC…**, **Clone Repository…** and **New Repository…**. Type to filter. A PC that is offline is greyed
+  (*offline since 12:40*): wake it, or start TermPocket on it, to open its folders.
+- **Switching keeps your work.** Terminals keep running on their PCs (they only detach). Unsaved editors
+  are backed up on the PC first; when that is not possible you get *Save All / Don't Save / Cancel*. Your
+  tabs come back from the folder's state on the PC, and the side bar and panel layout come back per place
+  on this device.
+- In a terminal on Windows, Ctrl+R stays the shell's reverse search; use the chip or the File menu there.
+- **New Window is gone**, and so is Ctrl+Shift+N. Close Folder takes the window to that PC's Welcome page.
+
+### On a Mac
+
+- Terminals use **Menlo 12**, the editor Menlo 12 with VS Code's line height, and the interface the
+  system font, as VS Code does on a Mac. The terminal font size is kept apart from Windows' (a fresh 12).
+- Shortcuts use **⌘** where Windows uses Ctrl: ⌘P, ⇧⌘P, ⌘B, ⌘J, ⌘S, ⌘R, and the menus show them that way.
+  ⌘ shortcuts work while a terminal has the focus.
+- The **Control** key goes to the terminal: Control+C stops a program, Control+R searches the shell
+  history. ⌘C and ⌘V copy and paste. Toggle Terminal is ⌃\` (and ⌘\`).
+- Moving the window between a Retina display and an external one keeps the terminal sharp.
 
 ### New Repository (on the PC, and on GitHub if you like)
 
@@ -405,6 +444,33 @@ Welcome › **Upload/Get**:
   remove it from Upload/Get by itself.
 - "Uploads from LAPTOP-A use a different sync key" means that computer has another key: enter the same
   sync code on both.
+
+### Continue on this Mac
+
+In a window that shows a folder of another PC, **Continue on This Mac** (the status bar, Source Control's
+**…** menu, the palette; *This PC* on Windows) moves your work to this computer and keeps both sides in
+step:
+
+1. It clones the repository on this Mac (you choose where, or **Use a Folder Already on This Mac…**), or
+   reuses the copy it made before.
+2. It copies WINDOWS-PC's uncommitted work into that copy, the way **Get** does. Files Git ignores and
+   secret files (like `.env`) are not copied.
+3. It links the two folders and switches the window to the copy on this Mac.
+
+While they are linked, **auto-sync** sends what you save here to WINDOWS-PC, and brings WINDOWS-PC's
+changes here when it is safe, also while the folder is not shown. The status bar says what it is doing:
+
+- *Synced with WINDOWS-PC · just now*, or *Syncing with WINDOWS-PC…*;
+- *Sync paused: 2 conflicts*: a file changed on both computers; review it in Source Control;
+- *Sync waiting: unsaved app.js*: WINDOWS-PC changed a file you have not saved here; save or revert it;
+- *Sync paused: WINDOWS-PC is on feature-x*: the two copies are on different branches;
+- *Sync waiting for the server*: no Upload/Get server is reachable (auto-sync needs your relay's
+  Upload/Get, relay 1.2); use Upload and Get by hand until then.
+
+Click the item for **Sync Now**, **Continue on WINDOWS-PC** (uploads your changes and switches the window
+back to WINDOWS-PC's folder), **Show Source Control** and **Stop Syncing with WINDOWS-PC**. It works both
+ways, from Windows to a Mac and back. Both computers need the same sync key, a repository with a remote,
+and the updated TermPocket app.
 
 ## Screen and Remote Desktop mode
 

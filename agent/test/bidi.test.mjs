@@ -11,7 +11,8 @@ import {
 } from '../../web/js/bidi.js';
 import {
   attachRtl, buildPalette, resolveCellStyle, readLine, rtlModeFor, getRtlSetting, setRtlSetting, toggleRtlSetting,
-  onRtlSettingChange, RTL_MENU_LABEL, RTL_TOOLTIP,
+  onRtlSettingChange, RTL_MENU_LABEL, RTL_TOOLTIP, windowsPtyOf, isWindowsSession, claudeRunningIn, rtlInputs,
+  isClaudeTitle, screenSays,
 } from '../../web/js/rtlview.js';
 
 const require = createRequire(import.meta.url);
@@ -410,6 +411,94 @@ test('mode visual: no reordering, letters joined right to left', () => {
   assert.equal(layoutRow(cellsOf('שלום'), { mode: 'visual' }), null);
 });
 
+// Rows captured from claude.exe 2.x through ConPTY (raw bytes): Claude already sends visual order.
+const CLAUDE_ROW_1 = ' abc مكيلع مالسلا';            // typed: "السلام عليكم abc" (base RTL)
+const CLAUDE_ROW_2 = 'echo 123 ملاعلاب ابحرم';       // typed: "!echo مرحبا بالعالم 123" (base LTR)
+/** Read a layout's cells right to left and undo the shaping: what an Arabic reader reads. */
+const readRtl = (l) => base(rev(text(l)));
+
+test('Claude Code rows (captured): mode visual joins the words in place, implicit reverses them', () => {
+  const l1 = layoutRow(cellsOf(CLAUDE_ROW_1), { mode: 'visual' });
+  assert.ok(l1);
+  for (let i = 0; i < l1.v2l.length; i++) assert.equal(l1.v2l[i], i, 'nothing moves');
+  assert.equal(readRtl(l1), 'السلام عليكم cba ');
+  // each word is joined right to left: its cells, read right to left, are shape(word)
+  assert.equal(hex(rev(text(l1).slice(5, 10))), hex(shape('عليكم')));
+  assert.equal(hex(rev(text(l1).slice(11))), hex(shape('السلام')));
+  assert.equal(hex(text(l1)), '0020 0061 0062 0063 0020 FEE2 FEDC FEF4 FEE0 FECB 0020 FEE1 FE8E FEE0 FEB4 FEDF FE8D');
+  assert.ok(l1.visual.every((v) => !v.mirrored));
+
+  const l2 = layoutRow(cellsOf(CLAUDE_ROW_2), { mode: 'visual' });
+  assert.equal(text(l2).slice(0, 9), 'echo 123 ', 'the LTR part and the number stay as drawn');
+  assert.equal(hex(rev(text(l2).slice(9, 16))), hex(shape('بالعالم')));
+  assert.equal(hex(rev(text(l2).slice(17))), hex(shape('مرحبا')));
+  assert.equal(readRtl(l2), 'مرحبا بالعالم 321 ohce');
+
+  // the cursor stays where Claude put it (its input caret)
+  for (const x of [0, 5, 10, 16]) assert.equal(cursorVisual(l1, x), x);
+  assert.equal(cursorVisual(l1, CLAUDE_ROW_1.length), CLAUDE_ROW_1.length - 1, 'clamped to the row');
+
+  // the bug: laid out 'implicit', Claude's text is reversed a second time
+  assert.equal(readRtl(layoutRow(cellsOf(CLAUDE_ROW_1), { mode: 'implicit' })), 'مكيلع مالسلا cba ');
+  assert.equal(readRtl(layoutRow(cellsOf(CLAUDE_ROW_2), { mode: 'implicit' })), 'ملاعلاب ابحرم 321 ohce');
+});
+
+test('rtlview: Windows host and Claude detection (sys.info, Session, titles, footer)', () => {
+  // sys.info: Windows by platform or os; a Mac ("Darwin …") is not Windows
+  assert.deepEqual(windowsPtyOf({ os: 'Windows 10 Enterprise LTSC 2021', release: '10.0.19044' }), { backend: 'conpty', buildNumber: 19044 });
+  assert.deepEqual(windowsPtyOf({ os: 'Windows_NT', release: '10.0.22631' }), { backend: 'conpty', buildNumber: 22631 });
+  assert.deepEqual(windowsPtyOf({ release: '10.0.19045' }), { backend: 'conpty', buildNumber: 19045 }, 'old Windows-only host');
+  assert.equal(windowsPtyOf({ os: 'Darwin Kernel Version 23.1.0: Mon Oct 9', release: '23.1.0' }), null);
+  assert.equal(windowsPtyOf({ os: 'Windows 11 Pro', release: '10.0.22631' }, 'darwin'), null, 'the platform decides');
+  assert.deepEqual(windowsPtyOf({ os: 'x', release: '10.0.26100' }, 'win32'), { backend: 'conpty', buildNumber: 26100 });
+  assert.equal(windowsPtyOf({ os: '#1 SMP Linux', release: '6.8.0' }), null);
+  assert.equal(windowsPtyOf(null), null);
+
+  // Session: Windows before sys.info answers
+  assert.equal(isWindowsSession({ conpty: 'bundled' }), true);
+  assert.equal(isWindowsSession({ shell: 'C:\\Program Files\\Git\\bin\\bash.exe' }), true);
+  assert.equal(isWindowsSession({ shell: 'powershell.exe' }), true);
+  assert.equal(isWindowsSession({ shell: 'bash', cwd: 'E:\\projects' }), true);
+  assert.equal(isWindowsSession({ shell: '/bin/zsh', cwd: '/Users/a' }), false);
+  assert.equal(isWindowsSession(null), false);
+
+  assert.equal(claudeRunningIn({ claude: { running: true } }), true);
+  assert.equal(claudeRunningIn({ claude: { running: false } }), false);
+  assert.equal(claudeRunningIn({ claude: null, programTitle: 'Claude Code' }), true);
+  assert.equal(claudeRunningIn({ claude: { running: true }, exited: true }), false);
+  assert.equal(claudeRunningIn(undefined), false);
+
+  // titles Claude Code sets
+  for (const t of ['✳ Claude Code', '✳ Fix Arabic', '⠐ Fix Arabic', '⠂ Fix Arabic', '✶ x', 'Claude Code', 'claude']) {
+    assert.equal(isClaudeTitle(t), true, t);
+  }
+  for (const t of ['MINGW64:/e/projects', 'C:\\Windows\\System32\\cmd.exe', 'Windows PowerShell', 'claudette', 'vim x', '']) {
+    assert.equal(isClaudeTitle(t), false, t);
+  }
+
+  // the footer under the cursor; a shell prompt on the cursor row
+  assert.equal(screenSays(['> ' + CLAUDE_ROW_1, '────', '  ? for shortcuts']), 'claude');
+  assert.equal(screenSays(['> x', '  ⏵⏵ bypass permissions on (shift+tab to cycle)']), 'claude');
+  assert.equal(screenSays(['PS C:\\Users\\a> ', '']), 'shell');
+  assert.equal(screenSays(['C:\\Users\\a>dir']), 'shell');
+  assert.equal(screenSays(['$ ']), 'shell');
+  assert.equal(screenSays(['> ' + CLAUDE_ROW_1, '']), null);
+  assert.equal(screenSays([]), null);
+
+  // the mode rule with hints
+  const auto = { setting: 'auto' };
+  assert.equal(rtlModeFor({ ...auto, windowsHost: true, claudeRunning: false, claudeHint: { claudeTitle: true } }), 'visual');
+  assert.equal(rtlModeFor({ ...auto, windowsHost: true, claudeHint: { claudeScreen: true } }), 'visual');
+  assert.equal(rtlModeFor({ ...auto, windowsHost: true, claudeHint: true }), 'visual');
+  assert.equal(rtlModeFor({ ...auto, windowsHost: true, claudeHint: { claudeTitle: false, claudeScreen: false } }), 'implicit');
+  assert.equal(rtlModeFor({ ...auto, windowsHost: false, claudeHint: { claudeTitle: true } }), 'implicit', 'Claude on a Mac sends logical order');
+  // rtlInputs: a Git Bash session the host did not see Claude in, before sys.info answered
+  const s = { shell: 'C:\\Program Files\\Git\\bin\\bash.exe', claude: null };
+  assert.deepEqual(rtlInputs({ windowsPty: null, session: s }), { windowsHost: true, claudeRunning: false, claudeHint: undefined });
+  assert.equal(rtlModeFor({ ...auto, ...rtlInputs({ windowsPty: null, session: s, hints: { claudeTitle: true } }) }), 'visual');
+  assert.equal(rtlModeFor({ ...auto, ...rtlInputs({ windowsPty: { backend: 'conpty' }, session: { claude: { running: true } } }) }), 'visual');
+});
+
 /* ------------------------------------------------------------------ colours */
 
 test('rtlview: palette and cell styles (theme ANSI, 256 cube, RGB, bold, inverse, dim, invisible)', () => {
@@ -525,7 +614,8 @@ function fakeDom() {
       const self = this;
       this.classList = {
         contains: (c) => self.className.split(/\s+/).includes(c),
-        add: (c) => { if (!this.contains(c)) self.className = (self.className + ' ' + c).trim(); },
+        add: (c) => { if (!self.classList.contains(c)) self.className = (self.className + ' ' + c).trim(); },
+        remove: (c) => { self.className = self.className.split(/\s+/).filter((k) => k && k !== c).join(' '); },
       };
     }
     get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === this.ownerDocument.root; }
@@ -704,6 +794,139 @@ test('rtlview: overlay rows only for RTL rows, cursor, selection, BDSM (CSI 8 l)
     assert.equal(d.rowsBox.children[2].style.visibility, '', 'xterm rows restored');
     d.render(); // no listeners left: nothing happens
     rtl.dispose(); // twice is fine
+  } finally {
+    globalThis.requestAnimationFrame = savedRaf;
+    globalThis.localStorage = savedLs;
+    raw.dispose();
+  }
+});
+
+test('rtlview: Claude Code on a Windows host → visual, from its title or its footer, even when the host missed Claude', async () => {
+  const cols = 24, rows = 6;
+  const raw = new Headless({ cols, rows, allowProposedApi: true });
+  const doc = fakeDom();
+  const savedRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = undefined; // passes run synchronously
+  const savedLs = globalThis.localStorage;
+  globalThis.localStorage = fakeStorage();
+  try {
+    const d = dressed(raw, doc, { cols, rows });
+    let windows = true;
+    const seen = [];
+    // termview before the hints existed: claude.running false (Claude started from Git Bash)
+    const rtl = attachRtl(d.term, {
+      getMode: (h) => { seen.push(h); return rtlModeFor({ windowsHost: windows, claudeRunning: false }); },
+      windowsHost: () => windows,
+      screenEl: d.screen,
+    });
+    assert.ok(d.term.element.classList.contains('tp-rtl-term'), 'xterm rows draw cells in buffer order');
+    await write(raw, `> ${CLAUDE_ROW_1}`);
+    d.render();
+    assert.equal(rtl.mode, 'implicit', 'nothing says Claude yet');
+    assert.ok(seen[0] && 'claudeTitle' in seen[0], 'getMode gets the hints');
+
+    // Claude's title (OSC 0) → visual: the words read right to left, joined, in place
+    await write(raw, '\x1b]0;✳ Claude Code\x07');
+    d.render();
+    assert.equal(rtl.hints.claudeTitle, true);
+    assert.equal(rtl.mode, 'visual');
+    const layer = d.screen.querySelector('.tp-rtl-layer');
+    const row0 = () => layer.children.find((c) => c.style.top === '0px');
+    assert.equal(base(rev(overlayText(row0()).trimEnd())), 'السلام عليكم cba  >');
+    // a spinner frame while Claude works keeps it; another program's title ends it
+    await write(raw, '\x1b]0;⠐ Arabic test\x07');
+    d.render();
+    assert.equal(rtl.mode, 'visual');
+    await write(raw, '\x1b]2;MINGW64:/e/projects\x07');
+    d.render();
+    assert.equal(rtl.hints.claudeTitle, false);
+    assert.equal(rtl.mode, 'implicit');
+
+    // no title (a view attached to a snapshot): Claude's footer under the cursor's row → visual
+    await write(raw, '\r\n\u2500\u2500\u2500\u2500\r\n  ? for shortcuts\x1b[1;5H');
+    d.cursorAt(0);
+    d.render();
+    assert.equal(rtl.hints.claudeScreen, true);
+    assert.equal(rtl.mode, 'visual');
+    assert.equal(base(rev(overlayText(row0()).trimEnd())), 'السلام عليكم cba  >');
+    // the cursor stays on Claude's caret (column 4), no reordering of it
+    const cur = row0().children.find((c) => c.className === 'tp-rtl-cursor');
+    assert.equal(cur.style.left, `${4 * 9}px`);
+
+    // Claude exits: the shell prompt comes under the footer → implicit again
+    await write(raw, '\x1b]0;✳ Claude Code\x07\x1b[4;1HPS C:\\Users\\a> ');
+    d.cursorAt(3);
+    d.render();
+    assert.equal(rtl.hints.claudeScreen, false);
+    assert.equal(rtl.hints.claudeTitle, false, 'a shell prompt on the cursor row ends the title hint (PowerShell keeps titles)');
+    assert.equal(rtl.mode, 'implicit');
+
+    // not a Windows host: Claude sends logical order there → the hints do not count
+    windows = false;
+    await write(raw, '\x1b]0;✳ Claude Code\x07\x1b[1;5H');
+    d.render();
+    assert.equal(rtl.hints.claudeTitle, true);
+    assert.equal(rtl.mode, 'implicit');
+
+    rtl.dispose();
+    assert.equal(d.term.element.classList.contains('tp-rtl-term'), false, 'class removed on dispose');
+  } finally {
+    globalThis.requestAnimationFrame = savedRaf;
+    globalThis.localStorage = savedLs;
+    raw.dispose();
+  }
+});
+
+test('rtlview: the host decides once it has seen Claude; a program title alone does not', async () => {
+  // claudeRunningIn: a host record wins over a stale "Claude Code" title (PowerShell keeps it)
+  assert.equal(claudeRunningIn({ claude: { running: false }, programTitle: 'Claude Code' }), false);
+  assert.equal(claudeRunningIn({ claude: null, programTitle: 'Claude Code' }), true);
+
+  const cols = 24, rows = 6;
+  const raw = new Headless({ cols, rows, allowProposedApi: true });
+  const doc = fakeDom();
+  const savedRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = undefined;
+  const savedLs = globalThis.localStorage;
+  globalThis.localStorage = fakeStorage();
+  try {
+    const d = dressed(raw, doc, { cols, rows });
+    // A PowerShell session on a Windows host, wired as termview does (PATCHES FOR INTEGRATION).
+    const session = { shell: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe', claude: null, programTitle: '' };
+    const rtl = attachRtl(d.term, {
+      getMode: (hints) => rtlModeFor({ setting: 'auto', ...rtlInputs({ windowsPty: null, session, hints }) }),
+      windowsHost: () => rtlInputs({ windowsPty: null, session }).windowsHost,
+      screenEl: d.screen,
+    });
+    await write(raw, `> ${CLAUDE_ROW_1}`);
+    await write(raw, '\x1b]0;✳ Arabic test\x07');
+    d.render();
+    assert.equal(rtl.mode, 'visual', 'title hint, host has no record yet');
+
+    // the host sees Claude, then sees it exit; the title stays and the prompt is a custom one
+    session.claude = { running: true, sessionId: null };
+    rtl.refresh();
+    assert.equal(rtl.mode, 'visual');
+    session.claude = { running: false, sessionId: null };
+    await write(raw, '\r\n\u276f ');
+    d.render();
+    assert.equal(rtl.hints.claudeTitle, false, 'the host saw Claude exit: the title hint is dropped');
+    assert.equal(rtl.mode, 'implicit');
+
+    // Claude again: its new title counts at once, before the host's next scan
+    await write(raw, '\x1b]0;⠐ Arabic test\x07');
+    d.render();
+    assert.equal(rtl.mode, 'visual');
+
+    // a host without a record: a program title that stops matching does not drop the title hint
+    session.claude = null;
+    session.programTitle = 'Claude Code';
+    rtl.refresh();
+    session.programTitle = '✳ Arabic test';
+    rtl.refresh();
+    assert.equal(rtl.hints.claudeTitle, true);
+    assert.equal(rtl.mode, 'visual');
+    rtl.dispose();
   } finally {
     globalThis.requestAnimationFrame = savedRaf;
     globalThis.localStorage = savedLs;

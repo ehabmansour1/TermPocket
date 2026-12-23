@@ -3,7 +3,9 @@ name = "termpocket-ptyd"
 description = "TermPocket terminal host: ConPTY / openpty sessions that outlive the app, with scrollback on disk"
 # PTYD_VERSION (D28): bump on every change to crates/ptyd or crates/tp-ipc. It names the pipe, the
 # info and lock files and the staged runtime folder; a higher version adopts the lower ones.
-version = "2.0.0"
+# CI fails when either tree changed since the last desktop-v* tag and this did not grow
+# (tools/check-ptyd-version.mjs). 2.1.0: the bundled ConPTY (conpty.dll + OpenConsole.exe).
+version = "2.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

@@ -906,11 +906,66 @@ export const TERM_THEME = {
   brightBlue: ANSI16[12], brightMagenta: ANSI16[13], brightCyan: ANSI16[14], brightWhite: ANSI16[15],
 };
 
-export const MONO_FONT = "'Cascadia Mono', 'Cascadia Code', Consolas, 'Roboto Mono', 'SFMono-Regular', Menlo, 'DejaVu Sans Mono', monospace";
+/**
+ * The operating system this page runs on: 'mac' | 'windows' | 'linux' | 'ios' | 'android' | 'other'.
+ * navigator.userAgentData.platform first, then navigator.platform, then the user agent. An iPad that
+ * asks for the desktop site ("MacIntel" with a touch screen) is 'ios'. No DOM access (tests pass a
+ * plain object).
+ */
+export function detectOs(nav = typeof navigator !== 'undefined' ? navigator : null) {
+  if (!nav || typeof nav !== 'object') return 'other';
+  const str = (v) => (typeof v === 'string' ? v.toLowerCase() : '');
+  const ua = str(nav.userAgent);
+  const touch = Number(nav.maxTouchPoints) || 0;
+  const of = (s) => {
+    if (!s) return 'other';
+    if (/iphone|ipad|ipod|\bios\b/.test(s)) return 'ios';
+    if (/android/.test(s)) return 'android';
+    if (/mac/.test(s)) return touch > 1 ? 'ios' : 'mac';
+    if (/win/.test(s)) return 'windows';
+    // navigator.platform on Android is "Linux armv8l": the user agent tells them apart.
+    if (/linux|x11|bsd|cros/.test(s)) return /android/.test(ua) ? 'android' : 'linux';
+    return 'other';
+  };
+  const uad = nav.userAgentData && typeof nav.userAgentData === 'object' ? of(str(nav.userAgentData.platform)) : 'other';
+  if (uad !== 'other') return uad;
+  const plat = of(str(nav.platform));
+  if (plat !== 'other') return plat;
+  return of(ua);
+}
+
+/** This page's operating system (detectOs). */
+export const OS = detectOs();
+
+/** The desktop terminal font of an OS (VS Code's defaults: Menlo on a Mac, Consolas on Windows). */
+export function termFont(os = OS) {
+  if (os === 'mac') return "Menlo, Monaco, 'SF Mono', ui-monospace, 'Courier New', monospace";
+  if (os === 'linux') return "'Droid Sans Mono', 'DejaVu Sans Mono', 'Liberation Mono', monospace";
+  return "Consolas, 'Courier New', monospace";
+}
+
+/** The default desktop terminal font size of an OS: 12 on a Mac (as VS Code), else 14. */
+export function termFontSize(os = OS) {
+  return os === 'mac' ? 12 : 14;
+}
 
 /**
- * VS Code's integrated terminal on Windows, "Dark Modern" theme: panel background #181818, the
- * editor font (terminal.integrated.fontFamily falls back to it), 14 px, line height 1, a block
+ * The store key of the desktop terminal font size. Each OS has its own, so the Windows-tuned 14
+ * is not carried to a Mac (a fresh 12 there).
+ */
+export function termFontKey(os = OS) {
+  if (os === 'mac') return 'termFontSizeDesk.mac';
+  if (os === 'linux') return 'termFontSizeDesk.linux';
+  return 'termFontSizeDesk';
+}
+
+export const MONO_FONT = OS === 'mac'
+  ? "ui-monospace, Menlo, Monaco, 'SF Mono', monospace"
+  : "'Cascadia Mono', 'Cascadia Code', Consolas, 'Roboto Mono', 'SFMono-Regular', Menlo, 'DejaVu Sans Mono', monospace";
+
+/**
+ * VS Code's integrated terminal, "Dark Modern" theme: panel background #181818, the editor font of
+ * the OS (terminal.integrated.fontFamily falls back to it; termFont), 14 px (12 on a Mac), line height 1, a block
  * cursor that does not blink and turns into an outline when the terminal is not focused. Desktop
  * terminals (workbench TERMINAL panel and the Terminals tab) use this so they look like VS Code.
  */
@@ -926,8 +981,9 @@ export const VSCODE_TERM_THEME = {
   brightBlack: '#666666', brightRed: '#f14c4c', brightGreen: '#23d18b', brightYellow: '#f5f543',
   brightBlue: '#3b8eea', brightMagenta: '#d670d6', brightCyan: '#29b8db', brightWhite: '#e5e5e5',
 };
-export const VSCODE_TERM_FONT = "Consolas, 'Courier New', monospace";
-export const VSCODE_TERM_FONT_SIZE = 14;
+/** The terminal font and default size of this OS (termFont / termFontSize). */
+export const VSCODE_TERM_FONT = termFont(OS);
+export const VSCODE_TERM_FONT_SIZE = termFontSize(OS);
 /** xterm options that make a terminal look like VS Code's (on top of theme / font). */
 export const VSCODE_TERM_LOOK = { lineHeight: 1, cursorBlink: false, cursorStyle: 'block', cursorInactiveStyle: 'outline', letterSpacing: 0 };
 

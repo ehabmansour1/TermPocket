@@ -38,34 +38,111 @@ const TITLE_MAX: usize = 200;
 /// The prefix of the engine's VS Code pseudo clients.
 const PSEUDO_PREFIX: &str = "vs:";
 
-/// Who owns a terminal's size (§7.2).
+/// Who owns a terminal's size (§7.2), with the rank it claimed with (policy "rank").
 #[derive(Clone, Debug, PartialEq)]
 struct Owner {
     link: u64,
     client: String,
     json: Value,
+    rank: u8,
+    /// [`device_key`] of the owner.
+    device: String,
 }
 
 impl Owner {
-    fn of(caller: &Caller) -> Owner {
+    fn of(caller: &Caller, rank: u8) -> Owner {
         let json = match caller.client.strip_prefix(PSEUDO_PREFIX) {
             Some(window) => json!({
                 "kind": "vscode",
                 "windowId": window,
                 "device": caller.device,
+                "rank": rank,
             }),
             None => json!({
                 "kind": "client",
                 "clientId": caller.client,
                 "device": caller.device,
                 "deviceId": caller.device_id,
+                "rank": rank,
             }),
         };
         Owner {
             link: caller.link,
             client: caller.client.clone(),
             json,
+            rank,
+            device: device_key(caller),
         }
+    }
+}
+
+/// The device that created a terminal (`pty.create`'s caller). Not kept across a host restart.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Creator {
+    /// [`device_key`] of the creator.
+    device: String,
+    /// `{deviceId, device}`, as the Session shows it.
+    json: Value,
+}
+
+impl Creator {
+    pub(crate) fn of(caller: &Caller) -> Creator {
+        Creator {
+            device: device_key(caller),
+            json: json!({"deviceId": caller.device_id, "device": caller.device}),
+        }
+    }
+}
+
+/// How a claim takes the size: `Take` always (an explicit fit, the legacy `pty.resize`), `Auto`
+/// only when the caller's rank allows it ([`may_auto`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Claim {
+    Take,
+    Auto,
+}
+
+/// A device as the size rule tells devices apart: a paired device by its id, others (this PC's
+/// own "local", a legacy token) by id and name, as workspace members are keyed.
+fn device_key(c: &Caller) -> String {
+    if c.device_id.starts_with("d_") {
+        return c.device_id.clone();
+    }
+    format!("{}\n{}", c.device_id, c.device)
+}
+
+/// The caller's size rank for a terminal: 2 = a client on this PC (loopback, VS Code windows
+/// included), 1 = the device that created it, 0 = any other.
+fn rank(caller: &Caller, s: &Sess) -> u8 {
+    if caller.local {
+        return 2;
+    }
+    let key = device_key(caller);
+    if s.creator.as_ref().is_some_and(|c| c.device == key) {
+        return 1;
+    }
+    0
+}
+
+/// Whether an automatic claim (show, focus, a pane resize) may take the size. The current owner
+/// may always follow its own pane. Otherwise it needs rank 1 or more and: no owner, a higher
+/// rank than the owner's, or the same rank from the same device. A hidden owner keeps the size;
+/// a dormant terminal is never owned.
+fn may_auto(s: &Sess, caller: &Caller) -> bool {
+    if s.dormant() {
+        return false;
+    }
+    let same = |o: &Owner| o.link == caller.link && o.client == caller.client;
+    if s.owner.as_ref().is_some_and(same) {
+        return true;
+    }
+    let r = rank(caller, s);
+    if r == 0 {
+        return false;
+    }
+    match &s.owner {
+        None => true,
+        Some(o) => r > o.rank || (r == o.rank && o.device == device_key(caller)),
     }
 }
 
@@ -77,6 +154,7 @@ struct Sess {
     /// The VS Code window that mirrors it (the engine's `pty.mirror`).
     mirror: Option<String>,
     owner: Option<Owner>,
+    creator: Option<Creator>,
     /// The bell rang since the last input (computed here on pipe v1 only).
     attention: bool,
     /// This connection is subscribed to its data (v2).
@@ -94,6 +172,7 @@ impl Sess {
             ws: None,
             mirror: None,
             owner: None,
+            creator: None,
             attention: false,
             subbed: false,
             linger: 0,
@@ -145,6 +224,7 @@ impl Sess {
         let started = started.unwrap_or_else(|| created.clone());
         let mirror = self.mirror.as_ref().map(|w| json!({"windowId": w}));
         let owner = self.owner.as_ref().map(|o| o.json.clone());
+        let creator = self.creator.as_ref().map(|c| c.json.clone());
         let profile = m.get("profile").cloned().unwrap_or_else(|| json!("shell"));
         let busy = m.get("busy").and_then(Value::as_bool) == Some(true);
         let claude = m.get("claude").filter(|c| c.is_object()).map(claude_json);
@@ -169,7 +249,13 @@ impl Sess {
             "startedAt": started,
             "seq": self.seq(),
             "mirrorWindowId": get("mirrorWindowId"),
-            "size": {"cols": get("cols"), "rows": get("rows"), "owner": owner},
+            "size": {
+                "cols": get("cols"),
+                "rows": get("rows"),
+                "owner": owner,
+                "creator": creator,
+                "policy": "rank",
+            },
             "dormant": get("dormant"),
             "restored": get("restored"),
             "profile": profile,
@@ -341,12 +427,24 @@ impl State {
     }
 
     /// The claim of §7.2: `caller` owns the size (not of a dormant terminal), and the host
-    /// resizes when it differs. True when the session changed.
-    fn claim(&mut self, host: &HostLink, id: &str, caller: &Caller, size: (i64, i64)) -> bool {
+    /// resizes when it differs. An `Auto` claim that the caller's rank does not allow changes
+    /// nothing. True when the session changed.
+    fn claim(
+        &mut self,
+        host: &HostLink,
+        id: &str,
+        caller: &Caller,
+        size: (i64, i64),
+        mode: Claim,
+    ) -> bool {
         let Some(s) = self.sess.get_mut(id) else {
             return false;
         };
-        let owner = (!s.dormant()).then(|| Owner::of(caller));
+        if mode == Claim::Auto && !may_auto(s, caller) {
+            return false;
+        }
+        let rank = rank(caller, s);
+        let owner = (!s.dormant()).then(|| Owner::of(caller, rank));
         let mut changed = s.owner != owner;
         s.owner = owner;
         if s.size() != size {
@@ -813,6 +911,7 @@ pub(crate) fn on_host_ready(core: &Arc<Core>, v2: bool, ready: &Value) {
                     s.mirror = prev.mirror;
                     s.attention = prev.attention && !v2;
                     s.owner = if same_host { prev.owner } else { None };
+                    s.creator = if same_host { prev.creator } else { None };
                     s.fwd = prev.fwd;
                 }
                 _ => s.ws = linked.get(id).cloned(),
@@ -1105,7 +1204,7 @@ struct Want {
 pub(crate) fn attach(core: &Arc<Core>, p: &Value, caller: &Caller, out: Responder) {
     let id = id_param(p);
     let viewer = p.get("viewer").filter(|v| v.is_object());
-    let view_only = viewer.is_some_and(|v| str_of(v, "role") == "view");
+    let role = viewer.map_or("", |v| str_of(v, "role"));
     let size = viewer.and_then(|v| {
         let cols = clamp_js(v.get("cols"), 2, 1000)?;
         Some((cols, clamp_js(v.get("rows"), 1, 500)?))
@@ -1124,11 +1223,19 @@ pub(crate) fn attach(core: &Arc<Core>, p: &Value, caller: &Caller, out: Responde
         } else if !st.sess.contains_key(&id) {
             Err(no_such(&id))
         } else {
-            if let (false, Some(size)) = (view_only, size) {
-                let owner = st.sess.get(&id).and_then(|s| s.owner.as_ref());
-                let free = owner.is_none_or(|o| o.link == caller.link && o.client == caller.client);
-                if free {
-                    fx.changed |= st.claim(&core.host, &id, caller, size);
+            match (role, size) {
+                (_, None) | ("view", _) => {}
+                // A ranked client: the size follows the ranks (§7.2).
+                ("auto", Some(size)) => {
+                    fx.changed |= st.claim(&core.host, &id, caller, size, Claim::Auto);
+                }
+                // "owner" keeps its pre-rank meaning: it claims only a free size.
+                (_, Some(size)) => {
+                    let owner = st.sess.get(&id).and_then(|s| s.owner.as_ref());
+                    let mine = |o: &Owner| o.link == caller.link && o.client == caller.client;
+                    if owner.is_none_or(mine) {
+                        fx.changed |= st.claim(&core.host, &id, caller, size, Claim::Take);
+                    }
                 }
             }
             Ok(plan_attach(&mut st, &id, caller, &out.tx, &want))
@@ -1297,7 +1404,10 @@ pub(crate) fn detach(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult 
     Ok(Value::Bool(true))
 }
 
-/// `pty.claimSize` (→ Session) and the legacy `pty.resize` (→ true): the caller owns the size.
+/// `pty.claimSize {mode?}` (→ Session) and the legacy `pty.resize` (→ true): the caller owns
+/// the size. `mode:"auto"` takes it only when the caller's rank allows; any other mode (and
+/// `pty.resize`) takes it. The Session comes back either way, so a refused claim shows the real
+/// owner.
 pub(crate) fn claim_size(core: &Arc<Core>, p: &Value, caller: &Caller, legacy: bool) -> SvcResult {
     let id = id_param(p);
     let mut fx = Fx::default();
@@ -1314,7 +1424,9 @@ pub(crate) fn claim_size(core: &Arc<Core>, p: &Value, caller: &Caller, legacy: b
         if !st.up || !core.host.is_up() {
             return Err(HostErr::Gone.svc());
         }
-        fx.changed = st.claim(&core.host, &id, caller, (cols, rows));
+        let auto = !legacy && str_of(p, "mode") == "auto";
+        let mode = if auto { Claim::Auto } else { Claim::Take };
+        fx.changed = st.claim(&core.host, &id, caller, (cols, rows), mode);
         st.sess.get(&id).map(Sess::json)
     };
     apply(core, fx);
@@ -1387,8 +1499,14 @@ pub(crate) fn is_v2(core: &Core) -> bool {
 }
 
 /// A spawn reply (on the reader task, before any event of the new session): the session is
-/// known, with its workspace and mirror, before the `pty.changed` that announces it.
-pub(crate) fn spawned(core: &Arc<Core>, meta: &Value, ws: Option<&str>, mirror: Option<&str>) {
+/// known, with its workspace, mirror and creator, before the `pty.changed` that announces it.
+pub(crate) fn spawned(
+    core: &Arc<Core>,
+    meta: &Value,
+    ws: Option<&str>,
+    mirror: Option<&str>,
+    creator: Option<Creator>,
+) {
     let Some(meta) = meta.as_object() else {
         return;
     };
@@ -1402,6 +1520,9 @@ pub(crate) fn spawned(core: &Arc<Core>, meta: &Value, ws: Option<&str>, mirror: 
         if let Some(s) = st.sess.get_mut(id) {
             s.ws = ws.map(str::to_string);
             s.mirror = mirror.map(str::to_string);
+            if creator.is_some() {
+                s.creator = creator;
+            }
             if let Some(ws) = ws {
                 fx.link = Some((id.to_string(), ws.to_string(), s.created_at()));
             }
@@ -1743,6 +1864,10 @@ mod tests {
         let s = claim_size(&core, &claim, &a, false).unwrap();
         assert_eq!(s["size"]["owner"]["clientId"], "c1");
         assert_eq!(s["size"]["owner"]["kind"], "client");
+        // The rule is announced; a client of this PC claims with rank 2; nobody created p1 here.
+        assert_eq!(s["size"]["policy"], "rank");
+        assert_eq!(s["size"]["owner"]["rank"], 2);
+        assert_eq!(s["size"]["creator"], Value::Null);
         assert_eq!(resizes(&mut host), vec![(100, 30)]);
         claim_size(&core, &claim, &a, false).unwrap();
         assert!(resizes(&mut host).is_empty());
@@ -1787,6 +1912,86 @@ mod tests {
         let unknown = json!({"id": "p9", "cols": 50, "rows": 12});
         let e = claim_size(&core, &unknown, &a, false).unwrap_err();
         assert_eq!(e.message, "no such session: p9");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A client of another device (`local: false`) with the engine's device id `device_id`.
+    fn remote(link: u64, client: &str, device_id: &str) -> Caller {
+        Caller {
+            local: false,
+            device_id: device_id.to_string(),
+            device: format!("device-{device_id}"),
+            ..Caller::test(link, client)
+        }
+    }
+
+    fn auto(id: &str, cols: i64, rows: i64) -> Value {
+        json!({"id": id, "cols": cols, "rows": rows, "mode": "auto"})
+    }
+
+    #[test]
+    fn auto_claims_follow_the_ranks() {
+        let (core, base) = test_core("ptysess-rank");
+        let (mut host, _) = fake_host(&core, true, json!([]));
+        let pc = Caller::test(1, "c1");
+        let mac = remote(2, "c2", "d_mac");
+        let mac_again = remote(3, "c3", "d_mac");
+        let phone = remote(4, "c4", "d_phone");
+        spawned(&core, &meta("p1", 1000), None, None, Some(Creator::of(&mac)));
+        drain(&mut host);
+        let (tx, _lines) = unbounded_channel::<String>();
+        let out = || Responder::link(json!(1), tx.clone());
+        let s = session(&core, "p1").unwrap();
+        assert_eq!(s["size"]["creator"]["deviceId"], "d_mac");
+        assert_eq!(s["size"]["creator"]["device"], "device-d_mac");
+
+        // A viewer's auto claim is refused: nothing changes, and the reply shows the real owner.
+        let s = claim_size(&core, &auto("p1", 60, 20), &phone, false).unwrap();
+        assert_eq!(s["size"]["owner"], Value::Null);
+        assert_eq!(size(&core, "p1"), (80, 24));
+        assert!(resizes(&mut host).is_empty());
+
+        // The creator takes a free size; the PC (rank 2) takes it from the creator.
+        claim_size(&core, &auto("p1", 100, 30), &mac, false).unwrap();
+        assert_eq!(owner(&core, "p1")["deviceId"], "d_mac");
+        assert_eq!(owner(&core, "p1")["rank"], 1);
+        assert_eq!(resizes(&mut host), vec![(100, 30)]);
+        attach(&core, &viewer("p1", "auto", 120, 40), &pc, out());
+        assert_eq!(owner(&core, "p1")["clientId"], "c1");
+        assert_eq!(resizes(&mut host), vec![(120, 40)]);
+
+        // The creator cannot take it back, not even while the PC's view is hidden.
+        claim_size(&core, &auto("p1", 100, 30), &mac, false).unwrap();
+        assert_eq!(owner(&core, "p1")["clientId"], "c1");
+        hide(&core, &json!({"id": "p1"}), &pc).unwrap();
+        attach(&core, &viewer("p1", "auto", 100, 30), &mac, out());
+        assert_eq!(owner(&core, "p1")["clientId"], "c1");
+        assert_eq!(size(&core, "p1"), (120, 40));
+        assert!(resizes(&mut host).is_empty());
+
+        // An explicit fit always wins; the owner follows its own pane with auto claims.
+        let force = json!({"id": "p1", "cols": 50, "rows": 15, "mode": "force"});
+        claim_size(&core, &force, &phone, false).unwrap();
+        assert_eq!(owner(&core, "p1")["clientId"], "c4");
+        assert_eq!(owner(&core, "p1")["rank"], 0);
+        claim_size(&core, &auto("p1", 52, 16), &phone, false).unwrap();
+        assert_eq!(owner(&core, "p1")["clientId"], "c4");
+        assert_eq!(resizes(&mut host), vec![(50, 15), (52, 16)]);
+
+        // The creator outranks that viewer; the same device on a new connection may take over.
+        claim_size(&core, &auto("p1", 100, 30), &mac, false).unwrap();
+        assert_eq!(owner(&core, "p1")["clientId"], "c2");
+        claim_size(&core, &auto("p1", 110, 32), &mac_again, false).unwrap();
+        assert_eq!(owner(&core, "p1")["clientId"], "c3");
+        assert_eq!(resizes(&mut host), vec![(100, 30), (110, 32)]);
+
+        // Detaching frees the size (it stays); a viewer still cannot claim a free one.
+        detach(&core, &json!({"id": "p1"}), &mac_again).unwrap();
+        assert_eq!(owner(&core, "p1"), Value::Null);
+        assert_eq!(size(&core, "p1"), (110, 32));
+        claim_size(&core, &auto("p1", 60, 20), &phone, false).unwrap();
+        assert_eq!(owner(&core, "p1"), Value::Null);
+        assert!(resizes(&mut host).is_empty());
         let _ = std::fs::remove_dir_all(base);
     }
 

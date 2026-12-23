@@ -125,6 +125,10 @@ logs or fixtures with real host names, user names, paths, IP addresses, domains 
    reason.
 3. Update PROTOCOL.md for wire changes, the README / docs for user-visible changes, and
    [CHANGELOG.md](CHANGELOG.md) under *Unreleased*.
+   Any change to `crates/ptyd` or `crates/tp-ipc` (the terminal host) also raises the `version` in
+   `crates/ptyd/Cargo.toml` and its `Cargo.lock` entry: installed apps run a new terminal host only
+   when its version is higher than the running one's (they adopt its live terminals). CI fails
+   otherwise (`node tools/check-ptyd-version.mjs`).
 4. Run the tests (list them in the pull request).
 5. Fill in the pull request template.
 

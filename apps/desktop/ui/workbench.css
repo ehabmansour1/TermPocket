@@ -16,6 +16,10 @@ html, body { height: 100%; margin: 0; overflow: hidden; background: #1f1f1f; }
   font: 700 22px/48px Consolas, "Courier New", monospace; color: #8bf7d2;
 }
 .tpd-boot-mark i { font-style: normal; color: #46c9e6; }
+/* macOS (html.os-mac, set at boot): the system font and Menlo, never Segoe or Consolas first. */
+html.os-mac .tpd-boot, html.os-mac .tpd-fail { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif; }
+html.os-mac .tpd-boot-mark { font-family: Menlo, Monaco, "SF Mono", monospace; }
+html.os-mac .tpd-framebar-title { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif; }
 .tpd-fail h1 { margin: 0; font-size: 18px; font-weight: 400; color: #e0e0e0; }
 .tpd-fail p { margin: 0; max-width: 520px; overflow-wrap: anywhere; }
 .tpd-fail button {

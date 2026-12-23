@@ -23,8 +23,45 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
   choice is `defaultShell` in config.json; it never changes on its own. Git Bash starts like VS Code starts it,
   as a login shell (`--login -i`) that stays in the terminal's folder, titled "Git Bash" (its `MINGW64:/path`
   prompt title is not shown as a program title). New methods `pty.shells` and `pty.setDefaultShell`.
+- **One window with a folder and PC switcher.** The desktop app keeps one window and switches it in place:
+  the place chip in the title bar (`WINDOWS-PC › my-repo`) and **Ctrl+R** / **⌘R** (*File › Open Recent...*)
+  list your recent places, this computer's folders, every saved PC's folders (an offline PC greyed) and
+  Add a PC / Clone / New Repository. Switching backs up unsaved editors, keeps terminals running and brings
+  the folder's tabs and its own side bar and panel layout back.
+- **Per-screen terminal sizes.** The PC a terminal runs on sets its size while it has it open, else the
+  device that created it; every other screen shows the whole terminal scaled to fit and centred, with
+  + / − zoom and *Zoom to Fit* (Ctrl+0). **Fit Terminal to This Window** (the size chip, the tab menu, the
+  palette) resizes it for your window. New `mode: "auto"` for `pty.claimSize`, viewer role `auto` and
+  `size.creator` / `size.policy` in the session's size.
+- **Continue on this Mac** with auto-sync: from a window showing another PC's folder, clone the repository
+  on this computer, copy the PC's uncommitted work, link the two folders and switch to the copy; while
+  linked, saved changes go back and forth by themselves (paused on conflicts, unsaved files, another
+  branch or without a server). *Continue on WINDOWS-PC* goes back.
+- **macOS fonts and ⌘ shortcuts**: Menlo 12 in terminals and the editor, the system font in the interface,
+  ⌘ for the workbench's shortcuts (shown as ⇧⌘P), Control left to the terminal, sharp terminals after
+  moving between displays.
+
+### Changed
+
+- **Source Control › Graph looks and works like VS Code's Source Control Graph**: by default (*Auto*) it
+  shows only the current branch, its upstream and its base branch; the *Auto* button picks *All* or any
+  branches, remote branches and tags (saved per repository). New *Incoming Changes* / *Outgoing Changes*
+  rows, VS Code's lanes (thin lines with rounded bends), circles (HEAD as a ring, merges with a dot) and
+  colours (blue current branch, purple upstream, orange base), and ref labels only for the refs shown.
+  Needs an updated TermPocket on the PC for Auto's base branch, the picker's refs and the Incoming /
+  Outgoing rows.
+- **New Window removed** (and Ctrl+Shift+N): Open Folder, Recent, PCs › Open, Close Folder, the tray, the
+  Dock and `TermPocket open <folder>` switch the one window instead.
+- **Terminals no longer change size when another device focuses them.** Update TermPocket on every
+  computer: an older app still resizes on focus.
 
 ### Fixed
+
+- The bundled ConPTY of 0.6.2 now really runs: the terminal host is version 2.1.0 (0.6.2 kept the running
+  2.0.0 host, so it still used Windows' own ConPTY). The new host takes over the running terminals without
+  ending them; they keep their ConPTY until closed, new terminals use the bundled one.
+- Arabic in Claude Code terminals on Windows is no longer reversed: Claude started from Git Bash is
+  recognised (and Claude's title and footer count too), so its already-ordered text is only joined.
 
 - Terminals on Windows 10 no longer show a block cursor hopping after the last thing a program redrew
   (Claude Code's pickers): the built-in ConPTY hides the cursor with `CSI 25 l` instead of `CSI ? 25 l`,

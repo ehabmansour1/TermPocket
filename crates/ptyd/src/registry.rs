@@ -723,6 +723,7 @@ impl Registry {
             let _ = std::fs::create_dir_all(&dir);
         }
         let (host_pid, host_start) = up.host_process();
+        let conpty = up.conpty;
         let now = now_ms();
         let holder = if node {
             Holder {
@@ -770,6 +771,8 @@ impl Registry {
             Backend::Proxy(up)
         };
         let mut st = State::new(meta, backend, node, true);
+        // The upstream's ConPTY (no reply gate here: the upstream host keeps its own).
+        st.conpty = conpty;
         st.ring = crate::ring::Ring::new(start);
         st.ring.push(seed_ring);
         let mut vt = Vt::new(m.cols, m.rows, HISTORY_LINES);

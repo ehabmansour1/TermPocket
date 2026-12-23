@@ -1,6 +1,7 @@
 // Upload / Get (M4 §12) for the desktop workbench: the shared sync model of a folder window and the
 // pure helpers the Source Control view, the status bar, the editor, the Welcome page and Add a PC
-// use (codes, times, chips, counts, the RV31 branch-name rule, the live-Get nonce).
+// use (codes, times, chips, counts, the RV31 branch-name rule, the live-Get nonce), and the texts
+// and checks of auto-sync (autosync.js: Continue on this Mac, the sync status item).
 //
 //   syncModel(wb)  singleton on wb.__wbcSync: {status, error, loading, busy, refresh({fetch}),
 //                  on(fn), onChanged(fn), run(label, fn), …} over sync.status of the window's
@@ -10,7 +11,8 @@
 //
 // The PWA never loads this module (it has no Upload/Get UI): scm.js, statusbar.js and the editor
 // reach it through c-common.js loadSyncLib(), which imports it only in the desktop app
-// (wb.app.syncKey); welcome.js and pcs.js (desktop only) import it directly.
+// (wb.app.syncKey); welcome.js and pcs.js (desktop only) import it directly, autosync.js through
+// loadSyncLib() too.
 //
 // No DOM access at module level (the agent's unit tests import this file in Node).
 
@@ -320,6 +322,139 @@ export function peerItems(list, now = Date.now()) {
       else description = offlineText(p.name, p.lastSeen, now);
       return { label: p.name, description, icon: p.online ? 'vm' : 'debug-disconnect', value: p };
     });
+}
+
+/* ------------------------------------------------------------------ auto-sync (Continue on this Mac) */
+
+/** The last part of a path ('C:\\a\\app.js', '/a/app.js' → 'app.js'). */
+function lastPart(p) {
+  const parts = String(p ?? '').split(/[\\/]+/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(p ?? '');
+}
+
+/** 'app.js', 'app.js and 1 other file', 'app.js and 2 other files' (absolute paths in). */
+export function filesText(paths) {
+  const list = (Array.isArray(paths) ? paths : []).filter((p) => typeof p === 'string' && p);
+  if (!list.length) return 'a file';
+  const first = lastPart(list[0]);
+  const more = list.length - 1;
+  if (!more) return first;
+  return `${first} and ${more} other ${more === 1 ? 'file' : 'files'}`;
+}
+
+/** A Link's peer name ("the other computer" without one). */
+export function peerName(link) {
+  const peer = link && typeof link === 'object' && link.peer && typeof link.peer === 'object' ? link.peer : {};
+  return (typeof peer.name === 'string' && peer.name.trim()) || 'the other computer';
+}
+
+/** The status bar text of a Link (`sync.links`, updated by `sync.auto` events). */
+export function autoStatusText(link, now = Date.now()) {
+  const l = link && typeof link === 'object' ? link : {};
+  const peer = peerName(l);
+  switch (l.state) {
+    case 'uploading':
+    case 'getting':
+      return `$(sync~spin) Syncing with ${peer}…`;
+    case 'conflict': {
+      const n = Array.isArray(l.conflicts) ? l.conflicts.length : 0;
+      return `$(warning) Sync paused: ${n === 1 ? '1 conflict' : n ? `${n} conflicts` : 'conflicts'}`;
+    }
+    case 'held': {
+      const first = Array.isArray(l.held) && l.held.length ? lastPart(l.held[0]) : 'a file';
+      return `$(circle-slash) Sync waiting: unsaved ${first}`;
+    }
+    case 'branch':
+      return `$(git-branch) Sync paused: ${peer} is on ${l.detail || 'another branch'}`;
+    case 'offline':
+    case 'noserver':
+      return '$(cloud-offline) Sync waiting for the server';
+    case 'error':
+      return '$(error) Sync failed';
+    default: {
+      const at = Math.max(Number(l.lastUp) || 0, Number(l.lastGet) || 0);
+      const ago = at ? agoText(at, now) : '';
+      return `$(sync) Synced with ${peer}${ago ? ` · ${ago}` : ''}`;
+    }
+  }
+}
+
+/** The status item's tooltip: the error's detail, else what auto-sync does. */
+export function autoStatusTip(link) {
+  const l = link && typeof link === 'object' ? link : {};
+  if (l.state === 'error' && typeof l.detail === 'string' && l.detail) return l.detail;
+  const peer = peerName(l);
+  return `Auto-sync is on: what you save here goes to ${peer}, and ${peer}'s changes come here when it is safe. Click for options.`;
+}
+
+/** The link of `links` with the PC `pcEngineId` for a repository with one of `tags`, or null. */
+export function pickLinkFor(links, pcEngineId, tags) {
+  if (typeof pcEngineId !== 'string' || !pcEngineId) return null;
+  const want = new Set((Array.isArray(tags) ? tags : []).filter((t) => typeof t === 'string' && t));
+  if (!want.size) return null;
+  for (const l of Array.isArray(links) ? links : []) {
+    if (!l || typeof l !== 'object' || !l.peer || l.peer.machineId !== pcEngineId) continue;
+    if (typeof l.ws !== 'string' || !l.ws) continue;
+    if ((Array.isArray(l.tags) ? l.tags : []).some((t) => want.has(t))) return l;
+  }
+  return null;
+}
+
+/**
+ * The folder name `git.clone` gives a repository: the address's last part without `.git`
+ * ('https://h/o/my-repo.git' → 'my-repo', 'git@h:o/r' → 'r'); '' when there is none.
+ */
+export function cloneTargetName(url) {
+  const trimmed = String(url ?? '').trim().replace(/\/+$/, '');
+  const parts = trimmed.split(/[/:]/);
+  const last = parts.length ? parts[parts.length - 1] : '';
+  return /\.git$/i.test(last) ? last.slice(0, -4) : last;
+}
+
+/** `scheme://user:secret@host/…` → `scheme://host/…`; `user@host:path` and paths unchanged. */
+export function stripUserinfo(url) {
+  const s = String(url ?? '');
+  const m = /^([A-Za-z][A-Za-z0-9+.-]*:\/\/)([^/]*)(.*)$/.exec(s);
+  if (!m) return s;
+  const at = m[2].lastIndexOf('@');
+  return at < 0 ? s : `${m[1]}${m[2].slice(at + 1)}${m[3]}`;
+}
+
+const CONTINUE_FEATURES = ['sync', 'syncAuto', 'gitClone'];
+
+/**
+ * Why Continue on This Mac cannot start, or null. Checked in the order the user can fix them:
+ * an older TermPocket, no sync key, different sync keys, no repository, no remote (with `repo`).
+ *   pcStatus       the PC's sync.status (null before it is asked: only the features are checked)
+ *   localKey       app.syncKey.status() of this computer
+ *   pcFeatures / localFeatures   the engines' feature lists
+ *   pcName, here   'WINDOWS-PC', 'This Mac'
+ * → {code: 'old-pc'|'old-here'|'nokey'|'kid'|'norepo'|'noremote', text} | null
+ */
+export function continueProblem({ pcStatus = null, localKey = null, pcFeatures = [], localFeatures = [], pcName = 'the PC', here = 'This Mac', repo = null } = {}) {
+  const has = (list, f) => Array.isArray(list) && list.includes(f);
+  const lower = here.replace(/^This\b/, 'this');
+  if (!CONTINUE_FEATURES.every((f) => has(pcFeatures, f))) return { code: 'old-pc', text: `${pcName} runs an older TermPocket: update it.` };
+  if (!CONTINUE_FEATURES.every((f) => has(localFeatures, f))) return { code: 'old-here', text: `Update TermPocket on ${lower}.` };
+  if (!pcStatus) return null;
+  const pk = pcStatus.key && typeof pcStatus.key === 'object' ? pcStatus.key : {};
+  const lk = localKey && typeof localKey === 'object' ? localKey : {};
+  if (pk.state !== 'set' || lk.state !== 'set') {
+    return { code: 'nokey', text: `Continue on ${here} uses Upload/Get. Turn it on in Welcome › Upload/Get on both computers.` };
+  }
+  if (pk.kid && lk.kid && pk.kid !== lk.kid) {
+    return { code: 'kid', text: `${here} and ${pcName} use different sync keys. Enter ${pcName}'s sync code here (Welcome › Upload/Get).` };
+  }
+  const repos = Array.isArray(pcStatus.repos) ? pcStatus.repos : [];
+  if (!repos.length || pcStatus.available === false) return { code: 'norepo', text: `Continue on ${here} works for folders in a Git repository.` };
+  if (repo && !(repo.remote && typeof repo.remote.url === 'string' && repo.remote.url)) {
+    const name = lastPart(repo.root) || 'This repository';
+    return {
+      code: 'noremote',
+      text: `${name} has no remote on ${pcName}. Publish it first (Source Control › Publish to GitHub…), or keep working in ${pcName}'s folder.`,
+    };
+  }
+  return null;
 }
 
 /* ------------------------------------------------------------------ the model */

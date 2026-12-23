@@ -138,15 +138,25 @@ fn interactive(args: &[String]) -> bool {
     !args.iter().any(|a| NON_INTERACTIVE.contains(&flag_of(a)))
 }
 
-/// A process between the shell and Claude that only starts Claude.
-fn is_launcher(p: &ProcInfo, argv: &[String]) -> bool {
-    match procs::base_name(&p.name).as_str() {
+/// A process between the shell and Claude that only starts Claude. `parent` is the process above
+/// it: the next one in the chain, or the shell.
+///
+/// Git Bash on Windows puts two `bash.exe` between the session's shell and Claude: the shell
+/// (`Git\bin\bash.exe`) only runs `usr\bin\bash.exe` with the same arguments, and MSYS starts a
+/// native program from a forked copy of bash that waits for it (its argv is the bare image path).
+/// Neither has `-c`, so on Windows a shell whose parent is the same shell counts as well.
+fn is_launcher(p: &ProcInfo, argv: &[String], parent: Option<&ProcInfo>) -> bool {
+    let name = procs::base_name(&p.name);
+    match name.as_str() {
         "cmd" => argv
             .iter()
             .skip(1)
             .any(|a| a.to_lowercase().contains("claude")),
         "node" | "npx" | "bun" | "bunx" | "env" => true,
-        "sh" | "bash" | "zsh" => argv.iter().any(|a| a == "-c"),
+        "sh" | "bash" | "zsh" => {
+            argv.iter().any(|a| a == "-c")
+                || (cfg!(windows) && parent.is_some_and(|q| procs::base_name(&q.name) == name))
+        }
         _ => false,
     }
 }
@@ -295,7 +305,11 @@ pub(crate) fn detect(t: &ProcTable, shell_pid: u32, session_dir: &Path) -> Optio
         let Some(chain) = t.chain_to(k.pid, shell_pid) else {
             continue;
         };
-        if !chain.iter().all(|p| is_launcher(p, &argv_of(p.pid))) {
+        let launchers = chain.iter().enumerate().all(|(i, p)| {
+            let parent = chain.get(i + 1).or_else(|| t.get(shell_pid));
+            is_launcher(p, &argv_of(p.pid), parent)
+        });
+        if !launchers {
             continue;
         }
         let st = identify(&k, &args, session_dir)?;
@@ -918,21 +932,51 @@ mod tests {
         // Launchers: cmd running claude.cmd, sh -c; a dev server (node app.js) is not one.
         assert!(is_launcher(
             &proc_(1, 0, "cmd.exe", "1"),
-            &strings(&["cmd.exe", "/c", "claude.cmd"])
+            &strings(&["cmd.exe", "/c", "claude.cmd"]),
+            None
         ));
         assert!(!is_launcher(
             &proc_(1, 0, "cmd.exe", "1"),
-            &strings(&["cmd.exe", "/c", "build.cmd"])
+            &strings(&["cmd.exe", "/c", "build.cmd"]),
+            None
         ));
         assert!(is_launcher(
             &proc_(1, 0, "bash", "1"),
-            &strings(&["bash", "-c", "claude"])
+            &strings(&["bash", "-c", "claude"]),
+            None
         ));
         assert!(!is_launcher(
             &proc_(1, 0, "python.exe", "1"),
-            &strings(&["python", "x.py"])
+            &strings(&["python", "x.py"]),
+            None
         ));
         assert_eq!(t.chain_to(11, 10).map(|c| c.len()), Some(0));
+    }
+
+    #[test]
+    fn git_bash_chain_on_windows() {
+        // ptyd → Git\bin\bash.exe (the shell) → usr\bin\bash.exe (same arguments) → the MSYS fork
+        // that runs a native program (bare argv) → claude.exe: seen on a Windows 10 PC.
+        let t = ProcTable::from_vec(vec![
+            proc_(10, 1, "bash.exe", "100"),
+            proc_(11, 10, "bash.exe", "110"),
+            proc_(12, 11, "bash.exe", "120"),
+            proc_(13, 12, "claude.exe", "130"),
+            proc_(20, 1, "pwsh.exe", "100"),
+            proc_(21, 20, "bash.exe", "110"),
+        ]);
+        let chain = t.chain_to(13, 10).unwrap_or_default();
+        let pids: Vec<u32> = chain.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, vec![12, 11]);
+        const BASH: &str = "C:\\Git\\usr\\bin\\bash.exe";
+        let fork = strings(&[BASH]);
+        let inner = strings(&[BASH, "--login", "-i"]);
+        assert_eq!(is_launcher(&chain[0], &fork, chain.get(1)), cfg!(windows));
+        assert_eq!(is_launcher(&chain[1], &inner, t.get(10)), cfg!(windows));
+        // A bash the user started from PowerShell is a shell of its own, not a launcher.
+        let own = proc_(21, 20, "bash.exe", "110");
+        assert!(!is_launcher(&own, &inner, t.get(20)));
+        assert!(!is_launcher(&chain[1], &inner, None));
     }
 
     #[test]

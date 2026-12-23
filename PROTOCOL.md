@@ -1058,6 +1058,14 @@ New repositories and GitHub (app services; an older PC answers "unknown method")
   folders (`E_REFUSED`). Inside a repository it is `E_INREPO` unless `nested:true`; without a git identity it
   is `E_GIT_IDENTITY` before any file is written. A failure removes the folder the call created, except a
   commit that timed out (`E_TIMEOUT`: the folder stays).
+- `git.clone {parent, url, name?, branch?}` → `{ws, path, name, branch, branchMissing?}` (feature `gitClone`):
+  clones `url` into `<parent>/<name>` and opens the folder as a workspace (in Recent; the caller joins no room).
+  `url`: `https://`, `http://`, `ssh://`, `git://` or `user@host:path`; never starting with `-`, no other
+  scheme, no `::` (`E_BADPARAM`). `name` (default: the address's last part without `.git`) and `parent` as in
+  `git.createRepo`; `E_EXISTS` when anything is at `<parent>/<name>`. `branch`: checked out when the remote
+  has it; otherwise the remote's default branch with `branchMissing:true`. Git runs without prompts (no
+  `ext::`/`file` transports) for at most 30 minutes; a failed sign-in is `E_GIT_AUTH`, any other failure
+  `E_GIT` with git's last line. A failure removes the folder the call created. The engine waits 31 minutes.
 - `git.setIdentity {name, email}` → `{name, email}`: `git config --global user.name` / `user.email`.
 - `git.github.status {refresh?}` → `{state: "ready"|"signin"|"none"|"offline"|"error", via: "gh"|"token"|null,
   login, gh: {installed, signedIn}, token: {stored, canStore}, message}`: GitHub CLI when it is signed in,
@@ -1081,13 +1089,25 @@ first root); git runs with argv only and never prompts (`GIT_TERMINAL_PROMPT=0`,
 github.com they use the token of GitHub CLI or the saved one, as `git.github.publish` does (once more without
 it when GitHub refuses it), else the PC's own credential helper or SSH setup. One call stays under 60 s (each
 git run at most 45 s); the network calls end with `git.changed`.
-- `git.log {ws, root?, limit?=200 (1..2000), skip?=0, all?=false}` → `{root, head, branch, upstream, commits:
-  [{hash, parents:[hash], subject, author, email, date, refs:[{name, kind}]}], more}`: `git log --topo-order
-  --decorate=full`, newest first. Without `all`: HEAD and its upstream (VS Code's "Auto"); with it: every
-  branch, remote branch and tag too. `date` is the author time in unix seconds; `kind` is `head` (the
-  checked-out branch, or `HEAD` when detached), `branch`, `remote` (`origin/main`; a remote's HEAD is left out)
-  or `tag`. `upstream` is `origin/main` or null; `head` is null (and `commits` empty) before the first commit;
-  `more`: there are older commits (ask again with `skip`).
+- `git.log {ws, root?, limit?=200 (1..2000), skip?=0, all?=false, refs?}` → `{root, head, branch, upstream,
+  headRef, upstreamRef, baseRef, mergeBase, filter, refs, commits: [{hash, parents:[hash], subject, author,
+  email, date, refs:[{id, name, kind}]}], more}`: `git log --topo-order --decorate=full`, newest first, with
+  VS Code's history item reference filter: by default "Auto" (HEAD, its upstream and its base branch);
+  `all:true` every branch, remote branch and tag; `refs` (1..100 full ref names, e.g. `refs/heads/x`) those
+  refs only (none of them left: "Auto"). `filter` is the one used: `"auto"`, `"all"` or the ref names; `refs`
+  are its refs `{id, name, revision}` (empty for "all"). `headRef` is `{id: refs/heads/<branch> (the commit
+  when detached), name, revision}`; `upstreamRef` the branch's upstream when it exists here; `baseRef` the
+  remote branch it was made from as VS Code's Git extension finds it (`branch.<name>.vscode-merge-base`, the
+  reflog, else the default remote's HEAD; read only), null when it is the upstream; `mergeBase` the merge base
+  of HEAD and its upstream (where the Graph puts "Incoming Changes"). `date` is the author time in unix
+  seconds; a commit ref's `id` is its full name (`HEAD` when detached) and `kind` is `head` (the checked-out
+  branch, or `HEAD` when detached), `branch`, `remote` (`origin/main`; a remote's HEAD is left out) or `tag`.
+  `upstream` is `origin/main` or null; `head` is null (and `commits` empty) before the first commit; `more`:
+  there are older commits (ask again with `skip`).
+- `git.refs {ws, root?}` → `{root, refs: [{id, name, kind: branch|remote|tag, revision}], more}`: every
+  branch, remote branch and tag (at most 5000; a remote's HEAD is left out), branches first, then remote
+  branches, then tags, each by name; `revision` is the commit (an annotated tag's peeled commit). For the
+  Graph's History Item Reference Picker.
 - `git.fetch {ws, root?, remote?}` → `{root, remote}`: `git fetch --prune <remote>`; default: the upstream's
   remote, else `origin`, else the only remote (`E_NOREMOTE` without one).
 - `git.pull {ws, root?}` → `{root, branch, upstream, from, to, updated}`: `git pull --no-rebase --ff-only` from
@@ -1141,8 +1161,8 @@ JSON lines:
 2. The host answers `{"t":"hello","nonce":sn,"proof","protocol":1,"pid"}` with
    `proof = base64url(HMAC-SHA256(secret, "termpocket-svc\n" + cn + "\n" + sn))`. The engine checks it first.
 3. The engine sends `{"op":"auth","proof"}` with `HMAC(secret, "termpocket-svcclient\n" + sn + "\n" + cn)`.
-4. The host answers `{"t":"ready","protocol":1,"version","features"}` (M5: `features` holds `pty2` while
-   termpocket-ptyd is connected; an optional `pty: {mode:"ptyd"|"node"|"none", pid, version, startedAt}` names
+4. The host answers `{"t":"ready","protocol":1,"version","features"}` (`features` lists the services' own
+   features, now including `syncAuto` and `gitClone`; M5: it holds `pty2` while termpocket-ptyd is connected; an optional `pty: {mode:"ptyd"|"node"|"none", pid, version, startedAt}` names
    the terminal host, for `/status`). Later changes come as `{"t":"features","features":[…]}` (same optional
    `pty`): the engine updates its features and sends `features.changed` to the clients, as on connect.
 
@@ -1232,14 +1252,15 @@ keychain, never sent over the network; typed as a 28-character sync code). The r
 (≤ 1 MiB each) and records (≤ 64 KiB) whose readable header holds only repository tags, the device id, a per-device
 counter (dseq), object ids and sizes.
 
-`sync.status {ws, refresh?}` → `{available, key, server, repos:[{root, branch, tags, up, uploaded, skipped, commits,
+`sync.status {ws, refresh?}` → `{available, key, server, repos:[{root, branch, tags, remote, up, uploaded, skipped, commits,
 streams:[{id, source, machine, branch, at, files:[{path, rel, op, state, local, binary, size}], commits?}],
 lastGet?}]}` · `sync.upload {ws, paths?|all, commits?, force?}` · `sync.retract {ws, paths}` · `sync.preview {ws, stream,
 path, which?}` (the `git.show` shape) · `sync.apply {ws, stream, paths?, commits?, choices?, expect?}` → `{batch, applied,
 conflicts, skipped, commits?, group}` (pass `group` to join the previous call's Get) · `sync.undo {ws, batch?, force?}`
 (undoes the newest Get, all its batches) · `sync.dismiss {ws, stream, paths?}` · `sync.export {tags, kid, nonce,
 branch?, cursor?}` → page (records sealed for `"live:<nonce>"`, so a page cannot be replayed into another Get) ·
-`sync.import {ws, page, nonce}`. Event `sync.changed {ws, reason}`.
+`sync.import {ws, page, nonce}`. Event `sync.changed {ws, reason}`. `remote`: `{name, url}` of the remote the branch
+tracks (else `origin`), without a user name or password in the address, or `null`.
 
 File states: `have` (same as yours), `clean` (you did not change it: Get replaces it), `merge` (both changed different
 lines), `conflict` (same lines, a delete, or binary: Get needs a choice), `markers`, `expired` (gone from the server
@@ -1248,6 +1269,38 @@ after 30 days), `outside` (not in this folder), `check` (being compared).
 Get never writes over a local change without the user choosing; every Get is logged in
 `<git-common-dir>/termpocket/apply-log.jsonl` and can be undone. Errors: `E_SYNC_NOKEY` `E_SYNC_NOSERVER` `E_SYNC_OFFLINE`
 `E_SYNC_FULL` `E_SYNC_KEY` `E_SYNC_EXPIRED` `E_SYNC_DAMAGED` `E_SYNC_OLD`.
+
+**Auto-sync (feature `syncAuto`; "Continue on this Mac").** A folder's repository can be linked with the same
+repository on one other computer (`peer`). While linked, the services upload what is saved (3 s after the last
+change, when the working tree is stable for two looks; at most every 20 s while it keeps changing) and Get what the
+peer uploads, but only files that are `clean` or `merge` and not open with unsaved changes; anything else pauses
+the link until the user acts. Links are kept in `<data>/sync/links.json` (at most 32) and work without a window.
+
+```text
+Link: {ws, root, tags, branch, peer:{machineId, name, ws?}, on:true, since,
+       state:"idle"|"uploading"|"getting"|"conflict"|"held"|"branch"|"offline"|"noserver"|"error",
+       lastUp?, lastGet?, detail?, conflicts?:[abs path], held?:[abs path], from?}
+sync.link {ws, root?, peer, on:true} → Link     link the repository (root, else the folder's first);
+                                                 one link per repository, a new peer replaces the old
+sync.link {ws, root?, on:false} → null          stop (root, else every link of the folder); works when
+                                                 the folder is gone
+sync.links {ws?} → {links:[Link]}               all links, or the folder's
+sync.auto {ws, root?, now:"upload"|"get"} → Link   run one step now (waits up to 60 s for a running
+                                                 step); E_NOTFOUND when the folder is not linked
+sync.hold {ws, paths:[abs]} → true              the caller's unsaved documents (replaces its list;
+                                                 [] clears it; dropped when the caller disconnects)
+Event sync.auto {ws, root, state, at, from?, files?, conflicts?, held?, detail?}
+                                                 after each step and each change of state; state "off"
+                                                 when the link was removed
+```
+
+States: `conflict` (the peer's version of a file you changed too: Source Control's Get resolves it), `held` (a file
+the peer changed is open with unsaved changes here, or any file of the repository when the peer's commits
+would fast-forward it: save or revert it), `branch` (`detail`: the peer's branch; the
+link waits until both are on the same branch), `offline` / `noserver` (waits for the relay; retried after 1, then
+5 minutes), `error` (`detail`; e.g. "the folder is gone", or another repository is now in the folder). Both
+computers run the services' auto-sync; each side links its own folder (`peer.machineId` = the other engine's
+machineId). Every Get is logged and can be undone as in Source Control.
 
 Engine-only methods (this PC): `syncnet.status/ensure/set/forget/devices/remove`; `syncnet.enroll {machineId, name}`
 (this PC or a paired computer) → a relay sync credential for that computer.
@@ -1281,15 +1334,18 @@ stays.
 Session (additive; old clients ignore the new keys):
   {id, title, shell, cwd, cols, rows, pid, createdAt, exited, exitCode, mirror, attention, ws,
    uid, startedAt, seq, mirrorWindowId,
-   size: {cols, rows, owner: null | {kind:"client", clientId, device, deviceId} | {kind:"vscode", windowId, device}},
+   size: {cols, rows, owner: null | {kind:"client", clientId, device, deviceId, rank}
+                              | {kind:"vscode", windowId, device, rank},
+          creator: null | {deviceId, device}, policy: "rank"},
    dormant: null | {endedAt, reason:"restart"|"crash", restorable, lastCwd, claude},
    restored: null | {endedAt, at, reason},
    profile: "shell"|"claude", cwdNow, busy, claude: null | {running, sessionId},
    titleSet, programTitle, conpty}
   createdAt and uid never change, not even when a terminal is restarted after a reboot; startedAt does.
   A dormant terminal is sent as exited:true, exitCode:null.
-  conpty: "bundled" | "inbox" | null (Windows: the ConPTY the terminal runs on, Meta2 `conpty`; null when
-  unknown, e.g. an adopted or Node host terminal).
+  conpty: "bundled" | "inbox" | null (Windows: the ConPTY the terminal runs on, Meta2 `conpty`; a terminal
+  adopted from an older ptyd keeps its own, "inbox" when that ptyd predates the key; null when unknown,
+  e.g. a Node host terminal, adopted or not).
 
 seq: the number of bytes (UTF-8) the terminal has written since it was created. It never goes back,
 including across restarts and host updates. pty.data {id, d, seq}: seq is the offset after d.
@@ -1308,6 +1364,16 @@ pty.setVisible {id, visible:false} → true          stop pty.data for this atta
 pty.setVisible {id, visible:true, since?, viewer?} → same as pty.attach
 pty.claimSize {id, cols, rows} → Session           the caller owns the size. pty.resize is a claim too;
                                                    the owner is cleared when it detaches or disconnects.
+pty.attach / pty.setVisible viewer.role "auto": claims the size when the caller may (below); "owner"
+keeps its pre-rank meaning (claims only a free size).
+pty.claimSize {id, cols, rows, mode?:"auto"|"force"} → Session   "force" (and no mode, and pty.resize)
+takes the size; "auto" takes it only when the caller's rank allows, and otherwise changes nothing
+(the reply shows the real owner).
+Ranks (policy "rank"): 2 = a client on the PC itself (loopback, also VS Code windows), 1 = the device
+that created the terminal (pty.create's caller; not kept across a terminal host restart), 0 = any
+other. An auto claim from the current owner (the same client) always succeeds, so the owner follows
+its own pane; any other needs rank ≥ 1 and: no owner, a higher rank than the owner's, or the same
+rank from the same device. A hidden owner keeps the size; a dormant terminal gets no owner.
 pty.restore {id} → Session                         restart a dormant terminal: the shell starts again in
                                                    its last folder; a Claude tab runs claude --resume.
 pty.procs {id} → {busy, programs:[…], claude:null|{running, sessionId}}
@@ -1386,7 +1452,7 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
 | `signal` | int \| null | Unix signal that ended the process |
 | `titleSet` | bool | the title is the user's (`meta` with a title, or `spawn` with `userTitle`) |
 | `programTitle` | string \| null | the running program's cleaned OSC 0/2 title (§10.17 "Program titles"); never persisted |
-| `conpty` | `"bundled"` \| `"inbox"` \| null | Windows: the ConPTY of the last process. `bundled`: `conpty.dll` + `OpenConsole.exe` shipped next to ptyd (Windows Terminal's, as VS Code uses; keeps SGR 2, hides the cursor with `CSI ? 25 l`); `inbox`: the one built into Windows (Windows 10 drops SGR 2 and writes `CSI 25 l`). null off Windows, before a start, for an adopted session. A bundled ConPTY asks the terminal for DA1 at start-up (ptyd answers it and keeps it out of the output), passes a program's queries (DA, CPR, DECRQM, OSC 10/11/12) to the viewers and asks for the cursor position after a resize; ptyd lets one reply per query reach it and drops the others (a second viewer's, a replayed query's). Never persisted |
+| `conpty` | `"bundled"` \| `"inbox"` \| null | Windows: the ConPTY of the last process. `bundled`: `conpty.dll` + `OpenConsole.exe` shipped next to ptyd (Windows Terminal's, as VS Code uses; keeps SGR 2, hides the cursor with `CSI ? 25 l`); `inbox`: the one built into Windows (Windows 10 drops SGR 2 and writes `CSI 25 l`). null off Windows, before a start, for a terminal adopted from the Node host (one adopted from an older ptyd reports that ptyd's value, or `inbox` when it predates the key). A bundled ConPTY asks the terminal for DA1 at start-up (ptyd answers it and keeps it out of the output), passes a program's queries (DA, CPR, DECRQM, OSC 10/11/12) to the viewers and asks for the cursor position after a resize; ptyd lets one reply per query reach it and drops the others (a second viewer's, a replayed query's). Never persisted |
 
 #### 10.18.3 v2 operations (in addition to every v1 op, which keeps its v1 semantics)
 

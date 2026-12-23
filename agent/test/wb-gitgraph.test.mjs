@@ -1,116 +1,279 @@
-// Source Control's commit graph (web/js/wb/gitgraph.js): lanes, colours, line pieces, SVG paths,
-// ref badges and relative dates. Pure functions, run in Node.
+// Source Control's commit graph (web/js/wb/gitgraph.js, a port of VS Code's scmHistory.ts): the
+// swimlanes of each row, VS Code's colours, the Incoming / Outgoing Changes rows, the SVG shapes,
+// the ref labels, the reference filter and relative dates. Pure functions, run in Node.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  computeGraph, rowPaths, badgesOf, ago, commitTooltip, laneColor, laneX, HEAD_COLOR, REMOTE_COLOR, LANE_COLORS,
+  toViewModels, graphShapes, placeholderShapes, historyItemOf, referencesOf, graphColorMap, badgesOf, compareRefs,
+  historyItemIndex, filterLabel, normalizeFilter, shortRefName, laneColor, ago, commitTooltip,
+  INCOMING_ID, OUTGOING_ID, COLORS, COLOR_REGISTRY, SWIMLANE_HEIGHT, SWIMLANE_WIDTH,
 } from '../../web/js/wb/gitgraph.js';
 
-const c = (hash, ...parents) => ({ hash, parents });
-const lines = (row, half) => row.lines.filter((l) => l.half === half).map((l) => [l.from, l.to]);
+const ICON = { 'refs/heads/': 'git-branch', 'refs/remotes/': 'cloud', 'refs/tags/': 'tag' };
+const iconOf = (id) => Object.entries(ICON).find(([p]) => id.startsWith(p))?.[1] || 'target';
+/** A history item: id, parents, ref ids. */
+const it = (id, parents = [], refs = []) => ({
+  id, parentIds: parents, subject: `subject ${id}`, author: 'Ann', references: refs.map((r) => ({ id: r, name: shortRefName(r), icon: iconOf(r) })),
+});
+const lanes = (list) => list.map((n) => `${n.id}:${n.color}`);
+const row = (vm) => [vm.kind, vm.historyItem.id, lanes(vm.inputSwimlanes), lanes(vm.outputSwimlanes)];
+const paths = (vm) => graphShapes(vm).paths.map((p) => [p.color, p.d]);
 
-test('gitgraph: a straight history stays in one lane', () => {
-  const { rows, width } = computeGraph([c('c', 'b'), c('b', 'a'), c('a')]);
-  assert.equal(width, 1);
-  assert.deepEqual(rows.map((r) => r.col), [0, 0, 0]);
-  assert.deepEqual(lines(rows[0], 'top'), [], 'the newest commit has nothing above it');
-  assert.deepEqual(lines(rows[0], 'bottom'), [[0, 0]]);
-  assert.deepEqual(lines(rows[1], 'top'), [[0, 0]]);
-  assert.deepEqual(lines(rows[1], 'bottom'), [[0, 0]]);
-  assert.deepEqual(lines(rows[2], 'top'), [[0, 0]]);
-  assert.deepEqual(lines(rows[2], 'bottom'), [], 'the root commit ends the lane');
-  assert.ok(rows.every((r) => !r.merge));
+const MAIN = { id: 'refs/heads/main', name: 'main' };
+const ORIGIN = { id: 'refs/remotes/origin/main', name: 'origin/main' };
+
+test('gitgraph: VS Code constants and colours', () => {
+  assert.equal(SWIMLANE_HEIGHT, 22);
+  assert.equal(SWIMLANE_WIDTH, 11);
+  assert.equal(laneColor('ref'), '#59a4f9');
+  assert.equal(laneColor('remote'), '#b180d7');
+  assert.equal(laneColor('base'), '#ea5c00');
+  assert.deepEqual(COLOR_REGISTRY.map(laneColor), ['#ffb000', '#dc267f', '#994f00', '#40b0a6', '#b66dff']);
+  assert.equal(laneColor('nonsense'), COLORS.ref);
 });
 
-test('gitgraph: a merge opens a lane on the right and the branch point closes it', () => {
-  // m merges s into b; both come from a.
-  const { rows, width } = computeGraph([c('m', 'b', 's'), c('b', 'a'), c('s', 'a'), c('a')]);
-  assert.equal(width, 2);
-  const [m, b, s, a] = rows;
-  assert.equal(m.merge, true);
-  assert.equal(m.col, 0);
-  assert.deepEqual(lines(m, 'bottom'), [[0, 0], [0, 1]]);
-  assert.equal(b.col, 0);
-  assert.deepEqual(lines(b, 'top'), [[0, 0], [1, 1]]);
-  assert.deepEqual(lines(b, 'bottom'), [[0, 0], [1, 1]], 'the side lane passes b');
-  assert.equal(s.col, 1);
-  assert.deepEqual(lines(s, 'top'), [[0, 0], [1, 1]]);
-  assert.deepEqual(lines(s, 'bottom'), [[0, 0], [1, 1]]);
-  assert.equal(a.col, 0);
-  assert.deepEqual(lines(a, 'top'), [[0, 0], [1, 0]], 'both lanes end in a');
-  assert.deepEqual(lines(a, 'bottom'), []);
-  assert.equal(a.width, 2);
+test('gitgraph: a straight history on the current branch', () => {
+  const currentRef = { ...MAIN, revision: 'c' };
+  const colorMap = graphColorMap({ currentRef, refs: [currentRef] });
+  const vms = toViewModels([it('c', ['b'], ['refs/heads/main']), it('b', ['a']), it('a')], { colorMap, currentRef });
+  assert.deepEqual(vms.map(row), [
+    ['HEAD', 'c', [], ['b:ref']],
+    ['node', 'b', ['b:ref'], ['a:ref']],
+    ['node', 'a', ['a:ref'], []],
+  ]);
+  assert.deepEqual(paths(vms[0]), [['ref', 'M 11 11 V 22']], 'nothing above the newest commit');
+  assert.deepEqual(paths(vms[1]), [['ref', 'M 11 0 V 11'], ['ref', 'M 11 11 V 22']]);
+  assert.deepEqual(paths(vms[2]), [['ref', 'M 11 0 V 11']], 'the root commit ends the lane');
+  // HEAD: a ring (a 7 px circle with a 4 px hole), other commits a 5 px circle; both with a 2 px stroke
+  // of the background (lines stop short of them).
+  const head = graphShapes(vms[0]);
+  assert.deepEqual(head.circles, [
+    { cx: 11, cy: 11, r: 7, strokeWidth: 2, fill: 'ref' },
+    { cx: 11, cy: 11, r: 2, strokeWidth: 4, fill: null },
+  ]);
+  assert.equal(head.width, 22);
+  assert.deepEqual(graphShapes(vms[1]).circles, [{ cx: 11, cy: 11, r: 5, strokeWidth: 2, fill: 'ref' }]);
 });
 
-test('gitgraph: two tips get two lanes, a freed column is used again', () => {
-  // x and y are tips on different branches from a; z is a new tip after both ended.
-  const { rows } = computeGraph([c('x', 'a'), c('y', 'a'), c('a'), c('z', 'q')]);
-  assert.deepEqual(rows.map((r) => r.col), [0, 1, 0, 0]);
-  assert.deepEqual(lines(rows[2], 'top'), [[0, 0], [1, 0]]);
-  // A parent outside the window: its lane runs to the bottom.
-  assert.deepEqual(lines(rows[3], 'bottom'), [[0, 0]]);
+test('gitgraph: a merge opens a lane with a curve, the branch point closes it with one', () => {
+  // m merges s into b; both come from a. No coloured refs: the lanes take the palette in turn.
+  const vms = toViewModels([it('m', ['b', 's']), it('b', ['a']), it('s', ['a']), it('a')]);
+  assert.deepEqual(vms.map(row), [
+    ['node', 'm', [], ['b:lane1', 's:lane2']],
+    ['node', 'b', ['b:lane1', 's:lane2'], ['a:lane1', 's:lane2']],
+    ['node', 's', ['a:lane1', 's:lane2'], ['a:lane1', 'a:lane2']],
+    ['node', 'a', ['a:lane1', 'a:lane2'], []],
+  ]);
+  assert.deepEqual(paths(vms[0]), [
+    ['lane2', 'M 11 11 A 11 11 0 0 1 22 22 M 11 11 H 11'],
+    ['lane1', 'M 11 11 V 22'],
+  ]);
+  // A merge commit: a circle with a dot in it.
+  assert.deepEqual(graphShapes(vms[0]).circles, [
+    { cx: 11, cy: 11, r: 6, strokeWidth: 2, fill: 'lane1' },
+    { cx: 11, cy: 11, r: 3, strokeWidth: 2, fill: 'lane1' },
+  ]);
+  assert.equal(graphShapes(vms[0]).width, 33);
+  assert.deepEqual(paths(vms[1]), [['lane2', 'M 22 0 V 22'], ['lane1', 'M 11 0 V 11'], ['lane1', 'M 11 11 V 22']]);
+  assert.equal(historyItemIndex(vms[2]), 1);
+  assert.deepEqual(paths(vms[2]), [['lane1', 'M 11 0 V 22'], ['lane2', 'M 22 0 V 11'], ['lane2', 'M 22 11 V 22']]);
+  assert.deepEqual(graphShapes(vms[2]).circles[0].cx, 22);
+  // Both lanes end in a: the side lane comes in with a quarter circle.
+  assert.deepEqual(paths(vms[3]), [['lane2', 'M 22 0 A 11 11 0 0 1 11 11 H 11'], ['lane1', 'M 11 0 V 11']]);
+  assert.equal(graphShapes(vms[3]).width, 33);
 });
 
-test('gitgraph: a merge parent already waited for joins its lane', () => {
-  // t (tip) waits for p; m merges p too: the line from m bends into t's lane.
-  const { rows } = computeGraph([c('t', 'p'), c('m', 'k', 'p'), c('k', 'p'), c('p')]);
-  const m = rows[1];
-  assert.equal(m.col, 1);
-  assert.deepEqual(lines(m, 'bottom'), [[0, 0], [1, 0], [1, 1]]);
-  const p = rows[3];
-  assert.deepEqual(lines(p, 'top'), [[0, 0], [1, 0]]);
+test('gitgraph: a lane moving left bends with two 5 px arcs', () => {
+  // x and y are tips; x's lane ends at the root commit a, y's lane moves into its column.
+  const vms = toViewModels([it('x', ['a']), it('y', ['b']), it('a'), it('b')]);
+  assert.deepEqual(vms.map(row), [
+    ['node', 'x', [], ['a:lane1']],
+    ['node', 'y', ['a:lane1'], ['a:lane1', 'b:lane2']],
+    ['node', 'a', ['a:lane1', 'b:lane2'], ['b:lane2']],
+    ['node', 'b', ['b:lane2'], []],
+  ]);
+  assert.deepEqual(paths(vms[2]), [
+    ['lane2', 'M 22 0 V 6 A 5 5 0 0 1 17 11 H 16 A 5 5 0 0 0 11 16 V 22'],
+    ['lane1', 'M 11 0 V 11'],
+  ]);
+  assert.equal(graphShapes(vms[2]).circles[0].fill, 'lane1', 'a root commit keeps the colour of its own lane');
 });
 
-test('gitgraph: HEAD and its upstream colour their lanes', () => {
-  const { rows } = computeGraph([c('u', 'h'), c('h', 'a'), c('a')], { head: 'h', upstream: 'u' });
-  assert.equal(rows[0].color, 'remote');
-  assert.equal(rows[1].color, 'head', 'HEAD recolours the lane from its row on');
-  assert.equal(rows[1].lines.find((l) => l.half === 'top').color, 'remote', 'the line above keeps its colour');
-  assert.equal(rows[2].color, 'head');
-  assert.equal(laneColor('head'), HEAD_COLOR);
-  assert.equal(laneColor('remote'), REMOTE_COLOR);
-  assert.equal(laneColor(1), LANE_COLORS[1]);
-  assert.equal(laneColor(7), LANE_COLORS[2]);
-  // Other lanes take the palette in turn.
-  const g = computeGraph([c('x', 'a'), c('y', 'a'), c('a')]);
-  assert.deepEqual(g.rows.map((r) => r.color), [0, 1, 0]);
+test('gitgraph: a merge parent already waited for gets a lane of its own in that lane\'s colour', () => {
+  // t waits for p; m merges p too. As in VS Code, m's second parent opens a new lane on the right
+  // (with the colour of the lane already waiting for p) and the lanes meet again at p.
+  const vms = toViewModels([it('t', ['p']), it('m', ['k', 'p']), it('k', ['p']), it('p')]);
+  assert.deepEqual(vms.map(row), [
+    ['node', 't', [], ['p:lane1']],
+    ['node', 'm', ['p:lane1'], ['p:lane1', 'k:lane2', 'p:lane1']],
+    ['node', 'k', ['p:lane1', 'k:lane2', 'p:lane1'], ['p:lane1', 'p:lane2', 'p:lane1']],
+    ['node', 'p', ['p:lane1', 'p:lane2', 'p:lane1'], []],
+  ]);
+  assert.deepEqual(paths(vms[1]), [
+    ['lane1', 'M 11 0 V 22'],
+    ['lane1', 'M 22 11 A 11 11 0 0 1 33 22 M 22 11 H 22'],
+    ['lane2', 'M 22 11 V 22'],
+  ]);
+  assert.deepEqual(paths(vms[3]), [
+    ['lane2', 'M 22 0 A 11 11 0 0 1 11 11 H 11'],
+    ['lane1', 'M 33 0 A 11 11 0 0 1 22 11 H 11'],
+    ['lane1', 'M 11 0 V 11'],
+  ]);
+});
+
+test('gitgraph: refs colour their lanes: current blue, upstream purple, base orange', () => {
+  const currentRef = { ...MAIN, revision: 'h' };
+  const remoteRef = { ...ORIGIN, revision: 'u' };
+  const baseRef = { id: 'refs/remotes/origin/dev', name: 'origin/dev', revision: 'd' };
+  const colorMap = graphColorMap({ currentRef, remoteRef, baseRef, refs: [currentRef, remoteRef, baseRef] });
+  assert.deepEqual([...colorMap], [[MAIN.id, 'ref'], [ORIGIN.id, 'remote'], ['refs/remotes/origin/dev', 'base']]);
+  const vms = toViewModels([
+    it('u', ['h'], [ORIGIN.id]), it('h', ['d'], [MAIN.id, 'refs/heads/other']), it('d', ['a'], ['refs/remotes/origin/dev']), it('a'),
+  ], { colorMap, currentRef, remoteRef, baseRef });
+  assert.deepEqual(vms.map(row), [
+    ['node', 'u', [], ['h:remote']],
+    ['HEAD', 'h', ['h:remote'], ['d:ref']],
+    ['node', 'd', ['d:ref'], ['a:base']],
+    ['node', 'a', ['a:base'], []],
+  ]);
+  // A ref outside the filter has no colour (and no label).
+  assert.deepEqual(vms[1].historyItem.references.map((r) => [r.id, r.color]), [[MAIN.id, 'ref'], ['refs/heads/other', undefined]]);
+  assert.deepEqual(badgesOf(vms[1].historyItem.references).map((b) => [b.name, b.description]), [['main', true]]);
+  // A ref of the filter without a colour of its own ("All", chosen refs) takes its lane's.
+  const map2 = graphColorMap({ currentRef, refs: [{ id: 'refs/tags/v1' }] });
+  const vms2 = toViewModels([it('x', ['y'], ['refs/tags/v1']), it('y')], { colorMap: map2, currentRef });
+  assert.deepEqual(vms2[0].historyItem.references.map((r) => r.color), ['lane1']);
+});
+
+test('gitgraph: Incoming Changes and Outgoing Changes rows', () => {
+  // HEAD L and its upstream R both come from the merge base B.
+  const currentRef = { ...MAIN, revision: 'L' };
+  const remoteRef = { ...ORIGIN, revision: 'R' };
+  const colorMap = graphColorMap({ currentRef, remoteRef, refs: [currentRef, remoteRef] });
+  const items = [it('R', ['B'], [ORIGIN.id]), it('L', ['B'], [MAIN.id]), it('B', ['A']), it('A')];
+  const opts = { colorMap, currentRef, remoteRef, addIncoming: true, addOutgoing: true, mergeBase: 'B' };
+  const vms = toViewModels(items, opts);
+  const IN = INCOMING_ID;
+  assert.deepEqual(vms.map(row), [
+    ['node', 'R', [], ['B:remote']],
+    ['outgoing-changes', OUTGOING_ID, [`${IN}:remote`], [`${IN}:remote`, 'L:ref']],
+    ['HEAD', 'L', [`${IN}:remote`, 'L:ref'], [`${IN}:remote`, 'B:ref']],
+    ['incoming-changes', IN, [`${IN}:remote`, 'B:ref'], ['B:remote', 'B:ref']],
+    ['node', 'B', ['B:remote', 'B:ref'], ['A:remote']],
+    ['node', 'A', ['A:remote'], []],
+  ]);
+  const incoming = vms[3];
+  assert.equal(incoming.historyItem.subject, 'Incoming Changes');
+  assert.equal(incoming.historyItem.author, 'origin/main');
+  assert.deepEqual(incoming.historyItem.parentIds, ['B']);
+  assert.deepEqual(paths(incoming), [['ref', 'M 22 0 V 22'], ['remote', 'M 11 0 V 11'], ['remote', 'M 11 11 V 22']]);
+  // A dashed hollow circle: the 7 px circle and a 5 px one are covered by the background, the dashed one is drawn.
+  assert.deepEqual(graphShapes(incoming).circles, [
+    { cx: 11, cy: 11, r: 7, strokeWidth: 2, fill: 'remote' },
+    { cx: 11, cy: 11, r: 5, strokeWidth: 3, fill: null },
+    { cx: 11, cy: 11, r: 5, strokeWidth: 1, fill: null, stroke: 'remote', dash: '4,2' },
+  ]);
+  const outgoing = vms[1];
+  assert.equal(outgoing.historyItem.subject, 'Outgoing Changes');
+  assert.equal(outgoing.historyItem.author, 'main');
+  assert.deepEqual(paths(outgoing), [['remote', 'M 11 0 V 22'], ['ref', 'M 22 11 V 22']]);
+  assert.equal(graphShapes(outgoing).circles[2].stroke, 'ref');
+  assert.deepEqual(paths(vms[2]), [['remote', 'M 11 0 V 22'], ['ref', 'M 22 0 V 11'], ['ref', 'M 22 11 V 22']]);
+  assert.deepEqual(paths(vms[4]), [['ref', 'M 22 0 A 11 11 0 0 1 11 11 H 11'], ['remote', 'M 11 0 V 11'], ['remote', 'M 11 11 V 22']]);
+
+  // Off (the upstream / HEAD not in the filter), or nothing to show.
+  assert.deepEqual(toViewModels(items, { ...opts, addIncoming: false, addOutgoing: false }).map((v) => v.kind), ['node', 'HEAD', 'node', 'node']);
+  assert.equal(toViewModels(items, { ...opts, mergeBase: null }).length, 4, 'no merge base: no rows');
+  const same = toViewModels(items, { ...opts, remoteRef: { ...ORIGIN, revision: 'L' } });
+  assert.equal(same.length, 4, 'HEAD is its upstream');
+  // HEAD ahead only (the upstream is the merge base): Outgoing Changes, no Incoming Changes.
+  const ahead = toViewModels([it('L', ['B'], [MAIN.id]), it('B', ['A'], [ORIGIN.id]), it('A')], {
+    ...opts, remoteRef: { ...ORIGIN, revision: 'B' },
+  });
+  assert.deepEqual(ahead.map((v) => v.kind), ['outgoing-changes', 'HEAD', 'node', 'node']);
+  // Behind only (HEAD is the merge base): Incoming Changes right above it.
+  const behind = toViewModels([it('R', ['B'], [ORIGIN.id]), it('B', ['A'], [MAIN.id]), it('A')], {
+    ...opts, currentRef: { ...MAIN, revision: 'B' },
+  });
+  assert.deepEqual(behind.map((v) => [v.kind, v.historyItem.id]), [['node', 'R'], ['incoming-changes', IN], ['HEAD', 'B'], ['node', 'A']]);
+  assert.deepEqual(lanes(behind[1].inputSwimlanes), [`${IN}:remote`]);
+  // The merge base not loaded yet: no Incoming Changes row.
+  const partial = toViewModels(items.slice(0, 2), opts);
+  assert.deepEqual(partial.map((v) => v.kind), ['node', 'outgoing-changes', 'HEAD']);
+  // Already merged (the row above the merge base merges it, microsoft/vscode#276064): no row.
+  const merged = toViewModels([it('R', ['B'], [ORIGIN.id]), it('M', ['X', 'B'], [MAIN.id]), it('B', ['A']), it('X', ['A']), it('A')], {
+    ...opts, currentRef: { ...MAIN, revision: 'M' },
+  });
+  assert.ok(!merged.some((v) => v.kind === 'incoming-changes'));
+});
+
+test('gitgraph: the ref order and the labels of a row', () => {
+  const currentRef = { ...MAIN };
+  const remoteRef = { ...ORIGIN };
+  const refs = [
+    { id: 'refs/tags/v1', name: 'v1', icon: 'tag', color: 'lane1' },
+    { id: ORIGIN.id, name: 'origin/main', icon: 'cloud', color: 'remote' },
+    { id: 'refs/heads/x', name: 'x', icon: 'git-branch' },
+    { id: MAIN.id, name: 'main', icon: 'target', color: 'ref' },
+    { id: 'refs/tags/v2', name: 'v2', icon: 'tag', color: 'lane1' },
+  ];
+  const sorted = refs.slice().sort((a, b) => compareRefs(a, b, currentRef, remoteRef));
+  assert.deepEqual(sorted.map((r) => r.name), ['main', 'origin/main', 'v1', 'v2', 'x']);
+  // The first coloured ref with its name; the others by colour and icon, icon only, with a count.
+  assert.deepEqual(badgesOf(sorted).map((b) => [b.icon, b.color, b.description, b.count, b.names.join(',')]), [
+    ['target', 'ref', true, 1, 'main'],
+    ['cloud', 'remote', false, 1, 'origin/main'],
+    ['tag', 'lane1', false, 2, 'v1,v2'],
+  ]);
+  // scm.graph.badges = all: uncoloured refs too.
+  assert.deepEqual(badgesOf(sorted, { all: true }).map((b) => b.names.join(',')), ['main', 'origin/main', 'v1,v2', 'x']);
+  // No coloured ref: no label.
+  assert.deepEqual(badgesOf([{ id: 'refs/heads/x', name: 'x', icon: 'git-branch' }]), []);
+  assert.deepEqual(badgesOf(null), []);
+});
+
+test('gitgraph: git.log commits as history items', () => {
+  const commit = {
+    hash: 'a'.repeat(40), parents: ['b'.repeat(40), null, 5], subject: 'Fix', author: 'Ann',
+    refs: [
+      { id: 'refs/heads/main', name: 'main', kind: 'head' }, { name: 'origin/main', kind: 'remote' },
+      { id: 'HEAD', name: 'HEAD', kind: 'head' }, { name: 'v1', kind: 'tag' }, { name: 'x', kind: 'weird' }, null,
+    ],
+  };
+  assert.deepEqual(referencesOf(commit), [
+    { id: 'refs/heads/main', name: 'main', icon: 'target', kind: 'head' },
+    { id: 'refs/remotes/origin/main', name: 'origin/main', icon: 'cloud', kind: 'remote' },
+    { id: 'refs/tags/v1', name: 'v1', icon: 'tag', kind: 'tag' },
+  ], 'a detached HEAD has no reference; an older PC\'s refs get their full names');
+  const item = historyItemOf(commit);
+  assert.equal(item.id, commit.hash);
+  assert.deepEqual(item.parentIds, ['b'.repeat(40)]);
+  assert.equal(item.commit, commit);
+  assert.deepEqual(referencesOf(null), []);
 });
 
 test('gitgraph: bad input never throws', () => {
-  assert.deepEqual(computeGraph(null), { rows: [], width: 0 });
-  const { rows } = computeGraph([null, { hash: '' }, { hash: 'a', parents: [null, 5, 'b'] }, c('b')]);
-  assert.deepEqual(rows.map((r) => r.hash), ['a', 'b']);
-  assert.deepEqual(rowPaths(null), []);
+  assert.deepEqual(toViewModels(null), []);
+  const vms = toViewModels([null, { id: '' }, { id: 'a', parentIds: [null, 5, 'b'] }, { id: 'b' }]);
+  assert.deepEqual(vms.map((v) => v.historyItem.id), ['a', 'b']);
+  assert.deepEqual(vms[0].historyItem.parentIds, ['b']);
+  const ph = placeholderShapes([{ id: 'a', color: 'lane1' }, { id: 'b', color: 'ref' }]);
+  assert.equal(ph.width, 33);
+  assert.deepEqual(ph.paths, [{ d: 'M 11 0 V 22', color: 'lane1' }, { d: 'M 22 0 V 22', color: 'ref' }]);
+  assert.deepEqual(placeholderShapes(null).paths, []);
 });
 
-test('gitgraph: SVG paths of a row', () => {
-  const { rows } = computeGraph([c('m', 'b', 's'), c('b', 'a'), c('s', 'a'), c('a')]);
-  const paths = rowPaths(rows[0], { lane: 10, height: 20 });
-  assert.equal(paths.length, 2);
-  assert.equal(paths[0].d, `M${laneX(0, 10)} 10V20`);
-  assert.match(paths[1].d, /^M6 10Q16 10 16 15V20$/);
-  const top = rowPaths(rows[3], { lane: 10, height: 20 });
-  assert.equal(top[0].d, 'M6 0V10');
-  assert.match(top[1].d, /^M16 0V5Q16 10 6 10$/);
-  assert.ok(paths.every((p) => /^#[0-9a-f]{6}$/.test(p.color)));
-});
-
-test('gitgraph: ref badges', () => {
-  const commit = {
-    refs: [
-      { name: 'v1', kind: 'tag' }, { name: 'origin/main', kind: 'remote' }, { name: 'main', kind: 'head' },
-      { name: 'dev', kind: 'branch' }, { name: 'x', kind: 'weird' }, null,
-    ],
-  };
-  const got = badgesOf(commit, { upstream: 'origin/main' });
-  assert.deepEqual(got.map((b) => [b.kind, b.name, b.compact]), [
-    ['head', 'main', false], ['remote', 'origin/main', true], ['tag', 'v1', false], ['branch', 'dev', false],
-  ]);
-  // Not on HEAD's commit: the remote branch shows its name.
-  const away = badgesOf({ refs: [{ name: 'origin/main', kind: 'remote' }] }, { upstream: 'origin/main' });
-  assert.equal(away[0].compact, false);
-  assert.deepEqual(badgesOf(null), []);
+test('gitgraph: the reference filter and its button', () => {
+  assert.equal(normalizeFilter(undefined), 'auto');
+  assert.equal(normalizeFilter('all'), 'all');
+  assert.equal(normalizeFilter([]), 'auto');
+  assert.deepEqual(normalizeFilter(['refs/heads/a', 'refs/heads/a', 3, '']), ['refs/heads/a']);
+  assert.deepEqual(filterLabel('auto', ['main', 'origin/main']), { label: 'Auto', title: 'main, origin/main' });
+  assert.deepEqual(filterLabel('all'), { label: 'All', title: 'All history item references' });
+  assert.deepEqual(filterLabel(['refs/heads/feat']), { label: 'feat', title: 'feat' });
+  assert.deepEqual(filterLabel(['refs/heads/a', 'refs/tags/v1']), { label: '2 Items', title: 'a, v1' });
+  assert.equal(shortRefName('refs/remotes/origin/x'), 'origin/x');
 });
 
 test('gitgraph: relative dates and the tooltip', () => {

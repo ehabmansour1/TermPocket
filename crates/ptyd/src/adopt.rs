@@ -130,6 +130,9 @@ pub(crate) struct Upstream {
     /// The session's `uid` on an older ptyd (its folder): kept, so clients keep their `since`
     /// (R15b) and a restore after that ptyd dies writes the same folder.
     uid: Option<String>,
+    /// The upstream session's ConPTY (`meta2.conpty`, see `conpty_of`): an adopted terminal
+    /// keeps the ConPTY it was started on.
+    pub(crate) conpty: Option<&'static str>,
 }
 
 impl Upstream {
@@ -529,6 +532,7 @@ fn import_reply(ctx: &Arc<Ctx>, host: &Arc<UpHost>, up_sid: &str, r: &Value) {
         } else {
             uid.map(str::to_string)
         },
+        conpty: conpty_of(host.is_node(), session, cfg!(windows)),
     };
     let local = if host.is_node() {
         let buffer = r.get("buffer").and_then(Value::as_str).unwrap_or("");
@@ -553,6 +557,22 @@ fn import_reply(ctx: &Arc<Ctx>, host: &Arc<UpHost>, up_sid: &str, r: &Value) {
     ctx.log
         .info(&format!("adopt: {} {up_sid} → {local}", host.kind));
     lock(&host.map).insert(up_sid.to_string(), local);
+}
+
+/// The ConPTY of an imported session, reported as `conpty` like a local one. An older ptyd's
+/// `"bundled"` / `"inbox"` is kept (`null`: unknown). A ptyd from before that key (2.0.0 builds
+/// without the bundled ConPTY) could only use the ConPTY built into Windows: `"inbox"`. The Node
+/// host does not report it: unknown.
+fn conpty_of(node: bool, session: &Value, windows: bool) -> Option<&'static str> {
+    if node {
+        return None;
+    }
+    match session.get("conpty").map(Value::as_str) {
+        None => windows.then_some("inbox"),
+        Some(Some("bundled")) => Some("bundled"),
+        Some(Some("inbox")) => Some("inbox"),
+        Some(_) => None,
+    }
 }
 
 /// The `released` dormant and exited sessions of an older ptyd: load them from their folders.
@@ -1106,6 +1126,7 @@ mod tests {
             host: Arc::clone(&host),
             sid: "p4".into(),
             uid: None,
+            conpty: None,
         };
         up.input("ls\r");
         up.resize(80, 24);
@@ -1140,6 +1161,23 @@ mod tests {
         assert!(up.kill().is_err(), "connection gone");
     }
 
+    /// Adopted terminals keep their ConPTY: a 2.0.0 ptyd without the key ran Windows' own.
+    #[test]
+    fn adopted_sessions_report_their_conpty() {
+        let bundled = json!({"id": "p1", "conpty": "bundled"});
+        assert_eq!(conpty_of(false, &bundled, true), Some("bundled"));
+        let inbox = json!({"id": "p1", "conpty": "inbox"});
+        assert_eq!(conpty_of(false, &inbox, true), Some("inbox"));
+        let older = json!({"id": "p1"});
+        assert_eq!(conpty_of(false, &older, true), Some("inbox"));
+        assert_eq!(conpty_of(false, &older, false), None, "no ConPTY off Windows");
+        let unknown = json!({"id": "p1", "conpty": null});
+        assert_eq!(conpty_of(false, &unknown, true), None);
+        let odd = json!({"id": "p1", "conpty": "other"});
+        assert_eq!(conpty_of(false, &odd, true), None);
+        assert_eq!(conpty_of(true, &older, true), None, "Node does not say");
+    }
+
     #[test]
     fn uids_are_folder_names_only() {
         assert!(valid_uid("0123456789abcdef0123456789abcdef"));
@@ -1151,6 +1189,7 @@ mod tests {
             host,
             sid: "p1".into(),
             uid: Some("0123456789abcdef0123456789abcdef".into()),
+            conpty: None,
         };
         assert_eq!(
             up.uid.clone().filter(|u| valid_uid(u)).as_deref(),

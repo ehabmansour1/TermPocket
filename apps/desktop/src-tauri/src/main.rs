@@ -1,8 +1,9 @@
 // TermPocket: one program. `--background` (autostart) is the host: tray, the engine (the Node
 // agent, hidden), the file services (tp-services, in-process, which also keep the terminal host
 // termpocket-ptyd running), migration of a legacy install. A
-// normal launch opens an editor window in the running host, or becomes the host and opens one;
-// `open <folder>` opens that folder's window. `migrate --dry-run` / `--revert` run and exit.
+// normal launch shows the editor window (there is one, switched in place) in the running host, or
+// becomes the host and opens it; `open <folder>` switches it to that folder.
+// `migrate --dry-run` / `--revert` run and exit.
 // See apps/desktop/README.md.
 
 // No console window next to the app in release builds on Windows.
@@ -17,7 +18,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -63,8 +64,8 @@ pub struct Host {
     pub services: Option<tp_services::Services>,
     mode: Mutex<HostMode>,
     machines_gate: Mutex<()>,
+    /// The editor window (`wb-main`) and what it shows (wins.rs).
     pub windows: Mutex<Vec<wins::Entry>>,
-    pub next_window: AtomicU64,
     pub tray_model: Mutex<Option<tray::Model>>,
     autostart_on: Mutex<Option<bool>>,
     pc_name: String,
@@ -87,7 +88,6 @@ impl Host {
             mode: Mutex::new(HostMode::Deciding),
             machines_gate: Mutex::new(()),
             windows: Mutex::new(Vec::new()),
-            next_window: AtomicU64::new(0),
             tray_model: Mutex::new(None),
             autostart_on: Mutex::new(None),
             pc_name: machines::this_pc_name(),
@@ -377,8 +377,9 @@ fn try_open_folder(host: &Host, dir: &Path) -> Result<OpenedFolder, OpenError> {
     }
 }
 
-/// `open <folder>` (the first launch or a second one): opens or focuses that folder's window. Runs
-/// on its own thread, because at the first launch it races the host's start.
+/// `open <folder>` (the first launch or a second one): shows that folder in the editor window
+/// (switched in place, or opened). Runs on its own thread, because at the first launch it races
+/// the host's start.
 fn open_folder_window(app: &AppHandle, dir: PathBuf) {
     let handle = app.clone();
     let spawned = thread::Builder::new()
@@ -389,9 +390,9 @@ fn open_folder_window(app: &AppHandle, dir: PathBuf) {
     }
 }
 
-/// Waits for the host, opens the folder in the services, then its window on the main thread.
-/// Legacy mode opens Welcome (never a folder window that cannot work); an error opens Welcome too
-/// and says why.
+/// Waits for the host, opens the folder in the services, then shows it in the editor window on the
+/// main thread. Legacy mode shows Welcome (never a folder that cannot work); an error says why and
+/// leaves the window as it is (Welcome when there was none).
 fn open_folder_now(app: &AppHandle, dir: &Path) {
     // A second launch can arrive before `setup` manages the host: `state()` would panic (abort).
     let Some(host) = app.try_state::<Host>() else {
@@ -415,7 +416,7 @@ fn open_folder_now(app: &AppHandle, dir: &Path) {
             let text = format!("Could not open {}: {}", dir.display(), e.message());
             host.log(&text);
             let show = move || {
-                wins::open_logged(&handle, LOCAL_ID, None);
+                wins::show_or_welcome(&handle);
                 tell_error(&handle, text);
             };
             app.run_on_main_thread(show)
@@ -628,8 +629,8 @@ fn log_git(host: &Host) {
     }
 }
 
-/// A second launch: open (or focus) a window here, unless it is the autostart one. `open <folder>`
-/// opens that folder's window. Runs on the main thread: the work goes to other threads.
+/// A second launch: show the editor window here, unless it is the autostart one. `open <folder>`
+/// switches it to that folder. Runs on the main thread: the work goes to other threads.
 fn second_launch(app: &AppHandle, args: Vec<String>, cwd: String) {
     // args[0] is the program.
     let rest = args.get(1..).unwrap_or_default();
@@ -667,6 +668,8 @@ fn run_host(mode: Mode) {
             commands::machine_connect,
             commands::host_status,
             commands::window_open,
+            commands::window_switch,
+            commands::window_boot,
             commands::pair_open,
             commands::pick_folder,
             commands::folder_open,

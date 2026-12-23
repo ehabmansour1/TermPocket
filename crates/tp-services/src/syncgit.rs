@@ -442,6 +442,34 @@ fn remote_url(top: &Path, branch: Option<&str>) -> Result<Option<String>, SvcErr
     Ok(pick_remote_url(&out.stdout, branch))
 }
 
+/// The current branch's remote (else `origin`) as `(name, url)`, the URL without a user name or
+/// password (`sync.status`: `SyncRepo.remote`). `None` without one.
+pub(crate) fn remote_info(top: &Path, branch: Option<&str>) -> Option<(String, String)> {
+    let pattern = r"^(branch|remote)\..*\.(remote|url)$";
+    let args = ["config", "-z", "--get-regexp", pattern];
+    let out = sgit(top, &args, None, SHORT).ok()?;
+    if out.code != 0 {
+        return None;
+    }
+    let (name, url) = pick_remote(&out.stdout, branch)?;
+    Some((name, strip_userinfo(&url)))
+}
+
+/// `scheme://user:secret@host/…` → `scheme://host/…`; other forms (`user@host:path`, a local
+/// path) are returned as they are.
+pub(crate) fn strip_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let end = rest.find('/').unwrap_or(rest.len());
+    let authority = rest.get(..end).unwrap_or_default();
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let host = rest.get(at + 1..).unwrap_or_default();
+    format!("{scheme}://{host}")
+}
+
 /// `remote.<name>.url` → `<name>`.
 fn remote_of(key: &str) -> Option<&str> {
     key.strip_prefix("remote.")?.strip_suffix(".url")
@@ -450,6 +478,11 @@ fn remote_of(key: &str) -> Option<&str> {
 /// From `config -z --get-regexp` output (`key\nvalue\0`…): the branch's remote's URL, else
 /// origin's.
 pub(crate) fn pick_remote_url(raw: &[u8], branch: Option<&str>) -> Option<String> {
+    pick_remote(raw, branch).map(|(_, url)| url)
+}
+
+/// [`pick_remote_url`] with the remote's name.
+fn pick_remote(raw: &[u8], branch: Option<&str>) -> Option<(String, String)> {
     let mut branch_remote: Option<String> = None;
     let mut urls: HashMap<String, String> = HashMap::new();
     for record in raw.split(|b| *b == 0) {
@@ -471,7 +504,8 @@ pub(crate) fn pick_remote_url(raw: &[u8], branch: Option<&str>) -> Option<String
         }
     }
     let remote = branch_remote.unwrap_or_else(|| "origin".to_string());
-    urls.get(&remote).cloned()
+    let url = urls.get(&remote).cloned()?;
+    Some((remote, url))
 }
 
 // ---- simple queries --------------------------------------------------------------------------
@@ -1211,6 +1245,23 @@ mod tests {
             Some("https://h/o.git")
         );
         assert_eq!(pick_remote_url(b"remote.up.url\nu\0", None), None);
+        let named = pick_remote(raw, Some("main"));
+        let want = ("fork".to_string(), "git@h:f.git".to_string());
+        assert_eq!(named, Some(want));
+    }
+
+    #[test]
+    fn user_names_are_not_shown() {
+        let cases = [
+            ("https://u:secret@h/o/r.git", "https://h/o/r.git"),
+            ("ssh://git@h:22/o/r.git", "ssh://h:22/o/r.git"),
+            ("https://h/a@b/r.git", "https://h/a@b/r.git"),
+            ("git@h:o/r.git", "git@h:o/r.git"),
+            ("/srv/r.git", "/srv/r.git"),
+        ];
+        for (url, want) in cases {
+            assert_eq!(strip_userinfo(url), want, "{url}");
+        }
     }
 
     #[test]

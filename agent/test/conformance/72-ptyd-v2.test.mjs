@@ -499,6 +499,7 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
       assert.ok(m, `${n.id} adopted`);
       assert.equal(m.createdAt, n.createdAt);
       assert.equal(m.proxied, 'node');
+      assert.equal(m.conpty, null, 'the Node host does not report its ConPTY');
     }
     assert.deepEqual(c.ready.host.upstreams.map((u) => u.kind), ['node']);
     assert.match(attachText(await c.request('snapshot', { sid: n1.id })), /before-adopt/);
@@ -546,13 +547,16 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
     await oc.request('input', { sid: x.id, d: echoLine('old-host') });
     await oc.waitOutput(x.id, /old-host/);
     await delay(500);
-    const s0 = (await find(oc, x.id)).seq;
+    const before = await find(oc, x.id);
+    const s0 = before.seq;
     const neu = await startPtyd({ home, data, adopt: true });
     const c = await v2(neu);
     const m = c.ready.sessions.find((s) => s.id === x.id);
     assert.ok(m, 'X listed with the same id');
     assert.equal(m.createdAt, x.createdAt);
     assert.equal(m.proxied, 'ptyd:1.9.0');
+    // The adopted terminal keeps the ConPTY it was started on, and reports it (inbox / bundled / null).
+    assert.equal(m.conpty, before.conpty);
     const at = await c.request('sub', { sid: x.id });
     assert.ok(at.seq >= s0);
     const from = c.lastResAt;

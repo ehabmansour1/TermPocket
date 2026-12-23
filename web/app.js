@@ -18,6 +18,7 @@ import { h, btn, toast, sheet, confirmDialog, store, setChildren, pill, segmente
 import { icon } from './js/icons.js';
 import { isDesktop, onLayoutChange, layoutPref, setLayoutPref } from './js/layout.js';
 import { getMirrorDefault, setMirrorDefault, MIRROR_PROFILE } from './js/vsterm.js';
+import { windowsPtyOf } from './js/rtlview.js';
 
 const APP_VERSION = '0.2.0';
 const TABS = [
@@ -71,11 +72,9 @@ const app = {
   windowsPty: null,
   setBadge,
   noteSysInfo(info) {
-    if (!info) return;
-    const m = /(\d+)\.(\d+)\.(\d+)/.exec(String(info.release || ''));
-    if (m && /win/i.test(String(info.os || info.platform || 'windows'))) {
-      app.windowsPty = { backend: 'conpty', buildNumber: Number(m[3]) };
-    }
+    // Windows only: a Mac's sys.info.os ("Darwin Kernel …") matched the old /win/ test.
+    const w = windowsPtyOf(info, conn.info && conn.info.platform);
+    if (w) app.windowsPty = w;
   },
 };
 

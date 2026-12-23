@@ -1,9 +1,10 @@
-// Welcome page of the TermPocket desktop app's editor windows (blueprint §3), shown in the editor
-// area while no editor is open (Help › Welcome brings it back):
+// Welcome page of the TermPocket desktop app's window (blueprint §3), shown in the editor area while
+// no editor is open (Help › Welcome brings it back). The app has one window: opening a folder or a
+// PC from here switches this window in place (bridge.openWindow / openWorkspace → app.switchTo).
 //
 //   Start      New Terminal · Open Folder… · Clone Repository… · New Repository… ·
 //              Open through a VS Code Window… /
-//              Back to This PC's Terminals · New Window
+//              Back to This PC's Terminals
 //   Continue where you left off
 //              folders of every PC (this window's PC live, the others probed or cached, pcs.js):
 //              open on other devices, terminals running, needing attention; an offline PC greyed
@@ -233,14 +234,15 @@ export function installMachineStatus(wb, bridge) {
 /* ------------------------------------------------------------------ welcome page */
 
 /**
- * installWelcome(wb, bridge) → {show(), hide(), render(), repair(id)}.
+ * installWelcome(wb, bridge) → {show(), hide(), render(), repair(id), addPc()}.
  * bridge: {
  *   machine: {id, name, local}, source: 'workspace'|'vscode', canOpenFolder?: boolean,
  *   status() → host_status|null, onStatus(fn) → off,
  *   pairDevice(), migrationRun() → {ok, detail}, migrationDecline(), migrationRevert() → {ok, detail},
  *   autostartGet() → boolean, autostartSet(on),
  *   machinesList() → Machine[] (machines.json v2), machineSave(input), machineDelete(id),
- *   machineConnect(id, {probe}), openWindow(machineId, ws?), openFolder?(), openThroughVscode?(),
+ *   machineConnect(id, {probe}), openWindow(machineId, ws?) (switches this window), hasFolder?(),
+ *   openFolder?(), openThroughVscode?(),
  *   backToTerminals?(),
  *   deviceName?: string, deviceId?: string,    this device's name / id on the window's PC ("open on")
  *   routeKind?: string, machineState?(), onMachineState?(fn), repair?(id), repaired?(id),
@@ -325,8 +327,7 @@ export function installWelcome(wb, bridge) {
           : null,
         vscodeSource
           ? (bridge.backToTerminals ? entry('vm', 'Back to This PC\'s Terminals', 'Leave the VS Code window and show all terminals of the PC', () => bridge.backToTerminals()) : null)
-          : (bridge.openThroughVscode ? entry('window', 'Open through a VS Code Window…', 'Folders, files and Source Control of a VS Code window on the PC (needs the TermPocket extension)', () => bridge.openThroughVscode()) : null),
-        entry('add', 'New Window', null, () => run(bridge.openWindow(bridge.machine.id)))),
+          : (bridge.openThroughVscode ? entry('window', 'Open through a VS Code Window…', 'Folders, files and Source Control of a VS Code window on the PC (needs the TermPocket extension)', () => bridge.openThroughVscode()) : null)),
       bridge.machine.local ? null : h('p', { class: 'tpw-note' }, 'This window is connected to ', h('b', null, bridge.machine.name || 'another PC'), '.'));
   }
 
@@ -1079,6 +1080,11 @@ export function installWelcome(wb, bridge) {
     repair(id) {
       show();
       pcs.repair(id);
+    },
+    /** Add a PC… (the title bar switcher): the Welcome page with the PCs card's Add form open. */
+    addPc() {
+      show();
+      pcs.startAdd();
     },
   };
 }

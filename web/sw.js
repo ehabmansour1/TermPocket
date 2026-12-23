@@ -18,7 +18,7 @@
  * Monaco files in the old Monaco cache are moved into the new one first (no second 4.6 MB download).
  */
 
-const VERSION = 'v18'; // + js/wb/gitgraph.js, js/wb/scm.css (Source Control Graph)
+const VERSION = 'v19'; // one window, per-screen terminal sizes, Mac fonts and keys; + js/wb/autosync.js (Continue on this Mac)
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
@@ -75,6 +75,7 @@ const CORE = [
   'js/wb/scm.js',
   'js/wb/scm.css',
   'js/wb/gitgraph.js',
+  'js/wb/autosync.js',
   'js/wb/search.js',
   'js/wb/wbc.css',
   'icons/icon.svg',

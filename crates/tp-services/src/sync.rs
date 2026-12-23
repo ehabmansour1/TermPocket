@@ -149,8 +149,8 @@ fn opt_paths(p: &Value, key: &str) -> Result<Option<Vec<String>>, SvcError> {
 }
 
 /// The server must be usable for an Upload (§5.1 step 2): a state other than `ok` is checked
-/// once more with `GET /usage`, whose error is the one shown.
-fn require_server(core: &Core) -> Result<Limits, SvcError> {
+/// once more with `GET /usage`, whose error is the one shown (also auto-sync's Upload step).
+pub(crate) fn require_server(core: &Core) -> Result<Limits, SvcError> {
     let net = syncnet::net_state(core);
     if net.state == "ok" {
         return Ok(net.limits);
@@ -289,6 +289,10 @@ fn repo_value(
     if key.is_some() && !ok {
         crate::fs::set_field(&mut v, "reason", Value::from(NO_TAGS));
     }
+    // The remote, without a user name or password (Continue on this Mac clones it).
+    let remote = syncgit::remote_info(&repo.top, repo.branch.as_deref());
+    let remote = remote.map(|(name, url)| json!({"name": name, "url": url}));
+    crate::fs::set_field(&mut v, "remote", remote.unwrap_or(Value::Null));
     if let Some(last) = applylog::last_get(&repo.common, &repo.wt) {
         crate::fs::set_field(&mut v, "lastGet", last);
     }

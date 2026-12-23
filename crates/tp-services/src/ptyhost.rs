@@ -2,7 +2,7 @@
 //!
 //! **Ensure** (at start and when a connection is lost for good): the highest live
 //! termpocket-ptyd whose version is at least the bundled one is used; otherwise the bundled one
-//! is launched outside every job (ptylaunch.rs) and polled for up to 20 s. When ptyd cannot run
+//! is launched outside every job (ptylaunch.rs) and polled for up to 30 s. When ptyd cannot run
 //! (launch error, exit code 1, no ready, or 3 unexpected disconnects within 10 minutes), the
 //! Node ptyhost of the bundled engine is used instead, over pipe v1 (D3). A lost connection is
 //! retried with a 250 ms → 5 s backoff; after 30 s the ensure runs again. While no host is
@@ -39,6 +39,10 @@ pub const RECONNECTING: &str = "terminal host is reconnecting; try again in a mo
 const CONNECT_MS: u64 = 3000;
 /// A launched host must be ready within this time.
 const LAUNCH_WAIT: Duration = Duration::from_secs(20);
+/// A launched ptyd writes its info file only after its first adoption scan, which may take up to
+/// 20 s (ptyd adopt.rs `FIRST_SCAN_WAIT`, an upgrade that adopts the running older ptyd): wait
+/// longer than that, or a slow adoption falls back to the Node host.
+const PTYD_LAUNCH_WAIT: Duration = Duration::from_secs(30);
 /// The poll steps while a launched host starts (the last one repeats).
 const POLL_STEPS_MS: [u64; 4] = [100, 200, 400, 500];
 /// Reconnect backoff.
@@ -667,7 +671,7 @@ impl Supervisor {
         };
         let child = self.cfg.plain_child;
         let launched = Self::launch(child, core, exe, ptyd_args(core), "ptyd").await?;
-        let deadline = Instant::now() + LAUNCH_WAIT;
+        let deadline = Instant::now() + PTYD_LAUNCH_WAIT;
         let mut step = 0;
         loop {
             let delay = POLL_STEPS_MS.get(step).copied().unwrap_or(500);
@@ -692,7 +696,7 @@ impl Supervisor {
                 }
             }
             if Instant::now() >= deadline {
-                return Err("it was not ready within 20 s".to_string());
+                return Err("it was not ready within 30 s".to_string());
             }
         }
     }

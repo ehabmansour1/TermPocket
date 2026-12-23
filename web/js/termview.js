@@ -10,6 +10,13 @@
 //  * attach with `since` (termseq.js): a reconnect costs a delta, else a snapshot of the screen;
 //  * roles: desktop views are size owners (focus claims the size, pty.claimSize), phones are viewers
 //    (rendered at the terminal's size, scaled down) unless "Control size from this phone" is on;
+//  * size ranks (Session.size.policy 'rank', PROTOCOL §10.17): a desktop view attaches with
+//    viewer.role 'auto' and claims with mode 'auto' on focus; the PC grants it only to the device the
+//    terminal runs on, else to the device that created it. Every other screen is a viewer: the grid
+//    at the PC's size, its font scaled so the whole grid fits (letterbox), zoomable (+ / − / Ctrl+0),
+//    and "Fit to This Window" (mode 'force') resizes the terminal to it. An older PC (pty2 without
+//    the policy): the window of the PC itself (ctx.local) or the one that created the terminal
+//    (ctx.createdHere) owns the size, the others only view;
 //  * a view whose tab or page is hidden stops its pty.data after 2.5 s (pty.setVisible);
 //  * a terminal ended by a reboot is dormant: a banner with Restart (pty.restore) / Remove / Close;
 //  * the kill confirmation is shown only when something runs (pty.procs).
@@ -27,21 +34,24 @@ import {
   h, iconBtn, btn, store, toast, toastError, openView, actionSheet, promptDialog, confirmDialog,
   sheet, copyText, readClipboard, debounce, clamp, haptic, banner, setChildren,
   TERM_THEME, MONO_FONT, renderAnsi, edgeFade, VSCODE_TERM_THEME, VSCODE_TERM_FONT, VSCODE_TERM_FONT_SIZE, VSCODE_TERM_LOOK,
+  OS, termFontKey,
 } from './ui.js';
 import { createKeyBar, createCmdLine } from './termkeys.js';
-import { createSeqGate, endedText, restoredText, ownerLabel, sessionLabel, sessionTooltip, renamePrefill, canResetName } from './termseq.js';
-import { attachRtl, rtlModeFor, getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL } from './rtlview.js';
+import { createSeqGate, endedText, restoredText, ownerLabel, creatorLabel, sessionLabel, sessionTooltip, renamePrefill, canResetName } from './termseq.js';
+import { attachRtl, rtlModeFor, rtlInputs, getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL } from './rtlview.js';
 import { createDectcemFix, prepareReplay } from './termfix.js';
 
 const FONT_KEY = 'termFontSize';
-const DESK_FONT_KEY = 'termFontSizeDesk'; // desktop (VS Code look): its own size, default 14 like VS Code
+// desktop (VS Code look): its own size per OS (termFontSizeDesk, .mac, .linux), default 14 (12 on a Mac)
+const DESK_FONT_KEY = termFontKey(OS);
 const CMDLINE_KEY = 'termCmdline';
 const DESK_CMDLINE_KEY = 'termCmdlineDesk';
 const DESK_XKEYS_KEY = 'termXkeysDesk';
 const MIN_FONT = 8;
 const PHONE_MIN_FONT = 7; // a phone showing another device's size: below this the view scrolls
 const MAX_FONT = 28;
-const DESK_MIN_HEIGHT_FONT = 11; // desktop fixed size: rows that don't fit at this size scroll instead
+const VIEW_MIN_FONT = 7;         // a desktop viewer: below this the grid scrolls instead of shrinking
+const FIT_WINDOW_TIP = 'Resize the terminal to this window. The other devices then scale it.';
 const HIDE_GRACE_MS = 2500;      // a hidden view keeps its stream this long (tab flips stay instant)
 const CLAIM_FREE_MS = 300;       // the size owner left: visible owner views claim after this
 const RESTORED_NOTE_MS = 10000;
@@ -113,7 +123,8 @@ function coarsePointer() {
 /**
  * Open the terminal view.
  * @param {object} ctx   { conn, getSession(id), windowsPty?, vs, look?: 'vscode'|'app' (default: 'vscode' when embedded,
- *                        i.e. desktop), termTheme? (xterm theme), termFont? (font family), phone? (role default) }
+ *                        i.e. desktop), termTheme? (xterm theme), termFont? (font family), phone? (role default),
+ *                        local? (this window is on the terminal's PC), createdHere?(uid) (this device created it) }
  * @param {{ id: string, title?: string, embed?: {host: HTMLElement, onClosed?: Function},
  *           onTitle?: (title: string, tip: string) => void, onState?: (tone: string|null) => void }} opts
  *   embed → desktop split view: the terminal lives in a tab pane, the physical keyboard goes straight
@@ -174,6 +185,8 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   let holdFit = 0;           // a snapshot is being written at its own size: no resize until done
   let claimDims = null;      // a pty.claimSize in flight: render at that size meanwhile
   let roleOverride = null;   // desktop "Stop controlling the size from here" (this view only)
+  let zoomed = null;         // desktop viewer: the font the user zoomed to (null: the whole grid fits)
+  let fitFont = 0;           // desktop viewer: the font that fits the whole grid (last layout)
   let restoredSeenAt = null;
   let restoredUntil = 0;
   let restoredTimer = 0;
@@ -196,13 +209,28 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     if (ownerPrefOf.uid !== u) ownerPrefOf = { uid: u, on: store.get(ownerKey(u), false) === true };
     return ownerPrefOf.on;
   };
-  const role = () => (phone ? (ownerPref() ? 'owner' : 'view') : (roleOverride || 'owner'));
+  /** The PC ranks the size claims (Session.size.policy 'rank'): a desktop view asks with mode 'auto'. */
+  const ranked = () => !!(session.size && typeof session.size === 'object' && session.size.policy === 'rank');
+  function role() {
+    if (phone) return ownerPref() ? 'owner' : 'view';
+    if (roleOverride) return roleOverride;
+    // An older PC (pty2, no ranks): only the PC's own window and the one that created the terminal own it.
+    if (v2 && !ranked() && typeof ctx.local === 'boolean') {
+      const mine = ctx.local || (typeof ctx.createdHere === 'function' && !!session.uid && ctx.createdHere(session.uid));
+      return mine ? 'owner' : 'view';
+    }
+    return 'owner';
+  }
+  /** A desktop view on a ranking PC: attaches with role 'auto', claims with mode 'auto'. */
+  const autoMode = () => v2 && !phone && !roleOverride && ranked();
   const dormantOf = () => (session.dormant && typeof session.dormant === 'object' ? session.dormant : null);
-  function ownsSize() {
-    const o = session.size && session.size.owner;
+  /** This connection holds the size of Session s (Session.size.owner). */
+  function ownsSizeOf(s) {
+    const o = s && s.size && s.size.owner;
     const me = myClient();
     return !!(o && o.kind !== 'vscode' && me && o.clientId === me);
   }
+  const ownsSize = () => ownsSizeOf(session);
   /** The terminal's size on the PC (Session.size, else cols/rows), or the size being claimed. */
   function shownSize() {
     if (claimDims) return claimDims;
@@ -256,14 +284,15 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     : null;
   if (keysToggle) keysToggle.setAttribute('aria-pressed', String(showKeys));
 
+  // A desktop viewer: − / + zoom the grid and the fit glyph is Zoom to Fit (the terminal keeps its size).
   const root = h('section', { class: ['term-view', vsLook && 'vs-look'], 'aria-label': 'Terminal' },
     h('header', { class: 'view-head' },
       embedded ? null : iconBtn('back', 'Back', () => view.back(), { cls: 'back' }),
       h('div', { class: 'view-titles' }, h('div', { class: 'title-row' }, titleEl, statusEl), subEl),
       h('div', { class: 'view-actions' },
-        iconBtn('minus', 'Smaller font', () => setFont(fontSize - 1), { keepFocus: true }),
-        iconBtn('plus', 'Larger font', () => setFont(fontSize + 1), { keepFocus: true }),
-        iconBtn('fit', 'Fit to screen', () => fitNow(), { keepFocus: true }),
+        iconBtn('minus', 'Smaller font', () => { if (viewing()) zoomBy(-1); else setFont(fontSize - 1); }, { keepFocus: true }),
+        iconBtn('plus', 'Larger font', () => { if (viewing()) zoomBy(1); else setFont(fontSize + 1); }, { keepFocus: true }),
+        iconBtn('fit', 'Fit to screen', () => { if (viewing()) zoomToFit(); else fitNow(); }, { keepFocus: true }),
         keysToggle,
         iconBtn('more', 'More', () => showMenu()))),
     bannerSlot, wrap, keysRow, cmdForm, floatEl);
@@ -313,7 +342,11 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
       }
       term.open(host);
       try {
-        rtl = attachRtl(term, { getMode: rtlMode, screenEl: host.querySelector('.xterm-screen') || undefined });
+        rtl = attachRtl(term, {
+          getMode: rtlMode,
+          windowsHost: () => rtlInputs({ windowsPty: ctx.windowsPty, session }).windowsHost,
+          screenEl: host.querySelector('.xterm-screen') || undefined,
+        });
       } catch (err) {
         console.warn('[termpocket] RTL display unavailable', err);
         rtl = null;
@@ -341,10 +374,13 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   applyLayoutMode();
 
   /** Display mode of the RTL overlay (spec B.4): 'off', 'visual' (Claude on a Windows host), else 'implicit'. */
-  function rtlMode() {
-    return rtlModeFor({ windowsHost: !!ctx.windowsPty, claudeRunning: !!(session.claude && session.claude.running) });
+  function rtlMode(hints) {
+    return rtlModeFor(rtlInputs({ windowsPty: ctx.windowsPty, session, hints }));
   }
-  function rtlModeKey() { return `${!!ctx.windowsPty}|${!!(session.claude && session.claude.running)}`; }
+  function rtlModeKey() {
+    const i = rtlInputs({ windowsPty: ctx.windowsPty, session });
+    return `${i.windowsHost}|${i.claudeRunning}`;
+  }
   /** Re-lay the RTL rows (font, fit, or a change of what rtlMode() answers). */
   function refreshRtl() {
     rtlKey = rtlModeKey();
@@ -354,9 +390,34 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   const ro = new ResizeObserver(() => scheduleFit());
   ro.observe(wrap);
 
+  // Moving the window between a Retina and an external display changes devicePixelRatio: measure the
+  // glyphs again (same font size), repaint, and fit.
+  let dprQuery = null;
+  const onDpr = () => {
+    watchDpr();
+    if (!term || view.closed) return;
+    const f = term.options.fontSize;
+    term.options.fontSize = f + 0.5;
+    term.options.fontSize = f;
+    try { term.refresh(0, term.rows - 1); } catch { /* ignore */ }
+    refreshRtl();
+    scheduleFit();
+  };
+  function watchDpr() {
+    if (dprQuery) { dprQuery.removeEventListener('change', onDpr); dprQuery = null; }
+    if (view.closed || typeof window.matchMedia !== 'function') return;
+    try {
+      dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      dprQuery.addEventListener('change', onDpr);
+    } catch { dprQuery = null; }
+  }
+  watchDpr();
+  offs.push(() => { if (dprQuery) dprQuery.removeEventListener('change', onDpr); dprQuery = null; });
+
   // The focused device owns the size: focusing this terminal (or its window) fits it again. With
   // pty2 that is a pty.claimSize with the fitted size; before, a pty.resize even when the local size
-  // did not change, so a terminal another device resized meanwhile gets this view's size back.
+  // did not change, so a terminal another device resized meanwhile gets this view's size back. A
+  // ranking PC grants a focus claim (mode 'auto') only to the PC's own window or the creator.
   let lastClaim = 0;
   const claimOnFocus = () => {
     const now = Date.now();
@@ -364,12 +425,14 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     lastClaim = now;
     if (!attached || exited || removed || view.closed || holdFit) return;
     if (!v2) { if (fitMode) reclaimV1(); return; }
-    if (role() !== 'owner' || !fit || !paneActive) return;
+    if (!fit || !paneActive || dormantOf()) return;
+    const auto = autoMode();
+    if (!auto && role() !== 'owner') return;
     const want = fittedSize();
     if (!want) return;
     const cur = shownSize();
     if (ownsSize() && want.cols === cur.cols && want.rows === cur.rows) return;
-    claim(want);
+    claim(want, auto ? 'auto' : 'force');
   };
   window.addEventListener('focus', claimOnFocus);
   wrap.addEventListener('focusin', claimOnFocus);
@@ -552,10 +615,13 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     }
   }
 
-  /** viewer of an attach: this view's size and role, and how much history it wants. */
+  /**
+   * viewer of an attach: this view's size and role, and how much history it wants. A desktop view
+   * on a ranking PC asks with role 'auto' (the PC grants the size by rank).
+   */
   function viewerInfo() {
-    const r = role();
-    let d = r === 'owner' && fit && !dormantOf() ? fittedSize() : null;
+    const r = autoMode() ? 'auto' : role();
+    let d = (r === 'owner' || r === 'auto') && fit && !dormantOf() ? fittedSize() : null;
     if (!d) {
       const s = shownSize();
       d = { cols: s.cols || (term ? term.cols : 80), rows: s.rows || (term ? term.rows : 24) };
@@ -715,22 +781,32 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     return { cols: clamp(Math.floor(dims.cols), 20, 500), rows: clamp(Math.floor(dims.rows), 4, 300) };
   }
 
-  /** pty.claimSize: this view takes the terminal's size (renders at it right away). */
-  async function claim(dims) {
+  /**
+   * pty.claimSize. mode 'force' (Fit to This Window, a phone that controls the size, an older PC):
+   * this view takes the terminal's size and renders at it right away. mode 'auto' (a desktop view on
+   * a ranking PC): the PC decides by rank, so the view renders the reply's size (no pre-resize).
+   * Resolves true when this view holds the size afterwards (force: when the PC answered).
+   */
+  async function claim(dims, mode = 'force') {
     if (!v2 || !attached || removed || exited || view.closed || !conn.online) return false;
     const d = dims || fittedSize();
     if (!d) return false;
+    const auto = mode === 'auto';
     const wasFitting = isFitting();
-    claimDims = d;
-    lastSent = d;
-    if (term && (term.cols !== d.cols || term.rows !== d.rows)) term.resize(d.cols, d.rows);
-    if (isFitting() !== wasFitting) applyLayoutMode();
+    if (!auto) {
+      claimDims = d;
+      lastSent = d;
+      if (term && (term.cols !== d.cols || term.rows !== d.rows)) term.resize(d.cols, d.rows);
+      if (isFitting() !== wasFitting) applyLayoutMode();
+    }
     try {
-      const s = await conn.request('pty.claimSize', { id, cols: d.cols, rows: d.rows });
+      const s = await conn.request('pty.claimSize', { id, cols: d.cols, rows: d.rows, mode });
       claimDims = null;
-      if (s && typeof s === 'object' && s.id === id && sameShell(s)) applySession(s);
-      else { applyLayoutMode(); updateSub(); }
-      return true;
+      if (s && typeof s === 'object' && s.id === id && sameShell(s)) {
+        if (auto && ownsSizeOf(s)) lastSent = d;
+        applySession(s);
+      } else { applyLayoutMode(); updateSub(); }
+      return auto ? ownsSize() : true;
     } catch (err) {
       claimDims = null;
       // The terminal kept its size (e.g. its host was reconnecting). Not retried from here (that would
@@ -795,16 +871,19 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     doFit(true);
   }
 
-  /** Nobody owns the size (the owner left): a visible owner view takes it. */
+  /**
+   * Nobody owns the size (the owner left): a visible owner view takes it. Not on a ranking PC: there
+   * the size stays until a ranked device attaches visibly or is focused (no claims from events).
+   */
   const claimFree = debounce(() => {
-    if (!v2 || role() !== 'owner' || !shown() || !attached || exited || removed || view.closed || claimDims || holdFit) return;
+    if (!v2 || autoMode() || role() !== 'owner' || !shown() || !attached || exited || removed || view.closed || claimDims || holdFit) return;
     const sz = session.size && typeof session.size === 'object' ? session.size : null;
     if (!sz || sz.owner) return;
     claim();
   }, CLAIM_FREE_MS);
   function claimIfFree() {
     const sz = session.size && typeof session.size === 'object' ? session.size : null;
-    if (v2 && sz && !sz.owner && !exited && role() === 'owner') claimFree();
+    if (v2 && sz && !sz.owner && !exited && !autoMode() && role() === 'owner') claimFree();
   }
 
   /* ------------------------------------------------------------- input */
@@ -824,10 +903,25 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   /**
    * Desktop clipboard keys, like Windows Terminal: Ctrl+C copies when text is selected (otherwise it
    * is the usual interrupt), Ctrl+Shift+C copies, Ctrl+V / Ctrl+Shift+V paste through the browser's
-   * own paste event (xterm turns it into input, honouring bracketed-paste mode).
+   * own paste event (xterm turns it into input, honouring bracketed-paste mode). On a Mac, Control+C
+   * always goes to the shell and ⌘C / ⌘V are the browser's copy and paste. A viewer's zoom keys:
+   * Ctrl+= / Ctrl+− / Ctrl+0 (⌘ on a Mac).
    */
   function desktopKeys(e) {
-    if (e.type !== 'keydown' || !e.ctrlKey || e.altKey || e.metaKey) return true;
+    if (e.type !== 'keydown') return true;
+    const mac = OS === 'mac';
+    const zoomMod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+    if (zoomMod && !e.altKey && !e.shiftKey && viewing()) {
+      const z = e.key === '=' || e.key === '+' ? 1 : e.key === '-' ? -1 : e.key === '0' ? 0 : null;
+      if (z !== null) {
+        if (z === 0) zoomToFit(); else zoomBy(z);
+        e.preventDefault();
+        e.stopPropagation();
+        return false;
+      }
+    }
+    if (mac) return true;
+    if (!e.ctrlKey || e.altKey || e.metaKey) return true;
     const k = (e.key || '').toLowerCase();
     if (k === 'c' && (e.shiftKey || term.hasSelection())) {
       if (term.hasSelection()) {
@@ -869,8 +963,12 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   function isFitting() {
     if (!fit) return false;
     if (!v2) return fitMode && !elsewhere;
-    return role() === 'owner' && (ownsSize() || !!claimDims) && !dormantOf();
+    if (dormantOf()) return false;
+    if (autoMode()) return ownsSize() || !!claimDims; // claimDims: a Fit to This Window in flight
+    return role() === 'owner' && (ownsSize() || !!claimDims);
   }
+  /** A desktop view that shows another device's size (zoom instead of font size; never resizes). */
+  const viewing = () => !!term && !phone && v2 && attached && !isFitting();
   /** Fixed rendering that scales the font down to the pane (desktop look, or any pty2 viewer). */
   const shrinks = () => !!term && !isFitting() && (vsLook || v2);
 
@@ -882,8 +980,9 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   const sendResize = debounce((cols, rows) => {
     if (!attached || exited || removed || !conn.online) return;
     if (v2) {
-      // Only the size owner sends sizes; pty.claimSize keeps it the owner.
-      if (ownsSize()) claim({ cols, rows });
+      // Only the size owner sends sizes; pty.claimSize keeps it the owner (a ranked desktop view
+      // asks with mode 'auto', so a device of a higher rank that took the size meanwhile keeps it).
+      if (ownsSize()) claim({ cols, rows }, autoMode() ? 'auto' : 'force');
       return;
     }
     conn.request('pty.resize', { id, cols, rows }).catch((err) => console.warn('[termpocket] pty.resize failed', err));
@@ -919,7 +1018,12 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     shrinkRaf = requestAnimationFrame(() => { shrinkRaf = 0; shrinkToPane(pass); });
   }
 
-  /** Fixed size: the font that makes the PTY's grid fit the pane (at most fontSize). */
+  /**
+   * Fixed size: the font that makes the PTY's grid fit the pane (at most fontSize). A desktop
+   * viewer: the whole grid (both ways) at 7 px or more in 0.5 px steps, centred (letterbox) when it
+   * is smaller than the pane; below 7 px it scrolls, pinned to the cursor row. A zoomed viewer uses
+   * its zoom font and scrolls both ways. A phone: as before (quarter pixels).
+   */
   function shrinkToPane(pass) {
     if (!term || isFitting() || view.closed) return;
     const xt = host.querySelector('.xterm');
@@ -929,16 +1033,50 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     const w = wrap.clientWidth - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0);
     const hh = wrap.clientHeight - parseFloat(cs.paddingTop || 0) - parseFloat(cs.paddingBottom || 0);
     const cur = term.options.fontSize || fontSize;
-    const minFont = Math.min(phone ? PHONE_MIN_FONT : MIN_FONT, fontSize);
-    const byW = (cur * w) / r.width;
-    const byH = Math.max((cur * hh) / r.height, Math.min(DESK_MIN_HEIGHT_FONT, fontSize));
-    const next = Math.floor(clamp(Math.min(byW, byH, fontSize), minFont, fontSize) * 4) / 4;
-    if (Math.abs(next - cur) >= 0.25) {
+    let next;
+    let step = 0.25;
+    if (!phone) {
+      const byW = (cur * w) / r.width;
+      const byH = (cur * hh) / r.height;
+      const cap = Math.max(fontSize, VIEW_MIN_FONT);
+      fitFont = Math.floor(clamp(Math.min(byW, byH), VIEW_MIN_FONT, cap) * 2) / 2;
+      // The pane grew past the zoom: the whole grid fits again.
+      if (zoomed != null && zoomed <= fitFont) zoomed = null;
+      next = zoomed != null ? zoomed : fitFont;
+      wrap.classList.toggle('letterbox', zoomed == null && Math.min(byW, byH) >= VIEW_MIN_FONT);
+      step = 0.5;
+    } else {
+      const minFont = Math.min(PHONE_MIN_FONT, fontSize);
+      const byW = (cur * w) / r.width;
+      const byH = Math.max((cur * hh) / r.height, Math.min(11, fontSize));
+      next = Math.floor(clamp(Math.min(byW, byH, fontSize), minFont, fontSize) * 4) / 4;
+    }
+    if (Math.abs(next - cur) >= step) {
       term.options.fontSize = next;
       refreshRtl();
       if (pass < 4) scheduleShrink(pass + 1);
     }
     scheduleStick(pass === 0);
+  }
+
+  /** Viewer zoom: +1 from the fitting size, −1 back down (below the fitting size: fit again). */
+  function zoomBy(delta) {
+    if (!viewing()) return;
+    const cur = zoomed != null ? zoomed : (fitFont || term.options.fontSize || fontSize);
+    const next = clamp(Math.round(cur) + (delta > 0 ? 1 : -1), VIEW_MIN_FONT, MAX_FONT);
+    zoomed = delta < 0 && next <= fitFont ? null : next;
+    if (zoomed == null) followOut = true;
+    scheduleShrink();
+    updateSub();
+  }
+
+  /** Viewer: Zoom to Fit (the whole grid in the pane again). */
+  function zoomToFit() {
+    if (!viewing()) return;
+    zoomed = null;
+    followOut = true;
+    scheduleShrink();
+    updateSub();
   }
 
   /** true when the cursor row is inside the wrap's visible area, else {top, ch} of that row. */
@@ -987,7 +1125,9 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   }
 
   function applyLayoutMode() {
-    wrap.classList.toggle('fixed', !isFitting());
+    const fitting = isFitting();
+    wrap.classList.toggle('fixed', !fitting);
+    if (fitting) { wrap.classList.remove('letterbox'); zoomed = null; }
     scheduleFit();
   }
 
@@ -1033,15 +1173,24 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     if (onTitle) onTitle(t, [sessionTooltip(session), d ? endedText(d) : ''].filter(Boolean).join(' · '));
   }
 
-  /** "Size set by LAPTOP-B · Fit here" while another device (or nobody, for a viewer) holds the size. */
+  /**
+   * The size chip while another device (or nobody, for a viewer) holds the size. Phone: "Size set by
+   * LAPTOP-B · Fit here". Desktop: "Sized by WINDOWS-PC" (or "Sized for MACBOOK", the creator, when
+   * nobody holds it) · Fit to This Window.
+   */
   function sizeChip() {
     if (!v2) return elsewhere && attached && !exited && !removed && fit ? { text: 'Size set by another device' } : null;
     if (!attached || exited || removed || !fit || claimDims || ownsSize()) return null;
     const sz = session.size && typeof session.size === 'object' ? session.size : null;
     if (!sz) return null;
     const who = ownerLabel(sz.owner);
-    if (!who && role() === 'owner') return null; // nobody owns it: this view claims it in a moment
-    return { text: who ? `Size set by ${who}` : '' };
+    if (phone) {
+      if (!who && role() === 'owner') return null; // nobody owns it: this view claims it in a moment
+      return { text: who ? `Size set by ${who}` : '' };
+    }
+    if (!who && !autoMode() && role() === 'owner') return null; // this view claims it in a moment
+    const text = who ? `Sized by ${who}` : `Sized for ${creatorLabel(sz.creator) || 'another screen'}`;
+    return { text, desk: true };
   }
 
   function updateSub() {
@@ -1059,7 +1208,9 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     subKey = key;
     const chipEl = () => (chip ? h('span', { class: 'term-size-chip' },
       chip.text ? h('span', { class: 'term-size-who' }, chip.text) : null,
-      h('button', { type: 'button', class: 'term-size-fit', title: 'Resize the terminal to this view', onClick: () => fitNow() }, 'Fit here')) : null);
+      chip.desk
+        ? h('button', { type: 'button', class: 'term-size-fit', title: FIT_WINDOW_TIP, onClick: () => fitNow() }, 'Fit to This Window')
+        : h('button', { type: 'button', class: 'term-size-fit', title: 'Resize the terminal to this view', onClick: () => fitNow() }, 'Fit here')) : null);
     setChildren(subEl,
       note ? h('span', { class: 'term-sub-note' }, note) : null,
       h('span', { class: 'term-sub-text' }, (note && parts.length ? ' · ' : '') + parts.join(' · ')),
@@ -1264,7 +1415,8 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
       ];
     }
     return [
-      { label: 'Fit to this pane', sub: holder, iconName: 'fit', onSelect: fitNow },
+      { label: 'Fit to This Window', sub: `${holder}. ${FIT_WINDOW_TIP}`, iconName: 'fit', onSelect: fitNow },
+      viewing() && { label: 'Zoom to Fit', sub: 'Show the whole terminal in this window', iconName: 'maximize', onSelect: zoomToFit },
       fit && {
         label: role() === 'owner' ? 'Keep the size other devices set' : 'Control the size from here',
         sub: role() === 'owner' ? 'This view stops resizing the terminal' : 'Clicking into this terminal resizes it to this pane',
@@ -1345,9 +1497,14 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
       paneActive = false;
       visibilityChanged();
     },
-    /** Resize the PTY (and a mirroring VS Code terminal) to this view, like the Fit button. */
+    /** Resize the PTY (and a mirroring VS Code terminal) to this view: Fit to This Window (mode 'force'). */
     fit: (o) => { if (!view.closed) fitNow(o && typeof o === 'object' ? o : {}); },
     setFont: (n) => { if (!view.closed) setFont(n); },
+    /** A desktop view showing another device's size: zoom, never resizing the terminal. */
+    get viewing() { return !view.closed && viewing(); },
+    zoomIn: () => { if (!view.closed) zoomBy(1); },
+    zoomOut: () => { if (!view.closed) zoomBy(-1); },
+    zoomToFit: () => { if (!view.closed) zoomToFit(); },
     /** Restart a dormant terminal (pty.restore). */
     restart: () => { if (!view.closed && dormantOf()) restart(); },
     /** Extra-keys row (desktop: hidden by default; the workbench panel's "…" menu toggles it). */

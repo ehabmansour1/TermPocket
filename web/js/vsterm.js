@@ -262,7 +262,7 @@ export function openVsTermView(ctx, t) {
   let term = null;
   let rtl = null; // the Arabic / RTL overlay (rtlview.js)
   /** Claude Code on a Windows host sends visual order: only join its letters (spec B.4). */
-  const rtlMode = () => rtlModeFor({ windowsHost: !!ctx.windowsPty, claudeRunning: /\bclaude\b/i.test(name) });
+  const rtlMode = (hints) => rtlModeFor({ windowsHost: !!ctx.windowsPty, claudeRunning: /\bclaude\b/i.test(name), claudeHint: hints });
   let rtlName = name;
   const refreshRtl = () => { rtlName = name; if (rtl) { try { rtl.refresh(); } catch { /* ignore */ } } };
   if (typeof window.Terminal === 'function') {

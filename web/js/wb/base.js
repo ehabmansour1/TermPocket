@@ -5,7 +5,7 @@
 // Security: remote strings (file names, paths, messages) only ever go through textContent (h()
 // children). SVG markup in this file is static and trusted; it never contains remote data.
 
-import { h, setChildren, clamp, basename } from '../ui.js';
+import { h, setChildren, clamp, basename, OS } from '../ui.js';
 
 /* ----------------------------------------------------------------------------- stylesheet */
 
@@ -49,7 +49,7 @@ const CODICONS = {
   'file-symlink-file': 0xeaee, 'file-symlink-directory': 0xeaed, 'git-commit': 0xeafc, eye: 0xea70,
   'eye-closed': 0xeae7, link: 0xeb15, 'chrome-maximize': 0xeab9, 'chrome-restore': 0xeabb,
   'loading': 0xeb19, 'circle-large-outline': 0xebb5, 'list-tree': 0xeb86, 'list-flat': 0xeb84,
-  menu: 0xeb94, 'debug-disconnect': 0xead0, vm: 0xea7a, 'lock': 0xea75, 'go-to-search': 0xec32, 'arrow-up': 0xeaa1,
+  menu: 0xeb94, 'debug-disconnect': 0xead0, vm: 0xea7a, 'device-desktop': 0xea7a, 'lock': 0xea75, 'go-to-search': 0xec32, 'arrow-up': 0xeaa1,
   'arrow-down': 0xea9a, filter: 0xeaf1, 'run-all': 0xeb9e, 'cloud-upload': 0xeac3, cloud: 0xebaa, 'cloud-download': 0xeac2,
   repo: 0xea62, github: 0xea84,
 };
@@ -222,8 +222,11 @@ export function normCombo(combo) {
   return [...mods, key].join('+');
 }
 
-/** KeyboardEvent → normalized combo ('ctrl+shift+p', 'f1', 'ctrl+`'). */
-export function comboOf(e) {
+/**
+ * KeyboardEvent → normalized combo ('ctrl+shift+p', 'f1', 'ctrl+`'). On a Mac (os 'mac') ⌘ is
+ * 'ctrl' and the Control key is 'meta', so every ctrl+… binding is ⌘ there, as in VS Code.
+ */
+export function comboOf(e, os = OS) {
   let key;
   const code = e.code || '';
   if (/^Key[A-Z]$/.test(code)) key = code.slice(3).toLowerCase();
@@ -234,46 +237,69 @@ export function comboOf(e) {
     key = KEY_ALIASES[key] || key;
   }
   if (['control', 'shift', 'alt', 'meta', 'ctrl'].includes(key)) return '';
+  const mac = os === 'mac';
   const mods = [];
-  if (e.ctrlKey) mods.push('ctrl');
+  if (mac ? e.metaKey : e.ctrlKey) mods.push('ctrl');
   if (e.shiftKey) mods.push('shift');
   if (e.altKey) mods.push('alt');
-  if (e.metaKey) mods.push('meta');
+  if (mac ? e.ctrlKey : e.metaKey) mods.push('meta');
   return [...mods, key].join('+');
 }
 
-/** 'ctrl+shift+p' → 'Ctrl+Shift+P' (VS Code label style). Chords: 'ctrl+k ctrl+s'. */
-export function kbLabel(combo) {
+/** A Mac's modifier symbols, in Apple's order (⌃⌥⇧⌘): combo 'meta' is Control, 'ctrl' is ⌘. */
+const MAC_MODS = [['meta', '⌃'], ['alt', '⌥'], ['shift', '⇧'], ['ctrl', '⌘']];
+
+/**
+ * 'ctrl+shift+p' → 'Ctrl+Shift+P' (VS Code label style); on a Mac '⇧⌘P' (no '+'). Chords:
+ * 'ctrl+k ctrl+s' → 'Ctrl+K Ctrl+S' / '⌘K ⌘S'.
+ */
+export function kbLabel(combo, os = OS) {
   if (!combo) return '';
+  if (os === 'mac') {
+    return String(combo).split(' ').map((part) => {
+      const keys = normCombo(part).split('+');
+      const key = keys.filter((k) => !MAC_MODS.some(([m]) => m === k)).pop() || '';
+      return MAC_MODS.filter(([m]) => keys.includes(m)).map(([, s]) => s).join('') + keyName(key);
+    }).join(' ');
+  }
   return String(combo).split(' ').map((part) => normCombo(part).split('+').map((k) => {
     if (k === 'ctrl') return 'Ctrl';
     if (k === 'shift') return 'Shift';
     if (k === 'alt') return 'Alt';
     if (k === 'meta') return 'Win';
-    if (k === 'pageup') return 'PageUp';
-    if (k === 'pagedown') return 'PageDown';
-    if (k === 'escape') return 'Escape';
-    if (k === 'delete') return 'Delete';
-    if (k === 'enter') return 'Enter';
-    if (k === 'space') return 'Space';
-    if (k === 'up') return 'UpArrow';
-    if (k === 'down') return 'DownArrow';
-    if (k === 'left') return 'LeftArrow';
-    if (k === 'right') return 'RightArrow';
-    if (k === 'tab') return 'Tab';
-    if (k === 'backspace') return 'Backspace';
-    return k.length === 1 ? k.toUpperCase() : k.charAt(0).toUpperCase() + k.slice(1);
+    return keyName(k);
   }).join('+')).join(' ');
 }
 
-/** VS Code keybinding label boxes (Ctrl + Shift + P). */
+/** The label of a non-modifier key of a combo ('pageup' → 'PageUp', 'p' → 'P'). */
+function keyName(k) {
+  if (!k) return '';
+  if (k === 'pageup') return 'PageUp';
+  if (k === 'pagedown') return 'PageDown';
+  if (k === 'escape') return 'Escape';
+  if (k === 'delete') return 'Delete';
+  if (k === 'enter') return 'Enter';
+  if (k === 'space') return 'Space';
+  if (k === 'up') return 'UpArrow';
+  if (k === 'down') return 'DownArrow';
+  if (k === 'left') return 'LeftArrow';
+  if (k === 'right') return 'RightArrow';
+  if (k === 'tab') return 'Tab';
+  if (k === 'backspace') return 'Backspace';
+  return k.length === 1 ? k.toUpperCase() : k.charAt(0).toUpperCase() + k.slice(1);
+}
+
+/** VS Code keybinding label boxes (Ctrl + Shift + P; on a Mac ⇧ ⌘ P without '+'). */
 export function kbBoxes(combo) {
   const el = h('span', { class: 'wb-kb' });
+  const mac = OS === 'mac';
   const chords = kbLabel(combo).split(' ');
   chords.forEach((chord, ci2) => {
     if (ci2) el.append(h('span', { class: 'wb-kb-sep' }, ' '));
-    chord.split('+').forEach((k, i) => {
-      if (i) el.append(h('span', { class: 'wb-kb-sep' }, '+'));
+    // A Mac label is the symbols then the key ('⇧⌘P'): one box each.
+    const keys = mac ? (chord.match(/^[⌃⌥⇧⌘]*/)[0].split('').concat(chord.replace(/^[⌃⌥⇧⌘]*/, '') || [])) : chord.split('+');
+    keys.forEach((k, i) => {
+      if (i && !mac) el.append(h('span', { class: 'wb-kb-sep' }, '+'));
       el.append(h('kbd', { class: 'wb-kb-key' }, k));
     });
   });
@@ -561,11 +587,14 @@ export function highlight(text, positions = [], cls = 'wb-hl') {
 
 /**
  * Minimal VS Code quick pick (used for window switching and as the fallback when the palette
- * module is not installed). items: [{label, description?, detail?, kb?, icon?, separator?, value}]
- * or an async function (query) → items. Resolves with the chosen item, or null. password: the input
- * hides what is typed (a secret such as a token).
+ * module is not installed). items: [{label, description?, detail?, kb?, icon?, disabled?, value} |
+ * {type: 'separator', label}] or an async function (query) → items. Resolves with the chosen item,
+ * or null. password: the input hides what is typed (a secret such as a token). A separator shows
+ * (its label on the right) only while nothing is typed. A disabled item is greyed but can still be
+ * chosen (the caller says why it cannot open). onOpen({setItems(items), refresh(), close()}): the
+ * caller may replace the items while the pick is open (rows that load later).
  */
-export function quickPick(items, { placeholder = '', value = '', title, onType, matchOnDescription = true, password = false } = {}) {
+export function quickPick(items, { placeholder = '', value = '', title, onType, matchOnDescription = true, password = false, onOpen } = {}) {
   return new Promise((resolve) => {
     const prevFocus = document.activeElement;
     const input = h('input', { class: 'wb-qi-input', type: password ? 'password' : 'text', placeholder, spellcheck: false, autocomplete: 'off', 'aria-label': placeholder || 'Quick input' });
@@ -587,7 +616,8 @@ export function quickPick(items, { placeholder = '', value = '', title, onType, 
       if (typeof items === 'function') src = await items(input.value);
       if (my !== seq) return;
       const q = typeof items === 'function' ? '' : input.value.trim();
-      let rows = (src || []).map((it) => {
+      let rows = (src || []).filter(Boolean).map((it) => {
+        if (it.type === 'separator') return q ? null : { it, m: null, dm: null, score: 0 };
         if (!q) return { it, m: null, dm: null, score: 0 };
         const m = fuzzy(q, it.label);
         const dm = !m && matchOnDescription && it.description ? fuzzy(q, it.description) : null;
@@ -595,16 +625,44 @@ export function quickPick(items, { placeholder = '', value = '', title, onType, 
         return { it, m, dm, score: (m ? m.score : dm.score / 2) };
       }).filter(Boolean);
       if (q) rows.sort((a, b) => b.score - a.score);
+      // A separator with nothing under it (the last row, or before another separator) is dropped.
+      rows = rows.filter((r, i) => r.it.type !== 'separator' || (rows[i + 1] && rows[i + 1].it.type !== 'separator'));
       rows = rows.slice(0, 200);
+      const keep = keepSel && shown[sel] ? shown[sel].it : null;
+      keepSel = false;
       shown = rows;
-      sel = 0;
+      sel = keep ? shown.findIndex((r) => r.it === keep || (keep.value !== undefined && r.it.value === keep.value && r.it.label === keep.label)) : -1;
+      if (sel < 0) sel = firstPickable(0, 1);
       render();
       if (onType) onType(input.value);
     }
+    let keepSel = false;
+    const pickable = (i) => !!shown[i] && shown[i].it.type !== 'separator';
+    /** The first pickable row from i on, going by dir (wrapping); 0 when there is none. */
+    function firstPickable(i, dir) {
+      for (let n = 0; n < shown.length; n++) {
+        const j = (((i + n * dir) % shown.length) + shown.length) % shown.length;
+        if (pickable(j)) return j;
+      }
+      return 0;
+    }
+    function move(delta) {
+      if (!shown.length) return;
+      sel = firstPickable(sel + delta, delta < 0 ? -1 : 1);
+      render();
+    }
     function render() {
+      let seen = false;
       setChildren(list, shown.length ? shown.map((r, i) => {
         const it = r.it;
-        const row = h('div', { class: ['wb-qi-row', i === sel && 'focused', it.detail && 'has-detail'], role: 'option', 'aria-selected': String(i === sel) },
+        if (it.type === 'separator') {
+          const sep = h('div', { class: ['wb-qi-sep', !seen && 'first'], role: 'presentation' },
+            it.label ? h('span', { class: 'wb-qi-sep-label' }, it.label) : null);
+          seen = true;
+          return sep;
+        }
+        seen = true;
+        const row = h('div', { class: ['wb-qi-row', i === sel && 'focused', it.detail && 'has-detail', it.disabled && 'disabled'], role: 'option', 'aria-selected': String(i === sel), 'aria-disabled': it.disabled ? 'true' : null },
           h('div', { class: 'wb-qi-row-main' },
             it.icon ? (it.icon instanceof Node ? it.icon : ci(it.icon)) : null,
             h('span', { class: 'wb-qi-label' }, highlight(it.label, r.m ? r.m.matches : [])),
@@ -624,13 +682,16 @@ export function quickPick(items, { placeholder = '', value = '', title, onType, 
     input.addEventListener('keydown', (e) => {
       e.stopPropagation();
       if (e.key === 'Escape') { e.preventDefault(); done(null); }
-      else if (e.key === 'ArrowDown') { e.preventDefault(); if (shown.length) { sel = (sel + 1) % shown.length; render(); } }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); if (shown.length) { sel = (sel - 1 + shown.length) % shown.length; render(); } }
-      else if (e.key === 'PageDown') { e.preventDefault(); sel = Math.min(shown.length - 1, sel + 10); render(); }
-      else if (e.key === 'PageUp') { e.preventDefault(); sel = Math.max(0, sel - 10); render(); }
-      else if (e.key === 'Enter') { e.preventDefault(); done(shown[sel] ? shown[sel].it : null); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); move(1); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
+      else if (e.key === 'PageDown') { e.preventDefault(); if (shown.length) { sel = firstPickable(Math.min(shown.length - 1, sel + 10), -1); render(); } }
+      else if (e.key === 'PageUp') { e.preventDefault(); if (shown.length) { sel = firstPickable(Math.max(0, sel - 10), 1); render(); } }
+      else if (e.key === 'Enter') { e.preventDefault(); done(pickable(sel) ? shown[sel].it : null); }
     });
+    let closed = false;
     function done(v) {
+      if (closed) return;
+      closed = true;
       seq++;
       shade.remove();
       box.remove();
@@ -639,6 +700,123 @@ export function quickPick(items, { placeholder = '', value = '', title, onType, 
     }
     input.focus();
     if (value) input.setSelectionRange(value.length, value.length);
+    refresh();
+    if (typeof onOpen === 'function') {
+      try {
+        onOpen({
+          /** Replace the items (keeps the focused row when it is still there). */
+          setItems(next) { if (closed) return; items = next; keepSel = true; refresh(); },
+          refresh() { if (!closed) { keepSel = true; refresh(); } },
+          close() { done(null); },
+          get closed() { return closed; },
+        });
+      } catch (err) { console.error(err); }
+    }
+  });
+}
+
+/**
+ * VS Code's multi-select quick pick (canSelectMany): a checkbox per item, separators with a label,
+ * an OK button. Click or Space toggles an item, Enter / OK accepts, Escape cancels.
+ * items: [{label, description?, icon?, picked?} | {type: 'separator', label}]. onSelectionChange
+ * (added, selected) → the selection to show instead (e.g. items that exclude the others).
+ * Resolves with the selected items (in list order), or null when cancelled.
+ */
+export function quickPickMany(items, { placeholder = '', title, onSelectionChange } = {}) {
+  return new Promise((resolve) => {
+    const prevFocus = document.activeElement;
+    const all = (Array.isArray(items) ? items : []).filter(Boolean);
+    let selected = new Set(all.filter((it) => it.type !== 'separator' && it.picked));
+    const input = h('input', { class: 'wb-qi-input', type: 'text', placeholder, spellcheck: false, autocomplete: 'off', 'aria-label': placeholder || 'Quick input' });
+    const ok = h('button', { type: 'button', class: 'wb-qi-ok' }, 'OK');
+    const list = h('div', { class: 'wb-qi-list', role: 'listbox', 'aria-multiselectable': 'true' });
+    const box = h('div', { class: 'wb-qi wb-qi-many', role: 'dialog' },
+      title ? h('div', { class: 'wb-qi-title' }, title) : null,
+      h('div', { class: 'wb-qi-header' }, h('div', { class: 'wb-qi-inputbox' }, input, ok)),
+      list);
+    const shade = h('div', { class: 'wb-qi-shade' });
+    shade.addEventListener('mousedown', (e) => { e.preventDefault(); done(null); });
+    ok.addEventListener('mousedown', (e) => e.preventDefault());
+    ok.addEventListener('click', () => done([...all].filter((it) => selected.has(it))));
+    root().append(shade, box);
+    let shown = []; // [{it, m, dm}] (separators: {it})
+    let sel = -1;
+    const pickable = (i) => shown[i] && shown[i].it.type !== 'separator';
+    function refresh() {
+      const q = input.value.trim();
+      const rows = [];
+      let pending = null;
+      for (const it of all) {
+        if (it.type === 'separator') { pending = q ? null : { it }; continue; }
+        const m = q ? fuzzy(q, it.label) : null;
+        const dm = q && !m && it.description ? fuzzy(q, it.description) : null;
+        if (q && !m && !dm) continue;
+        if (pending) { rows.push(pending); pending = null; }
+        rows.push({ it, m, dm });
+      }
+      shown = rows;
+      sel = shown.findIndex((r, i) => pickable(i));
+      render();
+    }
+    function toggle(it) {
+      const next = new Set(selected);
+      const adding = !next.has(it);
+      if (adding) next.add(it); else next.delete(it);
+      let result = [...all].filter((x) => next.has(x));
+      if (onSelectionChange) {
+        const r = onSelectionChange(adding ? [it] : [], result);
+        if (Array.isArray(r)) result = r;
+      }
+      selected = new Set(result);
+      render();
+    }
+    function render() {
+      setChildren(list, shown.length ? shown.map((r, i) => {
+        const it = r.it;
+        if (it.type === 'separator') {
+          return h('div', { class: ['wb-qi-sep', i === 0 && 'first'], role: 'presentation' }, h('span', { class: 'wb-qi-sep-label' }, it.label || ''));
+        }
+        const on = selected.has(it);
+        const row = h('div', { class: ['wb-qi-row', i === sel && 'focused'], role: 'option', 'aria-selected': String(on), 'aria-checked': String(on) },
+          h('div', { class: 'wb-qi-row-main' },
+            h('span', { class: ['wb-qi-check', on && 'checked'], 'aria-hidden': 'true' }, on ? ci('check') : null),
+            it.icon ? (it.icon instanceof Node ? it.icon : ci(it.icon)) : null,
+            h('span', { class: 'wb-qi-label' }, highlight(it.label, r.m ? r.m.matches : [])),
+            it.description ? h('span', { class: 'wb-qi-desc' }, highlight(it.description, r.dm ? r.dm.matches : [])) : null));
+        row.addEventListener('mousemove', () => { if (sel !== i) { sel = i; render(); } });
+        row.addEventListener('mousedown', (e) => { e.preventDefault(); sel = i; toggle(it); });
+        return row;
+      }) : h('div', { class: 'wb-qi-empty' }, 'No matching results'));
+      const f = sel >= 0 ? list.children[sel] : null;
+      if (f && f.scrollIntoView) f.scrollIntoView({ block: 'nearest' });
+    }
+    const move = (dir) => {
+      if (!shown.length) return;
+      for (let n = 0, i = sel; n < shown.length; n++) {
+        i = (i + dir + shown.length) % shown.length;
+        if (pickable(i)) { sel = i; render(); return; }
+      }
+    };
+    input.addEventListener('input', refresh);
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Escape') { e.preventDefault(); done(null); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); move(1); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
+      else if (e.key === ' ' && !input.value && pickable(sel)) { e.preventDefault(); toggle(shown[sel].it); }
+      else if (e.key === 'Enter') { e.preventDefault(); done([...all].filter((it) => selected.has(it))); }
+    });
+    let closed = false;
+    function done(v) {
+      if (closed) return;
+      closed = true;
+      shade.remove();
+      box.remove();
+      // Nothing opens after a multi-select pick: focus goes back where it was (also after OK).
+      try { if (prevFocus && prevFocus.focus) prevFocus.focus({ preventScroll: true }); } catch { /* ignore */ }
+      resolve(v);
+    }
+    input.focus();
     refresh();
   });
 }

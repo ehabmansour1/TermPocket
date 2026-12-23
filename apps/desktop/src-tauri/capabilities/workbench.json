@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "workbench",
-  "description": "The editor windows, which load the app's own workbench.html: wb-<n> (no folder: Welcome, or a remote PC's VS Code) and wb-<machine>-<ws> (one window per folder). Core APIs and events, closing and destroying the window (the hot-exit close handler), the title bar's window controls (minimize, maximize / restore, dragging and double-click to maximize: the editor windows draw their own title bar on Windows), window state, the folder dialog, the opener, and the app's own commands (opening a folder of this PC and revealing its files included). The six sync_key_* commands (Upload/Get sync key) are granted to every wb-* window, but the host answers them only for windows of this PC (wins::is_local_window); a window of another PC gets only the key's state. The pairing window (label \"pair\") loads the engine's loopback /pair page and matches no capability, so it can call nothing.",
+  "description": "The editor window, which loads the app's own workbench.html: one window, wb-main, that shows one PC and optionally one of its folders and is switched in place (window_switch retargets it before it reloads, window_boot gives the reloaded page its target). Core APIs and events, closing and destroying the window (the hot-exit close handler), the title bar's window controls (minimize, maximize / restore, dragging and double-click to maximize: the editor windows draw their own title bar on Windows), window state, the folder dialog, the opener, and the app's own commands (opening a folder of this PC and revealing its files included). The six sync_key_* commands (Upload/Get sync key) are granted to every wb-* window, but the host answers them only for windows of this PC (wins::is_local_window); a window of another PC gets only the key's state. The pairing window (label \"pair\") loads the engine's loopback /pair page and matches no capability, so it can call nothing.",
   "windows": ["wb-*"],
   "permissions": [
     "core:default",
@@ -25,6 +25,8 @@
     "allow-machine-connect",
     "allow-host-status",
     "allow-window-open",
+    "allow-window-switch",
+    "allow-window-boot",
     "allow-pair-open",
     "allow-pick-folder",
     "allow-folder-open",

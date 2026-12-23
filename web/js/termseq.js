@@ -106,6 +106,16 @@ export function ownerLabel(owner) {
   return device || 'another device';
 }
 
+/**
+ * The device a terminal was created on (Session.size.creator, {deviceId, device}): "MACBOOK", or
+ * 'another device' when it has no name, or '' when unknown (an older PC).
+ */
+export function creatorLabel(creator) {
+  if (!creator || typeof creator !== 'object') return '';
+  const device = typeof creator.device === 'string' ? creator.device.trim() : '';
+  return device || 'another device';
+}
+
 /* ------------------------------------------------------------------ session names */
 
 const trimmed = (v) => (typeof v === 'string' ? v.trim() : '');

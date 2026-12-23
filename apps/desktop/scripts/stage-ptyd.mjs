@@ -151,7 +151,7 @@ function git(args) {
 
 /** D28: the version must change whenever ptyd or tp-ipc changed since the last release. */
 function checkVersionBump(version) {
-  const tag = git(['describe', '--tags', '--abbrev=0', 'HEAD']);
+  const tag = git(['describe', '--tags', '--match', 'desktop-v*', '--abbrev=0', 'HEAD']);
   if (!tag) {
     log('no release tag in this checkout; the D28 version check is skipped');
     return;

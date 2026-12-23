@@ -35,6 +35,9 @@ name: Desktop
 # sync storage, each tp-svc with a --sync-key-file, never a keychain). npm test also runs the other sync
 # tests (syncnet, sync-vectors, wb-sync); conformance/45-sync-live covers Get directly from a PC.
 #
+# The `ptyd-version` job (Linux, full history and tags) fails when crates/ptyd or crates/tp-ipc changed
+# since the last desktop-v* release while PTYD_VERSION did not grow (D28, tools/check-ptyd-version.mjs).
+#
 # cargo fmt is a gate and nobody on this project has a local Rust toolchain: when it fails, the Windows
 # job also uploads the diff `cargo fmt --all` would apply (artifact cargo-fmt-diff), to apply as is.
 #
@@ -59,6 +62,7 @@ on:
       - 'web/**'
       - 'agent/**'
       - 'relay/**'
+      - 'tools/**'
       - '.github/workflows/desktop.yml'
   workflow_dispatch:
 
@@ -73,6 +77,27 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # D28 (m5 spec D10/D25/D28, §6.5/§6.8): a change to crates/ptyd or crates/tp-ipc must raise
+  # PTYD_VERSION (crates/ptyd/Cargo.toml) above the newest desktop-v* release reachable from this
+  # commit. Under the same version the app keeps the running terminal host ("same version, different
+  # build; keeping the running copy") and the change never runs on installed machines; a higher one
+  # proxy-adopts the old host, so its live terminals survive. Needs the history and the tags.
+  ptyd-version:
+    name: PTYD_VERSION raised (D28)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: crates/ptyd or crates/tp-ipc changed => PTYD_VERSION raised
+        run: node tools/check-ptyd-version.mjs --ci
+
   build:
     name: Desktop (${{ matrix.name }})
     runs-on: ${{ matrix.os }}

@@ -1,10 +1,19 @@
-// TermPocket desktop app — one editor window (workbench.html). Staged next to the web app (web/ is
-// copied into the same folder), so the web modules are imported as ./js/...
+// TermPocket desktop app — the editor window (workbench.html, label wb-main). Staged next to the web
+// app (web/ is copied into the same folder), so the web modules are imported as ./js/...
+//
+// One window: it shows one place (This PC or a saved PC, and maybe one of its folders) and switches
+// in place, as VS Code's Open Recent does in the same window: app.switchTo(machineId, ws) backs up
+// unsaved editors (or asks Save All / Don't Save / Cancel), flushes wb.state, retargets the window
+// (window_switch) and reloads. The host asks for a switch with the `tp-switch` event (tray, Dock,
+// a second launch, `TermPocket open <folder>`); the newest request wins. The title bar's place chip
+// and Ctrl+R / ⌘R (switcher.js) list recent places, this computer's folders and every saved PC.
 //
 // Boot (blueprint §3, M2 spec §6.1):
-//   1. window.__TP_BOOT__ = {machineId: 'local'|<id>, ws: null|<ws>, device, titleBar}, injected by the
-//      Rust side; titleBar 'custom' (Windows) / 'overlay' (macOS): one title row with the window
-//      controls (winframe.js) instead of a native title bar above the workbench's;
+//   1. invoke('window_boot') → {machineId: 'local'|<id>, ws: null|<ws>, device, titleBar, os} (the
+//      window's current target; window.__TP_BOOT__, injected by the Rust side, is the fallback);
+//      titleBar 'custom' (Windows) / 'overlay' (macOS): one title row with the window controls
+//      (winframe.js) instead of a native title bar above the workbench's; os → html.os-<os> (Mac
+//      fonts and ⌘ keys);
 //   2. invoke('machine_connect', {id}) → {wsUrl, routes, token, name, machineId}: the token stays in
 //      this page's memory. Another PC (M3 spec §8.1): its routes are raced in the window (routes.js:
 //      Tailscale first, the relay with ?m= a second later, a typed address) and the first one that
@@ -16,24 +25,30 @@
 //      advertises fs/git/workspace/state only once the services pipe is connected);
 //   4. workspace.info {ws} → the folder; on failure the window opens without a folder and says why
 //      (and reloads itself once the file services arrive, if they were what was missing);
-//   5. createWorkbench(root, app, {source}): the workspace source (backend.js: this PC's durable
+//   5. createWorkbench(root, app, {source, placeKey}): the workspace source (backend.js: this PC's durable
 //      terminals, plus the folder's files, git, state and unsaved buffers), or a VS Code window
 //      (source-vscode.js) after "Open through a VS Code window" (remembered per window in
 //      sessionStorage);
-//   6. Welcome page (Open Folder, Clone, Recent) + "<PC> · phone access" status item (welcome.js).
-// Hot exit: closing the window, Close Folder and Quit back up unsaved editors on the PC
-// (wb.editors.backupAll, buffer.*) and flush wb.state before the window goes away.
+//   6. Welcome page (Open Folder, Clone, Recent) + "<PC> · phone access" status item (welcome.js),
+//      the place chip and Open Recent (switcher.js).
+// Hot exit: closing the window, a switch, Close Folder and Quit back up unsaved editors on the PC
+// (wb.editors.backupAll, buffer.*) and flush wb.state before the page goes away.
+// For other modules (H1–H4): app.switchTo, app.local / machineId / pcEngineId() / thisEngineId() /
+// thisComputerName() / thisComputerLabel() / os, app.thisComputer (this computer's engine from any
+// window: call / features / on / pickFolder) and app.savedPcFor(engineMachineId).
 // Everything OS-level goes through Tauri invoke (window.__TAURI__, withGlobalTauri). Remote strings are
 // rendered with textContent only.
 
 import { Conn } from './js/conn.js';
+import { windowsPtyOf } from './js/rtlview.js';
+import { store, OS as UA_OS } from './js/ui.js';
 import { createVsState } from './js/vsstate.js';
 import { anyEditorDirty } from './js/editor.js';
 import { createWorkbench } from './js/wb/shell.js';
 import { createVscodeSource } from './js/wb/source-vscode.js';
 import { createWorkspaceSource } from './js/wb/backend.js';
 import { installWelcome, installMachineStatus, noFolderViews, cloneInTerminal, desktopRepoUi } from './js/wb/welcome.js';
-import { pickRemoteFolder, openWorkspace, loadRecent, forgetWorkspace } from './js/wb/folders.js';
+import { pickRemoteFolder, openWorkspace, loadRecent, forgetWorkspace, folderName } from './js/wb/folders.js';
 import {
   newRepository, publishRepository, addGitHubToken, removeGitHubToken, remoteParentPicker, startTerminal, isGitHubUrl,
 } from './js/wb/newrepo.js';
@@ -41,10 +56,14 @@ import {
   MACHINE_RE, pickRoute, tryRoute, routeVerdict, relayHealth, filterRoutes, sameRoutes, httpOrigin,
   isVerifiedRoute, routeLabel, cacheGet, cachePut,
 } from './js/routes.js';
+import { addPlace, PLACES_KEY } from './js/wb/pcs.js';
 import { installWindowFrame } from './winframe.js';
+import { installSwitcher } from './switcher.js';
 
 const APP_VERSION = '0.2.0';
 const SOURCE_KEY = 'termpocket.desktop.source'; // sessionStorage (per window): 'workspace' | 'vscode'
+/** sessionStorage: a switch is reloading the page ({label}: "my-repo on WINDOWS-PC" for the boot text). */
+const SWITCHING_KEY = 'termpocket.desktop.switching';
 const READY_WAIT_MS = 4000;
 const FEATURES_WAIT_MS = 10000;
 /** Features the engine advertises while the file services are connected (PROTOCOL §10.6). */
@@ -65,6 +84,11 @@ const REPROBE_GAP_MS = 15000;
 const TAILSCALE_CHECK_MS = 5 * 60 * 1000;
 /** Short sockets to another PC (relay.share, devices.revoke). */
 const SHORT_CALL_MS = 3000;
+/** app.thisComputer from a window of another PC: wait this long for this computer's engine. */
+const LOCAL_READY_MS = 8000;
+/** … and close that socket after this long without calls or listeners. */
+const LOCAL_IDLE_MS = 120000;
+const LOCAL_NOT_RUNNING = 'TermPocket on this computer is not running yet.';
 
 /** Routes of a machine_connect answer: `routes`, else the M2 `wsUrl` as a typed address. */
 function routesOf(r) {
@@ -127,7 +151,52 @@ async function boot() {
     try { return TAURI.window && TAURI.window.getCurrentWindow ? TAURI.window.getCurrentWindow() : null; } catch { return null; }
   };
 
-  const BOOT = window.__TP_BOOT__ && typeof window.__TP_BOOT__ === 'object' ? window.__TP_BOOT__ : {};
+  // Switch requests from the host (tp-switch {machineId, ws}). Before the workbench exists there is
+  // nothing to save: retarget and reload at once. Afterwards requestSwitch (below) queues them.
+  let onSwitchRequest = null;
+  let earlySwitching = false;
+  const switchListening = listen('tp-switch', (p) => {
+    if (onSwitchRequest) { onSwitchRequest(p); return; }
+    if (earlySwitching || !p || typeof p.machineId !== 'string' || !p.machineId) return;
+    earlySwitching = true;
+    const ws = typeof p.ws === 'string' && WS_RE.test(p.ws) ? p.ws : null;
+    try { sessionStorage.removeItem(SOURCE_KEY); } catch { /* storage unavailable */ }
+    invoke('window_switch', { machineId: p.machineId, ws }).then(() => location.reload(), (err) => {
+      earlySwitching = false;
+      console.warn('[termpocket] window_switch failed', errText(err));
+    });
+  }).catch(() => {});
+
+  // A switch reloaded this page: "Opening my-repo on WINDOWS-PC…" until the workbench is built.
+  try {
+    const s = sessionStorage.getItem(SWITCHING_KEY);
+    if (s) {
+      sessionStorage.removeItem(SWITCHING_KEY);
+      const j = JSON.parse(s);
+      const el = rootEl.querySelector('.tpd-boot-text');
+      if (el && j && typeof j.label === 'string' && j.label) el.textContent = `Opening ${j.label.slice(0, 200)}…`;
+    }
+  } catch { /* storage unavailable */ }
+
+  let BOOT = window.__TP_BOOT__ && typeof window.__TP_BOOT__ === 'object' ? window.__TP_BOOT__ : {};
+  // The boot screen gets the OS's fonts at once (window_boot below carries the same os).
+  if (['mac', 'windows', 'linux'].includes(BOOT.os)) {
+    try { document.documentElement.classList.add(`os-${BOOT.os}`); } catch { /* ignore */ }
+  }
+  if (BOOT.dynamic) {
+    // The window's current target (it changes with every switch; __TP_BOOT__ is the first one).
+    try {
+      // The listener first: the host sends tp-switch only to a page that asked window_boot.
+      await switchListening;
+      const b = await invoke('window_boot');
+      if (b && typeof b === 'object') BOOT = { ...BOOT, ...b };
+    } catch (err) {
+      console.warn('[termpocket] window_boot failed, using the boot script:', errText(err));
+    }
+  }
+  /** 'mac' | 'windows' | 'linux': the host's OS, else the user agent's. */
+  const os = ['mac', 'windows', 'linux'].includes(BOOT.os) ? BOOT.os : (UA_OS === 'mac' || UA_OS === 'linux' ? UA_OS : 'windows');
+  try { document.documentElement.classList.add(`os-${os}`); } catch { /* ignore */ }
   const machineId = typeof BOOT.machineId === 'string' && BOOT.machineId ? BOOT.machineId : 'local';
   const bootWs = typeof BOOT.ws === 'string' && WS_RE.test(BOOT.ws) ? BOOT.ws : null;
   const bootDevice = typeof BOOT.device === 'string' ? BOOT.device.trim().slice(0, 64) : '';
@@ -667,13 +736,27 @@ async function boot() {
     vs,
     version: APP_VERSION,
     desktop: true,
+    /* H2: what this window shows */
+    /** The window shows this computer. */
+    local: machine.local,
+    /** 'local' or the saved PC's id. */
+    machineId,
+    /** 'mac' | 'windows' | 'linux'. */
+    os,
+    /** The shown PC's engine machineId (from its auth), or null. */
+    pcEngineId: () => (conn.info && typeof conn.info.machineId === 'string' && conn.info.machineId ? conn.info.machineId : null),
+    /** This computer's engine machineId (host status), or null. */
+    thisEngineId: () => (hostStatus && typeof hostStatus.machineId === 'string' && hostStatus.machineId ? hostStatus.machineId : null),
+    /** This computer's name (what other devices see). */
+    thisComputerName: () => bootDevice || (hostStatus && typeof hostStatus.hostname === 'string' && hostStatus.hostname ? hostStatus.hostname : '') || 'This computer',
+    thisComputerLabel: () => (os === 'mac' ? 'This Mac' : 'This PC'),
     /** xterm `windowsPty` option derived from the PC's Windows build (better reflow with ConPTY). */
     windowsPty: null,
     setBadge() { /* no tab bar in the desktop app */ },
     noteSysInfo(sysInfo) {
-      if (!sysInfo) return;
-      const m = /(\d+)\.(\d+)\.(\d+)/.exec(String(sysInfo.release || ''));
-      if (m && /win/i.test(String(sysInfo.os || sysInfo.platform || 'windows'))) app.windowsPty = { backend: 'conpty', buildNumber: Number(m[3]) };
+      // Windows only: a Mac's sys.info.os ("Darwin Kernel …") matched the old /win/ test.
+      const w = windowsPtyOf(sysInfo, conn.info && conn.info.platform);
+      if (w) app.windowsPty = w;
     },
     machineName: () => machine.name || (conn.info && conn.info.hostname ? String(conn.info.hostname) : '') || 'This PC',
     openFolder: () => openFolder().catch(report),
@@ -683,6 +766,115 @@ async function boot() {
     publishRepo: (p) => publishRepo(p).catch(report),
   };
   Object.defineProperty(app, 'deviceName', { get: deviceLabel, enumerable: true });
+  /** H3: this computer's own engine, from any window. */
+  app.thisComputer = createThisComputer();
+  /** H4: the saved PC whose engine is `engineMachineId` ({id: 'local', name} for this computer), or null. */
+  app.savedPcFor = async (engineMachineId) => {
+    if (typeof engineMachineId !== 'string' || !engineMachineId) return null;
+    if (engineMachineId === app.thisEngineId()) return { id: 'local', name: app.thisComputerName() };
+    const list = await invoke('machines_list');
+    const m = (Array.isArray(list) ? list : []).find((x) => x && typeof x.id === 'string' && x.machineId === engineMachineId);
+    if (!m) return null;
+    if (m.id === 'local' || m.local === true) return { id: 'local', name: app.thisComputerName() };
+    return { id: m.id, name: String(m.name || '').slice(0, 64) || 'PC' };
+  };
+  /** H1: switch this window to another place (see switchTo). */
+  app.switchTo = (id, ws, hint) => switchTo(id, ws, hint);
+
+  /**
+   * app.thisComputer: in a window of this computer its own connection; in a window of another PC a
+   * second, lazy Conn to this computer's engine (machine_connect {id:'local'}: address and token in
+   * memory only), ready within 8 s or "TermPocket on this computer is not running yet.", closed after
+   * 120 s without calls or listeners and opened again on demand.
+   */
+  function createThisComputer() {
+    const pickLocalFolder = async () => {
+      const p = await invoke('pick_folder');
+      return typeof p === 'string' && p ? p : null;
+    };
+    if (machine.local) {
+      return {
+        call: (m, p, o) => conn.request(m, p || {}, { timeout: (o && o.timeout) || 30000 }),
+        features: async () => features(),
+        on: (ev, fn) => conn.on(ev, fn),
+        pickFolder: () => pickLocalFolder(),
+      };
+    }
+    let lconn = null;
+    let ltoken = null;
+    let starting = null;
+    let idleTimer = 0;
+    let listeners = 0;
+    let inflight = 0;
+    const getConn = () => {
+      if (!lconn) lconn = new Conn({ getToken: () => ltoken, url: 'ws://127.0.0.1/ws', device: bootDevice, client: 'desktop' });
+      return lconn;
+    };
+    function touch() {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        idleTimer = 0;
+        if (listeners > 0 || inflight > 0) { touch(); return; }
+        if (lconn) { try { lconn.stop(); } catch { /* ignore */ } }
+        ltoken = null; // the next call fetches the address and token again and starts the socket
+      }, LOCAL_IDLE_MS);
+    }
+    function ensure() {
+      const c = getConn();
+      touch();
+      if (c.online) return Promise.resolve(c);
+      if (!starting) {
+        starting = (async () => {
+          const r = await invoke('machine_connect', { id: 'local' });
+          const first = routesOf(r)[0];
+          if (!first || !r || !r.token) throw new Error(LOCAL_NOT_RUNNING);
+          const url = String(first.wsUrl);
+          const fresh = ltoken !== String(r.token) || c.url !== url;
+          ltoken = String(r.token);
+          if (fresh || c.status === 'idle') { try { c.stop(); } catch { /* ignore */ } c.url = url; c.start(); }
+          else if (!c.online) c.reconnectNow();
+          const ok = await new Promise((resolve) => {
+            if (c.online) { resolve(true); return; }
+            const t = setTimeout(() => { off(); resolve(false); }, LOCAL_READY_MS);
+            const off = c.on('ready', () => { clearTimeout(t); off(); resolve(true); });
+          });
+          if (!ok) throw new Error(LOCAL_NOT_RUNNING);
+          return c;
+        })().finally(() => { starting = null; });
+      }
+      return starting;
+    }
+    return {
+      async call(m, p, o) {
+        inflight++;
+        try {
+          const c = await ensure();
+          return await c.request(m, p || {}, { timeout: (o && o.timeout) || 30000 });
+        } finally {
+          inflight--;
+          touch();
+        }
+      },
+      async features() {
+        const c = await ensure();
+        return c.info && Array.isArray(c.info.features) ? c.info.features.slice() : [];
+      },
+      on(ev, fn) {
+        const off = getConn().on(ev, fn);
+        listeners++;
+        ensure().catch((err) => console.warn('[termpocket] this computer:', errText(err)));
+        let done = false;
+        return () => {
+          if (done) return;
+          done = true;
+          listeners--;
+          try { off(); } catch { /* ignore */ }
+          touch();
+        };
+      },
+      pickFolder: () => pickLocalFolder(),
+    };
+  }
   // Upload / Get (M4 §12.0): the key API in every window (the UI manages keys only in windows of this
   // computer; the host enforces it), the other PCs for "Get directly" only in windows of this computer.
   app.syncKey = syncKey;
@@ -728,21 +920,26 @@ async function boot() {
     return pickRemoteFolder({ conn, quickPick: (items, o) => wb.quickPick(items, o), notify: (m, o) => wb.notify(m, o) });
   }
 
+  /** Open Folder… of the PC this window shows; the window then switches to it. */
   async function openFolder() {
     if (!canOpenFolder()) { if (wb) wb.notify(NO_SERVICES, { severity: 'info' }); return; }
     if (machine.local) {
-      const p = await invoke('pick_folder');
-      if (typeof p !== 'string' || !p) return;
-      const opened = await invoke('folder_open', { path: p });
-      // A window without a folder is replaced by the folder's window (unless that is this one).
-      if (!info && !(opened && opened.ws && opened.ws === bootWs)) closeThisWindow();
+      await openLocalFolder();
       return;
     }
     const path = await pickRemoteFolder({ conn, quickPick: (items, o) => wb.quickPick(items, o), notify: (m, o) => wb.notify(m, o) });
     if (!path) return;
     const opened = await openWorkspace(conn, path);
     if (!opened || typeof opened.ws !== 'string') throw new Error('The PC did not open that folder.');
-    await invoke('window_open', { machineId, ws: opened.ws });
+    await switchTo(machineId, opened.ws, { name: opened.name || folderName(path) });
+  }
+  /** Open Folder on This Mac / This PC… (from any window): the native dialog, then switch to it. */
+  async function openLocalFolder() {
+    const p = await invoke('pick_folder');
+    if (typeof p !== 'string' || !p) return;
+    const opened = await invoke('folder_open', { path: p });
+    if (!opened || typeof opened.ws !== 'string') throw new Error('This computer did not open that folder.');
+    await switchTo('local', opened.ws, { name: opened.name || folderName(p), pcName: app.thisComputerName() });
   }
 
   function cloneRepo() {
@@ -766,14 +963,15 @@ async function boot() {
     if (!isGitHubUrl(url)) return Promise.resolve();
     return invoke('plugin:opener|open_url', { url });
   }
-  /** The new repository's folder: in its own window (this window goes when it has no folder). */
+  /** The new repository's folder: this window switches to it. */
   async function openNewRepo({ ws, path }) {
     if (machine.local) {
       const opened = await invoke('folder_open', { path: String(path) });
-      if (!info && !(opened && opened.ws && opened.ws === bootWs)) closeThisWindow();
+      if (!opened || typeof opened.ws !== 'string') throw new Error('This computer did not open that folder.');
+      await switchTo('local', opened.ws, { name: opened.name || folderName(String(path)) });
       return;
     }
-    await invoke('window_open', { machineId, ws: String(ws) });
+    await switchTo(machineId, String(ws), { name: folderName(String(path || '')) });
   }
   /** New Repository…: a folder of the PC with git init, start files, a first commit, maybe GitHub. */
   function newRepo() {
@@ -826,9 +1024,17 @@ async function boot() {
     machineDelete: (id) => invoke('machine_delete', { id }),
     /** {wsUrl, routes, token, name, machineId}; `probe` leaves "recently used" alone (D20). */
     machineConnect: (id, o) => invoke('machine_connect', o && o.probe ? { id, probe: true } : { id }),
-    openWindow: (id, ws) => invoke('window_open', { machineId: id, ws: typeof ws === 'string' && ws ? ws : null }),
+    /** Switch this window to a PC (and folder): one window (app.switchTo). */
+    openWindow: (id, ws) => switchTo(id, typeof ws === 'string' && ws ? ws : null),
     openFolder,
-    openWorkspace: (ws) => invoke('window_open', { machineId, ws: String(ws) }),
+    openLocalFolder,
+    openWorkspace: (ws) => switchTo(machineId, String(ws)),
+    /** This window shows a folder. */
+    hasFolder: () => !!info,
+    /** The place this window shows: {machineId, ws, name, path, pcName}. */
+    place: () => currentPlace(),
+    /** Add a PC… (Welcome › PCs). */
+    addPc: () => { if (welcomeApi && welcomeApi.addPc) welcomeApi.addPc(); },
     recent: () => loadRecent(conn),
     forget: (ws) => forgetWorkspace(conn, ws),
     pickFolder,
@@ -859,10 +1065,18 @@ async function boot() {
     source,
     defaultView: 'scm',
     onSettings: () => wb.commands.run('workbench.action.openWelcome'),
+    // Side bar and panel layout per place, on this device (shell.js).
+    placeKey: `${machineId}/${info ? bootWs : '-'}`,
   });
   wb.show();
   welcomeApi = installWelcome(wb, bridge);
+  try { installSwitcher({ wb, app, bridge, invoke }); } catch (err) { console.warn('[termpocket] switcher', err); }
   for (const [message, opts] of early.splice(0)) wb.notify(message, opts);
+  // This place opened: first in the switcher's Recent (again once the PC's name is known).
+  if (!bootWs || info) {
+    rememberPlace();
+    if (!machine.name) conn.on('ready', () => rememberPlace());
+  }
 
   if (folderError) wb.notify(`This folder could not be opened: ${folderError}`, { severity: 'error' });
   else if (info && info.missing) {
@@ -953,10 +1167,91 @@ async function boot() {
       try { await w.close(); } catch (e) { report(e); }
     }
   }
-  function closeThisWindow() {
+  function focusWindow() {
     const w = currentWindow();
-    Promise.resolve().then(() => (w ? w.close() : window.close())).catch(report);
+    if (w && typeof w.setFocus === 'function') Promise.resolve(w.setFocus()).catch(() => {});
   }
+
+  /* ------------------------------------------------------------ places and the switch (H1) */
+  /** The place this window shows: {machineId, ws, name, path, pcName}. */
+  function currentPlace() {
+    const path = info && Array.isArray(info.roots) && typeof info.roots[0] === 'string' ? info.roots[0] : '';
+    return {
+      machineId,
+      ws: info ? bootWs : null,
+      name: info ? String(info.name || '') || folderName(path) : '',
+      path,
+      pcName: machine.name || (machine.local ? app.thisComputerName() : ''),
+    };
+  }
+  /** This place first in the per-device MRU (localStorage termpocket.places.v1, switcher.js). */
+  function rememberPlace() {
+    try { store.set(PLACES_KEY, addPlace(store.get(PLACES_KEY, []), currentPlace())); } catch { /* storage unavailable */ }
+  }
+  /** "my-repo on WINDOWS-PC" (the boot text of the page a switch loads). */
+  function switchLabel(target, hint) {
+    const h0 = hint && typeof hint === 'object' ? hint : {};
+    const mru = store.get(PLACES_KEY, []);
+    const hit = Array.isArray(mru) ? mru.find((p) => p && p.machineId === target.machineId && (p.ws || null) === target.ws) : null;
+    const pc = String(h0.pcName || (hit && hit.pcName) || (target.machineId === machineId ? machine.name : '')
+      || (target.machineId === 'local' ? app.thisComputerName() : '')).trim();
+    const name = target.ws ? String(h0.name || (hit && hit.name) || '').trim() : '';
+    if (name && pc) return `${name} on ${pc}`;
+    return name || pc || 'TermPocket';
+  }
+
+  let switching = false;
+  let queuedSwitch = null;
+  let queueTimer = 0;
+  /**
+   * Switch this window in place to `id` ('local' or a saved PC) and `ws` (null: that PC's Welcome).
+   * Unsaved editors are backed up on the PC first, else Save All / Don't Save / Cancel. Resolves false
+   * when cancelled (or it failed); otherwise the page reloads. hint {name, pcName}: the boot text.
+   */
+  async function switchTo(id, ws, hint) {
+    const target = { machineId: String(id || ''), ws: typeof ws === 'string' && WS_RE.test(ws) ? ws : null };
+    if (!target.machineId) return false;
+    if (target.machineId === machine.id && target.ws === (info ? bootWs : null)) { focusWindow(); return true; }
+    if (switching || leaving) return false;
+    switching = true;
+    try {
+      if (wb && !(await readyToClose(3000))) return false;
+      if (wb) await flushState(1500);
+      rememberPlace();
+      try {
+        sessionStorage.removeItem(SOURCE_KEY); // a new place starts on the workspace source
+        sessionStorage.setItem(SWITCHING_KEY, JSON.stringify({ label: switchLabel(target, hint) }));
+      } catch { /* storage unavailable */ }
+      await invoke('window_switch', { machineId: target.machineId, ws: target.ws });
+      leaving = true;
+      location.reload(); // terminals only detach: they keep running on their PCs
+      return true;
+    } catch (err) {
+      try { sessionStorage.removeItem(SWITCHING_KEY); } catch { /* storage unavailable */ }
+      report(err);
+      return false;
+    } finally {
+      switching = false;
+      if (!leaving) drainSwitch();
+    }
+  }
+  /** tp-switch from the host: queued while a switch or a dialog is open (the newest wins). */
+  function requestSwitch(p) {
+    if (!p || typeof p !== 'object' || typeof p.machineId !== 'string' || !p.machineId) return;
+    queuedSwitch = { machineId: p.machineId, ws: typeof p.ws === 'string' ? p.ws : null };
+    drainSwitch();
+  }
+  function drainSwitch() {
+    if (!queuedSwitch || switching || leaving) return;
+    if (document.querySelector('.wb-dialog')) {
+      if (!queueTimer) queueTimer = setTimeout(() => { queueTimer = 0; drainSwitch(); }, 500);
+      return;
+    }
+    const p = queuedSwitch;
+    queuedSwitch = null;
+    switchTo(p.machineId, p.ws);
+  }
+  onSwitchRequest = requestSwitch;
   /** Quit (tray or menu): the host stops the engine right after; back up first (≤ timeoutMs). */
   function prepareQuit(timeoutMs) {
     if (!wb) return Promise.resolve();
@@ -979,7 +1274,6 @@ async function boot() {
 
   /* ------------------------------------------------------------ commands */
   const reg = (id, title, fn, o) => { try { wb.commands.register(id, title, fn, o); } catch (err) { console.warn('[termpocket] command', id, err); } };
-  reg('termpocket.newWindow', 'New Window', () => bridge.openWindow(machineId), { category: 'File', keybinding: 'ctrl+shift+n' });
   reg('workbench.action.files.openFolder', 'Open Folder...', () => run(openFolder()), { category: 'File' });
   installOpenFolderChord();
   reg('termpocket.cloneRepository', 'Clone Repository...', () => run(cloneRepo()), { category: 'Git' });
@@ -995,12 +1289,8 @@ async function boot() {
   if (sourceKind === 'workspace') reg('termpocket.openThroughVscode', 'Open through a VS Code Window...', () => switchSource('vscode'), { category: 'File' });
   else reg('termpocket.useWorkspaceSource', 'Back to This PC (Folders and Terminals)', () => switchSource('workspace'), { category: 'File' });
   if (info) {
-    reg('workbench.action.closeFolder', 'Close Folder', async () => {
-      if (!(await readyToClose(3000))) return;
-      await flushState(2000);
-      await invoke('window_open', { machineId, ws: null });
-      await destroyThisWindow();
-    }, { category: 'File' });
+    // This PC's Welcome in this window (switchTo backs up unsaved editors first).
+    reg('workbench.action.closeFolder', 'Close Folder', () => switchTo(machine.id, null), { category: 'File' });
   }
   if (machine.local) reg('termpocket.pairDevice', 'Pair a Device...', () => pairDevice().catch(report), { category: 'TermPocket' });
   reg('termpocket.closeWindow', 'Close Window', async () => {
@@ -1081,6 +1371,7 @@ async function boot() {
  * WebView2 / WKWebView browser shortcuts must not reload, print, open a find bar or navigate the
  * editor window (the Rust side also turns off WebView2's accelerator keys). Bubbling phase: the
  * workbench, Monaco and xterm handle their keys first (xterm stops the ones it sends to the shell).
+ * ⌘ counts as Ctrl here (macOS); Ctrl+R / ⌘R never reloads (it is Open Recent, switcher.js).
  */
 function installBrowserKeyGuard() {
   const BLOCK = new Set([

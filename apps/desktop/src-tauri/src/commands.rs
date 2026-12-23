@@ -1,7 +1,8 @@
 //! The commands the editor windows call through `window.__TAURI__.core.invoke`.
 //!
 //! Saved PCs and their pairing tokens (OS keychain), connecting a window to a machine, the host
-//! status, windows, the folder dialog, opening a folder of this PC (the file services) and
+//! status, the editor window (one window, switched in place: `window_open`, `window_switch`,
+//! `window_boot`), the folder dialog, opening a folder of this PC (the file services) and
 //! revealing its files, start at login, the legacy migration, the Upload/Get sync key (OS
 //! keychain; windows of this computer only) and quitting.
 
@@ -220,20 +221,48 @@ fn check_ws(ws: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Focuses the window of this machine (and workspace), or opens one.
+/// A target a window may show: This PC or a saved PC id, and a workspace id.
+fn check_target(machine_id: &str, ws: Option<&str>) -> Result<(), String> {
+    if machine_id != LOCAL_ID {
+        machines::check_id(machine_id)?;
+    }
+    if let Some(ws) = ws {
+        check_ws(ws)?;
+    }
+    Ok(())
+}
+
+/// Shows this machine (and workspace) in the editor window: focuses it, switches it in place, or
+/// opens it.
 #[tauri::command]
 pub async fn window_open(
     app: AppHandle,
     machine_id: String,
     ws: Option<String>,
 ) -> Result<(), String> {
-    if machine_id != LOCAL_ID {
-        machines::check_id(&machine_id)?;
-    }
-    if let Some(ws) = &ws {
-        check_ws(ws)?;
-    }
+    check_target(&machine_id, ws.as_deref())?;
     crate::wins::open(&app, &machine_id, ws.as_deref())
+}
+
+/// Retargets the calling window (`wb-main`) before it reloads itself (one-window switch).
+#[tauri::command]
+pub async fn window_switch(
+    app: AppHandle,
+    window: WebviewWindow,
+    machine_id: String,
+    ws: Option<String>,
+) -> Result<(), String> {
+    check_target(&machine_id, ws.as_deref())?;
+    crate::wins::retarget(&app, window.label(), &machine_id, ws.as_deref())
+}
+
+/// The calling window's target and boot data (asked once per page load).
+#[tauri::command]
+pub async fn window_boot(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<crate::wins::Boot, String> {
+    crate::wins::boot(&app, window.label())
 }
 
 /// "Pair a device…": the engine's loopback pairing page (QR code) in its own window.
@@ -253,20 +282,19 @@ pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
-/// Opens (or focuses) the window of this PC's folder `path` (from pick_folder).
+/// Opens this PC's folder `path` (from pick_folder) in the file services: its workspace id and
+/// name. The page switches the window to it.
 #[tauri::command]
 pub async fn folder_open(app: AppHandle, path: String) -> Result<FolderOpened, String> {
     if path.trim().is_empty() {
         return Err("No folder was given".into());
     }
-    let handle = app.clone();
     let job = move || {
-        let host = handle.state::<Host>();
+        let host = app.state::<Host>();
         let opened = crate::open_in_services(&host, Path::new(&path), FOLDER_WAIT);
         opened.map_err(crate::OpenError::message)
     };
     let opened = run_blocking(job).await??;
-    crate::wins::open(&app, LOCAL_ID, Some(&opened.ws))?;
     Ok(FolderOpened {
         ws: opened.ws,
         name: opened.name,
