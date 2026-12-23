@@ -30,7 +30,8 @@ import { createVscodeSource } from './source-vscode.js';
  * HOOK POINT (builder C): optional workbench modules, loaded in this order. Each module is
  * `web/js/wb/<name>.js` exporting `register(wb)`. A missing or failing module is skipped.
  * ==================================================================================== */
-export const C_MODULES = ['palette', 'statusbar', 'problems', 'panel', 'wbterminal', 'scm', 'search'];
+// The Problems panel is left out on purpose (the user asked for a panel with Terminal only).
+export const C_MODULES = ['palette', 'statusbar', 'panel', 'wbterminal', 'scm', 'search'];
 
 const SIDEBAR_MIN = 170;
 const PANEL_MIN = 80;

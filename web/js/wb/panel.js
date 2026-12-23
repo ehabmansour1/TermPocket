@@ -1,5 +1,5 @@
 // Builder C's workbench parts, registered on the shell (shell.js) in VS Code's order:
-//   panel views  PROBLEMS (problems.js) · TERMINAL (wbterminal.js)
+//   panel views  TERMINAL (wbterminal.js); the PROBLEMS panel is left out on purpose
 //   quick input  Command Palette / Quick Open / Go to Line (palette.js)
 //   side bar     SEARCH (search.js) · SOURCE CONTROL (scm.js)
 //   status bar   remote, branch/sync, problems, Ln/Col, indentation, encoding, EOL, language, bell
@@ -9,7 +9,6 @@
 // the shell) down.
 
 import { ensureCss } from './c-common.js';
-import { register as registerProblems } from './problems.js';
 import { register as registerTerminal } from './wbterminal.js';
 import { register as registerPalette } from './palette.js';
 import { register as registerScm } from './scm.js';
@@ -25,11 +24,10 @@ function guarded(name, fn, wb) {
   }
 }
 
-/** Panel views: PROBLEMS and TERMINAL. */
+/** Panel views: TERMINAL (there is no PROBLEMS panel). */
 export function register(wb) {
   ensureCss();
   return {
-    problems: guarded('problems', registerProblems, wb),
     terminal: guarded('terminal', registerTerminal, wb),
   };
 }

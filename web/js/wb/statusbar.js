@@ -9,7 +9,6 @@
 // through loadSyncLib so the PWA never imports it); hidden without the feature or the sync key.
 
 import { ensureCss, useShell, languageName, registerCommand, once, appOn, loadSyncLib } from './c-common.js';
-import { problemsModel } from './problems.js';
 import { gitModel } from './scm.js';
 
 /** Text from the PC with "$(" broken up, so the shell's "$(icon)" label parser shows it as is. */
@@ -25,7 +24,6 @@ function registerImpl(wb) {
   ensureCss();
   useShell(wb);
   const conn = wb.app.conn;
-  const problems = problemsModel(wb);
   const git = gitModel(wb);
   const items = {};
   const add = (spec) => {
@@ -53,10 +51,6 @@ function registerImpl(wb) {
       run('workbench.view.scm');
       try { if (wb.commands && typeof wb.commands.has === 'function' && wb.commands.has('termpocket.scm.revealStream')) run('termpocket.scm.revealStream'); } catch { /* ignore */ }
     },
-  });
-  items.problems = add({
-    id: 'status.problems', side: 'left', order: 20, text: '$(error) 0  $(warning) 0', tooltip: 'No Problems',
-    onClick: () => { try { wb.panel.toggle('problems'); } catch { /* ignore */ } },
   });
 
   /* ---------------------------------------------------------- right */
@@ -185,18 +179,6 @@ function registerImpl(wb) {
     renderSync();
   }).catch((err) => console.warn('[wb] Upload/Get status item', err));
 
-  function renderProblems() {
-    const c = problems.counts();
-    const parts = [];
-    if (c.errors) parts.push(`Errors: ${c.errors}`);
-    if (c.warnings) parts.push(`Warnings: ${c.warnings}`);
-    if (c.infos) parts.push(`Infos: ${c.infos}`);
-    items.problems.set({
-      text: `$(error) ${c.errors}  $(warning) ${c.warnings}${c.infos ? `  $(info) ${c.infos}` : ''}`,
-      tooltip: parts.length ? parts.join(', ') : 'No Problems',
-    });
-  }
-
   function renderEditor(a = safeActive()) {
     if (!a || !a.path) {
       for (const k of ['disk', 'position', 'indent', 'encoding', 'eol', 'language']) items[k].set({ text: '' });
@@ -234,7 +216,6 @@ function registerImpl(wb) {
     }).catch(() => {});
   }
 
-  problems.on(renderProblems);
   git.on(renderGit);
   appOn(wb, conn, 'status', renderRemote);
   appOn(wb, conn, 'ready', renderRemote);
@@ -246,7 +227,6 @@ function registerImpl(wb) {
   try { if (typeof ed.onCursorChange === 'function') ed.onCursorChange(() => renderEditor()); } catch { /* ignore */ }
 
   renderRemote();
-  renderProblems();
   renderGit();
   renderEditor();
 
