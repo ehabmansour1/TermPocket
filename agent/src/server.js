@@ -1,8 +1,10 @@
-// HTTP + WebSocket server (PROTOCOL.md §1–§4, §7).
+// HTTP + WebSocket server (PROTOCOL.md §1–§4, §7, §10.13).
 //
 //  * static files from ../../web (resolved relative to this module), /healthz, loopback-only /pair
-//  * WebSocket upgrade routing: /ws (phones) and /vscode (extension windows)
-//  * first-message auth (10 s), constant-time token compare, per-IP failed-auth rate limit (4429)
+//  * WebSocket upgrade routing: /ws (phones, laptops, the desktop app) and /vscode (extension windows)
+//  * first-message auth (10 s) with a device token or the master token, or the pre-auth `pair.exchange`;
+//    constant-time compares, per-IP failed-auth rate limit (4429)
+//  * devices.* / pair.* methods (this PC's own clients decide), device.connected / devices.changed events
 //  * ws ping every 25 s, phone `client` objects (§7), merged dispatch table, onClientClose fan-out
 
 import http from 'node:http';
@@ -17,6 +19,10 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { makeConn, parseFrame } from './rpc.js';
 import { DEMO_IDENTITY, isDemo } from './demo.js';
 import { createSelftestMarkers, monitorAsset, MONITOR_CSP, readMonitorFile, redactSecrets, runSelftest } from './monitor.js';
+import { cleanDevice, codedError, createDeviceStore, DEVICE_TOKEN_RE } from './devices.js';
+import { createPairing, E_PAIR_GONE, escapeHtml, normalizeCode, qrSvg } from './pairing.js';
+
+export { cleanDevice, qrSvg };
 
 const require = createRequire(import.meta.url);
 const pkg = require('../package.json');
@@ -32,7 +38,14 @@ const MAX_PAYLOAD = 16 * 1024 * 1024;
 const RATE_LIMIT = { max: 10, windowMs: 10 * 60_000 };
 
 export const CLOSE_UNAUTHORIZED = 4401;
+export const CLOSE_DENIED = 4403;
 export const CLOSE_RATE_LIMITED = 4429;
+/** Close reason for master-token sockets of other devices while legacy pairing is off. */
+export const LEGACY_OFF = 'legacy pairing turned off';
+/** A `pair.exchange` socket may wait this long for the user's answer (the request itself expires at 120 s). */
+const EXCHANGE_TIMEOUT_MS = 130_000;
+/** `device.connected` at most once per device per this long. */
+const CONNECTED_EVENT_MS = 10 * 60_000;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -164,11 +177,17 @@ export function isDirectLoopbackNoProxy(req) {
 }
 
 /**
- * How a phone socket reached the agent: "relay" when the loopback relay bridge opened it (it marks its
- * local sockets with `X-TermPocket-Via: relay`; the header only counts from a loopback peer), else "direct".
+ * How a phone socket reached the agent (a label only: authority depends on the trusted-local test alone):
+ * "relay" when the loopback relay bridge opened it (it marks its local sockets with `X-TermPocket-Via: relay`;
+ * the header only counts from a loopback peer), "tailscale" for a loopback peer with a `Tailscale-User-Login`
+ * header (tailscale serve) or a `Host` ending in .ts.net, else "direct".
  */
 export function phoneVia(req) {
-  return isLoopback(req.socket?.remoteAddress) && String(req.headers['x-termpocket-via'] ?? '').toLowerCase() === 'relay' ? 'relay' : 'direct';
+  const loopback = isLoopback(req.socket?.remoteAddress);
+  if (loopback && String(req.headers['x-termpocket-via'] ?? '').toLowerCase() === 'relay') return 'relay';
+  if (loopback && req.headers['tailscale-user-login'] !== undefined) return 'tailscale';
+  const host = parseHostHeader(req.headers.host);
+  return host && host.hostname.endsWith('.ts.net') ? 'tailscale' : 'direct';
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -262,6 +281,10 @@ export function createHostPolicy({ config, hostname = os.hostname() } = {}) {
   return {
     isAllowedHostname,
     configuredHosts,
+    /** Forget the cached relay host (relay.set wrote a new relay.json: its name is accepted at once). */
+    invalidate() {
+      relayCache = { at: 0, hosts: [] };
+    },
     /** Every HTTP request and upgrade: the Host header must name this agent → parsed host, or null. */
     checkHost(req) {
       const h = parseHostHeader(req.headers.host);
@@ -333,33 +356,6 @@ function proofMatches(expected, given) {
 
 const NONCE_RE = /^[A-Za-z0-9_-]{22,128}$/;
 
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-}
-
-/** Render a QR code as an SVG string using qrcode-terminal's bundled encoder (no extra deps). */
-export function qrSvg(text) {
-  try {
-    const QRCode = require('qrcode-terminal/vendor/QRCode');
-    const QRErrorCorrectLevel = require('qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel');
-    const qr = new QRCode(-1, QRErrorCorrectLevel.M);
-    qr.addData(text);
-    qr.make();
-    const n = qr.getModuleCount();
-    const quiet = 4;
-    const size = n + quiet * 2;
-    let d = '';
-    for (let r = 0; r < n; r++) {
-      for (let c = 0; c < n; c++) {
-        if (qr.isDark(r, c)) d += `M${c + quiet} ${r + quiet}h1v1h-1z`;
-      }
-    }
-    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" shape-rendering="crispEdges" width="280" height="280"><rect width="${size}" height="${size}" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
-  } catch {
-    return '';
-  }
-}
-
 /** Base URL used for the pairing link (§1). */
 export function publicBaseUrl(config, port = config.port) {
   if (config.publicUrl) return String(config.publicUrl).replace(/\/+$/, '');
@@ -373,7 +369,8 @@ export function pairingLink(config, port) {
   return `${publicBaseUrl(config, port)}/#token=${encodeURIComponent(config.token)}`;
 }
 
-function pairPage(link) {
+/** The standalone agent's /pair page (legacy pairing: the master token as a link and QR code). */
+function pairPage(link, { legacyEnabled = true } = {}) {
   const svg = qrSvg(link);
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -392,8 +389,8 @@ function pairPage(link) {
 <p>Scan this code with your phone's camera (the phone must be on your Tailscale network), or open the link below.</p>
 ${svg ? `<div class="qr">${svg}</div>` : ''}
 <code>${escapeHtml(link)}</code>
-<p class="note">This page is only served to direct requests from this PC. Anyone with this link can control this PC — keep it private.
-To revoke access, delete the "token" line from config.json and restart the agent.</p>
+${legacyEnabled ? '' : '<p class="note">Legacy pairing is turned off on this PC: pair with a code from the TermPocket app.</p>\n'}<p class="note">This page is only served to direct requests from this PC. Anyone with this link can control this PC — keep it private.
+Revoke devices on the Welcome page › Devices, or turn legacy pairing off.</p>
 </main></body></html>`;
 }
 
@@ -458,6 +455,13 @@ function createAuthLimiter({ max, windowMs }) {
  * @param {object} [opts.monitor]         sources for GET /status (all optional; also settable later on
  *                                        `server.monitor`): {log(), relay(), helper(), relayConfigured,
  *                                        startedAt, secrets(), selftestBudgetMs}
+ * @param {object} [opts.devices]         device store (devices.js); default: memory only
+ * @param {object} [opts.pairing]         pairing (pairing.js); default: one without relay/managed hooks
+ * @param {'code'|'legacy'} [opts.pairingMode]  what GET /pair shows: a pairing code (desktop app) or the
+ *                                        master-token link (the standalone agent)
+ * @param {() => object[]} [opts.routes]  [{kind, url}] origins this PC can be reached on (auth result)
+ * @param {(d: {id, name, kind, via}) => void} [opts.onDeviceConnected]  managed `device.connected` line
+ * @param {() => number} [opts.now]       clock of the device.connected de-duplication (tests)
  */
 export function createAgentServer({
   config,
@@ -471,14 +475,46 @@ export function createAgentServer({
   maxPayload = MAX_PAYLOAD,
   hostPolicy = null,
   monitor = {},
+  devices: devicesOpt = null,
+  pairing: pairingOpt = null,
+  pairingMode = 'legacy',
+  routes = () => [],
+  onDeviceConnected = null,
+  now = Date.now,
 } = {}) {
   if (!config || typeof config.token !== 'string') throw new Error('createAgentServer: config with token required');
   const logger = log ?? { info() {}, warn() {}, error() {}, debug() {} };
   const root = path.resolve(webRoot);
   const sets = handlerSets.filter(Boolean);
 
-  // Merged dispatch table (later sets do not silently override earlier ones).
+  /** Origins this PC can be reached on (a throwing source never breaks auth). */
+  const routeList = () => {
+    try {
+      const r = typeof routes === 'function' ? routes() : [];
+      return Array.isArray(r) ? r : [];
+    } catch (err) {
+      logger.debug(`routes source failed: ${err.message}`);
+      return [];
+    }
+  };
+  // Stores this server created itself are disposed with it; the caller's are not.
+  const devices = devicesOpt ?? createDeviceStore({ file: null, log: logger });
+  const pairing =
+    pairingOpt ??
+    createPairing({
+      devices,
+      log: logger,
+      hostname: os.hostname(),
+      machineId: typeof config.machineId === 'string' && config.machineId ? config.machineId : null,
+      routes: routeList,
+      onLocalEvent: (ev, p) => notifyLocal(ev, p),
+    });
+  const owned = [devicesOpt ? null : devices, pairingOpt ? null : pairing].filter(Boolean);
+
+  // Merged dispatch table (later sets do not silently override earlier ones). The devices.* / pair.*
+  // methods come first: they check local / self themselves (deviceMethods below).
   const methods = Object.create(null);
+  for (const [name, fn] of Object.entries(createDeviceMethods())) methods[name] = fn;
   for (const set of sets) {
     for (const [name, fn] of Object.entries(set.methods ?? {})) {
       if (typeof fn !== 'function') continue;
@@ -504,6 +540,7 @@ export function createAgentServer({
   if (methods['sys.info']) baseFeatures.push('sys');
   if (methods['screen.start']) baseFeatures.push('screen');
   if (methods['input.mouse']) baseFeatures.push('input');
+  baseFeatures.push('devices');
   /** The base features plus the dynamic ones of the sets (`fs git workspace state buffer` while the services pipe is up). */
   const allFeatures = () => [...baseFeatures, ...sets.flatMap((s) => (typeof s.features === 'function' ? s.features() : []))];
 
@@ -524,6 +561,14 @@ export function createAgentServer({
   let nextClientId = 1;
   const sockets = new Set();
   let closing = false;
+  /** Authenticated /vscode connections: {conn, local} (legacy off closes the non-local ones). */
+  const vscodeConns = new Set();
+  /** device.connected de-duplication: deviceId (or `legacy:<ip>`) → time of the last event. */
+  const connectedAt = new Map();
+  let devicesChangedTimer = null;
+
+  /** This PC itself (D7): a direct loopback peer, no proxy header at all, and a loopback Host. */
+  const trustedLocal = (req) => isDirectLoopbackNoProxy(req) && policy.isLoopbackHost(req);
 
   // Monitor state (GET /status).
   const monitorSources = monitor ?? {};
@@ -593,8 +638,20 @@ export function createAgentServer({
 
     if (pathname === '/pair' || pathname === '/pair/') {
       if (!isDirectLocalRequest(req) || !policy.isLoopbackHost(req)) return sendText(res, 404, 'Not Found');
+      if (pairingMode === 'code') {
+        // `?new=1` changes state (a new code; the oldest of three is dropped): a page of another site in this
+        // PC's browser must not be able to keep voiding the code on screen (<img src="http://127.0.0.1:…/pair?new=1">).
+        const site = req.headers['sec-fetch-site'];
+        if (site !== undefined && site !== 'same-origin' && site !== 'none') return sendText(res, 403, 'Forbidden');
+        const session = pairing.pageSession({ fresh: url.searchParams.get('new') === '1' });
+        const html = pairing.renderPage(session, { legacyEnabled: devices.legacyEnabled() });
+        return sendText(res, 200, html, 'text/html; charset=utf-8', {
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        });
+      }
       const link = pairingLink(config, boundPort());
-      return sendText(res, 200, pairPage(link), 'text/html; charset=utf-8', { 'Cache-Control': 'no-store' });
+      return sendText(res, 200, pairPage(link, { legacyEnabled: devices.legacyEnabled() }), 'text/html; charset=utf-8', { 'Cache-Control': 'no-store' });
     }
 
     return serveStatic(req, res, pathname);
@@ -725,6 +782,8 @@ export function createAgentServer({
       id: client.num,
       ip: client.remote,
       client: client.clientName,
+      device: client.device,
+      deviceId: client.deviceId,
       via: client.via,
       connectedAt: client.connectedAt,
       attached: [],
@@ -798,6 +857,7 @@ export function createAgentServer({
         rateLimitedIps: limiter.blockedCount(),
         lastAuthFailure: security.lastAuthFailure ? { ...security.lastAuthFailure } : null,
       },
+      devices: { count: devices.list().length, legacyEnabled: devices.legacyEnabled(), pending: pairing.pending().length },
       log: Array.isArray(log) ? log.slice(-200) : [],
     };
   }
@@ -923,6 +983,8 @@ export function createAgentServer({
     ws.once('close', () => sockets.delete(ws));
 
     const limitKey = rateLimitKey(req, kind);
+    /** This PC itself (D7): direct loopback, no proxy header, loopback Host. */
+    const local = trustedLocal(req);
     const refuseIfBlocked = () => {
       if (!limiter.isBlocked(limitKey)) return false;
       logger.warn(`auth: ${kind} connection from ${remote} refused (rate limited)`);
@@ -930,6 +992,14 @@ export function createAgentServer({
       return true;
     };
     if (refuseIfBlocked()) return;
+
+    // /vscode can create terminals: while legacy pairing is off, the master token opens it for this PC only
+    // (no failure counted: nothing was guessed).
+    if (kind === 'vscode' && !local && !devices.legacyEnabled()) {
+      logger.warn(`auth: vscode connection from ${remote} refused (legacy pairing is off: /vscode is for this PC only)`);
+      ws.close(CLOSE_UNAUTHORIZED, LEGACY_OFF);
+      return;
+    }
 
     // One deadline for the whole handshake (a /vscode challenge round trip included).
     const timer = setTimeout(() => {
@@ -939,9 +1009,16 @@ export function createAgentServer({
     }, authTimeoutMs);
     ws.once('close', () => clearTimeout(timer));
 
-    const expectedMethod = kind === 'phone' ? 'auth' : 'hello';
+    /** Allowed first requests: phones `auth` or the pre-auth `pair.exchange`; /vscode `hello`. */
+    const firstMethods = kind === 'phone' ? ['auth', 'pair.exchange'] : ['hello'];
     /** Set after a /vscode `hello.challenge`: {clientNonce, serverNonce}; `hello` must then carry a proof. */
     let challenge = null;
+
+    function recordFailure() {
+      limiter.recordFailure(limitKey);
+      security.authFailures += 1;
+      security.lastAuthFailure = { ip: remote, at: Date.now() };
+    }
 
     function onFirst(data, isBinary) {
       ws.isAlive = true;
@@ -964,9 +1041,10 @@ export function createAgentServer({
       }
       ws.off('message', onFirst);
       clearTimeout(timer);
-      if (!msg || msg.t !== 'req' || msg.m !== expectedMethod) {
-        if (msg?.t === 'req') ws.send(JSON.stringify({ t: 'res', id: msg.id, ok: false, e: `first message must be ${expectedMethod}` }));
-        logger.info(`auth: ${kind} ${remote} sent no ${expectedMethod} request`);
+      if (!msg || msg.t !== 'req' || !firstMethods.includes(msg.m)) {
+        const want = firstMethods.join(' or ');
+        if (msg?.t === 'req') ws.send(JSON.stringify({ t: 'res', id: msg.id, ok: false, e: `first message must be ${want}` }));
+        logger.info(`auth: ${kind} ${remote} sent no ${want} request`);
         ws.close(CLOSE_UNAUTHORIZED, 'unauthorized');
         return;
       }
@@ -974,32 +1052,128 @@ export function createAgentServer({
       // must not each get a guess.
       if (refuseIfBlocked()) return;
       const p = msg.p && typeof msg.p === 'object' ? msg.p : {};
-      const ok = challenge
-        ? proofMatches(extensionProof(config.token, challenge.clientNonce, challenge.serverNonce), p.proof)
-        : tokenMatches(config.token, p.token); // phones; and older extensions that still send the raw token
-      if (!ok) {
-        limiter.recordFailure(limitKey);
-        security.authFailures += 1;
-        security.lastAuthFailure = { ip: remote, at: Date.now() };
-        logger.warn(`auth: bad token from ${kind} ${remote}`);
+
+      if (kind === 'phone' && msg.m === 'pair.exchange') {
+        onExchange(ws, msg, p, { remote, via: local ? 'local' : phoneVia(req), recordFailure });
+        return;
+      }
+
+      if (kind === 'vscode') {
+        const ok = challenge
+          ? proofMatches(extensionProof(config.token, challenge.clientNonce, challenge.serverNonce), p.proof)
+          : tokenMatches(config.token, p.token); // older extensions that still send the raw token
+        if (!ok) {
+          recordFailure();
+          logger.warn(`auth: bad token from vscode ${remote}`);
+          ws.send(JSON.stringify({ t: 'res', id: msg.id, ok: false, e: 'bad token' }));
+          ws.close(CLOSE_UNAUTHORIZED, 'bad token');
+          return;
+        }
+        acceptVscode(ws, makeConn(ws, { log: logger, label: `${kind}:${remote}` }), msg, p, remote, local);
+        return;
+      }
+
+      const selftest = selftestMarkers.has(p.client);
+      const outcome = authenticate(p.token, { local, selftest });
+      if (!outcome) {
+        recordFailure();
+        // The master token from another device while legacy pairing is off: same failure, but the close
+        // reason lets the app say why ("pair again with a code").
+        const legacyOff = !local && !devices.legacyEnabled() && typeof p.token === 'string' && !DEVICE_TOKEN_RE.test(p.token) && tokenMatches(config.token, p.token);
+        logger.warn(legacyOff ? `auth: master token refused from ${remote} (legacy pairing is off)` : `auth: bad token from phone ${remote}`);
         ws.send(JSON.stringify({ t: 'res', id: msg.id, ok: false, e: 'bad token' }));
-        ws.close(CLOSE_UNAUTHORIZED, 'bad token');
+        ws.close(CLOSE_UNAUTHORIZED, legacyOff ? LEGACY_OFF : 'bad token');
         return;
       }
       // Authenticated — the RPC connection takes over from the next frame on (attached synchronously,
       // so frames that arrived in the same chunk are not lost).
       const conn = makeConn(ws, { log: logger, label: `${kind}:${remote}` });
-      if (kind === 'phone') acceptPhone(ws, conn, msg, p, remote, phoneVia(req), isDirectLoopbackNoProxy(req));
-      else acceptVscode(ws, conn, msg, p, remote);
+      acceptPhone(ws, conn, msg, p, remote, phoneVia(req), local, outcome);
     }
     ws.on('message', onFirst);
   }
 
-  function acceptPhone(ws, conn, msg, p, remote, via = 'direct', local = false) {
+  /**
+   * The one token check of `/ws` (D7): a device token of a paired device, or the master token from this PC
+   * itself, from the self-test, or from another device while legacy pairing is on. → {deviceId, scope, name,
+   * kind} or null.
+   */
+  function authenticate(token, { local, selftest }) {
+    if (typeof token !== 'string') return null;
+    if (DEVICE_TOKEN_RE.test(token)) {
+      const d = devices.verify(token);
+      return d ? { deviceId: d.id, scope: d.scope, name: d.name, kind: d.kind } : null;
+    }
+    if (!tokenMatches(config.token, token)) return null;
+    if (local) return { deviceId: 'local', scope: 'full', name: null, kind: null };
+    if (devices.legacyEnabled() || selftest) return { deviceId: 'legacy', scope: 'full', name: null, kind: null };
+    return null;
+  }
+
+  /**
+   * `pair.exchange` as the first frame of /ws (§10.13): the code is checked by the pairing module, which
+   * waits for this PC's user; the socket then gets the device token (close 1000) or an error (4401 / 4403).
+   */
+  function onExchange(ws, msg, p, { remote, via, recordFailure }) {
+    const send = (obj) => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+    };
+    const end = (code, reason) => {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close(code, reason);
+    };
+    if (!normalizeCode(p.code)) {
+      // A typo is not a guess: no failure counted.
+      send({ t: 'res', id: msg.id, ok: false, e: 'missing or invalid parameter: code', code: 'E_BADPARAM' });
+      end(CLOSE_UNAUTHORIZED, 'bad pairing request');
+      return;
+    }
+    const deadline = setTimeout(() => {
+      logger.info(`pair: ${remote} waited too long; closing`);
+      end(CLOSE_UNAUTHORIZED, 'pairing timeout');
+    }, EXCHANGE_TIMEOUT_MS);
+    deadline.unref?.();
+    const closed = new Promise((resolve) => ws.once('close', () => resolve()));
+    closed.then(() => clearTimeout(deadline));
+    let result;
+    try {
+      result = pairing.exchange(p, {
+        via,
+        ip: remote,
+        onWaiting: (x) => send({ t: 'evt', ev: 'pair.waiting', p: x }),
+        closed,
+        isOpen: () => ws.readyState === WebSocket.OPEN,
+      });
+    } catch (err) {
+      result = Promise.reject(err);
+    }
+    Promise.resolve(result).then(
+      (r) => {
+        clearTimeout(deadline);
+        send({ t: 'res', id: msg.id, ok: true, r });
+        end(1000, 'paired');
+      },
+      (err) => {
+        clearTimeout(deadline);
+        const code = typeof err?.code === 'string' && /^E_[A-Z_]+$/.test(err.code) ? err.code : 'E_PAIR';
+        if (err?.failure === true) {
+          recordFailure();
+          logger.warn(`pair: wrong pairing code from ${remote} (via ${via})`);
+        } else {
+          logger.info(`pair: request from ${remote} (via ${via}) ended: ${code}`);
+        }
+        send({ t: 'res', id: msg.id, ok: false, e: err?.message || 'pairing failed', code });
+        if (code === 'E_DENIED') end(CLOSE_DENIED, 'denied');
+        else end(CLOSE_UNAUTHORIZED, code === 'E_PAIR' ? 'bad pairing code' : code === 'E_BUSY' ? 'busy' : 'bad pairing request');
+      },
+    );
+  }
+
+  function acceptPhone(ws, conn, msg, p, remote, via, local, outcome) {
     const num = nextClientId++;
     // The monitor's self-test connects like a phone. It is recognised only by a one-time marker this
     // process issued, so no real client can hide from /status by picking a client name.
     const selftest = selftestMarkers.has(p.client);
+    const paired = outcome.deviceId.startsWith('d_');
     const client = {
       id: `c${num}`,
       num,
@@ -1009,10 +1183,21 @@ export function createAgentServer({
       connectedAt: Date.now(),
       selftest,
       clientName: selftest ? 'selftest' : typeof p.client === 'string' ? p.client.slice(0, 40) : 'unknown',
-      /** Display name the device gave in `auth` ("DESKTOP-PC", "Phone"; PROTOCOL.md §10.6), or ''. */
-      device: cleanDevice(p.device),
-      /** A direct loopback socket with no proxy header (this PC itself). */
+      /**
+       * Display name other devices see ("DESKTOP-PC", "Phone"; PROTOCOL.md §10.6): the stored name of a paired
+       * device (server-authoritative), else what `auth.device` said, or ''.
+       */
+      device: paired ? outcome.name : cleanDevice(p.device),
+      /** "local" (this PC), "legacy" (the master token from another device) or the paired device's id. */
+      deviceId: outcome.deviceId,
+      scope: outcome.scope,
+      deviceKind: outcome.kind,
+      /** A short status socket (D20): no device.connected, no devices.changed. */
+      probe: p.probe === true,
+      /** This PC itself: direct loopback, no proxy header, loopback Host (D7). */
       local: !!local,
+      /** Set when the device was revoked / legacy turned off: nothing more is served before the close. */
+      revoked: false,
       sendJson: (obj) => conn.sendJson(obj),
       sendBinary: (buf) => conn.sendBinary(buf),
       /** Pre-serialised text frame (used by broadcasts). */
@@ -1026,14 +1211,21 @@ export function createAgentServer({
         return ws.bufferedAmount;
       },
       isOpen: () => ws.readyState === WebSocket.OPEN,
+      close: (code, reason) => conn.close(code, reason),
       conn,
     };
+    /** A device other than this PC (the self-test is neither). */
+    const remoteDevice = client.deviceId !== 'local' && !selftest;
+    const authResult = () => ({ ...helloInfo(), clientId: client.id, deviceId: client.deviceId, scope: client.scope, routes: routeList() });
 
     conn.onRequest(async (m, params) => {
+      if (client.revoked) throw new Error('bad token');
       if (m === 'auth') {
-        // Re-auth on an authenticated socket: harmless, answer the same info if the token is right.
-        if (!tokenMatches(config.token, params?.token)) throw new Error('bad token');
-        return { ...helloInfo(), clientId: client.id };
+        // Re-auth on an authenticated socket: harmless, answer the same info if the token is right and
+        // still belongs to the same device.
+        const again = authenticate(params?.token, { local: client.local, selftest });
+        if (!again || again.deviceId !== client.deviceId) throw new Error('bad token');
+        return authResult();
       }
       const fn = methods[m] ?? forwardFor(m);
       if (!fn) throw new Error(`unknown method: ${m}`);
@@ -1043,6 +1235,7 @@ export function createAgentServer({
     conn.onClose(() => {
       registry.delete(client);
       logger.info(`phone disconnected: ip=${remote} after ${Math.round((Date.now() - client.connectedAt) / 1000)}s${selftest ? ' (self-test)' : ''}`);
+      if (remoteDevice && !client.probe) notifyLocal('devices.changed', {});
       for (const set of sets) {
         if (typeof set.onClientClose !== 'function') continue;
         try {
@@ -1055,11 +1248,47 @@ export function createAgentServer({
     });
 
     registry.add(client);
-    conn.respond(msg.id, true, { ...helloInfo(), clientId: client.id });
-    logger.info(`phone connected: ip=${remote} via=${via} client=${JSON.stringify(client.clientName).slice(1, -1)}`);
+    conn.respond(msg.id, true, authResult());
+    logger.info(`phone connected: ip=${remote} via=${client.local ? 'local' : via} device=${client.deviceId} client=${JSON.stringify(client.clientName).slice(1, -1)}${client.probe ? ' (probe)' : ''}`);
+    if (remoteDevice) {
+      devices.seen(client.deviceId, viaOf(client));
+      if (!client.probe) {
+        announceConnected(client);
+        notifyLocal('devices.changed', {});
+      }
+    }
   }
 
-  function acceptVscode(ws, conn, msg, p, remote) {
+  /** How a client reached this PC, for device records: "local" for this PC itself, else its socket's via. */
+  function viaOf(client) {
+    return client.local ? 'local' : client.via;
+  }
+
+  /** `device.connected` to this PC's own windows and the managed line, at most once per device per 10 min. */
+  function announceConnected(client) {
+    const legacy = client.deviceId === 'legacy';
+    const key = legacy ? `legacy:${client.remote}` : client.deviceId;
+    const t = now();
+    const last = connectedAt.get(key);
+    if (last !== undefined && t - last < CONNECTED_EVENT_MS) return;
+    connectedAt.set(key, t);
+    if (connectedAt.size > 256) {
+      for (const [k, at] of [...connectedAt]) if (t - at >= CONNECTED_EVENT_MS) connectedAt.delete(k);
+    }
+    const name = client.device || (legacy ? 'A device paired with the old link' : 'A paired device');
+    const d = { deviceId: client.deviceId, name, kind: client.deviceKind ?? null, via: viaOf(client) };
+    logger.info(`device connected: ${name} (${client.deviceId}) via ${d.via}`);
+    notifyLocal('device.connected', d);
+    if (typeof onDeviceConnected === 'function') {
+      try {
+        onDeviceConnected({ id: d.deviceId, name: d.name, kind: d.kind, via: d.via });
+      } catch (err) {
+        logger.warn(`device.connected hook failed: ${err.message}`);
+      }
+    }
+  }
+
+  function acceptVscode(ws, conn, msg, p, remote, local) {
     if (!vscodeSet) {
       conn.respond(msg.id, false, 'vscode support not available');
       conn.close(1011, 'vscode support not available');
@@ -1070,10 +1299,173 @@ export function createAgentServer({
       // ({version}); it throws to reject the connection.
       const result = vscodeSet.handleVscodeConnection(conn, p, { remote });
       conn.respond(msg.id, true, result ?? { version: VERSION });
+      const entry = { conn, local: !!local };
+      vscodeConns.add(entry);
+      conn.onClose(() => vscodeConns.delete(entry));
     } catch (err) {
       conn.respond(msg.id, false, err.message);
       conn.close(CLOSE_UNAUTHORIZED, 'bad hello');
     }
+  }
+
+  // --------------------------------------------------------------------------------------------
+  // This PC's own clients: events, device sockets, the devices.* / pair.* methods
+  // --------------------------------------------------------------------------------------------
+
+  function sendLocal(ev, p) {
+    const text = JSON.stringify({ t: 'evt', ev, p });
+    for (const c of registry.clients()) if (c.local === true) c.sendText(text);
+  }
+
+  /** An event to this PC's own clients only (`client.local`); `devices.changed` is coalesced (500 ms). */
+  function notifyLocal(ev, p = {}) {
+    if (closing) return;
+    if (ev === 'devices.changed') {
+      if (devicesChangedTimer) return;
+      devicesChangedTimer = setTimeout(() => {
+        devicesChangedTimer = null;
+        if (!closing) sendLocal('devices.changed', {});
+      }, 500);
+      devicesChangedTimer.unref?.();
+      return;
+    }
+    sendLocal(ev, p);
+  }
+
+  /**
+   * Close every socket of a device (`'legacy'`: the master-token sockets of other devices, never the
+   * self-test). With code 4401 nothing more is served on them. `except` is closed right after the current
+   * response went out (a device revoking itself gets its answer). Returns the count.
+   */
+  function closeDevice(id, code, reason, { except = null } = {}) {
+    let n = 0;
+    for (const c of registry.clients()) {
+      const match = id === 'legacy' ? c.deviceId === 'legacy' && !c.selftest : c.deviceId === id;
+      if (!match) continue;
+      n += 1;
+      if (code === CLOSE_UNAUTHORIZED) c.revoked = true;
+      if (c === except) setImmediate(() => c.close(code, reason));
+      else c.close(code, reason);
+    }
+    return n;
+  }
+
+  /** Legacy pairing turned off: /vscode connections of other devices go too (the master token is their key). */
+  function closeRemoteVscode() {
+    let n = 0;
+    for (const e of [...vscodeConns]) {
+      if (e.local) continue;
+      n += 1;
+      e.conn.close(CLOSE_UNAUTHORIZED, LEGACY_OFF);
+    }
+    return n;
+  }
+
+  function createDeviceMethods() {
+    const requireLocal = (client) => {
+      if (client?.local !== true) throw codedError('only TermPocket on this PC can do that', 'E_FORBIDDEN');
+    };
+    const idParam = (v) => {
+      if (typeof v !== 'string' || !v || v.length > 64) throw codedError('missing or invalid parameter: id', 'E_BADPARAM');
+      return v;
+    };
+    const noDevice = (id) => codedError(`unknown device ${id}`, 'E_NODEVICE');
+    const isOnline = (id) => registry.clients().some((c) => c.deviceId === id && !c.selftest && c.isOpen());
+
+    function row(d, caller) {
+      const out = {
+        id: d.id,
+        name: d.name,
+        kind: d.kind,
+        scope: d.scope,
+        createdAt: d.createdAt,
+        lastSeen: d.lastSeen,
+        via: d.via,
+        online: isOnline(d.id),
+        current: caller?.deviceId === d.id,
+      };
+      if (caller?.local === true) out.relayKeyShared = d.relayKeyShared === true;
+      return out;
+    }
+
+    return {
+      'devices.list': (_p, client) => {
+        const legacy = devices.legacy();
+        const out = {
+          devices: devices.list().map((d) => row(d, client)),
+          legacy: {
+            enabled: legacy.enabled,
+            lastSeen: legacy.lastSeen,
+            online: registry.clients().filter((c) => c.deviceId === 'legacy' && !c.selftest && c.isOpen()).length,
+          },
+          pending: client?.local === true ? pairing.pending() : [],
+          you: client?.deviceId ?? null,
+        };
+        const warning = client?.local === true ? devices.warning() : null;
+        if (warning) out.warning = warning;
+        return out;
+      },
+
+      'devices.rename': (p, client) => {
+        requireLocal(client);
+        const id = idParam(p.id);
+        if (!devices.get(id)) throw noDevice(id);
+        const name = cleanDevice(p.name);
+        if (!name) throw codedError('missing or invalid parameter: name', 'E_BADPARAM');
+        devices.rename(id, name);
+        // Names are server-authoritative: the device's open sockets show the new one from now on.
+        for (const c of registry.clients()) if (c.deviceId === id) c.device = name;
+        notifyLocal('devices.changed', {});
+        return row(devices.get(id), client);
+      },
+
+      'devices.revoke': (p, client) => {
+        const id = idParam(p.id);
+        if (client?.local !== true && client?.deviceId !== id) throw codedError('only this PC or that device itself can do that', 'E_FORBIDDEN');
+        const d = devices.get(id);
+        if (!d) throw noDevice(id);
+        devices.remove(id);
+        const closed = closeDevice(id, CLOSE_UNAUTHORIZED, 'revoked', { except: client });
+        logger.info(`device revoked: ${d.name} (${id}) by ${client?.deviceId === id ? 'itself' : 'this PC'}; ${closed} socket(s) closed`);
+        notifyLocal('devices.changed', {});
+        return { revoked: true, closed, relayKeyShared: d.relayKeyShared === true };
+      },
+
+      'devices.kick': (p, client) => {
+        requireLocal(client);
+        const id = idParam(p.id);
+        if (id !== 'legacy' && !devices.get(id)) throw noDevice(id);
+        const closed = closeDevice(id, 1000, 'kicked', { except: client });
+        logger.info(`kicked ${id}: ${closed} socket(s) closed`);
+        notifyLocal('devices.changed', {});
+        return { closed };
+      },
+
+      'devices.legacy': (p, client) => {
+        requireLocal(client);
+        if (typeof p.enabled !== 'boolean') throw codedError('missing or invalid parameter: enabled', 'E_BADPARAM');
+        devices.setLegacy(p.enabled);
+        let closed = 0;
+        if (!p.enabled) closed = closeDevice('legacy', CLOSE_UNAUTHORIZED, LEGACY_OFF) + closeRemoteVscode();
+        logger.info(`legacy pairing turned ${p.enabled ? 'on' : 'off'}${closed ? `; ${closed} connection(s) closed` : ''}`);
+        notifyLocal('devices.changed', {});
+        return { enabled: devices.legacyEnabled(), closed };
+      },
+
+      'pair.begin': (p, client) => {
+        requireLocal(client);
+        return pairing.begin({ scope: p.scope });
+      },
+
+      'pair.approve': (p, client) => {
+        requireLocal(client);
+        if (typeof p.req !== 'string' || !p.req || p.req.length > 64) throw codedError('missing or invalid parameter: req', 'E_BADPARAM');
+        if (typeof p.allow !== 'boolean') throw codedError('missing or invalid parameter: allow', 'E_BADPARAM');
+        const result = pairing.decide(p.req, p.allow, `this PC (${client.id})`);
+        if (!result) throw codedError(E_PAIR_GONE, 'E_PAIR');
+        return { result };
+      },
+    };
   }
 
   // Liveness: ping every 25 s, terminate sockets that did not answer the previous ping.
@@ -1110,6 +1502,15 @@ export function createAgentServer({
     monitor: monitorSources,
     /** Current /status snapshot as an object (not redacted; in-process use and tests). */
     status: buildStatus,
+    /** The device store and the pairing this server uses. */
+    devices,
+    pairing,
+    /** An event to this PC's own clients (`devices.changed` is coalesced). */
+    notifyLocal,
+    /** Close every socket of a device (`'legacy'`: other devices' master-token sockets) → count. */
+    closeDevice: (id, code, reason) => closeDevice(id, code, reason),
+    /** Accept a new relay.json host name at once (relay.set). */
+    invalidateHosts: () => policy.invalidate?.(),
     get port() {
       return boundPort();
     },
@@ -1134,7 +1535,16 @@ export function createAgentServer({
       if (closing) return;
       closing = true;
       clearInterval(pingTimer);
+      clearTimeout(devicesChangedTimer);
+      devicesChangedTimer = null;
       limiter.dispose();
+      for (const o of owned) {
+        try {
+          o.dispose();
+        } catch (err) {
+          logger.debug(`dispose failed: ${err.message}`);
+        }
+      }
       for (const ws of sockets) {
         try {
           ws.close(1001, 'agent shutting down');
@@ -1156,20 +1566,6 @@ export function createAgentServer({
       vscodeWss.close();
     },
   };
-}
-
-/** A UTF-16 surrogate without its partner (not representable in UTF-8; the services host refuses it). */
-const LONE_SURROGATE_RE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
-
-/**
- * `auth.device`: a string, control characters and lone surrogates removed, trimmed, at most 64 characters
- * (never cutting an emoji in half); else ''.
- */
-export function cleanDevice(v) {
-  if (typeof v !== 'string') return '';
-  let s = v.replace(/[\x00-\x1f\x7f]/g, '').replace(LONE_SURROGATE_RE, '').trim().slice(0, 64);
-  if (/[\ud800-\udbff]$/.test(s)) s = s.slice(0, -1);
-  return s.trim();
 }
 
 function safeUsername() {

@@ -168,6 +168,20 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   const ro = new ResizeObserver(() => scheduleFit());
   ro.observe(wrap);
 
+  // The focused device owns the size: focusing this terminal (or its window) fits it again and sends
+  // pty.resize even when the local size did not change, so a terminal another device resized meanwhile
+  // gets this view's size back (the PC ignores a resize to the size it already has).
+  let lastClaim = 0;
+  const claimSize = () => {
+    const now = Date.now();
+    if (now - lastClaim < 500) return;
+    lastClaim = now;
+    if (fitMode && attached && !exited && !removed && !view.closed) doFit(true);
+  };
+  window.addEventListener('focus', claimSize);
+  wrap.addEventListener('focusin', claimSize);
+  offs.push(() => window.removeEventListener('focus', claimSize));
+
   /* ------------------------------------------------------------- events */
 
   offs.push(conn.on('pty.data', (p) => {

@@ -5,7 +5,8 @@
 //!   engine starts inherits `process.execPath`, so it runs from that copy too.
 //! - [`Supervisor`] starts `node agent/src/index.js --managed` with stdin kept open (closing it
 //!   stops the engine; its first line is the file services' endpoint and secret, when the host
-//!   runs them), parses the JSON status lines on stdout ([`parse_line`]), restarts it with
+//!   runs them; [`Supervisor::send_control`] writes later lines such as the answer to a pairing
+//!   request), parses the JSON status lines on stdout ([`parse_line`]), restarts it with
 //!   a 1/2/5/30 s backoff, and reports every change to a listener. On Windows the engine runs in a
 //!   job object with `KILL_ON_JOB_CLOSE`, so it dies with the host. The ptyhost is started by the
 //!   engine through WMI, so it is outside that job: stopping the host never ends a terminal. The
@@ -51,6 +52,19 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
 /// Longest text taken from a status line.
 const MAX_TEXT: usize = 500;
+/// Pairing requests the host keeps (the engine allows three at a time).
+const MAX_REQUESTS: usize = 3;
+/// Limits of the pairing and device lines.
+const MAX_DEVICE_NAME: usize = 64;
+const MAX_IP: usize = 64;
+const MAX_RELAY_URL: usize = 500;
+const MAX_RELAY_VERSION: usize = 32;
+const KINDS: [&str; 3] = ["computer", "phone", "browser"];
+const VIAS: [&str; 4] = ["local", "direct", "tailscale", "relay"];
+/// The device id of a device that uses the master token.
+const LEGACY_DEVICE: &str = "legacy";
+/// The name shown for a device that sent none.
+const UNNAMED_DEVICE: &str = "Unnamed device";
 const NO_ENGINE: &str = "This build has no engine files";
 const NO_START: &str = "The engine could not start";
 
@@ -79,12 +93,26 @@ impl EngineState {
     }
 }
 
-/// `{state: "off"|"connecting"|"connected"|"error", detail?}`.
+/// `{state: "off"|"connecting"|"connected"|"error", detail?, url?, version?, multi?, isDefault?,
+/// app?}`. `url` is the relay's https origin (never the key); `version`, `multi` (several PCs on
+/// one relay) and `isDefault` (old phone links open this PC) appear once the relay said so; `app`
+/// when relay.json was written by the app (`relay.set`), so the app may remove it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Relay {
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<bool>,
 }
 
 impl Default for Relay {
@@ -92,6 +120,11 @@ impl Default for Relay {
         Relay {
             state: "off".into(),
             detail: None,
+            url: None,
+            version: None,
+            multi: None,
+            is_default: None,
+            app: None,
         }
     }
 }
@@ -122,6 +155,33 @@ pub struct Ready {
     pub host: Option<String>,
 }
 
+/// A device waiting for this PC's Allow / Deny (the `pair.request` line).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairRequest {
+    /// `r_…`: the id `pair.decide` answers.
+    pub req: String,
+    pub name: String,
+    /// "computer" | "phone" | "browser".
+    pub kind: String,
+    /// "local" | "direct" | "tailscale" | "relay".
+    pub via: String,
+    pub ip: String,
+    /// Milliseconds since the epoch; unanswered by then = denied.
+    pub expires: u64,
+}
+
+/// The last device that connected (the `device.connected` line).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSeen {
+    /// `d_…`, or `legacy` for a device that uses the master token.
+    pub id: String,
+    pub name: String,
+    pub via: String,
+    pub at: u64,
+}
+
 /// One status line from the engine (`--managed` protocol).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
@@ -132,6 +192,11 @@ pub enum EngineEvent {
     Pair(String),
     /// The reason the engine is about to exit.
     Fatal(String),
+    /// A device asks to be paired.
+    PairRequest(PairRequest),
+    /// The request with this id was answered, expired or cancelled.
+    PairDone(String),
+    DeviceConnected(DeviceSeen),
 }
 
 /// What the host knows about its engine.
@@ -147,6 +212,9 @@ pub struct EngineStatus {
     pub pair_url: Option<String>,
     /// Why the engine is not running (the last fatal message or exit).
     pub detail: Option<String>,
+    /// Pairing requests waiting for an answer, oldest first (the newest three).
+    pub pair_requests: Vec<PairRequest>,
+    pub last_device: Option<DeviceSeen>,
 }
 
 impl EngineStatus {
@@ -157,7 +225,30 @@ impl EngineStatus {
             EngineEvent::Tailscale(tailscale) => self.tailscale = tailscale,
             EngineEvent::Pair(url) => self.pair_url = Some(url),
             EngineEvent::Fatal(message) => self.detail = Some(message),
+            EngineEvent::PairRequest(request) => self.add_request(request),
+            EngineEvent::PairDone(req) => self.pair_requests.retain(|r| r.req != req),
+            EngineEvent::DeviceConnected(seen) => self.last_device = Some(seen),
         }
+    }
+
+    /// A new request, or a newer copy of a known one; only the newest few are kept.
+    fn add_request(&mut self, request: PairRequest) {
+        let req = request.req.as_str();
+        let known = self.pair_requests.iter_mut().find(|r| r.req == req);
+        if let Some(slot) = known {
+            *slot = request;
+            return;
+        }
+        self.pair_requests.push(request);
+        let extra = self.pair_requests.len().saturating_sub(MAX_REQUESTS);
+        if extra > 0 {
+            self.pair_requests = self.pair_requests.split_off(extra);
+        }
+    }
+
+    /// Forgets requests whose time is up (the engine denies them itself).
+    pub fn prune_requests(&mut self, now_ms: u64) {
+        self.pair_requests.retain(|r| r.expires > now_ms);
     }
 
     fn ready(&mut self, ready: Ready) {
@@ -179,6 +270,8 @@ impl EngineStatus {
         self.relay = Relay::default();
         self.tailscale = Tailscale::default();
         self.pair_url = None;
+        self.pair_requests.clear();
+        self.last_device = None;
     }
 }
 
@@ -195,6 +288,9 @@ pub fn parse_line(line: &str) -> Option<EngineEvent> {
         "tailscale" => Some(EngineEvent::Tailscale(tailscale_of(&value))),
         "pair" => pair_of(&value).map(EngineEvent::Pair),
         "fatal" => Some(EngineEvent::Fatal(fatal_of(&value))),
+        "pair.request" => pair_request_of(&value).map(EngineEvent::PairRequest),
+        "pair.done" => request_id(&value).map(EngineEvent::PairDone),
+        "device.connected" => device_seen_of(&value).map(EngineEvent::DeviceConnected),
         _ => None,
     }
 }
@@ -226,7 +322,106 @@ fn relay_of(value: &Value) -> Relay {
     Relay {
         state: state_of(value),
         detail: text(value, "detail"),
+        url: relay_url(value),
+        version: short_text(value, "version", MAX_RELAY_VERSION),
+        multi: flag(value, "multi"),
+        is_default: flag(value, "isDefault"),
+        app: flag(value, "app"),
     }
+}
+
+fn flag(value: &Value, key: &str) -> Option<bool> {
+    value.get(key)?.as_bool()
+}
+
+/// A string of at most `max` characters without control characters, else None.
+fn short_text(value: &Value, key: &str, max: usize) -> Option<String> {
+    let text = value.get(key)?.as_str()?;
+    let fits = text.chars().count() <= max;
+    let clean = !text.chars().any(char::is_control);
+    (fits && clean).then(|| text.to_string())
+}
+
+/// The relay's address as an http(s) origin, else None.
+fn relay_url(value: &Value) -> Option<String> {
+    let text = value.get("url")?.as_str()?;
+    if text.len() > MAX_RELAY_URL {
+        return None;
+    }
+    let parsed = url::Url::parse(text).ok()?;
+    let web = matches!(parsed.scheme(), "http" | "https");
+    let ok = web && parsed.host().is_some();
+    ok.then(|| parsed.origin().ascii_serialization())
+}
+
+/// `r_` and 8 to 40 characters of `[A-Za-z0-9_-]`.
+fn request_id(value: &Value) -> Option<String> {
+    let req = value.get("req")?.as_str()?;
+    let body = req.strip_prefix("r_")?;
+    let sized = (8..=40).contains(&body.len());
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let ok = sized && body.bytes().all(plain);
+    ok.then(|| req.to_string())
+}
+
+/// 1 to 64 characters, no control characters.
+fn device_name(name: &str) -> Option<String> {
+    let count = name.chars().count();
+    let clean = !name.chars().any(char::is_control);
+    let ok = (1..=MAX_DEVICE_NAME).contains(&count) && clean;
+    ok.then(|| name.to_string())
+}
+
+/// `value[key]` when it is one of `allowed`, else `fallback`.
+fn one_of(value: &Value, key: &str, allowed: &[&str], fallback: &str) -> String {
+    let given = value.get(key).and_then(Value::as_str).unwrap_or("");
+    let known = allowed.iter().find(|a| **a == given);
+    known.copied().unwrap_or(fallback).to_string()
+}
+
+fn pair_request_of(value: &Value) -> Option<PairRequest> {
+    let req = request_id(value)?;
+    let name = device_name(value.get("name")?.as_str()?)?;
+    let ip = match value.get("ip") {
+        None | Some(Value::Null) => String::new(),
+        Some(ip) => ip.as_str()?.to_string(),
+    };
+    let printable = ip.bytes().all(|b| b.is_ascii_graphic());
+    if ip.len() > MAX_IP || !printable {
+        return None;
+    }
+    Some(PairRequest {
+        req,
+        name,
+        kind: one_of(value, "kind", &KINDS, "browser"),
+        via: one_of(value, "via", &VIAS, "direct"),
+        ip,
+        expires: value.get("expires")?.as_u64()?,
+    })
+}
+
+fn device_seen_of(value: &Value) -> Option<DeviceSeen> {
+    // `id` per the line contract; `deviceId` (the event's name for it) is accepted too.
+    let id = value.get("id").or_else(|| value.get("deviceId"));
+    let id = id?.as_str()?;
+    if id != LEGACY_DEVICE && !crate::machines::is_paired_device_id(id) {
+        return None;
+    }
+    let name = match value.get("name") {
+        None | Some(Value::Null) => "",
+        Some(name) => name.as_str()?,
+    };
+    let name = if name.trim().is_empty() {
+        UNNAMED_DEVICE.to_string()
+    } else {
+        device_name(name)?
+    };
+    Some(DeviceSeen {
+        id: id.to_string(),
+        name,
+        via: one_of(value, "via", &VIAS, "direct"),
+        at: value.get("at")?.as_u64()?,
+    })
 }
 
 fn tailscale_of(value: &Value) -> Tailscale {
@@ -315,6 +510,10 @@ pub struct HostStatus {
     pub migration: MigrationInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Devices waiting for Allow / Deny.
+    pub pair_requests: Vec<PairRequest>,
+    /// The last device that connected (for the tray), null until one did.
+    pub last_device: Option<DeviceSeen>,
 }
 
 /// The host-status payload. `legacy_port` is where the legacy agent listens (config.json).
@@ -346,7 +545,33 @@ pub fn compose(
         pair_url: engine.pair_url.clone(),
         migration,
         detail: engine.detail.clone(),
+        pair_requests: engine.pair_requests.clone(),
+        last_device: engine.last_device.clone(),
     }
+}
+
+/// The text of the Allow / Deny dialog for a pairing request.
+pub fn pair_prompt(r: &PairRequest) -> String {
+    let route = match r.via.as_str() {
+        "relay" => "through your relay",
+        "tailscale" => "over Tailscale",
+        "local" => "from this PC",
+        _ => "on the local network",
+    };
+    let from = if r.ip.is_empty() || r.via == "local" {
+        String::new()
+    } else {
+        format!(", from {}", r.ip)
+    };
+    let (name, kind) = (&r.name, &r.kind);
+    let ask = format!("{name} ({kind}) wants to connect to this PC {route}{from}.");
+    format!("{ask}\n\nAllow it only if you are pairing that device right now.")
+}
+
+/// The stdin line that answers a pairing request: `{"t":"pair.decide","req":…,"allow":…}`.
+pub fn decide_line(req: &str, allow: bool) -> String {
+    let line = serde_json::json!({ "t": "pair.decide", "req": req, "allow": allow });
+    format!("{line}\n")
 }
 
 /// The tray's status line.
@@ -565,6 +790,9 @@ pub struct Supervisor {
 struct Inner {
     setup: EngineSetup,
     shared: Mutex<Shared>,
+    /// The running engine's stdin, apart from `shared`: a blocked pipe write must never hold the
+    /// status lock. Never locked while `shared` is held.
+    stdin: Mutex<Option<ChildStdin>>,
     changed: Condvar,
     staging: Mutex<()>,
     listener: Listener,
@@ -578,7 +806,6 @@ struct Shared {
     /// The supervision thread is alive.
     running: bool,
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
     /// Exits since the last start().
     crashes: u32,
     /// The fatal message of the current run.
@@ -610,6 +837,7 @@ impl Supervisor {
         let inner = Inner {
             setup,
             shared: Mutex::new(Shared::default()),
+            stdin: Mutex::new(None),
             changed: Condvar::new(),
             staging: Mutex::new(()),
             listener,
@@ -678,13 +906,24 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Writes one control line (`{"t":"pair.decide",…}` and a newline) to the engine's stdin.
+    pub fn send_control(&self, line: &str) -> Result<(), String> {
+        let mut stdin = lock(&self.inner.stdin);
+        let Some(pipe) = stdin.as_mut() else {
+            return Err("The engine is not running".into());
+        };
+        let sent = pipe.write_all(line.as_bytes()).and_then(|()| pipe.flush());
+        sent.map_err(|e| format!("Cannot write to the engine: {e}"))
+    }
+
     /// Stops the engine: closes its stdin, waits up to 5 s, then kills it. Terminals keep running.
     pub fn stop(&self) {
         let mut shared = self.shared();
         shared.wanted = false;
-        shared.stdin = None;
         self.inner.changed.notify_all();
         drop(shared);
+        // After `wanted` is false: run_once checks it after handing over a new stdin.
+        *lock(&self.inner.stdin) = None;
         let deadline = Instant::now() + STOP_GRACE;
         while !self.child_gone() && Instant::now() < deadline {
             thread::sleep(POLL);
@@ -788,9 +1027,9 @@ impl Supervisor {
             let reason = match self.run_once() {
                 Ok(reason) | Err(reason) => reason,
             };
+            *lock(&self.inner.stdin) = None;
             let mut shared = self.shared();
             shared.child = None;
-            shared.stdin = None;
             if !shared.wanted {
                 self.finish(shared);
                 return;
@@ -839,27 +1078,17 @@ impl Supervisor {
         self.join_job(&child);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let mut stdin = child.stdin.take();
-        // Every spawn (restarts too) learns where the file services listen. Never log the line.
-        let services_line = self.inner.setup.services_line.as_deref();
-        if let (Some(line), Some(pipe)) = (services_line, stdin.as_mut()) {
-            let sent = pipe.write_all(line.as_bytes()).and_then(|()| pipe.flush());
-            if let Err(e) = sent {
-                let why = format!("could not hand the services endpoint to the engine: {e}");
-                self.log(&why);
-            }
-        }
+        self.hand_stdin(child.stdin.take());
         {
             let mut shared = self.shared();
             if !shared.wanted {
                 drop(shared);
-                drop(stdin);
+                *lock(&self.inner.stdin) = None;
                 let _ = child.kill();
                 let _ = child.wait();
                 return Ok("stopped".into());
             }
             shared.fatal = None;
-            shared.stdin = stdin;
             shared.child = Some(child);
         }
         if let Some(stderr) = stderr {
@@ -872,6 +1101,22 @@ impl Supervisor {
             let _ = finished.recv_timeout(Duration::from_millis(500));
         }
         reason
+    }
+
+    /// Keeps a new engine's stdin for [`Supervisor::send_control`]. Every spawn (restarts too)
+    /// first learns where the file services listen: that line goes out under the same lock, so it
+    /// is the first line the engine reads. Never log the line (it holds the secret).
+    fn hand_stdin(&self, stdin: Option<ChildStdin>) {
+        let mut slot = lock(&self.inner.stdin);
+        *slot = stdin;
+        let services_line = self.inner.setup.services_line.as_deref();
+        if let (Some(line), Some(pipe)) = (services_line, slot.as_mut()) {
+            let sent = pipe.write_all(line.as_bytes()).and_then(|()| pipe.flush());
+            if let Err(e) = sent {
+                let why = format!("could not hand the services endpoint to the engine: {e}");
+                self.log(&why);
+            }
+        }
     }
 
     /// Reads the status lines on their own thread, so a grandchild that keeps stdout open cannot
@@ -1081,6 +1326,7 @@ mod tests {
         let relay = Relay {
             state: "error".into(),
             detail: Some("401".into()),
+            ..Relay::default()
         };
         assert_eq!(parse_line(line), Some(EngineEvent::Relay(relay)));
 
@@ -1107,6 +1353,7 @@ mod tests {
             "[1,2]",
             r#"{"no":"type"}"#,
             r#"{"t":"something-new","x":1}"#,
+            r#"{"t":"devices.warning","detail":"devices.json was damaged"}"#,
             r#"{"t":5}"#,
         ];
         for line in lines {
@@ -1152,7 +1399,7 @@ mod tests {
         assert_eq!(status.port, Some(9000));
         let relay = Relay {
             state: "connected".into(),
-            detail: None,
+            ..Relay::default()
         };
         status.apply(EngineEvent::Relay(relay));
         let pair = "http://127.0.0.1:9000/pair".to_string();
@@ -1214,6 +1461,226 @@ mod tests {
         assert_eq!(json["migration"]["state"], "none");
         assert_eq!(json["machineId"], Value::Null);
         assert!(json.get("detail").is_none());
+        assert_eq!(json["pairRequests"], serde_json::json!([]));
+        assert_eq!(json["lastDevice"], Value::Null);
+        // A relay that has not reported its version yet has no such fields.
+        assert!(json["relay"].get("version").is_none());
+        assert!(json["relay"].get("isDefault").is_none());
+    }
+
+    const REQ: &str = "r_5f2a9c0d1e";
+    const DEVICE: &str = "d_0123456789ABCDEFGHJKMNPQRS";
+
+    fn request(req: &str, expires: u64) -> PairRequest {
+        PairRequest {
+            req: req.into(),
+            name: "LAPTOP-B".into(),
+            kind: "computer".into(),
+            via: "relay".into(),
+            ip: "203.0.113.5".into(),
+            expires,
+        }
+    }
+
+    fn request_ids(status: &EngineStatus) -> Vec<&str> {
+        let requests = &status.pair_requests;
+        requests.iter().map(|r| r.req.as_str()).collect()
+    }
+
+    #[test]
+    fn parses_pairing_lines() {
+        let line = serde_json::json!({
+            "t": "pair.request", "req": REQ, "name": "LAPTOP-B", "kind": "computer",
+            "via": "relay", "ip": "203.0.113.5", "expires": 1_766_400_120_000_u64
+        });
+        let want = request(REQ, 1_766_400_120_000);
+        let parsed = parse_line(&line.to_string());
+        assert_eq!(parsed, Some(EngineEvent::PairRequest(want)));
+
+        let line = format!(r#"{{"t":"pair.done","req":"{REQ}","result":"allowed"}}"#);
+        let done = EngineEvent::PairDone(REQ.into());
+        assert_eq!(parse_line(&line), Some(done));
+
+        let line = serde_json::json!({
+            "t": "device.connected", "id": DEVICE, "name": "LAPTOP-B", "kind": "computer",
+            "via": "relay", "at": 1_766_400_000_000_u64
+        });
+        let want = DeviceSeen {
+            id: DEVICE.into(),
+            name: "LAPTOP-B".into(),
+            via: "relay".into(),
+            at: 1_766_400_000_000,
+        };
+        let parsed = parse_line(&line.to_string());
+        assert_eq!(parsed, Some(EngineEvent::DeviceConnected(want)));
+
+        // A phone with the master token may have no name; `deviceId` is accepted for `id`.
+        let line = r#"{"t":"device.connected","deviceId":"legacy","via":"tailscale","at":5}"#;
+        let Some(EngineEvent::DeviceConnected(seen)) = parse_line(line) else {
+            panic!("not a device line");
+        };
+        assert_eq!(seen.id, "legacy");
+        assert_eq!(seen.name, UNNAMED_DEVICE);
+        assert_eq!(seen.via, "tailscale");
+
+        // Unknown kinds and routes get safe defaults.
+        let line = serde_json::json!({
+            "t": "pair.request", "req": REQ, "name": "Tablet", "kind": "toaster",
+            "via": "carrier-pigeon", "expires": 9
+        });
+        let Some(EngineEvent::PairRequest(odd)) = parse_line(&line.to_string()) else {
+            panic!("not a pairing line");
+        };
+        assert_eq!(odd.kind, "browser");
+        assert_eq!(odd.via, "direct");
+        assert_eq!(odd.ip, "");
+    }
+
+    #[test]
+    fn refuses_garbage_pairing_fields() {
+        let good = serde_json::json!({
+            "t": "pair.request", "req": REQ, "name": "LAPTOP-B", "kind": "computer",
+            "via": "relay", "ip": "203.0.113.5", "expires": 1
+        });
+        assert!(parse_line(&good.to_string()).is_some());
+        let long_name = "n".repeat(65);
+        let bad_fields = [
+            ("req", serde_json::json!("x_12345678")),
+            ("req", serde_json::json!("r_1234567")),
+            ("req", serde_json::json!("r_1234567890/../x")),
+            ("req", serde_json::json!(5)),
+            ("name", serde_json::json!("")),
+            ("name", serde_json::json!(long_name)),
+            ("name", serde_json::json!("LAPTOP\u{7}B")),
+            ("ip", serde_json::json!("203.0.113.5\nINFO")),
+            ("ip", serde_json::json!("1".repeat(65))),
+            ("expires", serde_json::json!(-1)),
+            ("expires", serde_json::json!("soon")),
+        ];
+        for (key, value) in bad_fields {
+            let mut line = good.clone();
+            line[key] = value;
+            assert_eq!(parse_line(&line.to_string()), None, "{key}");
+        }
+        let lines = [
+            r#"{"t":"pair.done","req":"nope"}"#,
+            r#"{"t":"pair.done"}"#,
+            r#"{"t":"device.connected","id":"d_short","name":"X","via":"relay","at":1}"#,
+            r#"{"t":"device.connected","id":"local","name":"X","via":"relay","at":1}"#,
+            r#"{"t":"device.connected","id":"legacy","name":"X","via":"relay"}"#,
+        ];
+        for line in lines {
+            assert_eq!(parse_line(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn parses_the_extended_relay_line() {
+        let line = serde_json::json!({
+            "t": "relay", "state": "connected", "url": "https://pc.example.com/",
+            "version": "1.1.0", "multi": true, "isDefault": false, "app": true
+        });
+        let Some(EngineEvent::Relay(relay)) = parse_line(&line.to_string()) else {
+            panic!("not a relay line");
+        };
+        assert_eq!(relay.url.as_deref(), Some("https://pc.example.com"));
+        assert_eq!(relay.version.as_deref(), Some("1.1.0"));
+        assert_eq!(relay.multi, Some(true));
+        assert_eq!(relay.is_default, Some(false));
+        assert_eq!(relay.app, Some(true));
+        let json = serde_json::to_value(&relay).unwrap();
+        assert_eq!(json["isDefault"], false);
+        assert_eq!(json["url"], "https://pc.example.com");
+        assert!(json.get("detail").is_none());
+
+        // Only http(s) addresses, short versions and real booleans are taken.
+        let line = serde_json::json!({
+            "t": "relay", "state": "connected", "url": "wss://pc.example.com",
+            "version": "1".repeat(40), "multi": "yes"
+        });
+        let Some(EngineEvent::Relay(relay)) = parse_line(&line.to_string()) else {
+            panic!("not a relay line");
+        };
+        assert_eq!(relay.url, None);
+        assert_eq!(relay.version, None);
+        assert_eq!(relay.multi, None);
+        assert_eq!(relay.state, "connected");
+    }
+
+    #[test]
+    fn pairing_requests_follow_events() {
+        let mut status = EngineStatus::default();
+        for (n, expires) in [(1, 100), (2, 200), (3, 300)] {
+            let req = format!("r_request{n}");
+            status.apply(EngineEvent::PairRequest(request(&req, expires)));
+        }
+        assert_eq!(status.pair_requests.len(), 3);
+        // The same request again replaces its entry; a fourth one drops the oldest.
+        status.apply(EngineEvent::PairRequest(request("r_request2", 250)));
+        assert_eq!(status.pair_requests.len(), 3);
+        assert_eq!(status.pair_requests[1].expires, 250);
+        status.apply(EngineEvent::PairRequest(request("r_request4", 400)));
+        let want = ["r_request2", "r_request3", "r_request4"];
+        assert_eq!(request_ids(&status), want);
+
+        status.apply(EngineEvent::PairDone("r_request3".into()));
+        status.apply(EngineEvent::PairDone("r_unknown1".into()));
+        assert_eq!(request_ids(&status), ["r_request2", "r_request4"]);
+
+        status.prune_requests(250);
+        assert_eq!(request_ids(&status), ["r_request4"]);
+
+        let seen = DeviceSeen {
+            id: DEVICE.into(),
+            name: "LAPTOP-B".into(),
+            via: "relay".into(),
+            at: 7,
+        };
+        status.apply(EngineEvent::DeviceConnected(seen.clone()));
+        assert_eq!(status.last_device, Some(seen.clone()));
+        let host = compose(&status, HostMode::Managed, MigrationInfo::default(), 1);
+        assert_eq!(host.pair_requests, status.pair_requests);
+        assert_eq!(host.last_device, Some(seen));
+        let json = serde_json::to_value(&host).unwrap();
+        assert_eq!(json["pairRequests"][0]["req"], "r_request4");
+        assert_eq!(json["lastDevice"]["name"], "LAPTOP-B");
+
+        status.reset(EngineState::Crashed);
+        assert!(status.pair_requests.is_empty());
+        assert_eq!(status.last_device, None);
+    }
+
+    #[test]
+    fn pairing_prompt_and_answer() {
+        let want = "LAPTOP-B (computer) wants to connect to this PC through your relay, from \
+                    203.0.113.5.\n\nAllow it only if you are pairing that device right now.";
+        assert_eq!(pair_prompt(&request(REQ, 1)), want);
+        let routes = [
+            ("tailscale", "over Tailscale, from 203.0.113.5."),
+            ("direct", "on the local network, from 203.0.113.5."),
+            ("local", "from this PC."),
+        ];
+        for (via, text) in routes {
+            let r = PairRequest {
+                via: via.into(),
+                ..request(REQ, 1)
+            };
+            assert!(pair_prompt(&r).contains(text), "{via}");
+        }
+        let quiet = PairRequest {
+            ip: String::new(),
+            ..request(REQ, 1)
+        };
+        assert!(pair_prompt(&quiet).contains("through your relay."));
+
+        let line = decide_line(REQ, true);
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.matches('\n').count(), 1);
+        let value: Value = serde_json::from_str(line.trim_end()).unwrap();
+        let want = serde_json::json!({ "t": "pair.decide", "req": REQ, "allow": true });
+        assert_eq!(value, want);
+        let deny: Value = serde_json::from_str(&decide_line(REQ, false)).unwrap();
+        assert_eq!(deny["allow"], false);
     }
 
     #[test]
@@ -1305,6 +1772,8 @@ mod tests {
         engine.stop();
         assert_eq!(engine.status().state, EngineState::Stopped);
         assert!(engine.end_terminals().is_err());
+        let sent = engine.send_control(&decide_line("r_12345678", true));
+        assert!(sent.is_err());
         let _ = fs::remove_dir_all(root);
     }
 

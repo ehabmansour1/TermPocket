@@ -113,3 +113,58 @@
 .tpw-recent-path, .tpw-recent-meta {
   font-size: 12px; line-height: 16px; color: var(--vsc-fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+
+/* PCs card (pcs.js): status dots, route badges, Pair again, the Add form */
+.tpw-dot {
+  flex: none; width: 8px; height: 8px; margin: 6px 2px 0 0; border-radius: 50%;
+  background: var(--vsc-fg-dim); box-sizing: border-box;
+}
+.tpw-dot.st-online { background: #89d185; }
+.tpw-dot.st-connecting { background: var(--vsc-warning); animation: tpw-pulse 1.2s ease-in-out infinite; }
+.tpw-dot.st-offline { background: #6b6b6b; }
+.tpw-dot.st-rejected { background: var(--vsc-error); }
+.tpw-dot.st-unchecked { background: transparent; border: 1px solid var(--vsc-fg-dim); }
+@keyframes tpw-pulse { 50% { opacity: 0.35; } }
+.tpw-route {
+  display: inline-block; margin-left: 8px; padding: 0 6px; border-radius: 9px; vertical-align: 1px;
+  font-size: 11px; line-height: 16px; color: var(--vsc-fg-dim); border: 1px solid var(--vsc-widget-border);
+}
+.tpw-route.rt-tailscale { color: #4daafc; border-color: rgba(77, 170, 252, 0.45); }
+.tpw-route.rt-relay { color: #b8a5f0; border-color: rgba(184, 165, 240, 0.45); }
+.tpw-pcrow .tpw-entry-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tpw-sub-err { color: var(--vsc-error) !important; }
+.tpw-row-btn { flex: none; display: inline-flex; align-items: center; cursor: pointer; }
+.tpw-row-act { flex-wrap: wrap; }
+.tpw-row-act .wb-btn { margin-left: auto; cursor: pointer; }
+.tpw-row-act .wb-btn:disabled { opacity: 0.5; cursor: default; }
+.tpw-add .tpw-form { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--vsc-widget-border); }
+.tpw-add .tpw-sub-h { margin-top: 0; }
+.tpw-code { font-family: var(--vsc-mono); text-transform: uppercase; letter-spacing: 0.08em; }
+.tpw-code::placeholder { text-transform: none; letter-spacing: normal; font-family: var(--vsc-font); }
+.tpw-input:disabled { opacity: 0.6; }
+.tpw-waiting { display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 20px; color: var(--vsc-fg); }
+.tpw-waiting[hidden] { display: none; }
+.tpw-spin { display: inline-block; animation: tpw-spin 1s linear infinite; }
+@keyframes tpw-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .tpw-spin, .tpw-dot.st-connecting { animation: none; } }
+.tpw-adv { margin-top: 6px; font-size: 13px; }
+.tpw-adv > summary { cursor: pointer; color: var(--vsc-link); padding: 2px 0; }
+.tpw-adv > summary:focus-visible { outline: 1px solid var(--vsc-focus); }
+.tpw-offer { margin-top: 10px; padding: 8px 10px; border: 1px solid #0078d4; border-radius: 4px; }
+.tpw-offer p { margin: 0 0 4px; }
+.tpw-offer .tpw-actions { margin-top: 6px; }
+
+/* Continue where you left off: rows of an offline PC (greyed), its banner, attention */
+.tpw-offline-banner {
+  display: flex; align-items: center; gap: 6px; padding: 6px 6px 2px; font-size: 12px; color: var(--vsc-fg-dim);
+}
+.tpw-offline-banner .wb-ci { flex: none; font-size: 14px; }
+.tpw-folder.offline { opacity: 0.6; cursor: default; }
+.tpw-folder.offline .wb-ci { color: var(--vsc-fg-dim); }
+.tpw-folder.attention > .wb-ci { color: var(--vsc-warning); }
+
+/* Devices card (devices.js) */
+.tpw-devices .tpw-device, .tpw-devices .tpw-pending { display: flex; align-items: center; gap: 4px; }
+.tpw-devices .tpw-device-name { display: flex; align-items: baseline; min-width: 0; }
+.tpw-devices .tpw-device-name .tpw-entry-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tpw-devices .tpw-pending .tpw-actions .wb-btn { cursor: pointer; }

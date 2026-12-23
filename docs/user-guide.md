@@ -18,17 +18,61 @@ problems see [troubleshooting](troubleshooting.md).
 
 ## First start and pairing
 
-- On its first start the agent creates `%APPDATA%\TermPocket\config.json` with a random pairing token
-  (32 random bytes).
-- It prints a banner with the pairing link (`…/#token=…`) and a QR code in its console (when you start it
-  with `scripts\start-agent.cmd`), and `http://127.0.0.1:8765/pair` on the PC shows the same link and QR at
-  any time. The tray menu has **Open pairing page** too.
-- The pairing link uses, in this order: `publicUrl` from `config.json` (or `TERMPOCKET_PUBLIC_URL`), the
-  relay's address when `relay.json` is set, the `https://…ts.net` address when `tailscale serve` proxies to
-  the agent, else `http://<host>:<port>`.
+### Pairing a phone or another computer with a code (TermPocket app)
+
+- On the PC: tray › **Pair a device…** (or Welcome › This PC › **Pair a device…**). The page shows a
+  one-time code like `7KQ2M-X9PDA`, a QR code and a link. A code is valid for 10 minutes and works once;
+  **New code** makes another one.
+- **Phone:** scan the QR code. The app opens, says "Waiting for approval on your PC…", and the PC asks you
+  whether to let the device in (a dialog, a notification in TermPocket's windows, the tray and Welcome ›
+  Devices). Press **Allow**. You can also open the app and type the code into the pairing screen
+  ("Pairing code or link"). If you start TermPocket from the phone's home screen, type the code there: a
+  scanned link opens the browser, which keeps its own pairing.
+- **Another computer with the TermPocket app:** Welcome › PCs › **Add a PC**, type the address of your relay
+  (for example `pc.example.com`) or the PC's Tailscale name, and the code. After **Allow** on the PC, a
+  window of that PC opens.
+- Nothing is added without your **Allow** on the PC. No answer within 2 minutes counts as Deny. A code typed
+  wrong 10 times is void; make a new one.
+- Each device gets its own token, stored only on that device (in the system keychain on computers, in the
+  browser's storage on phones). The PC keeps only a hash of it in `devices.json`.
+- One relay can serve several PCs: the phone app remembers which PC it was paired with (`?m=<machine id>`
+  in its address) and keeps a separate token per PC.
+- Going back to an older TermPocket app (0.3 or earlier) on a computer keeps its saved PCs working through
+  their main address. When that older version saves the list it drops the routes (Tailscale, relay) and
+  PC ids this version learned; after updating again, the app uses the saved address and learns them again
+  on the next connection.
+
+### Devices
+
+Welcome › This PC › **Devices** (TermPocket app on that PC) lists every paired device: online (and through
+which route: relay, Tailscale, local network) or when it was last seen.
+
+- **Rename** changes the name other devices see ("open on LAPTOP-B").
+- **Disconnect** closes its connections; it reconnects by itself.
+- **Revoke** removes it: its connections close at once and its token stops working. Pair it again to bring
+  it back. A phone or computer can also remove itself (phone app: Menu › **Forget this device**; desktop
+  app: Welcome › PCs › Remove).
+- A computer that received your relay key ("Use the same relay on this PC") is marked **has your relay
+  key**. If you revoke it or lose it, change `RELAY_KEY` on the relay and in `relay.json` on your PCs
+  ([relay](relay.md)).
+- Pairing requests waiting for your answer are listed there too, with **Allow** / **Deny**.
+
+### Legacy pairing (the old pairing link)
+
+- The agent's master token in `%APPDATA%\TermPocket\config.json` (32 random bytes, created on the first
+  start) is the pairing of phones paired before pairing codes: the link `…/#token=…` and its QR code.
+- Phones paired that way keep working ("legacy pairing", on by default). Devices › **Legacy pairing** shows
+  how many are online; turning it off disconnects them and refuses the master token from every other
+  device (a VS Code window on another computer included) until you turn it back on. TermPocket on the PC
+  itself is never affected.
+- The standalone agent (`npm start`, `scripts\start-agent.cmd`) still prints that link and a QR code in its
+  console, and `http://127.0.0.1:8765/pair` on the PC shows them. The link uses, in this order: `publicUrl`
+  from `config.json` (or `TERMPOCKET_PUBLIC_URL`), the relay's address when `relay.json` is set, the
+  `https://…ts.net` address when `tailscale serve` proxies to the agent, else `http://<host>:<port>`.
 - Opening the link saves the token in the app and removes it from the address bar. You can also paste the
   link or just the token into the pairing screen.
-- Menu → **Forget this device** removes the token from that one phone or browser.
+- Menu → **Forget this device** removes the pairing from that one phone or browser (a device paired with a
+  code also removes itself from the PC's devices when the PC is online).
 
 ## Phone and laptop layouts
 
@@ -302,7 +346,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1
 |---|---|---|
 | `port` | `8765` | Agent port (env `TERMPOCKET_PORT`). |
 | `host` | `127.0.0.1` | Bind address (env `TERMPOCKET_HOST`). Keep the loopback default when you use `tailscale serve`. |
-| `token` | random | Pairing token. Delete the key and restart to generate a new one; this unpairs all phones. |
+| `token` | random | Master token (legacy pairing link). Delete the key and restart to generate a new one; this unpairs every phone paired with the old link. Devices paired with a code are not affected: revoke them in Welcome › Devices. |
 | `defaultShell` | `powershell.exe` | Shell for new terminals. |
 | `scrollbackBytes` | `262144` | Scrollback kept per terminal for re-attaching. |
 | `screen` | `{fps: 2, quality: 50, maxWidth: 1280}` | Default screen-stream settings. |
@@ -311,6 +355,8 @@ powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1
 | `ptyHost` | `true` | `false` runs terminals inside the agent instead of the durable terminals host. |
 
 `%APPDATA%\TermPocket\relay.json` enables the [self-hosted relay](relay.md).
+`%APPDATA%\TermPocket\devices.json` lists the devices paired with a code (names and token hashes, never the
+tokens) and whether legacy pairing is on; manage it in Welcome › Devices rather than by hand.
 
 The VS Code extension's settings are `termpocket.agentUrl`, `termpocket.configPath`,
 `termpocket.liveBufferKB` and `termpocket.terminalSnapshot`. Put them in your **User** settings: VS Code

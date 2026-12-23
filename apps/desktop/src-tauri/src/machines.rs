@@ -1,8 +1,12 @@
 //! Saved PCs ("machines"): `machines.json` in the config folder, and how to reach this PC.
 //!
-//! Only `{id, name, url, lastUsed}` per PC. Pairing tokens never go into this file: the app keeps
-//! them in the OS keychain (commands.rs). "This PC" is not saved: it is the engine on loopback,
-//! listed first with the id [`LOCAL_ID`], and its token is read from the engine's `config.json`.
+//! Per PC (file version 2): `{id, name, url, machineId?, routes: {tailscale?, relay?, manual?},
+//! deviceId?, lastUsed}`. `routes` are the origins the PC can be reached on; `url` is always one of
+//! them (manual, else relay, else Tailscale), so older app versions that read only `url` keep
+//! working. Version 1 files (`url` only) read as a manual route. Pairing tokens never go into this
+//! file: the app keeps them in the OS keychain (commands.rs). "This PC" is not saved: it is the
+//! engine on loopback, listed first with the id [`LOCAL_ID`], and its token is read from the
+//! engine's `config.json`.
 //!
 //! The M0 app kept the same list in `hosts.json` in its own config folder (the old identifier);
 //! [`import_m0`] copies it over once.
@@ -25,21 +29,98 @@ pub const LOCAL_ID: &str = "local";
 /// The engine's default port (DEFAULTS.port in agent/src/config.js).
 pub const DEFAULT_PORT: u16 = 8765;
 
-const FILE_VERSION: u32 = 1;
+/// The version written; versions 1 and 2 are read.
+pub const FILE_VERSION: u32 = 2;
 const MAX_ID: usize = 64;
 const MAX_NAME: usize = 80;
 const MAX_URL: usize = 2048;
 const MAX_TOKEN: usize = 1024;
 /// The agent's shortest acceptable token (config.js regenerates anything shorter).
 const MIN_LOCAL_TOKEN: usize = 16;
+/// Length limits of an engine's machine id (`MACHINE_RE` in agent/src/config.js).
+const MIN_MACHINE_ID: usize = 8;
+const MAX_MACHINE_ID: usize = 64;
+/// A device id is `d_` and 26 characters of this alphabet (Crockford base32).
+const DEVICE_ALPHABET: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const DEVICE_ID_LEN: usize = 26;
+/// The device id of a PC reached with its master token ("legacy pairing").
+const LEGACY_DEVICE: &str = "legacy";
+
+/// The origins a PC can be reached on, each `http(s)://host[:port]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Routes {
+    /// The PC's Tailscale name (`https://pc.tailnet.ts.net`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<String>,
+    /// The relay both PCs use (`https://pc.example.com`); the window adds `?m=<machineId>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    /// An address the user typed (a LAN address, an M0/M2 PC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual: Option<String>,
+}
+
+impl Routes {
+    fn is_empty(&self) -> bool {
+        self.tailscale.is_none() && self.relay.is_none() && self.manual.is_none()
+    }
+
+    /// The address older app versions read: manual, else relay, else Tailscale.
+    fn primary(&self) -> Option<String> {
+        let first = self.manual.as_ref().or(self.relay.as_ref());
+        first.or(self.tailscale.as_ref()).cloned()
+    }
+
+    /// Reading: every route normalised, invalid ones dropped.
+    fn cleaned(&self) -> Routes {
+        Routes {
+            tailscale: valid_route(self.tailscale.as_deref()),
+            relay: valid_route(self.relay.as_deref()),
+            manual: valid_route(self.manual.as_deref()),
+        }
+    }
+
+    /// Saving: every route normalised; an invalid one is an error. Blank means none.
+    fn checked(&self) -> Result<Routes, String> {
+        Ok(Routes {
+            tailscale: checked_route(self.tailscale.as_deref())?,
+            relay: checked_route(self.relay.as_deref())?,
+            manual: checked_route(self.manual.as_deref())?,
+        })
+    }
+}
+
+fn valid_route(url: Option<&str>) -> Option<String> {
+    normalize_url(url?).ok()
+}
+
+fn checked_route(url: Option<&str>) -> Result<Option<String>, String> {
+    match url.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => normalize_url(text).map(Some),
+    }
+}
 
 /// A PC as the windows see it. `url` is `http(s)://host[:port]`: no path, no final slash.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Machine {
     pub id: String,
+    #[serde(default)]
     pub name: String,
+    /// Always a valid origin: the manual route, else the relay, else Tailscale (older app versions
+    /// read only this).
+    #[serde(default)]
     pub url: String,
+    /// The PC's engine id (config.json `machineId`), learned when pairing or connecting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(default)]
+    pub routes: Routes,
+    /// This computer's device id on that PC (`d_…`, or `legacy` for a master token).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
     /// Milliseconds since the Unix epoch (like `Date.now()`), null until first opened.
     #[serde(default)]
     pub last_used: Option<u64>,
@@ -56,10 +137,46 @@ pub struct MachineInput {
     pub id: Option<String>,
     #[serde(default)]
     pub name: String,
-    pub url: String,
+    /// The manual route (an address the user typed). Absent: unchanged.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Absent: unchanged. Empty: forget it.
+    #[serde(default)]
+    pub machine_id: Option<String>,
+    /// Present: replaces all three routes.
+    #[serde(default)]
+    pub routes: Option<Routes>,
+    /// Absent: unchanged. Empty: forget it.
+    #[serde(default)]
+    pub device_id: Option<String>,
     /// Absent: keep the stored token. Empty: forget it. Otherwise: store it in the keychain.
     #[serde(default)]
     pub token: Option<String>,
+}
+
+/// One way to reach a PC: `{kind: "tailscale"|"relay"|"manual"|"local", wsUrl}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteUrl {
+    pub kind: String,
+    pub ws_url: String,
+}
+
+/// What `save` does with an optional text field: leave it, clear it, or set it.
+enum Change {
+    Keep,
+    Clear,
+    Set(String),
+}
+
+impl Change {
+    fn apply(self, slot: &mut Option<String>) {
+        match self {
+            Change::Keep => {}
+            Change::Clear => *slot = None,
+            Change::Set(value) => *slot = Some(value),
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -159,6 +276,32 @@ pub fn check_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An engine's machine id: `^[0-9A-Za-z_-]{8,64}$` (`MACHINE_RE` in agent/src/config.js).
+pub fn check_machine_id(id: &str) -> Result<(), String> {
+    let long_enough = (MIN_MACHINE_ID..=MAX_MACHINE_ID).contains(&id.len());
+    if long_enough && id.bytes().all(id_char) {
+        return Ok(());
+    }
+    Err("Invalid PC id (machineId)".into())
+}
+
+/// A device id a PC gave this computer: `d_` and 26 Crockford base32 characters.
+pub fn is_paired_device_id(id: &str) -> bool {
+    let Some(body) = id.strip_prefix("d_") else {
+        return false;
+    };
+    let alphabet = DEVICE_ALPHABET.as_bytes();
+    body.len() == DEVICE_ID_LEN && body.bytes().all(|b| alphabet.contains(&b))
+}
+
+/// `legacy` (a master token) or a paired device id.
+fn check_device_id(id: &str) -> Result<(), String> {
+    if id == LEGACY_DEVICE || is_paired_device_id(id) {
+        return Ok(());
+    }
+    Err("Invalid device id".into())
+}
+
 /// The WebSocket URL of a saved PC: `http` → `ws`, `https` → `wss`, plus `/ws`.
 pub fn ws_url(url: &str) -> Result<String, String> {
     let origin = normalize_url(url)?;
@@ -169,6 +312,49 @@ pub fn ws_url(url: &str) -> Result<String, String> {
         return Ok(format!("ws://{rest}/ws"));
     }
     Err("The address must start with http:// or https://".into())
+}
+
+/// The WebSocket URL of a route; `?m=<machine id>` when given (a relay serving several PCs).
+fn route_ws_url(origin: &str, machine_id: Option<&str>) -> Result<String, String> {
+    let plain = ws_url(origin)?;
+    let Some(id) = machine_id else {
+        return Ok(plain);
+    };
+    let mut parsed = url::Url::parse(&plain).map_err(err_text)?;
+    parsed.query_pairs_mut().append_pair("m", id);
+    Ok(parsed.to_string())
+}
+
+/// Where a window may connect, in the order it tries them: Tailscale, then the relay
+/// (`wss://host/ws?m=<machineId>` when the id is known, else `/ws`), then the manual address.
+/// Duplicates (same WebSocket URL) are left out.
+pub fn route_ws_urls(m: &Machine) -> Result<Vec<RouteUrl>, String> {
+    let machine_id = m.machine_id.as_deref();
+    let machine_id = machine_id.filter(|id| check_machine_id(id).is_ok());
+    // An entry from before routes existed: its address is the manual route.
+    let manual = if m.routes.is_empty() {
+        Some(m.url.as_str()).filter(|url| !url.is_empty())
+    } else {
+        m.routes.manual.as_deref()
+    };
+    let candidates = [
+        ("tailscale", m.routes.tailscale.as_deref(), None),
+        ("relay", m.routes.relay.as_deref(), machine_id),
+        ("manual", manual, None),
+    ];
+    let mut routes: Vec<RouteUrl> = Vec::new();
+    for (kind, origin, query) in candidates {
+        let Some(origin) = origin else {
+            continue;
+        };
+        let ws_url = route_ws_url(origin, query)?;
+        if routes.iter().any(|r| r.ws_url == ws_url) {
+            continue;
+        }
+        let kind = kind.to_string();
+        routes.push(RouteUrl { kind, ws_url });
+    }
+    Ok(routes)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -188,40 +374,97 @@ pub fn get(path: &Path, id: &str) -> Result<Option<Machine>, String> {
     Ok(machines.into_iter().find(|m| m.id == id))
 }
 
+/// The machine id change of a `save`: refused when it is this PC's own id.
+fn machine_id_change(input: Option<&str>, own: Option<&str>) -> Result<Change, String> {
+    let Some(id) = input.map(str::trim) else {
+        return Ok(Change::Keep);
+    };
+    if id.is_empty() {
+        return Ok(Change::Clear);
+    }
+    check_machine_id(id)?;
+    if own == Some(id) {
+        return Err("That is this PC".into());
+    }
+    Ok(Change::Set(id.to_string()))
+}
+
+fn device_id_change(input: Option<&str>) -> Result<Change, String> {
+    let Some(id) = input.map(str::trim) else {
+        return Ok(Change::Keep);
+    };
+    if id.is_empty() {
+        return Ok(Change::Clear);
+    }
+    check_device_id(id)?;
+    Ok(Change::Set(id.to_string()))
+}
+
+/// Where `save` finds the entry to update: by id; else by machine id; else by the manual address
+/// (unless that entry is known to be another PC).
+fn find_entry(machines: &[Machine], input: &MachineInput, manual: Option<&str>) -> Option<usize> {
+    if let Some(id) = &input.id {
+        return machines.iter().position(|m| m.id == *id);
+    }
+    let machine_id = input.machine_id.as_deref().map(str::trim);
+    let machine_id = machine_id.filter(|id| !id.is_empty());
+    if let Some(wanted) = machine_id {
+        let same = |m: &Machine| m.machine_id.as_deref() == Some(wanted);
+        if let Some(index) = machines.iter().position(same) {
+            return Some(index);
+        }
+    }
+    let manual = manual?;
+    let other_pc = |m: &Machine| {
+        let saved = m.machine_id.as_deref();
+        saved.is_some() && machine_id.is_some() && saved != machine_id
+    };
+    let same = |m: &Machine| m.routes.manual.as_deref() == Some(manual) && !other_pc(m);
+    machines.iter().position(same)
+}
+
 /// Adds or updates a PC (tokens are the caller's business).
 ///
-/// Without an id, a PC with the same address is updated instead of saving a duplicate.
-pub fn save(path: &Path, input: &MachineInput) -> Result<Machine, String> {
-    let url = normalize_url(&input.url)?;
-    let name = clean_name(&input.name, &url)?;
+/// Without an id, the PC with the same machine id, else the one with the same manual address, is
+/// updated instead of saving a duplicate. `routes` replaces all three routes, then `url` sets the
+/// manual one; `url` is recomputed. `own_machine_id` is this PC's: saving it is refused.
+pub fn save(
+    path: &Path,
+    input: &MachineInput,
+    own_machine_id: Option<&str>,
+) -> Result<Machine, String> {
     if let Some(id) = &input.id {
         check_id(id)?;
     }
+    let manual = input.url.as_deref().map(normalize_url).transpose()?;
+    let routes = input.routes.as_ref().map(Routes::checked).transpose()?;
+    let machine_id = machine_id_change(input.machine_id.as_deref(), own_machine_id)?;
+    let device_id = device_id_change(input.device_id.as_deref())?;
     let mut machines = read_machines(path)?;
-    let index = match &input.id {
-        Some(id) => machines.iter().position(|m| m.id == *id),
-        None => machines.iter().position(|m| m.url == url),
+    let index = find_entry(&machines, input, manual.as_deref());
+    let existing = index.and_then(|i| machines.get(i)).cloned();
+    let mut machine = existing.unwrap_or_else(|| Machine {
+        id: input.id.clone().unwrap_or_else(new_id),
+        ..Machine::default()
+    });
+    if let Some(routes) = routes {
+        machine.routes = routes;
+    }
+    if let Some(manual) = manual {
+        machine.routes.manual = Some(manual);
+    }
+    machine_id.apply(&mut machine.machine_id);
+    device_id.apply(&mut machine.device_id);
+    let Some(url) = machine.routes.primary() else {
+        return Err("Enter the PC's address".into());
     };
-    let machine = match index {
-        Some(i) => {
-            let machine = &mut machines[i];
-            machine.name = name;
-            machine.url = url;
-            machine.clone()
-        }
-        None => {
-            let id = input.id.clone().unwrap_or_else(new_id);
-            let machine = Machine {
-                id,
-                name,
-                url,
-                last_used: None,
-                local: false,
-            };
-            machines.push(machine.clone());
-            machine
-        }
-    };
+    machine.name = clean_name(&input.name, &url)?;
+    machine.url = url;
+    machine.local = false;
+    match index.and_then(|i| machines.get_mut(i)) {
+        Some(slot) => *slot = machine.clone(),
+        None => machines.push(machine.clone()),
+    }
     write_machines(path, machines)?;
     Ok(machine)
 }
@@ -287,13 +530,33 @@ fn parse_machines(text: &str) -> Option<Vec<Machine>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let file: MachinesFile = serde_json::from_str(text).ok()?;
     let mut machines: Vec<Machine> = Vec::new();
-    for machine in file.machines {
-        let valid = check_id(&machine.id).is_ok() && normalize_url(&machine.url).is_ok();
-        if valid && !machines.iter().any(|m| m.id == machine.id) {
+    for machine in file.machines.into_iter().filter_map(clean_entry) {
+        if !machines.iter().any(|m| m.id == machine.id) {
             machines.push(machine);
         }
     }
     Some(machines)
+}
+
+/// A saved entry as the app uses it, or None when it is unusable (bad id, no valid address).
+///
+/// Invalid routes are dropped; an entry without routes (version 1, or rewritten by an older app
+/// version) gets its `url` as the manual route. A bad machine or device id is forgotten, the
+/// entry kept. `url` is recomputed from the routes.
+fn clean_entry(mut machine: Machine) -> Option<Machine> {
+    check_id(&machine.id).ok()?;
+    let mut routes = machine.routes.cleaned();
+    if routes.is_empty() {
+        routes.manual = normalize_url(&machine.url).ok();
+    }
+    machine.url = routes.primary()?;
+    machine.routes = routes;
+    let machine_id = machine.machine_id.take();
+    machine.machine_id = machine_id.filter(|id| check_machine_id(id).is_ok());
+    let device_id = machine.device_id.take();
+    machine.device_id = device_id.filter(|id| check_device_id(id).is_ok());
+    machine.local = false;
+    Some(machine)
 }
 
 /// Writes through a temp file and a rename, so a crash never leaves half a file.
@@ -539,11 +802,11 @@ mod tests {
 
         let office = MachineInput {
             name: "Office PC".into(),
-            url: "https://pc.example.com/".into(),
+            url: Some("https://pc.example.com/".into()),
             token: Some("secret-token-never-on-disk".into()),
             ..MachineInput::default()
         };
-        let saved = save(&path, &office).unwrap();
+        let saved = save(&path, &office, None).unwrap();
         assert_eq!(saved.name, "Office PC");
         assert_eq!(saved.url, "https://pc.example.com");
         assert_eq!(saved.last_used, None);
@@ -555,15 +818,15 @@ mod tests {
             name: "Office".into(),
             ..office
         };
-        let again = save(&path, &renamed).unwrap();
+        let again = save(&path, &renamed, None).unwrap();
         assert_eq!(again.id, saved.id);
         assert_eq!(again.name, "Office");
 
         let lan_pc = MachineInput {
-            url: "http://192.168.1.20:8765".into(),
+            url: Some("http://192.168.1.20:8765".into()),
             ..MachineInput::default()
         };
-        let lan = save(&path, &lan_pc).unwrap();
+        let lan = save(&path, &lan_pc, None).unwrap();
         assert_eq!(lan.name, "192.168.1.20:8765");
         assert_ne!(lan.id, saved.id);
 
@@ -571,7 +834,7 @@ mod tests {
             id: Some(LOCAL_ID.into()),
             ..lan_pc
         };
-        assert!(save(&path, &as_local).is_err());
+        assert!(save(&path, &as_local, None).is_err());
 
         assert_eq!(touch(&path, &lan.id, 42), Ok(true));
         assert_eq!(touch(&path, "missing", 42), Ok(false));
@@ -647,6 +910,330 @@ mod tests {
         assert_eq!(list(&path).unwrap().len(), 0);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    const MACHINE_A: &str = "01JFAAAAAAAAAAAAAAAAAAAA-a";
+    const MACHINE_B: &str = "01JFBBBBBBBBBBBBBBBBBBBB_b";
+    const DEVICE: &str = "d_0123456789ABCDEFGHJKMNPQRS";
+    const RELAY: &str = "https://pc.example.com";
+    const TAILSCALE: &str = "https://desktop.tailnet.ts.net";
+    const LAN: &str = "http://192.168.1.20:8765";
+
+    fn route(kind: &str, ws_url: &str) -> RouteUrl {
+        RouteUrl {
+            kind: kind.into(),
+            ws_url: ws_url.into(),
+        }
+    }
+
+    fn relay_routes() -> Routes {
+        Routes {
+            relay: Some(RELAY.into()),
+            ..Routes::default()
+        }
+    }
+
+    #[test]
+    fn checks_machine_and_device_ids() {
+        assert!(check_machine_id(MACHINE_A).is_ok());
+        assert!(check_machine_id("01234567").is_ok());
+        assert!(check_machine_id("0123456").is_err());
+        assert!(check_machine_id(&"a".repeat(65)).is_err());
+        assert!(check_machine_id("01JF AAAAAAA").is_err());
+        assert!(check_machine_id("../../etc/x").is_err());
+        assert!(is_paired_device_id(DEVICE));
+        assert!(check_device_id(DEVICE).is_ok());
+        assert!(check_device_id("legacy").is_ok());
+        assert!(check_device_id("local").is_err());
+        assert!(check_device_id("d_0123456789ABCDEFGHJKMNPQR").is_err());
+        // I, L, O and U are not Crockford base32 characters; lower case is not used.
+        for bad in ['I', 'L', 'O', 'U', 'a'] {
+            let id = format!("d_0123456789ABCDEFGHJKMNPQR{bad}");
+            assert!(!is_paired_device_id(&id), "{id}");
+        }
+    }
+
+    #[test]
+    fn reads_version_1_as_manual() {
+        let path = temp_file(FILE_NAME);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = r#"{"version": 1, "machines": [
+            {"id": "abc", "name": "Office", "url": "https://PC.example.com/", "lastUsed": 7}
+        ]}"#;
+        fs::write(&path, text).unwrap();
+        let machines = list(&path).unwrap();
+        assert_eq!(machines.len(), 1);
+        let office = &machines[0];
+        assert_eq!(office.url, RELAY);
+        assert_eq!(office.routes.manual.as_deref(), Some(RELAY));
+        assert_eq!(office.routes.relay, None);
+        assert_eq!(office.routes.tailscale, None);
+        assert_eq!(office.machine_id, None);
+        assert_eq!(office.device_id, None);
+        assert_eq!(office.last_used, Some(7));
+        let urls = route_ws_urls(office).unwrap();
+        assert_eq!(urls, vec![route("manual", "wss://pc.example.com/ws")]);
+
+        // The next save writes version 2 with the route.
+        assert_eq!(touch(&path, "abc", 8), Ok(true));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"version\": 2"));
+        assert!(text.contains("\"manual\": \"https://pc.example.com\""));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn version_2_round_trip() {
+        let path = temp_file(FILE_NAME);
+        let routes = Routes {
+            tailscale: Some(TAILSCALE.into()),
+            relay: Some("https://PC.example.com/".into()),
+            manual: None,
+        };
+        let paired = MachineInput {
+            name: "DESKTOP-PC".into(),
+            machine_id: Some(MACHINE_A.into()),
+            routes: Some(routes),
+            device_id: Some(DEVICE.into()),
+            token: Some("d_secret-never-on-disk".into()),
+            ..MachineInput::default()
+        };
+        let saved = save(&path, &paired, None).unwrap();
+        // The relay comes before Tailscale as the address older versions read.
+        assert_eq!(saved.url, RELAY);
+        assert_eq!(saved.routes.relay.as_deref(), Some(RELAY));
+        assert_eq!(saved.routes.tailscale.as_deref(), Some(TAILSCALE));
+        assert_eq!(saved.routes.manual, None);
+        assert_eq!(saved.machine_id.as_deref(), Some(MACHINE_A));
+        assert_eq!(saved.device_id.as_deref(), Some(DEVICE));
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"version\": 2"));
+        assert!(text.contains("\"machineId\""));
+        assert!(text.contains("\"deviceId\""));
+        assert!(text.contains("\"routes\""));
+        assert!(!text.contains("\"manual\""));
+        assert!(!text.contains("secret"));
+        assert_eq!(list(&path).unwrap(), vec![saved]);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn recomputes_the_url() {
+        let path = temp_file(FILE_NAME);
+        let paired = MachineInput {
+            name: "DESKTOP-PC".into(),
+            machine_id: Some(MACHINE_A.into()),
+            routes: Some(relay_routes()),
+            device_id: Some(DEVICE.into()),
+            ..MachineInput::default()
+        };
+        let saved = save(&path, &paired, None).unwrap();
+        assert_eq!(saved.url, RELAY);
+
+        // A typed address is the manual route and the address older versions read.
+        let typed = MachineInput {
+            id: Some(saved.id.clone()),
+            name: "DESKTOP-PC".into(),
+            url: Some(format!("{LAN}/")),
+            ..MachineInput::default()
+        };
+        let updated = save(&path, &typed, None).unwrap();
+        assert_eq!(updated.url, LAN);
+        assert_eq!(updated.routes.manual.as_deref(), Some(LAN));
+        assert_eq!(updated.routes.relay.as_deref(), Some(RELAY));
+        assert_eq!(updated.machine_id.as_deref(), Some(MACHINE_A));
+        assert_eq!(updated.device_id.as_deref(), Some(DEVICE));
+
+        // `routes` replaces all three; an empty device id forgets it.
+        let tailscale_only = Routes {
+            tailscale: Some(TAILSCALE.into()),
+            ..Routes::default()
+        };
+        let moved = MachineInput {
+            id: Some(saved.id.clone()),
+            name: "DESKTOP-PC".into(),
+            routes: Some(tailscale_only),
+            device_id: Some(String::new()),
+            ..MachineInput::default()
+        };
+        let updated = save(&path, &moved, None).unwrap();
+        assert_eq!(updated.url, TAILSCALE);
+        assert_eq!(updated.routes.manual, None);
+        assert_eq!(updated.routes.relay, None);
+        assert_eq!(updated.device_id, None);
+        assert_eq!(updated.machine_id.as_deref(), Some(MACHINE_A));
+
+        // No address at all, or an invalid one, is refused and changes nothing.
+        let nothing = MachineInput {
+            id: Some(saved.id.clone()),
+            routes: Some(Routes::default()),
+            ..MachineInput::default()
+        };
+        assert!(save(&path, &nothing, None).is_err());
+        let ftp = Routes {
+            relay: Some("ftp://pc.example.com".into()),
+            ..Routes::default()
+        };
+        let bad = MachineInput {
+            id: Some(saved.id.clone()),
+            routes: Some(ftp),
+            ..MachineInput::default()
+        };
+        assert!(save(&path, &bad, None).is_err());
+        assert_eq!(list(&path).unwrap(), vec![updated]);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn dedupes_by_machine_id() {
+        let path = temp_file(FILE_NAME);
+        let first = MachineInput {
+            name: "DESKTOP-PC".into(),
+            machine_id: Some(MACHINE_A.into()),
+            routes: Some(relay_routes()),
+            ..MachineInput::default()
+        };
+        let a = save(&path, &first, None).unwrap();
+
+        // Paired again (no id): the same PC is updated, not added.
+        let tailscale = Routes {
+            tailscale: Some(TAILSCALE.into()),
+            relay: Some(RELAY.into()),
+            manual: None,
+        };
+        let again = MachineInput {
+            name: "Desktop".into(),
+            machine_id: Some(MACHINE_A.into()),
+            routes: Some(tailscale),
+            device_id: Some(DEVICE.into()),
+            ..MachineInput::default()
+        };
+        let same = save(&path, &again, None).unwrap();
+        assert_eq!(same.id, a.id);
+        assert_eq!(same.name, "Desktop");
+        assert_eq!(same.routes.tailscale.as_deref(), Some(TAILSCALE));
+        assert_eq!(list(&path).unwrap().len(), 1);
+
+        // A LAN address of PC A; another PC (machine id B) that now has that address is new.
+        let lan_a = MachineInput {
+            id: Some(a.id.clone()),
+            name: "Desktop".into(),
+            url: Some(LAN.into()),
+            ..MachineInput::default()
+        };
+        save(&path, &lan_a, None).unwrap();
+        let lan_b = MachineInput {
+            name: "Laptop".into(),
+            url: Some(LAN.into()),
+            machine_id: Some(MACHINE_B.into()),
+            ..MachineInput::default()
+        };
+        let b = save(&path, &lan_b, None).unwrap();
+        assert_ne!(b.id, a.id);
+        assert_eq!(list(&path).unwrap().len(), 2);
+
+        // Without a machine id, the manual address finds the entry (as in M2).
+        let by_address = MachineInput {
+            name: "Laptop B".into(),
+            url: Some(LAN.into()),
+            ..MachineInput::default()
+        };
+        let found = save(&path, &by_address, None).unwrap();
+        assert!(found.id == a.id || found.id == b.id);
+        assert_eq!(list(&path).unwrap().len(), 2);
+
+        // This PC's own machine id is refused.
+        let own = MachineInput {
+            machine_id: Some(MACHINE_B.into()),
+            routes: Some(relay_routes()),
+            ..MachineInput::default()
+        };
+        let refused = save(&path, &own, Some(MACHINE_B));
+        assert_eq!(refused, Err("That is this PC".to_string()));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn websocket_urls_of_routes() {
+        let mut machine = Machine {
+            id: "abc".into(),
+            name: "DESKTOP-PC".into(),
+            url: LAN.into(),
+            machine_id: Some(MACHINE_A.into()),
+            routes: Routes {
+                tailscale: Some(TAILSCALE.into()),
+                relay: Some(RELAY.into()),
+                manual: Some(LAN.into()),
+            },
+            ..Machine::default()
+        };
+        let tailscale = route("tailscale", "wss://desktop.tailnet.ts.net/ws");
+        let relay = format!("wss://pc.example.com/ws?m={MACHINE_A}");
+        let want = vec![
+            tailscale.clone(),
+            route("relay", &relay),
+            route("manual", "ws://192.168.1.20:8765/ws"),
+        ];
+        assert_eq!(route_ws_urls(&machine).unwrap(), want);
+
+        // Unknown or invalid machine id: the relay's plain /ws. A manual route equal to the
+        // relay is left out.
+        machine.machine_id = Some("bad id&m=x".into());
+        machine.routes.manual = Some(RELAY.into());
+        let want = vec![tailscale, route("relay", "wss://pc.example.com/ws")];
+        assert_eq!(route_ws_urls(&machine).unwrap(), want);
+
+        // An entry without routes: its url.
+        let old = Machine {
+            id: "old".into(),
+            url: LAN.into(),
+            ..Machine::default()
+        };
+        let want = vec![route("manual", "ws://192.168.1.20:8765/ws")];
+        assert_eq!(route_ws_urls(&old).unwrap(), want);
+        assert!(route_ws_urls(&Machine::default()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_ids_are_refused_and_dropped() {
+        let path = temp_file(FILE_NAME);
+        let short = MachineInput {
+            machine_id: Some("short".into()),
+            routes: Some(relay_routes()),
+            ..MachineInput::default()
+        };
+        assert!(save(&path, &short, None).is_err());
+        let device = MachineInput {
+            device_id: Some("d_nope".into()),
+            routes: Some(relay_routes()),
+            ..MachineInput::default()
+        };
+        assert!(save(&path, &device, None).is_err());
+        assert!(!path.exists());
+
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = r#"{"version": 2, "machines": [
+            {"id": "a1", "name": "A", "url": "nonsense", "machineId": "x y",
+             "deviceId": "nope", "routes": {"relay": "https://pc.example.com",
+             "tailscale": "javascript:alert(1)"}},
+            {"id": "a2", "name": "B", "url": "", "routes": {"manual": "ftp://x"}}
+        ]}"#;
+        fs::write(&path, text).unwrap();
+        let machines = list(&path).unwrap();
+        assert_eq!(machines.len(), 1);
+        let kept = &machines[0];
+        assert_eq!(kept.id, "a1");
+        assert_eq!(kept.url, RELAY);
+        assert_eq!(kept.routes, relay_routes());
+        assert_eq!(kept.machine_id, None);
+        assert_eq!(kept.device_id, None);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

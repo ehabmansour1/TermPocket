@@ -15,7 +15,13 @@ name: Desktop
 # The `services` job (Windows x64 and macOS x64, independent of `build`) builds the file services
 # alone (crates/tp-services, debug `tp-svc`), runs their unit tests and the Node conformance suite
 # (agent/test/conformance: engine /ws -> services pipe -> tp-services), plus the agent unit tests,
-# the PWA static check and the extension tests on this branch.
+# the PWA static check and the extension tests on this branch. It also installs the relay's
+# dependencies: the relay tests (agent/test/relay*.test.mjs) and the two-PC end-to-end test
+# (conformance/80-remote: one relay + two engines with their tp-svc on the runner, a laptop pairing by
+# code through the relay) start the real relay/server.js on 127.0.0.1.
+#
+# cargo fmt is a gate and nobody on this project has a local Rust toolchain: when it fails, the Windows
+# job also uploads the diff `cargo fmt --all` would apply (artifact cargo-fmt-diff), to apply as is.
 #
 # Apple Silicon: GitHub's arm64 macOS runners (macos-latest) sat queued for hours or were cancelled
 # for capacity on this repo, so the arm64 app is cross-built on macos-15-intel: rustc targets
@@ -37,6 +43,7 @@ on:
       - 'crates/**'
       - 'web/**'
       - 'agent/**'
+      - 'relay/**'
       - '.github/workflows/desktop.yml'
   workflow_dispatch:
 
@@ -118,6 +125,24 @@ jobs:
         id: fmt
         continue-on-error: true
         run: cargo fmt --all --check
+
+      # Only on fmt failure, once (formatting does not depend on the OS): the exact diff rustfmt wants.
+      - name: cargo fmt diff (on failure)
+        if: steps.fmt.outcome == 'failure' && runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo fmt --all
+          git diff --stat
+          git diff > "$RUNNER_TEMP/cargo-fmt.diff"
+
+      - name: Upload the cargo fmt diff
+        if: steps.fmt.outcome == 'failure' && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-fmt-diff
+          path: ${{ runner.temp }}/cargo-fmt.diff
+          if-no-files-found: warn
+          retention-days: 14
 
       # tauri-build / generate_context! check the icons, the frontend (dist/) and the bundle resources
       # (resources/engine/) at compile time, so all three exist before clippy, the tests and the build.
@@ -245,10 +270,15 @@ jobs:
           cache: npm
           cache-dependency-path: |
             agent/package-lock.json
+            relay/package-lock.json
             vscode-extension/package-lock.json
 
       - name: npm ci - agent
         working-directory: agent
+        run: npm ci --no-audit --no-fund
+
+      - name: npm ci - relay (the relay tests and the two-PC end-to-end test start the real relay)
+        working-directory: relay
         run: npm ci --no-audit --no-fund
 
       - uses: dtolnay/rust-toolchain@stable
@@ -270,6 +300,9 @@ jobs:
         env:
           TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/tp-svc${{ runner.os == 'Windows' && '.exe' || '' }}
         run: npm run test:conformance
+
+      - name: Relay syntax check
+        run: node --check relay/server.js
 
       # ci.yml only runs these on main / pull requests; the desktop branch needs them too.
       # The agent tests target Windows (ci.yml runs them there only). On macOS some PTY tests time out and

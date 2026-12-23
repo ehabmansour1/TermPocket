@@ -1283,6 +1283,27 @@ body.pairing .app { visibility: hidden; }
 .pair-form { display: flex; gap: 8px; margin-top: 4px; }
 .pair-form .input { flex: 1; min-width: 0; }
 .pair-go { flex: none; }
+/* The code (XXXXX-XXXXX) or a pairing link; codes read best spaced out. */
+.pair-input { letter-spacing: 0.06em; font-size: 17px !important; }
+.pair-input::placeholder { letter-spacing: normal; font-family: var(--font-ui, inherit); font-size: 15px; }
+.pair-input:disabled { opacity: 0.6; }
+.pair-alt { display: flex; justify-content: flex-end; margin-top: -6px; }
+/* Waiting for the PC's Allow / Deny. */
+.pair-wait {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px; border-radius: var(--r);
+  background: var(--accent-soft); border: 1px solid var(--accent-line);
+  color: var(--text); font-size: 13.5px;
+}
+.pair-wait[hidden] { display: none; }
+.pair-wait-text { flex: 1; min-width: 0; }
+.pair-wait .btn { flex: none; }
+.pair-spinner {
+  width: 18px; height: 18px; flex: none; border-radius: 50%;
+  border: 2px solid var(--line-2); border-top-color: var(--accent);
+  animation: spin 0.75s linear infinite;
+}
+.pair-screen.waiting .pair-cursor { animation-duration: 0.5s; }
 .pair-error { color: var(--err); font-size: 13.5px; background: var(--err-soft); padding: 10px 12px; border-radius: var(--r); }
 .pair-foot { display: flex; align-items: center; gap: 6px; color: var(--text-3); font-size: 12px; margin-top: 4px; }
 

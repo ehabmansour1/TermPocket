@@ -9,6 +9,8 @@ e2e/test-results/
 web/vendor/
 server.md
 dist/
+# the relay's state (RELAY_DATA, machines.json) when it runs from the checkout
+relay/data/
 
 # TermPocket Desktop (apps/desktop): staged frontend (dist/ above), Rust build output, and files
 # generated at build time (icons by `npm run icons` / CI, ACL schemas by tauri-build, the bundled engine by

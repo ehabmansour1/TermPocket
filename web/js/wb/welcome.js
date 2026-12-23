@@ -3,22 +3,29 @@
 //
 //   Start      New Terminal · Open Folder… · Clone Repository… · Open through a VS Code Window… /
 //              Back to This PC's Terminals · New Window
-//   Continue where you left off / Recent
-//              folders of this PC (workspace.recent): open on other devices, terminals running,
-//              Remove (workspace.forget)
-//   This PC    engine state, phone access (relay / Tailscale), Pair a device…, Start at sign-in,
-//              and the card that moves the previous TermPocket install into the app (Move / Not now /
-//              Revert)
-//   PCs        other PCs this app can open a window for (add / open / remove)
+//   Continue where you left off
+//              folders of every PC (this window's PC live, the others probed or cached, pcs.js):
+//              open on other devices, terminals running, needing attention; an offline PC greyed
+//   Recent     folders of this window's PC (workspace.recent), Remove (workspace.forget)
+//   This PC    engine state, phone access (relay: version, "Old phone links open another PC",
+//              Stop using the relay / Use the same relay as <PC>; Tailscale), Pair a device…,
+//              Start at sign-in, and the card that moves the previous TermPocket install into the
+//              app (Move / Not now / Revert)
+//   Devices    paired devices, legacy pairing, pending requests (devices.js; this PC's windows)
+//   PCs        other PCs: status, route, Add a PC by pairing code, Remove, Pair again (pcs.js)
 //
 // Everything OS-level goes through `bridge` (apps/desktop/ui/workbench.js, Tauri invoke), so this
 // module has no Tauri code. Also here: the side views shown while the workbench has no folder
-// (noFolderViews) and the status bar item "<PC> · phone access" (installMachineStatus).
-// Remote strings (host names, URLs, details) are rendered with textContent only (h() children).
+// (noFolderViews) and the status bar item "<PC> · phone access" / "<PC> · relay"
+// (installMachineStatus). Remote strings (host names, URLs, details) are rendered with
+// textContent only (h() children).
 
 import { h, setChildren } from '../ui.js';
 import { ci, linkCss } from './base.js';
 import { cloneRepository, folderName } from './folders.js';
+import { createPcs } from './pcs.js';
+import { renderDevicesCard, installDeviceNotices } from './devices.js';
+import { offlineText, othersOpenOn, routeLabel } from '../routes.js';
 
 // Shown only when the PC has no file services (the previous TermPocket install serves it, or an
 // older version): folders open through the services (PROTOCOL §10.7).
@@ -156,21 +163,44 @@ export function cloneInTerminal(wb, { pickFolder, ws = null } = {}) {
 
 /* ------------------------------------------------------------------ status bar */
 
-/** Status bar item "<PC> · phone access" (local) or "<PC>" + connection state (another PC). */
+/**
+ * Status bar item: "<PC> · phone: relay ✓" (this PC); another PC: "<PC> · relay" / "· Tailscale",
+ * "<PC> offline since 12:40", "<PC>: pair again" (bridge.machineState(), workbench.js).
+ */
 export function installMachineStatus(wb, bridge) {
   const conn = wb.app.conn;
+  let rejected = false;
   const item = wb.status.add({
     id: 'status.host', side: 'left', order: 0, kind: 'remote', text: '$(remote) TermPocket',
-    onClick: () => wb.commands.run('workbench.action.openWelcome'),
+    onClick: () => {
+      Promise.resolve(wb.commands.run('workbench.action.openWelcome')).catch(() => {});
+      if (rejected && typeof bridge.repair === 'function') bridge.repair(bridge.machine.id);
+    },
   });
   const render = () => {
     const name = bridge.machine.name || (conn.info && conn.info.hostname) || 'This PC';
+    const ms = !bridge.machine.local && typeof bridge.machineState === 'function' ? bridge.machineState() : null;
+    rejected = !!ms && ms.state === 'rejected';
+    if (rejected) {
+      item.set({ text: `$(error) ${name}: pair again`, tooltip: `${name} rejected the pairing of this computer. Click to pair again.` });
+      return;
+    }
+    if (ms && ms.state === 'offline') {
+      const text = offlineText(name, ms.since);
+      item.set({
+        text: `$(debug-disconnect) ${text.replace(' is offline', ' offline')}`,
+        tooltip: `${text}.${ms.detail ? ` ${ms.detail}` : ''} TermPocket keeps trying to reach it. Click for the Welcome page.`,
+      });
+      return;
+    }
     if (!conn.online) {
       item.set({ text: `$(debug-disconnect) ${name}`, tooltip: `${name}: not connected${conn.detail ? ` (${conn.detail})` : ''}. Click for the Welcome page.` });
       return;
     }
     if (!bridge.machine.local) {
-      item.set({ text: `$(remote) ${name}`, tooltip: `Connected to ${name}` });
+      const via = routeLabel(bridge.routeKind);
+      const how = via === 'relay' ? ' through your relay' : via ? ' over Tailscale' : '';
+      item.set({ text: `$(remote) ${name}${via ? ` · ${via}` : ''}`, tooltip: `Connected to ${name}${how}` });
       return;
     }
     const pa = phoneAccess(bridge.status());
@@ -182,6 +212,7 @@ export function installMachineStatus(wb, bridge) {
   conn.on('status', render);
   conn.on('ready', render);
   bridge.onStatus(render);
+  if (typeof bridge.onMachineState === 'function') bridge.onMachineState(render);
   render();
   return { render };
 }
@@ -189,15 +220,18 @@ export function installMachineStatus(wb, bridge) {
 /* ------------------------------------------------------------------ welcome page */
 
 /**
- * installWelcome(wb, bridge) → {show(), hide(), render()}.
+ * installWelcome(wb, bridge) → {show(), hide(), render(), repair(id)}.
  * bridge: {
  *   machine: {id, name, local}, source: 'workspace'|'vscode', canOpenFolder?: boolean,
  *   status() → host_status|null, onStatus(fn) → off,
  *   pairDevice(), migrationRun() → {ok, detail}, migrationDecline(), migrationRevert() → {ok, detail},
  *   autostartGet() → boolean, autostartSet(on),
- *   machinesList() → [{id, name, url, lastUsed, local}], machineSave(machine), machineDelete(id),
- *   openWindow(machineId), openFolder?(), openThroughVscode?(), backToTerminals?(),
- *   deviceName?: string,                       this device's name ("open on" other devices)
+ *   machinesList() → Machine[] (machines.json v2), machineSave(input), machineDelete(id),
+ *   machineConnect(id, {probe}), openWindow(machineId, ws?), openFolder?(), openThroughVscode?(),
+ *   backToTerminals?(),
+ *   deviceName?: string, deviceId?: string,    this device's name / id on the window's PC ("open on")
+ *   routeKind?: string, machineState?(), onMachineState?(fn), repair?(id), repaired?(id),
+ *   relayShare(id), relaySet(p), relayMakeDefault(), forgetRemote(id),
  *   recent?() → RecentEntry[], forget?(ws),    folders of the PC (workspace.recent / .forget)
  *   openWorkspace?(ws), clone?()
  * }  (every call may reject; errors are shown on the page). canOpenFolder may be a getter: the page
@@ -205,15 +239,18 @@ export function installMachineStatus(wb, bridge) {
  */
 export function installWelcome(wb, bridge) {
   linkCss('./welcome.css');
+  const conn = wb.app.conn;
   const page = h('div', { class: 'tpw', role: 'region', 'aria-label': 'Welcome', hidden: true });
   const closeBtn = h('button', { type: 'button', class: 'tpw-close', title: 'Close Welcome', 'aria-label': 'Close Welcome', onClick: () => hide() }, ci('close'));
   const startSlot = h('div', { class: 'tpw-slot' });
+  const continueSlot = h('div', { class: 'tpw-slot' });
   const recentSlot = h('div', { class: 'tpw-slot' });
-  const startCol = h('div', { class: 'tpw-col' }, startSlot, recentSlot);
+  const startCol = h('div', { class: 'tpw-col' }, startSlot, continueSlot, recentSlot);
   const migSlot = h('div', { class: 'tpw-slot' });
   const pcSlot = h('div', { class: 'tpw-slot' });
+  const devicesSlot = h('div', { class: 'tpw-slot' });
   const machinesSlot = h('div', { class: 'tpw-slot' });
-  const sideCol = h('div', { class: 'tpw-col' }, migSlot, pcSlot, machinesSlot);
+  const sideCol = h('div', { class: 'tpw-col' }, migSlot, pcSlot, devicesSlot, machinesSlot);
   page.append(closeBtn, h('div', { class: 'tpw-inner' },
     h('header', { class: 'tpw-head' },
       h('span', { class: 'tpw-mark', 'aria-hidden': 'true' }, h('span', null, '>'), h('i', null, '_')),
@@ -225,19 +262,27 @@ export function installWelcome(wb, bridge) {
   let migrationBusy = false;
   let migrationNote = null; // {tone, text} after the last migration action
   let autostart = null;     // null = unknown
-  let machines = null;      // null = not loaded
-  let machinesError = '';
-  let adding = false;
-  let addError = '';
   let recent = null;        // RecentEntry[] | null (not loaded)
   let recentError = '';
   let recentSeq = 0;
+  let relayBusy = false;    // a relay action of the This PC card is running
+  let devCard = null;       // the Devices card (devices.js), while the engine supports it
+
+  // PCs card + Continue (pcs.js). Its card updates in place (a half-filled Add form survives
+  // re-renders); Continue, Recent and This PC (relay offers) follow its changes.
+  const pcs = createPcs({
+    wb, bridge,
+    onChange: () => { renderContinue(); renderRecent(); renderThisPcSlot(); },
+  });
+  machinesSlot.append(pcs.card());
 
   const hasEditors = () => { try { return wb.editors.tabs().length > 0; } catch { return false; } };
   function sync() {
     const on = forced || !hasEditors();
+    const wasHidden = page.hidden;
     page.hidden = !on;
     closeBtn.hidden = !hasEditors();
+    if (wasHidden && on) pcs.refresh();
   }
   function show() { forced = true; render(); sync(); }
   function hide() { forced = false; sync(); if (!page.hidden) return; wb.focusEditor(); }
@@ -270,7 +315,13 @@ export function installWelcome(wb, bridge) {
 
   /* -------------------------------------------------------------- Recent folders */
   async function loadRecentList() {
-    if (typeof bridge.recent !== 'function' || !canOpen()) { recent = null; recentError = ''; renderRecent(); return; }
+    if (typeof bridge.recent !== 'function' || !canOpen()) {
+      recent = null;
+      recentError = '';
+      pcs.setOwnRecent(null);
+      renderRecent();
+      return;
+    }
     const my = ++recentSeq;
     try {
       const list = await bridge.recent();
@@ -281,18 +332,16 @@ export function installWelcome(wb, bridge) {
       if (my !== recentSeq) return;
       recentError = errText(err);
     }
+    pcs.setOwnRecent(recent); // re-renders Continue and Recent
     renderRecent();
   }
-  const myDevice = () => String(bridge.deviceName || '').toLowerCase();
-  /** Other devices that have this folder open now (room members, PROTOCOL §10.7). */
-  function otherDevices(e) {
-    const me = myDevice();
-    const names = (Array.isArray(e.openOn) ? e.openOn : [])
-      .map((o) => String((o && o.device) || '').trim())
-      .filter((d) => d && d.toLowerCase() !== me);
-    return [...new Set(names)];
-  }
+  /** Other devices that have this folder open now (one entry per device, PROTOCOL §10.7). */
+  const otherDevices = (e) => othersOpenOn(e.openOn, {
+    myDeviceId: typeof bridge.deviceId === 'string' && bridge.deviceId ? bridge.deviceId : null,
+    myDevice: bridge.deviceName || '',
+  });
   const liveTerminals = (e) => (e.terminals && Number(e.terminals.live)) || 0;
+  const attention = (e) => (e.terminals && Number(e.terminals.attention)) || 0;
   function recentRow(e) {
     const path = (Array.isArray(e.roots) && e.roots[0]) || '';
     const others = otherDevices(e);
@@ -301,6 +350,7 @@ export function installWelcome(wb, bridge) {
     if (e.missing) notes.push('folder not found');
     if (others.length) notes.push(`open on ${others.join(', ')}`);
     if (live) notes.push(`${live} terminal${live === 1 ? '' : 's'} running`);
+    if (attention(e)) notes.push('needs attention');
     const label = e.name || folderName(path) || e.ws;
     return h('li', null,
       h('button', {
@@ -320,19 +370,24 @@ export function installWelcome(wb, bridge) {
         },
       }, ci('close')) : null);
   }
+  /** Continue where you left off: folders of every PC (pcs.js mergeContinue), at most 6. */
+  function renderContinue() {
+    const rows = pcs.continueRows();
+    if (!rows.length) { setChildren(continueSlot); return; }
+    setChildren(continueSlot,
+      h('h2', { class: 'tpw-h-gap' }, 'Continue where you left off'),
+      h('ul', { class: 'tpw-pcs tpw-recent tpw-continue' }, rows));
+  }
+  /** Recent: this window's PC; the folders already under Continue are left out. */
   function renderRecent() {
     if (typeof bridge.recent !== 'function' || !canOpen() || !bridge.openWorkspace) { setChildren(recentSlot); return; }
     const nodes = [];
     const list = recent || [];
-    const cont = list.filter((e) => !e.missing && (otherDevices(e).length || liveTerminals(e) > 0));
-    const rest = list.filter((e) => !cont.includes(e));
-    if (cont.length) {
-      nodes.push(h('h2', { class: 'tpw-h-gap' }, 'Continue where you left off'),
-        h('ul', { class: 'tpw-pcs tpw-recent' }, cont.slice(0, 5).map(recentRow)));
-    }
+    const inContinue = new Set(pcs.continueData().filter((r) => r.pc.id === bridge.machine.id).map((r) => r.ws));
+    const rest = list.filter((e) => !inContinue.has(e.ws));
     nodes.push(h('h2', { class: 'tpw-h-gap' }, 'Recent'));
     if (recent === null && !recentError) nodes.push(h('p', { class: 'tpw-note' }, 'Loading…'));
-    else if (!rest.length && !cont.length) nodes.push(h('p', { class: 'tpw-note' }, 'Folders you open appear here.'));
+    else if (!rest.length && !inContinue.size) nodes.push(h('p', { class: 'tpw-note' }, 'Folders you open appear here.'));
     if (recentError) nodes.push(h('p', { class: ['tpw-result', 'tone-err'] }, recentError));
     if (rest.length) nodes.push(h('ul', { class: 'tpw-pcs tpw-recent' }, rest.slice(0, 10).map(recentRow)));
     setChildren(recentSlot, nodes);
@@ -353,11 +408,16 @@ export function installWelcome(wb, bridge) {
     card.append(statusRow(icon, tone, text));
     if (st.engine === 'running') {
       const pa = phoneAccess(st);
-      const relay = (st.relay && st.relay.state) || 'off';
+      const r = st.relay && typeof st.relay === 'object' ? st.relay : {};
+      const relay = r.state || 'off';
+      const version = typeof r.version === 'string' && r.version ? r.version : '';
       card.append(h('div', { class: 'tpw-sub-h' }, 'Phone access'));
       card.append(statusRow(relay === 'connected' ? 'check' : relay === 'error' ? 'error' : relay === 'connecting' ? 'sync' : 'circle-large-outline',
         relay === 'connected' ? 'ok' : relay === 'error' ? 'err' : relay === 'connecting' ? 'warn' : 'off',
-        relay === 'connected' ? 'Relay: connected' : relay === 'connecting' ? 'Relay: connecting…' : relay === 'error' ? `Relay: error${st.relay.detail ? ` — ${st.relay.detail}` : ''}` : 'Relay: off'));
+        relay === 'connected' ? `Relay: connected${version ? ` (${version})` : ''}`
+          : relay === 'connecting' ? 'Relay: connecting…'
+            : relay === 'error' ? `Relay: error${r.detail ? ` — ${r.detail}` : ''}` : 'Relay: off'));
+      card.append(...relayRows(r));
       const tsOn = st.tailscale && st.tailscale.state === 'on';
       card.append(statusRow(tsOn ? 'check' : 'circle-large-outline', tsOn ? 'ok' : 'off', tsOn ? `Tailscale: on${st.tailscale.url ? ` — ${st.tailscale.url}` : ''}` : 'Tailscale: off'));
       if (pa.tone === 'off') card.append(h('p', { class: 'tpw-note' }, 'Phones reach this PC through your relay or Tailscale. Pair a device to get started.'));
@@ -372,10 +432,117 @@ export function installWelcome(wb, bridge) {
     });
     card.append(h('div', { class: 'tpw-actions' },
       button('Pair a device…', { primary: true, disabled: st.engine !== 'running' && st.engine !== 'legacy',
-        title: st.engine === 'running' || st.engine === 'legacy' ? 'Show the pairing QR code for a phone or another laptop' : 'TermPocket is not running',
+        title: st.engine === 'running' || st.engine === 'legacy' ? 'Show a pairing code (and its QR code) for a phone or another computer' : 'TermPocket is not running',
         onClick: () => run(bridge.pairDevice()) })),
     h('label', { class: 'tpw-check' }, autostartBox, h('span', null, 'Start TermPocket when I sign in (keeps phone access and terminals available)')));
     return card;
+  }
+  function renderThisPcSlot() {
+    if (!bridge.machine.local) { setChildren(pcSlot); return; }
+    setChildren(pcSlot, renderThisPc(bridge.status()));
+  }
+
+  /** The engine of this window serves devices/pairing/relay.* (M3; not the previous install). */
+  const engineHasDevices = () => {
+    const st = bridge.status();
+    if (st && st.engine === 'legacy') return false;
+    return !!(conn.info && Array.isArray(conn.info.features) && conn.info.features.includes('devices'));
+  };
+
+  /**
+   * The relay rows under "Relay: connected (1.1.0)": an old relay, "Old phone links open another
+   * PC — Make it this PC", "Stop using the relay" (a relay.json written by the app), "Use the same
+   * relay as <PC>" (no relay yet, a saved PC has one; D13).
+   */
+  function relayRows(r) {
+    const rows = [];
+    const state = r.state || 'off';
+    const can = engineHasDevices() && conn.online;
+    if (state !== 'off' && r.multi === false) {
+      rows.push(statusRow('warning', 'warn', `Your relay is version ${r.version || 'older than 1.1'}. Update it to 1.1 or later before another PC uses it (docs/relay.md).`));
+    }
+    if (state === 'connected' && r.multi === true && r.isDefault === false) {
+      rows.push(h('div', { class: ['tpw-row', 'tone-warn', 'tpw-row-act'] }, ci('info'),
+        h('span', null, 'Old phone links open another PC'),
+        button('Make it this PC', {
+          disabled: !can || relayBusy,
+          title: 'Phones paired with the old QR link (and links without a PC id) then open this PC',
+          onClick: () => relayAction(() => bridge.relayMakeDefault(), 'Old phone links now open this PC.'),
+        })));
+    }
+    const acts = [];
+    if (state !== 'off' && r.app === true) {
+      acts.push(button('Stop using the relay', {
+        disabled: !can || relayBusy,
+        onClick: async () => {
+          const i = await wb.dialog({
+            message: 'Stop using the relay on this PC?',
+            detail: 'TermPocket set this relay up for this PC; its settings are kept aside (relay.json.removed). Devices that reach this PC only through the relay cannot connect until it is set up again.',
+            buttons: ['Stop Using the Relay', 'Cancel'], type: 'warning', cancelId: 1,
+          });
+          if (i !== 0) return;
+          relayAction(() => bridge.relaySet({ url: null }), 'This PC no longer uses the relay.');
+        },
+      }));
+    }
+    if (state === 'off' && can) {
+      for (const pc of pcs.relayCandidates().slice(0, 2)) {
+        acts.push(button(`Use the same relay as ${pc.name}`, {
+          disabled: relayBusy,
+          title: `Gets the relay's address and key from ${pc.name}, so your other devices reach this PC through the relay too`,
+          onClick: () => pcs.useSameRelay(pc.id),
+        }));
+      }
+    }
+    if (acts.length) rows.push(h('div', { class: 'tpw-actions' }, acts));
+    return rows;
+  }
+  async function relayAction(fn, done) {
+    if (relayBusy) return;
+    relayBusy = true;
+    renderThisPcSlot();
+    try {
+      await fn();
+      wb.notify(done, { severity: 'info', timeout: 6000 });
+    } catch (err) {
+      wb.notify(errText(err), { severity: 'error' });
+    } finally {
+      relayBusy = false;
+      renderThisPcSlot();
+    }
+  }
+
+  /* -------------------------------------------------------------- Devices (this PC's windows) */
+  function renderDevices() {
+    if (!bridge.machine.local) { setChildren(devicesSlot); return; }
+    const st = bridge.status();
+    const known = !!(conn.info && Array.isArray(conn.info.features));
+    if (engineHasDevices()) {
+      if (!devCard) {
+        try {
+          devCard = renderDevicesCard({ wb, conn, onPair: () => run(bridge.pairDevice()) });
+        } catch (err) {
+          console.warn('[termpocket] Devices card', err);
+          devCard = null;
+        }
+        setChildren(devicesSlot, devCard && devCard.node ? devCard.node : null);
+      }
+      return;
+    }
+    if (devCard) {
+      try { devCard.dispose(); } catch { /* ignore */ }
+      devCard = null;
+    }
+    if (known || (st && st.engine === 'legacy')) {
+      setChildren(devicesSlot, h('section', { class: 'tpw-card' }, h('h2', null, 'Devices'),
+        h('p', { class: 'tpw-note' }, 'Update TermPocket on this PC to manage devices.')));
+    } else {
+      setChildren(devicesSlot);
+    }
+  }
+  function showDevices() {
+    show();
+    requestAnimationFrame(() => { if (devicesSlot.isConnected) devicesSlot.scrollIntoView({ block: 'start' }); });
   }
 
   /* -------------------------------------------------------------- migration */
@@ -449,99 +616,46 @@ export function installWelcome(wb, bridge) {
     return card;
   }
 
-  /* -------------------------------------------------------------- PCs */
-  async function loadMachines() {
-    try {
-      const list = await bridge.machinesList();
-      machines = (Array.isArray(list) ? list : []).filter((m) => m && !m.local && m.id !== 'local');
-      machinesError = '';
-    } catch (err) {
-      machines = machines || [];
-      machinesError = errText(err);
-    }
-    render();
-  }
-  function renderMachines() {
-    const card = h('section', { class: 'tpw-card' }, h('h2', null, 'PCs'));
-    if (machines === null) card.append(h('p', { class: 'tpw-note' }, 'Loading…'));
-    else if (!machines.length && !adding) card.append(h('p', { class: 'tpw-note' }, 'Other PCs with TermPocket (over Tailscale or your relay) can be opened in their own window.'));
-    if (machinesError) card.append(h('p', { class: ['tpw-result', 'tone-err'] }, machinesError));
-    if (machines && machines.length) {
-      card.append(h('ul', { class: 'tpw-pcs' }, machines.map((m) => h('li', null,
-        h('button', { type: 'button', class: 'tpw-pc', title: `Open ${m.name || m.url} in a new window`, onClick: () => run(bridge.openWindow(m.id)) },
-          ci('remote'), h('span', { class: 'tpw-entry-text' }, h('span', { class: 'tpw-entry-label' }, m.name || m.url), h('span', { class: 'tpw-entry-sub' }, m.url || ''))),
-        h('button', {
-          type: 'button', class: 'tpw-icon-btn', title: `Remove ${m.name || m.url}`, 'aria-label': `Remove ${m.name || m.url}`,
-          onClick: async () => {
-            const i = await wb.dialog({ message: `Remove “${m.name || m.url}”?`, detail: 'Its saved pairing token is deleted from the keychain. Pair again to add it back.', buttons: ['Remove', 'Cancel'], cancelId: 1 });
-            if (i !== 0) return;
-            try { await bridge.machineDelete(m.id); } catch (err) { machinesError = errText(err); }
-            loadMachines();
-          },
-        }, ci('trash'))))));
-    }
-    if (adding) card.append(addForm());
-    else card.append(h('div', { class: 'tpw-actions' }, button('Add a PC…', { icon: 'add', onClick: () => { adding = true; addError = ''; render(); } })));
-    return card;
-  }
-  function addForm() {
-    const name = h('input', { type: 'text', class: 'tpw-input', placeholder: 'Name (e.g. Office PC)', autocomplete: 'off', spellcheck: false });
-    const url = h('input', { type: 'text', class: 'tpw-input', placeholder: 'Address, e.g. https://pc.example.com', autocomplete: 'off', spellcheck: false });
-    const token = h('input', { type: 'password', class: 'tpw-input', placeholder: 'Pairing token', autocomplete: 'off' });
-    const err = h('p', { class: ['tpw-result', 'tone-err'], hidden: !addError }, addError);
-    const save = async () => {
-      const base = normalizePcUrl(url.value);
-      if (!base) { addError = 'Enter the PC’s address (http:// or https://).'; err.hidden = false; err.textContent = addError; url.focus(); return; }
-      if (!token.value.trim()) { addError = 'Enter the pairing token of that PC.'; err.hidden = false; err.textContent = addError; token.focus(); return; }
-      try {
-        await bridge.machineSave({ name: name.value.trim() || new URL(base).hostname, url: base, token: token.value.trim() });
-        token.value = '';
-        adding = false;
-        addError = '';
-        await loadMachines();
-      } catch (e) {
-        addError = errText(e);
-        err.hidden = false;
-        err.textContent = addError;
-      }
-    };
-    const form = h('form', { class: 'tpw-form', onSubmit: (e) => { e.preventDefault(); save(); } },
-      name, url, token, err,
-      h('div', { class: 'tpw-actions' },
-        h('button', { type: 'submit', class: ['wb-btn', 'primary', 'small'] }, 'Save'),
-        button('Cancel', { onClick: () => { adding = false; addError = ''; setChildren(machinesSlot, renderMachines()); } })),
-      h('p', { class: 'tpw-note' }, 'The token is kept in the system keychain, never in a plain file.'));
-    requestAnimationFrame(() => { if (form.isConnected) name.focus(); });
-    return form;
-  }
-
   /* -------------------------------------------------------------- render */
   function run(p) {
     Promise.resolve(p).catch((err) => wb.notify(errText(err), { severity: 'error' }));
   }
   function render() {
     renderStart();
+    renderContinue();
     renderRecent();
     const st = bridge.machine.local ? bridge.status() : null;
     setChildren(migSlot, bridge.machine.local ? renderMigration(st) : null);
-    setChildren(pcSlot, bridge.machine.local ? renderThisPc(st) : null);
-    // Keep a half-filled "Add a PC" form while the status changes.
-    if (!(adding && machinesSlot.querySelector('.tpw-form'))) setChildren(machinesSlot, renderMachines());
+    renderThisPcSlot();
+    renderDevices();
+    // The PCs card (pcs.card()) updates itself: a half-filled Add form survives status changes.
   }
 
-  bridge.onStatus(() => { if (!page.hidden) render(); });
+  bridge.onStatus(() => { if (!page.hidden) render(); else renderDevices(); });
   try {
-    const conn = wb.app.conn;
     conn.on('ready', () => { render(); loadRecentList(); });
     // The file services connect after the engine: Open Folder / Recent appear then.
     conn.on('features.changed', () => { render(); loadRecentList(); });
     conn.on('workspace.changed', (p) => { if (p && !p.ws && p.reason === 'recent') loadRecentList(); });
   } catch { /* ignore */ }
   wb.commands.register('workbench.action.openWelcome', 'Welcome', () => show(), { category: 'Help' });
+  if (bridge.machine.local) {
+    wb.commands.register('termpocket.devices', 'Devices...', () => showDevices(), { category: 'TermPocket' });
+    // Pairing requests and "<device> connected" toasts (devices.js; only on this PC's own socket).
+    try { installDeviceNotices({ wb, conn }); } catch (err) { console.warn('[termpocket] device notices', err); }
+  }
   Promise.resolve().then(() => bridge.autostartGet()).then((v) => { autostart = !!v; render(); }, () => { autostart = null; render(); });
-  loadMachines();
   loadRecentList();
   render();
   sync();
-  return { show, hide, render };
+  return {
+    show,
+    hide,
+    render,
+    /** Pair a saved PC again: the Welcome page, PCs card, Add prefilled (workbench.js "Pair again…"). */
+    repair(id) {
+      show();
+      pcs.repair(id);
+    },
+  };
 }

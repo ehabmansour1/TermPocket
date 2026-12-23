@@ -3,7 +3,12 @@
 //
 // Boot (blueprint §3, M2 spec §6.1):
 //   1. window.__TP_BOOT__ = {machineId: 'local'|<id>, ws: null|<ws>, device}, injected by the Rust side;
-//   2. invoke('machine_connect', {id}) → {wsUrl, token, name}: the token stays in this page's memory;
+//   2. invoke('machine_connect', {id}) → {wsUrl, routes, token, name, machineId}: the token stays in
+//      this page's memory. Another PC (M3 spec §8.1): its routes are raced in the window (routes.js:
+//      Tailscale first, the relay with ?m= a second later, a typed address) and the first one that
+//      answers as the expected machineId wins; offline → "offline since 12:40" and a retry with
+//      backoff; a rejected pairing stops and offers "Pair again…"; a dead route is re-probed and
+//      switched (Tailscale ↔ relay); learned routes are filtered and saved (D22);
 //   3. Conn (web/js/conn.js, auth with `device`) to that machine's /ws, wait (briefly) for it to be
 //      ready; a window for a folder (`ws`) also waits up to 10 s for the file services (the engine
 //      advertises fs/git/workspace/state only once the services pipe is connected);
@@ -27,6 +32,10 @@ import { createVscodeSource } from './js/wb/source-vscode.js';
 import { createWorkspaceSource } from './js/wb/backend.js';
 import { installWelcome, installMachineStatus, noFolderViews, cloneInTerminal } from './js/wb/welcome.js';
 import { pickRemoteFolder, openWorkspace, loadRecent, forgetWorkspace } from './js/wb/folders.js';
+import {
+  MACHINE_RE, pickRoute, tryRoute, routeVerdict, relayHealth, filterRoutes, sameRoutes, httpOrigin,
+  isVerifiedRoute, routeLabel, cacheGet, cachePut,
+} from './js/routes.js';
 
 const APP_VERSION = '0.2.0';
 const SOURCE_KEY = 'termpocket.desktop.source'; // sessionStorage (per window): 'workspace' | 'vscode'
@@ -41,6 +50,37 @@ const rootEl = document.getElementById('wb');
 const TAURI = window.__TAURI__;
 const errText = (err) => (err && err.message) || (typeof err === 'string' ? err : String(err || 'Unknown error'));
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+/** Another PC: retries while it is offline (ms), then every minute. */
+const OFFLINE_RETRY_MS = [5000, 10000, 20000, 40000, 60000];
+/** Re-probe after connection trouble: debounced, and at least this far apart. */
+const REPROBE_DEBOUNCE_MS = 5000;
+const REPROBE_GAP_MS = 15000;
+/** While on the relay: check every 5 minutes whether the Tailscale route works (again). */
+const TAILSCALE_CHECK_MS = 5 * 60 * 1000;
+/** Short sockets to another PC (relay.share, devices.revoke). */
+const SHORT_CALL_MS = 3000;
+
+/** Routes of a machine_connect answer: `routes`, else the M2 `wsUrl` as a typed address. */
+function routesOf(r) {
+  if (r && Array.isArray(r.routes)) {
+    const list = r.routes.filter((x) => x && typeof x.wsUrl === 'string' && x.wsUrl)
+      .map((x) => ({ kind: typeof x.kind === 'string' ? x.kind : 'manual', wsUrl: x.wsUrl }));
+    if (list.length) return list;
+  }
+  return r && typeof r.wsUrl === 'string' && r.wsUrl ? [{ kind: 'manual', wsUrl: r.wsUrl }] : [];
+}
+const validMachineId = (id) => (typeof id === 'string' && MACHINE_RE.test(id) ? id : null);
+
+/** One line for the failures of a route race. */
+function failureText(failed) {
+  const list = Array.isArray(failed) ? failed : [];
+  const f = list.find((x) => x.reason === 'old-relay') || list.find((x) => x.reason === 'wrong-pc') || list[0];
+  if (!f) return '';
+  if (f.reason === 'old-relay') return 'Your relay is older than 1.1 and serves another PC: update the relay (docs/relay.md).';
+  if (f.reason === 'wrong-pc') return `Another PC answered at that address (${f.detail || 'wrong PC'}).`;
+  if (f.reason === 'unknown-pc') return 'The relay has not seen this PC yet.';
+  return f.detail ? String(f.detail) : '';
+}
 
 /* ------------------------------------------------------------------ fatal screen */
 
@@ -92,6 +132,7 @@ async function boot() {
   installBrowserKeyGuard();
 
   let wb = null;          // the workbench, once built (handlers below may run before that)
+  let welcomeApi = null;  // installWelcome's {show, repair, …}, once installed
   let leaving = false;    // reloading on purpose (source switch): no "unsaved changes" prompt
   let closingNow = false; // closing on purpose (Close Folder, Don't Save): no second prompt
 
@@ -123,30 +164,62 @@ async function boot() {
   let connecting = null;
   let rejectedToken = null;
   let connectError = '';
-  const conn = new Conn({ getToken: () => (cred ? cred.token : null), url: 'ws://127.0.0.1/ws', device: bootDevice });
+  const conn = new Conn({ getToken: () => (cred ? cred.token : null), url: 'ws://127.0.0.1/ws', device: bootDevice, client: 'desktop' });
   // Before the first connect: the shared VS Code window list refreshes on every 'ready'.
   const vs = createVsState(conn);
+
+  // Another PC (M3 spec §8.1): its routes, the one in use, and the machine's state for the status
+  // bar, the title and the Welcome page.
+  let routes = [];             // [{kind, wsUrl}] of the last machine_connect
+  let routeKind = machine.local ? 'local' : null; // the route the connection uses
+  let expectedMachine = null;  // machineId the PC must answer with (D9)
+  let touched = false;         // machine_connect marked the PC as used once; later calls are probes (D20)
+  let manualBad = false;       // the typed address answered "bad token": another PC has that address now
+  let offlineAttempt = 0;
+  let probeTimer = null;
+  let probeDue = 0;
+  let lastProbeAt = 0;
+  let closesWithoutReady = 0;
+  let stoppingOnPurpose = false;
+  let rejectedAt = 0;          // when the pairing was refused (a newer pairedAt in the cache = paired again)
+  let mstate = { state: machine.local ? 'online' : 'connecting', since: null, detail: '' };
+  const mstateListeners = new Set();
+  const early = []; // notifications raised before the workbench exists
+
+  function notifyWb(message, opts) {
+    if (wb) wb.notify(message, opts);
+    else early.push([message, opts]);
+  }
+  function setMachineState(next) {
+    const prev = mstate;
+    mstate = { state: next.state, since: next.since ?? null, detail: next.detail || '' };
+    if (prev.state === mstate.state && prev.since === mstate.since && prev.detail === mstate.detail) return;
+    for (const fn of [...mstateListeners]) {
+      try { fn({ ...mstate }); } catch (err) { console.error('[termpocket] machine-state listener failed', err); }
+    }
+    updateTitle();
+  }
+  /** conn.stop() that our own close handlers ignore (route switch, offline, rejected). */
+  function stopConn() {
+    stoppingOnPurpose = true;
+    try { conn.stop(); } finally { stoppingOnPurpose = false; }
+  }
 
   function connect() {
     if (connecting) return connecting;
     clearTimeout(connectTimer);
     connecting = (async () => {
       try {
-        const r = await invoke('machine_connect', { id: machineId });
-        if (!r || !r.wsUrl || !r.token) throw new Error('No address or pairing token is known for this PC.');
-        const next = { wsUrl: String(r.wsUrl), token: String(r.token), name: r.name ? String(r.name) : '' };
-        const changed = !cred || cred.wsUrl !== next.wsUrl || cred.token !== next.token;
-        cred = next;
-        if (next.name) machine.name = next.name;
-        connectAttempt = 0;
-        if (changed) { conn.stop(); conn.url = next.wsUrl; conn.start(); }
-        else if (conn.status === 'offline' || conn.status === 'idle') conn.reconnectNow();
-        updateTitle();
+        if (machine.local) await connectLocal();
+        else await connectRemote();
       } catch (err) {
         connectAttempt++;
         const delay = Math.min(30000, 1000 * 2 ** Math.min(connectAttempt, 5));
         console.warn(`[termpocket] machine_connect failed (retry in ${delay} ms):`, errText(err));
         connectError = errText(err);
+        if (!machine.local && mstate.state !== 'rejected') {
+          setMachineState({ state: 'offline', since: (cacheGet(machineId) || {}).lastSeen || null, detail: connectError });
+        }
         connectTimer = setTimeout(() => connect(), delay);
       } finally {
         connecting = null;
@@ -155,7 +228,146 @@ async function boot() {
     return connecting;
   }
 
+  /** This PC: the engine (or the previous install) on loopback. */
+  async function connectLocal() {
+    const r = await invoke('machine_connect', { id: machineId });
+    const first = routesOf(r)[0];
+    if (!first || !r.token) throw new Error('No address or pairing token is known for this PC.');
+    const next = { wsUrl: String(first.wsUrl), token: String(r.token), name: r.name ? String(r.name) : '' };
+    const changed = !cred || cred.wsUrl !== next.wsUrl || cred.token !== next.token;
+    cred = next;
+    if (next.name) machine.name = next.name;
+    connectAttempt = 0;
+    if (changed) { conn.stop(); conn.url = next.wsUrl; conn.start(); }
+    else if (conn.status === 'offline' || conn.status === 'idle') conn.reconnectNow();
+    updateTitle();
+  }
+
+  /** Another PC: race its routes, then connect through the winner (or wait offline / stop rejected). */
+  async function connectRemote() {
+    if (mstate.state === 'rejected') return;
+    lastProbeAt = Date.now();
+    const r = await invoke('machine_connect', touched ? { id: machineId, probe: true } : { id: machineId });
+    touched = true;
+    connectAttempt = 0;
+    if (!r || !r.token) throw new Error('No pairing token is saved for this PC.');
+    if (r.name) machine.name = String(r.name);
+    routes = routesOf(r);
+    if (!routes.length) throw new Error(`No address is saved for ${machine.name || 'this PC'}.`);
+    expectedMachine = validMachineId(r.machineId);
+    const token = String(r.token);
+    const tried = manualBad ? routes.filter((x) => x.kind !== 'manual') : routes;
+    if (!tried.length) { setRejected('rejected', false); return; }
+    const res = await pickRoute(tried, { token, device: bootDevice, machineId: expectedMachine, probe: false });
+    if (mstate.state === 'rejected' || leaving) return;
+    const verdict = routeVerdict(res);
+    // The typed address refused the pairing (also when another route won): leave it out from now on.
+    const manualRefused = (res.failed || []).some((f) => f && f.manualRejected);
+    if (manualRefused) {
+      manualBad = true;
+      cachePut(machineId, { manualRejectedAt: Date.now() }); // the Welcome probes skip it too (pcs.js)
+    }
+    if (verdict === 'ok') {
+      offlineAttempt = 0;
+      useRoute(res.route, token);
+      return;
+    }
+    if (verdict === 'rejected' || verdict === 'revoked') { setRejected(verdict, true); return; }
+    if (manualRefused && !routes.some((x) => x.kind !== 'manual')) { setRejected('rejected', false); return; }
+    // The connection came back by itself while the race ran (Conn retries too): keep it.
+    if (conn.online) return;
+    await goOffline(res.failed);
+  }
+
+  /** Connect the window through `route` (a no-op when it already does). */
+  function useRoute(route, token) {
+    const prevKind = routeKind;
+    const next = { wsUrl: route.wsUrl, token, name: machine.name };
+    const changed = !cred || cred.wsUrl !== next.wsUrl || cred.token !== next.token;
+    cred = next;
+    routeKind = route.kind;
+    if (!conn.online) setMachineState({ state: 'connecting', since: null, detail: '' });
+    if (changed) {
+      stopConn();
+      conn.url = next.wsUrl;
+      conn.start();
+    } else if (!conn.online) {
+      conn.reconnectNow();
+    }
+    if (prevKind && prevKind !== route.kind) {
+      const name = machine.name || 'the PC';
+      const how = route.kind === 'relay' ? 'through the relay' : route.kind === 'tailscale' ? 'over Tailscale' : 'at its saved address';
+      notifyWb(`Connected to ${name} ${how}`, { timeout: 4000 });
+    }
+    updateTitle();
+  }
+
+  /** No route answered: "offline since …", and try again with backoff (5 s → 60 s). */
+  async function goOffline(failed) {
+    stopConn();
+    let since = (cacheGet(machineId) || {}).lastSeen || null;
+    const relayRoute = routes.find((x) => x.kind === 'relay');
+    if (relayRoute && expectedMachine) {
+      const health = await relayHealth(httpOrigin(relayRoute.wsUrl), expectedMachine);
+      if (health && health.lastSeen) since = health.lastSeen;
+    }
+    if (mstate.state === 'rejected' || leaving) return;
+    setMachineState({ state: 'offline', since, detail: failureText(failed) });
+    const delay = OFFLINE_RETRY_MS[Math.min(offlineAttempt, OFFLINE_RETRY_MS.length - 1)];
+    offlineAttempt++;
+    scheduleProbe(delay);
+  }
+
+  /** The pairing was refused: stop, remember it (verified routes only, D20) and offer "Pair again…". */
+  function setRejected(kind, remember) {
+    clearTimeout(probeTimer);
+    probeTimer = null;
+    probeDue = 0;
+    stopConn();
+    rejectedAt = Date.now();
+    if (remember) cachePut(machineId, { rejected: true });
+    setMachineState({ state: 'rejected', since: null, detail: kind });
+    const name = machine.name || 'The PC';
+    notifyWb(kind === 'revoked' ? `${name} removed this computer from its devices.` : `${name} rejected the saved pairing.`, {
+      severity: 'error', timeout: 120000,
+      actions: [{ label: 'Pair again…', run: () => repairThis() }],
+    });
+  }
+  function repairThis() {
+    if (!wb) return;
+    Promise.resolve(wb.commands.run('workbench.action.openWelcome')).catch(() => {});
+    if (welcomeApi) welcomeApi.repair(machineId);
+  }
+  /** This PC was paired again (pcs.js, Welcome): connect with the new token. */
+  function onRepaired(id) {
+    if (machine.local || id !== machineId) return;
+    rejectedAt = 0;
+    manualBad = false;
+    offlineAttempt = 0;
+    setMachineState({ state: 'connecting', since: null, detail: '' });
+    connect();
+  }
+
+  /** The next route race in `ms` (an earlier one already planned wins). */
+  function scheduleProbe(ms) {
+    if (machine.local || mstate.state === 'rejected' || leaving) return;
+    const due = Date.now() + ms;
+    if (probeTimer && probeDue <= due) return;
+    clearTimeout(probeTimer);
+    probeDue = due;
+    probeTimer = setTimeout(() => {
+      probeTimer = null;
+      probeDue = 0;
+      if (!conn.online) connect();
+    }, ms);
+  }
+  /** Re-probe after connection trouble: debounced 5 s, at least 15 s after the last race. */
+  const reprobeSoon = () => scheduleProbe(Math.max(REPROBE_DEBOUNCE_MS, lastProbeAt + REPROBE_GAP_MS - Date.now()));
+
   conn.on('unauthorized', async ({ reason } = {}) => {
+    // A socket we stopped ourselves (route switch) while its refused auth waited for the PC's close
+    // reason: `cred`/`routeKind` already describe the new route, which must not be marked rejected.
+    if (stoppingOnPurpose) return;
     if (!cred || reason === 'not paired') return;
     // This PC: the token may have changed (moved install, new pairing) — read it again once.
     if (machine.local && rejectedToken !== cred.token) {
@@ -164,13 +376,124 @@ async function boot() {
       await connect();
       return;
     }
-    if (wb) {
-      wb.notify(machine.local
-        ? 'TermPocket on this PC rejected the pairing token. Restart TermPocket from the tray.'
-        : `${machine.name || 'This PC'} rejected the saved pairing token. Remove it on the Welcome page and add it again with a new token.`,
-      { severity: 'error' });
+    if (machine.local) {
+      notifyWb('TermPocket on this PC rejected the pairing token. Restart TermPocket from the tray.', { severity: 'error' });
+      return;
     }
+    const kind = reason === 'revoked' ? 'revoked' : 'rejected';
+    if (routeKind === 'manual') {
+      // The typed address may belong to another TermPocket PC now (DHCP): try the other routes once.
+      manualBad = true;
+      cachePut(machineId, { manualRejectedAt: Date.now() });
+      if (routes.some((x) => x.kind !== 'manual')) { connect(); return; }
+      setRejected(kind, false);
+      return;
+    }
+    setRejected(kind, isVerifiedRoute({ kind: routeKind, wsUrl: cred.wsUrl }));
   });
+
+  if (!machine.local) {
+    conn.on('ready', () => {
+      closesWithoutReady = 0;
+      offlineAttempt = 0;
+      setMachineState({ state: 'online', since: null, detail: '' });
+      const seen = { lastSeen: Date.now(), route: routeKind, rejected: undefined };
+      if (routeKind === 'manual') seen.manualRejectedAt = undefined; // the typed address works again
+      cachePut(machineId, seen);
+      learnRoutes().catch((err) => console.warn('[termpocket] routes not saved:', errText(err)));
+    });
+    conn.on('down', () => {
+      cachePut(machineId, { lastSeen: Date.now() });
+      if (mstate.state === 'online') setMachineState({ state: 'connecting', since: null, detail: '' });
+    });
+    conn.on('closed', (e) => {
+      if (stoppingOnPurpose || mstate.state === 'rejected' || mstate.state === 'offline') return;
+      const code = Number(e && e.code);
+      if (code === 4401) return; // 'unauthorized' handles it
+      closesWithoutReady++;
+      if (code === 4503 || code === 4404 || code === 4504) { reprobeSoon(); return; }
+      // Tailscale switched off on this computer: the socket fails with 1006 again and again.
+      if ((closesWithoutReady >= 2 && routes.length > 1) || closesWithoutReady >= 3) reprobeSoon();
+    });
+    window.addEventListener('online', () => { if (mstate.state === 'offline') reprobeSoon(); });
+    // Paired again from the Welcome page of another window (pcs.js writes pairedAt to the shared
+    // cache; 'storage' fires in the other windows only): connect with the new token.
+    window.addEventListener('storage', (e) => {
+      if (mstate.state !== 'rejected' || !rejectedAt || (e && e.key !== null && e.key !== `termpocket.pcs.${machineId}`)) return;
+      const c = cacheGet(machineId) || {};
+      if (!c.rejected && Number(c.pairedAt) > rejectedAt) onRepaired(machineId);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && mstate.state === 'offline') reprobeSoon();
+    });
+    // On the relay with a Tailscale route: move back to Tailscale once it works again.
+    setInterval(async () => {
+      if (routeKind !== 'relay' || !conn.online || !cred || mstate.state !== 'online') return;
+      const ts = routes.find((x) => x.kind === 'tailscale');
+      if (!ts) return;
+      const token = cred.token;
+      const res = await tryRoute(ts.wsUrl, { token, device: bootDevice, machineId: expectedMachine, probe: true, timeoutMs: 2500 });
+      if (res.ok && routeKind === 'relay' && conn.online && cred && cred.token === token) useRoute(ts, token);
+    }, TAILSCALE_CHECK_MS);
+  }
+
+  /**
+   * After 'ready' from another PC: remember the routes it advertises, filtered (D22), and its
+   * machineId — only from an M3 PC (`routes` in the auth result) that is the saved machine.
+   */
+  async function learnRoutes() {
+    const info = conn.info || {};
+    if (!Array.isArray(info.routes)) return;
+    const list = await invoke('machines_list');
+    const saved = (Array.isArray(list) ? list : []).find((m) => m && m.id === machineId);
+    if (!saved) return;
+    const mid = validMachineId(info.machineId);
+    const savedMid = validMachineId(saved.machineId);
+    if (savedMid && mid !== savedMid) return;
+    const savedRoutes = saved.routes && typeof saved.routes === 'object' ? saved.routes : {};
+    const next = filterRoutes(info.routes, { usedOrigin: httpOrigin(conn.url), saved: savedRoutes });
+    // An M2 entry whose typed address is the relay itself: with ?m= known it would only reach the
+    // relay's default PC.
+    if (mid && next.manual && next.relay && next.manual === next.relay) delete next.manual;
+    if (!next.tailscale && !next.relay && !next.manual) return;
+    if (sameRoutes(next, savedRoutes) && mid === savedMid) return;
+    const input = { id: machineId, name: saved.name || machine.name || '', routes: next };
+    if (mid) input.machineId = mid;
+    await invoke('machine_save', { machine: input });
+    if (mid) expectedMachine = mid;
+  }
+
+  /** machine_connect (as a probe) + the route race for a short socket to a saved PC. */
+  async function shortCall(savedId, after) {
+    const r = await invoke('machine_connect', { id: savedId, probe: true });
+    if (!r || !r.token) throw new Error('No pairing is saved for that PC.');
+    const res = await pickRoute(routesOf(r), { token: String(r.token), device: bootDevice, machineId: validMachineId(r.machineId), probe: true, after });
+    if (!res.route) {
+      const why = failureText(res.failed);
+      throw new Error(`Could not reach ${r.name || 'that PC'}${why ? `: ${why}` : ''}.`);
+    }
+    if (res.error) throw res.error;
+    return res.value;
+  }
+  /** relay.share {} on a saved PC (D13: the relay's address and key, for "Use the same relay"). */
+  const relayShare = (savedId) => shortCall(savedId, (call) => call('relay.share', {}, 10000));
+  /** Before a PC is removed: take this computer off its devices (best effort, ≤ 3 s, errors ignored). */
+  async function forgetRemote(savedId) {
+    const work = (async () => {
+      if ((cacheGet(savedId) || {}).rejected) return;
+      const list = await invoke('machines_list');
+      const m = (Array.isArray(list) ? list : []).find((x) => x && x.id === savedId);
+      const own = m && typeof m.deviceId === 'string' && m.deviceId.startsWith('d_') ? m.deviceId : null;
+      if (!own) return;
+      await shortCall(savedId, (call) => call('devices.revoke', { id: own }, SHORT_CALL_MS));
+    })();
+    await Promise.race([work.catch(() => {}), sleep(SHORT_CALL_MS)]);
+  }
+  /** relay.* on this PC's own engine (only a window of this PC may change its relay). */
+  function localRequest(m, p, timeout) {
+    if (!machine.local) return Promise.reject(new Error('Only a window of this PC can change its relay.'));
+    return conn.request(m, p, { timeout });
+  }
 
   /** Resolve once `test()` holds (checked now and on each of `events`), or after `ms`. */
   function waitFor(test, ms, events) {
@@ -189,7 +512,9 @@ async function boot() {
   const canOpenFolder = () => (machine.local ? svcReady() : features().includes('fs') && features().includes('workspace'));
   const deviceLabel = () => bootDevice || (conn.info && conn.info.hostname ? String(conn.info.hostname) : '');
 
-  await connect();
+  // Another PC may take a while to answer (or be offline): the window opens meanwhile.
+  if (machine.local) await connect();
+  else await Promise.race([connect(), sleep(READY_WAIT_MS)]);
   if (!cred && connectError) {
     // Keep trying in the background; the workbench shows "offline" until it works.
     console.warn('[termpocket] starting without a connection:', connectError);
@@ -312,6 +637,18 @@ async function boot() {
     source: sourceKind,
     get canOpenFolder() { return canOpenFolder(); },
     get deviceName() { return deviceLabel(); },
+    /** This device's id on the window's PC ("local", "legacy" or "d_…"; null before the first auth). */
+    get deviceId() { return conn.info && typeof conn.info.deviceId === 'string' && conn.info.deviceId ? conn.info.deviceId : null; },
+    /** The route this window uses: 'local' | 'tailscale' | 'relay' | 'manual' | null. */
+    get routeKind() { return routeKind; },
+    machineState: () => ({ ...mstate }),
+    onMachineState(fn) { mstateListeners.add(fn); return () => mstateListeners.delete(fn); },
+    repair: (id) => { if (welcomeApi) welcomeApi.repair(id); },
+    repaired: (id) => onRepaired(id),
+    relayShare,
+    relaySet: (p) => localRequest('relay.set', p, 20000),
+    relayMakeDefault: () => localRequest('relay.makeDefault', {}, 10000),
+    forgetRemote,
     status: () => hostStatus,
     onStatus(fn) { statusListeners.add(fn); return () => statusListeners.delete(fn); },
     pairDevice,
@@ -323,7 +660,9 @@ async function boot() {
     machinesList: () => invoke('machines_list'),
     machineSave: (m) => invoke('machine_save', { machine: m }),
     machineDelete: (id) => invoke('machine_delete', { id }),
-    openWindow: (id) => invoke('window_open', { machineId: id }),
+    /** {wsUrl, routes, token, name, machineId}; `probe` leaves "recently used" alone (D20). */
+    machineConnect: (id, o) => invoke('machine_connect', o && o.probe ? { id, probe: true } : { id }),
+    openWindow: (id, ws) => invoke('window_open', { machineId: id, ws: typeof ws === 'string' && ws ? ws : null }),
     openFolder,
     openWorkspace: (ws) => invoke('window_open', { machineId, ws: String(ws) }),
     recent: () => loadRecent(conn),
@@ -356,7 +695,8 @@ async function boot() {
     onSettings: () => wb.commands.run('workbench.action.openWelcome'),
   });
   wb.show();
-  installWelcome(wb, bridge);
+  welcomeApi = installWelcome(wb, bridge);
+  for (const [message, opts] of early.splice(0)) wb.notify(message, opts);
 
   if (folderError) wb.notify(`This folder could not be opened: ${folderError}`, { severity: 'error' });
   else if (info && info.missing) {
@@ -534,7 +874,9 @@ async function boot() {
   function updateTitle() {
     if (!wb) return;
     const ws = wb.workspace;
-    const name = machine.name || 'TermPocket';
+    // "<folder> — <PC> · relay — TermPocket" (· Tailscale; nothing for This PC or a typed address)
+    const via = machine.local ? '' : routeLabel(routeKind);
+    const name = `${machine.name || 'TermPocket'}${via ? ` · ${via}` : ''}`;
     const t = ws && ws.name ? `${ws.name} — ${name} — TermPocket` : `${name} — TermPocket`;
     if (document.title === t) return;
     document.title = t;

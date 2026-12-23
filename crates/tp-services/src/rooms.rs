@@ -7,16 +7,27 @@ use std::time::{Duration, Instant};
 use crate::svccore::Caller;
 use crate::util::now_ms;
 
-/// One client in a room (`workspace.recent` lists them as `openOn`).
+/// One client in a room (`workspace.recent` lists them, per device, as `openOn`).
 #[derive(Clone)]
 pub struct Member {
     pub device: String,
+    /// The engine's device id ("local", "legacy", "d_…" or "").
+    pub device_id: String,
     pub via: String,
     pub since: u64,
 }
 
 /// (engine link, client id): client ids are only unique within one engine process.
 pub type RoomKey = (u64, String);
+
+/// What [`Rooms::join`] did.
+#[derive(Debug, Clone, Copy)]
+pub struct Joined {
+    /// The room was empty (the watcher starts).
+    pub first: bool,
+    /// This client was not a member yet (presence changed).
+    pub added: bool,
+}
 
 #[derive(Default)]
 pub struct Rooms {
@@ -25,46 +36,50 @@ pub struct Rooms {
 }
 
 impl Rooms {
-    /// Adds the caller to the room of `ws`; true when the room was empty.
-    pub fn join(&mut self, ws: &str, caller: &Caller) -> bool {
+    /// Adds the caller to the room of `ws`.
+    pub fn join(&mut self, ws: &str, caller: &Caller) -> Joined {
         let room = self.by_ws.entry(ws.to_string()).or_default();
-        let was_empty = room.is_empty();
-        let member = Member {
-            device: caller.device.clone(),
-            via: caller.via.clone(),
-            since: now_ms(),
-        };
+        let before = room.len();
         let key = (caller.link, caller.client.clone());
-        room.entry(key).or_insert(member);
+        room.entry(key).or_insert_with(|| member_of(caller));
+        let first = before == 0;
+        let added = room.len() != before;
         self.empty_since.remove(ws);
-        was_empty
+        Joined { first, added }
     }
 
-    pub fn leave(&mut self, ws: &str, link: u64, client: &str) {
+    /// The client closed the workspace; true when it was a member.
+    pub fn leave(&mut self, ws: &str, link: u64, client: &str) -> bool {
         let key = (link, client.to_string());
         let Some(room) = self.by_ws.get_mut(ws) else {
-            return;
+            return false;
         };
-        if room.remove(&key).is_some() && room.is_empty() {
+        let removed = room.remove(&key).is_some();
+        if removed && room.is_empty() {
             self.by_ws.remove(ws);
             self.empty_since.insert(ws.to_string(), Instant::now());
         }
+        removed
     }
 
-    /// The client closed its socket: it leaves every room.
-    pub fn leave_client(&mut self, link: u64, client: &str) {
-        self.remove_members(link, Some(client));
+    /// The client closed its socket: it leaves every room. True when it was in one.
+    pub fn leave_client(&mut self, link: u64, client: &str) -> bool {
+        self.remove_members(link, Some(client))
     }
 
-    /// The engine link closed: all of its clients leave (a new engine numbers clients anew).
-    pub fn drop_link(&mut self, link: u64) {
-        self.remove_members(link, None);
+    /// The engine link closed: all of its clients leave (a new engine numbers clients anew). True
+    /// when one of them was in a room.
+    pub fn drop_link(&mut self, link: u64) -> bool {
+        self.remove_members(link, None)
     }
 
-    fn remove_members(&mut self, link: u64, client: Option<&str>) {
+    fn remove_members(&mut self, link: u64, client: Option<&str>) -> bool {
+        let mut removed = false;
         let mut emptied = Vec::new();
         for (ws, room) in &mut self.by_ws {
+            let before = room.len();
             room.retain(|key, _| !is_member(key, link, client));
+            removed |= room.len() != before;
             if room.is_empty() {
                 emptied.push(ws.clone());
             }
@@ -73,6 +88,7 @@ impl Rooms {
             self.by_ws.remove(&ws);
             self.empty_since.insert(ws, Instant::now());
         }
+        removed
     }
 
     /// The members of a room grouped per link: `(link, [client ids])`.
@@ -115,6 +131,15 @@ impl Rooms {
     }
 }
 
+fn member_of(caller: &Caller) -> Member {
+    Member {
+        device: caller.device.clone(),
+        device_id: caller.device_id.clone(),
+        via: caller.via.clone(),
+        since: now_ms(),
+    }
+}
+
 fn is_member(key: &RoomKey, link: u64, client: Option<&str>) -> bool {
     if key.0 != link {
         return false;
@@ -132,13 +157,28 @@ mod tests {
     #[test]
     fn join_reports_the_first_member_only() {
         let mut rooms = Rooms::default();
-        assert!(rooms.join("w1", &Caller::test(1, "c1")));
-        assert!(!rooms.join("w1", &Caller::test(1, "c2")));
-        assert!(!rooms.join("w1", &Caller::test(1, "c1")));
-        assert!(rooms.join("w2", &Caller::test(1, "c1")));
+        assert!(rooms.join("w1", &Caller::test(1, "c1")).first);
+        assert!(!rooms.join("w1", &Caller::test(1, "c2")).first);
+        assert!(!rooms.join("w1", &Caller::test(1, "c1")).first);
+        assert!(rooms.join("w2", &Caller::test(1, "c1")).first);
         assert_eq!(rooms.members("w1").len(), 2);
         assert!(rooms.idle_for("w1").is_none());
         assert!(rooms.idle_for("never").is_some());
+    }
+
+    #[test]
+    fn join_reports_new_members() {
+        let mut rooms = Rooms::default();
+        let first = rooms.join("w", &Caller::test(1, "c1"));
+        assert!(first.first && first.added);
+        let again = rooms.join("w", &Caller::test(1, "c1"));
+        assert!(!again.first && !again.added);
+        let other = rooms.join("w", &Caller::test(2, "c1"));
+        assert!(!other.first && other.added);
+        let members = rooms.members("w");
+        assert_eq!(members.len(), 2);
+        assert!(members.iter().all(|m| m.device_id == "local"));
+        assert_eq!(members[0].device, "device-c1");
     }
 
     #[test]
@@ -163,12 +203,16 @@ mod tests {
         rooms.join("w", &Caller::test(1, "c2"));
         rooms.join("v", &Caller::test(1, "c1"));
         rooms.join("w", &Caller::test(2, "c1"));
-        rooms.leave_client(1, "c1");
+        assert!(rooms.leave_client(1, "c1"));
+        assert!(!rooms.leave_client(1, "c1"));
         assert!(rooms.idle_for("v").is_some());
         assert_eq!(rooms.members("w").len(), 2);
-        rooms.drop_link(1);
+        assert!(rooms.drop_link(1));
+        assert!(!rooms.drop_link(1));
         assert_eq!(rooms.targets("w"), vec![(2, vec!["c1".to_string()])]);
-        rooms.leave("w", 2, "c1");
+        assert!(!rooms.leave("w", 2, "c9"));
+        assert!(!rooms.leave("nope", 2, "c1"));
+        assert!(rooms.leave("w", 2, "c1"));
         assert!(rooms.members("w").is_empty());
         assert!(rooms.idle_for("w").is_some());
         rooms.forget_idle("w");

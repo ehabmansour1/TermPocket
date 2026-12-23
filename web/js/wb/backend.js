@@ -19,8 +19,10 @@
 //   terminals.assign {tid}    → pty.assign {id, ws}          ("Move to this Folder")
 //   diagnostics.list / commands.list → []; editor.active → null; editor.open / commands.run → E_UNSUPPORTED
 // Events: pty.changed → terminals.changed {terminals, others}; fs.changed, git.changed,
-// state.changed, buffer.changed and workspace.changed are passed through for this folder only.
-// Each (re)connect calls workspace.info again: that rejoins the folder's room on the PC.
+// state.changed, buffer.changed and workspace.changed are passed through for this folder only
+// (workspace.changed {reason:"recent"} without ws — the PC's Recent list and presence — is not).
+// Each (re)connect, and each features.changed that lists `workspace` (the file services came back
+// while /ws stayed up), calls workspace.info again: that rejoins the folder's room on the PC.
 //
 // No DOM access (the agent's unit tests import this file in Node).
 
@@ -183,6 +185,11 @@ export function createWorkspaceSource({ name, views, info = null, device = '', o
     if (hasFolder) {
       // Each reconnect: rejoin the folder's room (events) and pick up a renamed / moved folder.
       offs.push(conn.on('ready', () => { rejoin(); }));
+      // The file services can reconnect while /ws stays up (they restarted): rejoin the room then too.
+      offs.push(conn.on('features.changed', (p) => {
+        const features = p && Array.isArray(p.features) ? p.features : [];
+        if (features.includes('workspace')) rejoin();
+      }));
       offs.push(conn.on('workspace.changed', (p) => {
         if (!p) return;
         if (p.ws === ws && p.reason === 'info' && p.info) setInfo(p.info);
@@ -219,6 +226,10 @@ export function createWorkspaceSource({ name, views, info = null, device = '', o
       if (hasFolder && ROOM_EVENTS.has(ev)) {
         return conn.on(ev, (p) => {
           const payload = p && typeof p === 'object' ? p : {};
+          // workspace.changed {reason:"recent"} without ws is the PC's Recent list (also every
+          // presence change: a device joins or leaves, a terminal is linked, a bell rings). It is
+          // not about this folder: Source Control would run git status on each of them.
+          if (ev === 'workspace.changed' && !payload.ws && payload.reason === 'recent') return;
           if (!payload.ws || payload.ws === ws) deliver(payload, ev);
         });
       }

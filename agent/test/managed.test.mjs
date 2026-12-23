@@ -1,7 +1,8 @@
 // Managed mode (`node agent/src/index.js --managed`, PROTOCOL.md §10): the TermPocket desktop app's
 // "engine". JSON status lines on stdout, logs on stderr, a machineId persisted in config.json and sent in
 // the `auth` result, a `fatal` line on a failed start, and a clean exit on stdin EOF / SIGTERM that leaves
-// the PTY host (and every terminal in it) running.
+// the PTY host (and every terminal in it) running. M3: pairing requests answered with a stdin
+// `pair.decide` line (pair.request / pair.done / device.connected lines), secrets never on stderr.
 //
 // Every agent started here gets its own temp TERMPOCKET_HOME, port 0 (or a port this test owns) and a
 // unique PTY-host pipe, so the user's real config, agent and PTY host are never touched.
@@ -21,6 +22,7 @@ import { generateMachineId, getConfigDir, loadConfig, macConfigDir, MACHINE_ID_R
 import { startRelayClient } from '../src/relayClient.js';
 import { shutdownPtyHost, readHostInfo, pidAlive } from '../src/ptyhostClient.js';
 import { PROTOCOL_VERSION, VERSION } from '../src/server.js';
+import { DEVICE_TOKEN_RE } from '../src/devices.js';
 
 const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'index.js');
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -144,6 +146,41 @@ function authenticate(port, token) {
 }
 
 const readConfig = (home) => JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
+
+/**
+ * A raw /ws socket: `send(m, p)` sends a request and resolves with its response frame; `events` collects
+ * every event; `closed` resolves {code, reason}.
+ */
+function rawSocket(port) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    let id = 0;
+    const waiting = new Map();
+    const events = [];
+    const closed = new Promise((r) => ws.on('close', (code, reason) => r({ code, reason: String(reason) })));
+    ws.on('message', (d) => {
+      const m = JSON.parse(String(d));
+      if (m.t === 'res' && waiting.has(m.id)) {
+        waiting.get(m.id)(m);
+        waiting.delete(m.id);
+      } else if (m.t === 'evt') events.push(m);
+    });
+    ws.once('error', reject);
+    ws.once('open', () =>
+      resolve({
+        ws,
+        events,
+        closed,
+        send: (m, p = {}) =>
+          new Promise((r) => {
+            const n = ++id;
+            waiting.set(n, r);
+            ws.send(JSON.stringify({ t: 'req', id: n, m, p }));
+          }),
+      }),
+    );
+  });
+}
 
 // ------------------------------------------------------------------------------------------------
 // config.js: machineId, config folder
@@ -272,7 +309,11 @@ describe('index.js --managed', () => {
     assert.equal(pair.url, `http://127.0.0.1:${ready.port}/pair`);
     const page = await fetch(pair.url);
     assert.equal(page.status, 200, 'the pair URL serves the pairing page');
-    await a.next((l) => l.t === 'relay' && l.state === 'connected', 'relay connected');
+    const connected = await a.next((l) => l.t === 'relay' && l.state === 'connected', 'relay connected');
+    // M3: the relay line names the relay (its https origin, never the key); not written by the app.
+    assert.equal(connected.url, `http://127.0.0.1:${relaySrv.address().port}`);
+    assert.equal(connected.app, undefined);
+    assert.ok(!JSON.stringify(a.lines).includes('r'.repeat(40)), 'the relay key never reaches stdout');
     const ts = await a.next((l) => l.t === 'tailscale', 'tailscale', 15_000);
     assert.ok(ts.state === 'off' || ts.state === 'on');
 
@@ -301,6 +342,85 @@ describe('index.js --managed', () => {
     assert.deepEqual(await b.next((l) => l.t === 'relay', 'relay (2nd)'), { t: 'relay', state: 'off' });
     b.child.stdin.end();
     assert.equal((await b.exited).code, 0);
+  });
+
+  test('pairing: pair.request line, pair.decide on stdin, pair.done, device.connected; no secret on stderr', { timeout: 60_000 }, async () => {
+    const home = newHome();
+    const a = startManaged(agentEnv(home));
+    const ready = await a.next((l) => l.t === 'ready', 'ready');
+    const token = readConfig(home).token;
+
+    // This PC asks for a code (the app's Pair dialog).
+    const pc = await rawSocket(ready.port);
+    assert.equal((await pc.send('auth', { token, client: 'app' })).ok, true);
+    const begun = await pc.send('pair.begin', {});
+    assert.equal(begun.ok, true, JSON.stringify(begun));
+    assert.match(begun.r.code, /^[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$/);
+    assert.equal(begun.r.machineId, ready.machineId);
+    const code = begun.r.code;
+
+    // A new device sends the code; the app gets a pair.request line and answers on stdin.
+    const phone = await rawSocket(ready.port);
+    const answer = phone.send('pair.exchange', { code: code.toLowerCase(), name: 'Test phone', kind: 'phone' });
+    const request = await a.next((l) => l.t === 'pair.request', 'pair.request');
+    assert.match(request.req, /^r_[A-Za-z0-9_-]{8,40}$/);
+    assert.equal(request.name, 'Test phone');
+    assert.equal(request.kind, 'phone');
+    assert.equal(request.via, 'local');
+    assert.ok(request.expires > Date.now());
+    await waitFor(() => phone.events.find((e) => e.ev === 'pair.waiting'), 5000, 'pair.waiting');
+    // Garbage and unknown requests are ignored.
+    a.child.stdin.write('{"t":"pair.decide","req":"nope","allow":true}\n{"t":"pair.decide","req":"r_unknown123","allow":true}\nnot json\n');
+    a.child.stdin.write(`${JSON.stringify({ t: 'pair.decide', req: request.req, allow: true })}\n`);
+    const res = await answer;
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.match(res.r.token, DEVICE_TOKEN_RE);
+    assert.equal(res.r.machineId, ready.machineId);
+    assert.equal(res.r.scope, 'full');
+    assert.deepEqual(await phone.closed, { code: 1000, reason: 'paired' });
+    const doneLine = await a.next((l) => l.t === 'pair.done' && l.req === request.req, 'pair.done');
+    assert.deepEqual(doneLine, { t: 'pair.done', req: request.req, result: 'allowed', deviceId: res.r.deviceId });
+    // A second answer to the same request changes nothing.
+    a.child.stdin.write(`${JSON.stringify({ t: 'pair.decide', req: request.req, allow: false })}\n`);
+
+    // The new device connects with its own token: one device.connected line.
+    const auth = await authenticate(ready.port, res.r.token);
+    assert.equal(auth.deviceId, res.r.deviceId);
+    const seen = await a.next((l) => l.t === 'device.connected', 'device.connected');
+    assert.equal(seen.id, res.r.deviceId);
+    assert.equal(seen.name, 'Test phone');
+    assert.equal(seen.kind, 'phone');
+    assert.ok(Number.isFinite(seen.at));
+    await authenticate(ready.port, res.r.token);
+    await delay(200);
+    assert.equal(a.lines.filter((l) => l.t === 'device.connected').length, 1, 'at most once per device per 10 min');
+
+    // A denied request: close 4403, pair.done denied.
+    const code2 = (await pc.send('pair.begin', {})).r.code;
+    const phone2 = await rawSocket(ready.port);
+    const answer2 = phone2.send('pair.exchange', { code: code2, name: 'Other', kind: 'browser' });
+    const request2 = await a.next((l) => l.t === 'pair.request' && l.req !== request.req, 'second pair.request');
+    a.child.stdin.write(`${JSON.stringify({ t: 'pair.decide', req: request2.req, allow: false })}\n`);
+    const res2 = await answer2;
+    assert.equal(res2.ok, false);
+    assert.equal(res2.code, 'E_DENIED');
+    assert.equal((await phone2.closed).code, 4403);
+    assert.deepEqual(await a.next((l) => l.t === 'pair.done' && l.req === request2.req, 'pair.done (denied)'), { t: 'pair.done', req: request2.req, result: 'denied' });
+
+    pc.ws.close();
+    a.child.stdin.end();
+    assert.equal((await a.exited).code, 0, a.stderr());
+
+    // devices.json keeps only the token's hash; no secret reached stdout or stderr.
+    const stored = fs.readFileSync(path.join(home, 'devices.json'), 'utf8');
+    assert.ok(stored.includes(res.r.deviceId));
+    assert.ok(!stored.includes(res.r.token));
+    const out = a.raw.join('\n');
+    for (const secret of [token, res.r.token, code, code.replace('-', ''), code2, code2.replace('-', '')]) {
+      assert.ok(!out.includes(secret), 'no secret on stdout');
+      assert.ok(!a.stderr().includes(secret), 'no secret on stderr');
+    }
+    assert.match(a.stderr(), /pairing request r_[A-Za-z0-9_-]+ \(Test phone\): allowed/);
   });
 
   test('port in use: a fatal line, then a non-zero exit', { timeout: 30_000 }, async () => {

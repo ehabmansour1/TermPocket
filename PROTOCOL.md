@@ -74,15 +74,23 @@ migration: when `TERMPOCKET_HOME` / `VSCONTROL_HOME` is not set, the new dir has
 * `host` defaults to `127.0.0.1`; the recommended exposure is `tailscale serve --bg 8765`
   (gives `https://<pc>.<tailnet>.ts.net` with a real certificate → PWA installable, service worker works).
   Users may set `"host":"0.0.0.0"` to also reach it on `http://<tailscale-ip>:8765` / LAN.
-* On start the agent prints the local URL, the pairing link `<url>/#token=<token>` and a terminal QR code
-  of the pairing link (use `TERMPOCKET_PUBLIC_URL` env or `publicUrl` config key as the base if set,
-  else `http://<host>:<port>`).
+* **Pairing is by code** (§10.13): the desktop app's `/pair` page (and `pair.begin`) shows a one-time code and
+  a QR link `<base>/?m=<machineId>#pair=<code>`; the PC asks its user before the device gets its own device
+  token. `devices.json` (paired devices, only token hashes, and the legacy switch) sits next to `config.json`
+  and `relay.json` in the config folder.
+* Legacy pairing: the standalone agent (`npm start`) still prints the local URL, the pairing link
+  `<url>/#token=<token>` with the master token and a terminal QR code of it (use `TERMPOCKET_PUBLIC_URL` env
+  or `publicUrl` config key as the base if set, else `http://<host>:<port>`). Other devices may use the
+  master token only while legacy pairing is on (§10.13). To revoke a device: Settings › Devices (the
+  Welcome page's Devices card), or turn legacy pairing off.
 * `GET /pair` — **only when the request's remote address is loopback AND its `Host` is a loopback name
   (`127.0.0.1`, `localhost` or `[::1]`, any port) AND there is no `X-Forwarded-For` /
   `Tailscale-User-Login` header** (tailscale serve proxies from loopback, so the header check matters; the
   Host check defeats DNS rebinding, §1.1):
   returns an HTML page showing the pairing link + QR (QR may be rendered client-side by a tiny vendored
-  generator or just show the link/text; keep it simple). Otherwise 404.
+  generator or just show the link/text; keep it simple). Otherwise 404. In managed mode the page shows a
+  pairing code instead of the master token (§10.13); `/pair?new=1` makes a new code and is refused (403)
+  when `Sec-Fetch-Site` is present and neither `same-origin` nor `none`.
 * The VS Code extension reads the token directly from `config.json` (same machine). Setting
   `termpocket.agentUrl` (default `ws://127.0.0.1:8765/vscode`) and `termpocket.configPath` override.
   The extension never sends the raw token: `/vscode` uses a mutual challenge-response (§5.1).
@@ -161,12 +169,15 @@ site (an `Origin` that is not this same `http://<loopback host>:<port>`, or `Sec
   "ptyHost": { "mode": "host", "running": true, "pid": 5555, "sessions": 2, "live": 1,  // §4.1 durable sessions
                "startedAt": 1795210000000, "adopted": 2, "reconnects": 0, "lastError": null },
   "security": { "authFailures": 0, "rateLimitedIps": 0, "lastAuthFailure": { "ip": "…", "at": 1795213400000 } }, // or null
+  "devices": { "count": 2, "legacyEnabled": true, "pending": 0 },  // M3 (§10.13): paired devices, open pairing requests
   "log": [ { "at": 1795213474000, "level": "INFO", "scope": "relay", "msg": "connected to relay …" } ] // last 200
 }
 ```
 
 * `phones[].id` is the connection's sequence number; `via` is `relay` when the loopback relay bridge
-  opened the socket (it adds `X-TermPocket-Via: relay`, trusted from a loopback peer only), else `direct`.
+  opened the socket (it adds `X-TermPocket-Via: relay`, trusted from a loopback peer only), `tailscale` for a
+  loopback peer with a `Tailscale-User-Login` header or a `Host` ending in `.ts.net` (M3), else `direct`.
+  M3 adds `device` (display name) and `deviceId` (`local`, `legacy` or `d_…`).
 * `helper.lastError` is `"windows helper not available"` when the helper module could not load.
 * `ptyHost` = where the terminals live (§4.1 Durable sessions). `mode:"host"`: in the separate PTY host
   process `pid` (`running` = the agent is connected to it right now; `false` while reconnecting);
@@ -176,7 +187,8 @@ site (an `Origin` that is not this same `http://<loopback host>:<port>`, or `Sec
   host at start-up or after reconnecting; `reconnects` = host connections re-established.
   If `relay.json` exists but is invalid: `relay.configured: true, connected: false` and the reason in
   `relay.lastError`.
-* Log lines are INFO/WARN/ERROR only, redacted when stored: the token, the relay key, `#token=` links,
+* Log lines are INFO/WARN/ERROR only, redacted when stored: the token, the relay key, pairing codes, device
+  tokens (`d_….…`), `#pair=` links, `#token=` links,
   `?token=` / `?key=` values, `Bearer` values and JSON `"token"`/`"key"` fields become `[redacted]`. The
   final `/status` and self-test text is scrubbed of the token and relay key again before sending.
 * Phone connections are logged at INFO, scope `server`:
@@ -190,6 +202,9 @@ it → `403`). Body ignored. One run at a time (concurrent callers share it), �
 2. local WebSocket `/ws`: `auth` with the real token, then a `sys.info` round trip;
 3. if `publicUrl` is set: `GET <publicUrl>/healthz` (must say `pcOnline: true` when the relay is configured);
 4. WebSocket to `<publicUrl>/ws` with `Origin: <publicUrl>`, `auth`, `sys.info` — the real phone path end to end.
+
+With a `machineId` (M3, relay 1.1) both public steps add `?m=<machineId>` and step 3 reads `online` (falling back
+to `pcOnline`). The self-test's socket is marked, so it keeps the master token while legacy pairing is off.
 
 Without `publicUrl` steps 3–4 are replaced by one passing step "Public access: skipped". The self-test's
 sockets authenticate with a one-time marker as `client` (issued and recognised by this process only),
@@ -224,7 +239,8 @@ Server pings every 25 s (ws ping); dead sockets terminated.
 ## 4. Phone socket `/ws`
 
 First message MUST be `{"t":"req","id":1,"m":"auth","p":{"token":"…","client":"pwa"}}` within 10 s,
-else close 4401. Wrong token → `ok:false,e:"bad token"` then close 4401. Success result:
+else close 4401 (M3: or `pair.exchange`, §10.2 and §10.13). Wrong token → `ok:false,e:"bad token"` then close
+4401. Success result:
 
 ```json
 { "version":"0.1.0", "hostname":"PC", "platform":"win32", "user":"…",
@@ -842,7 +858,8 @@ For screenshots, videos and docs. The wire protocol is unchanged; only what the 
 Added for the TermPocket desktop app (one program: the agent runs inside it as the hidden "engine").
 Everything here is **additive**: protocol-1 clients (phone PWA, VS Code extension) keep working unchanged.
 M2 ("Edit local folders") adds the file services of §10.5–10.12 (`features` `fs git workspace state
-buffer`, only while they are connected); later milestones add `devices` (M3), `sync` (M4) and `pty2` (M5).
+buffer`, only while they are connected); M3 adds `devices` (§10.13, relay 1.1 in §10.14); later milestones add
+`sync` (M4) and `pty2` (M5).
 
 ### 10.1 machineId
 
@@ -862,6 +879,25 @@ Gains two fields:
 
 `protocol` is absent from older agents (treat as 1). `machineId` is `null` only when the config has none.
 
+M3 (additive): `deviceId` (`"local"` for this PC itself, `"legacy"` for the master token from another device,
+else the device's `"d_…"` id), `scope` (`"full"`) and `routes` (`[{kind:"tailscale"|"relay"|"manual", url}]`,
+origins this PC can currently be reached on, `[]` when none); `features` gains `devices`. See §10.13.
+
+M3 handshake rules:
+
+* The first frame on `/ws` is `auth` or `pair.exchange` (§10.13); anything else gets
+  `first message must be auth or pair.exchange` and close 4401. `/vscode` is unchanged (§5.1).
+* `auth {token, client, device?, probe?}` accepts a device token `d_<26>.<43>` of a paired device, or the master
+  token when legacy pairing is on, when the socket is this PC itself (a direct loopback peer, no proxy header and
+  a loopback `Host`), or for the monitor's own self-test. Anything else: `bad token`, close 4401, one failed
+  attempt for the rate limit. For a device token the result's `client.device` is the stored name (`p.device` is
+  ignored). `probe: true` marks a short status socket (no `device.connected`, no `devices.changed`).
+* A second `auth` on an authenticated socket must resolve to the same `deviceId`, else `bad token`.
+* Close codes: 4401 with reason `bad token`, `revoked` (the device was revoked while connected),
+  `legacy pairing turned off` or `bad pairing code` (a `pair.exchange` socket may also close 4401 with
+  `bad pairing request`, `busy` or `pairing timeout`); 4403 `denied` (a pairing request was denied or not
+  answered); 4429 (rate limited, unchanged).
+
 ### 10.3 Managed mode: `node agent/src/index.js --managed`
 
 How the desktop app runs the agent. The app starts it with `cwd` = the `agent/` folder, env
@@ -877,8 +913,17 @@ How the desktop app runs the agent. The app starts it with `cwd` = the `agent/` 
   | `{"t":"pair","url":"http://127.0.0.1:8765/pair"}` | once, right after `ready`: the loopback pairing page (QR) |
   | `{"t":"relay","state":"off"\|"connecting"\|"connected"\|"error","detail":"…"?}` | after `ready`, then on every change. `off` = no `relay.json`; `error` + `detail` = unusable `relay.json`, refused or dropped connection, or no reply for 45 s; while retrying after an error the state stays `error` until connected again. Never contains the relay key |
   | `{"t":"tailscale","state":"off"\|"on","url":"https://…"?}` | once, after `ready` (detection takes up to a few seconds): `on` when `tailscale serve` proxies to this port. Checked even when a relay or `publicUrl` is set; it only becomes the pairing URL when neither is |
+  | `{"t":"relay",…,"url":"https://pc.example.com","version":"1.1.0","multi":true,"isDefault":true,"app":true?}` | M3: the `relay` line names the relay (`url`: its https origin, never the key) and, once the relay said so, its `version`, `multi` (relay 1.1+) and `isDefault` (old phone links open this PC); `app: true` when `relay.json` was written by `relay.set` |
+  | `{"t":"pair.request","req":"r_…","name":"LAPTOP-B","kind":"computer","via":"relay","ip":"203.0.113.5","expires":1766400120000}` | a device sent a matching pairing code; the app asks its user and answers on stdin (below) |
+  | `{"t":"pair.done","req":"r_…","result":"allowed"\|"denied"\|"expired"\|"cancelled","deviceId":"d_…"?}` | the request ended (any answer, also one given in a window) |
+  | `{"t":"device.connected","id":"d_…","name":"LAPTOP-B","kind":"computer"?,"via":"relay","at":1766400000000}` | a paired device (or an old master-token phone, `id` `legacy`) connected; at most once per device per 10 min, never this PC or the self-test |
+  | `{"t":"devices.warning","detail":"…"}` | once, after `ready`, when a damaged `devices.json` was reset (legacy pairing is on again) |
   | `{"t":"fatal","message":"…","code":"EADDRINUSE"?,"port":8765?}` | only before `ready`, when the start fails (port in use: `code` `EADDRINUSE`; unreadable config: `ECONFIG`); the process then exits non-zero |
 
+* **stdin** (app → engine, one JSON object per line): `{"t":"svc",…}` (§10.12) and
+  `{"t":"pair.decide","req":"r_…","allow":true|false}` (the user's answer to a `pair.request`; an unknown or
+  already decided `req` is ignored). The engine redacts tokens, codes, `#pair=` links and the relay key from
+  every stderr line (the app copies stderr into its log).
 * **Exit:** on stdin EOF (the app closed the pipe or died), on SIGTERM/SIGINT, and when stdout breaks. Exit
   code 0 after a clean shutdown.
 * **Terminals survive the exit:** they live in the PTY host (§7), a separate process the agent starts
@@ -907,7 +952,8 @@ are kept).
 
 Codes: `E_BADPARAM` `E_NOWS` `E_OUTSIDE` `E_NOTFOUND` `E_EXISTS` `E_ISDIR` `E_NOTDIR` `E_NOTEMPTY` `E_REFUSED`
 `E_CONFLICT` `E_NOTTEXT` `E_TOOBIG` `E_TRASH` `E_NOGIT` `E_NOREPO` `E_NOCHANGES` `E_GIT` `E_TIMEOUT` `E_IO`
-`E_BUSY` `E_NOSVC` `E_NOMETHOD`.
+`E_BUSY` `E_NOSVC` `E_NOMETHOD`; M3 adds `E_PAIR` `E_DENIED` `E_FORBIDDEN` `E_NODEVICE` `E_RELAY` `E_RELAY_OLD`
+(§10.13).
 
 ### 10.6 auth: device, clientId, dynamic features
 
@@ -930,6 +976,13 @@ lastOpened}`.
 
 A socket that calls a method with `ws` (open, info, state.get, fs.*, git.* …) receives that workspace's events
 until it calls `workspace.close` or disconnects.
+
+M3: `workspace.recent` entries carry `openOn: [{device, deviceId, via, since}]`, **one entry per device** (key:
+`deviceId` when it starts with `d_`, else `deviceId + "\n" + device`; `since` = that device's earliest join, `via`
+that of its earliest socket), and `terminals: {live, attention}` (`attention`: linked live terminals that rang
+the bell since their last input). `workspace.changed {reason:"recent"}` (no `ws`) is also pushed, coalesced to one
+per second, when a room gains or loses a device, a terminal is linked or unlinked, or a terminal's attention
+flag changes.
 
 ### 10.8 Files (fs.*)
 
@@ -971,6 +1024,10 @@ when the origin is its own. `device` is a display label.
 `pty.list {ws?}`, `pty.assign {id, ws|null}`; every Session gains `ws` (`null` when it belongs to no
 workspace).
 
+M3: every Session gains `attention` (boolean): the terminal printed a BEL outside an OSC string (`ESC ] … BEL`
+sets a title and does not count) since the last `pty.input` to it; `pty.input` clears it. A heuristic (a BEL
+split across two output chunks counts).
+
 ### 10.12 The services pipe (desktop app only)
 
 The app's host runs the file services and listens on `\\.\pipe\termpocket-svc-<h>` (Windows) or
@@ -990,7 +1047,57 @@ JSON lines:
 
 Before auth: 4 KiB per line, 5 s. After auth: 24 MiB per line.
 
-- Calls `{"id","op":"call","m","p","client":{id,via,name,device,local}}` → `{"t":"res","id","ok","r"|"e",
-  "code"?,"data"?}`.
-- Notifications `{"op":"engine"|"client.closed"|"pty.link"|"pty.unlink"|"pty.live",…}`.
+- Calls `{"id","op":"call","m","p","client":{id,via,name,device,local,deviceId}}` → `{"t":"res","id","ok","r"|"e",
+  "code"?,"data"?}`. `via` is `relay`, `tailscale` or `direct` (anything else counts as `direct`); `deviceId` is
+  `"local"`, `"legacy"`, `"d_…"` or `""` when unknown (M3).
+- Notifications `{"op":"engine"|"client.closed"|"pty.link"|"pty.unlink"|"pty.live"|"pty.attention",…}`.
+  `{"op":"pty.attention","ids":["<pty id>",…]}` (M3) is the **complete** set of terminal ids whose `attention` is
+  true (≤ 1000), sent when it changes and after every `ready`.
 - Events `{"t":"evt","ev","p","to"?:[clientId]}` (with `to`: only those sockets; without: all).
+
+### 10.13 Devices and pairing (feature `devices`)
+
+Every device other than this PC itself uses its own device token `d_<26 Crockford chars>.<43 base64url chars>`.
+The PC keeps `devices.json` next to `config.json` (mode 0600): `{version:1, legacy:{enabled, lastSeen},
+devices:[{id, name, kind, scope, tokenHash, createdAt, lastSeen, via, relayKeyShared?}]}`,
+`tokenHash = base64url(sha256(token))`.
+The token is never stored. The master token of `config.json` ("legacy pairing") is accepted from other devices only
+while `legacy.enabled`; it is always accepted from this PC itself (a direct loopback socket with no proxy header and a
+loopback `Host`). `/vscode` keeps its HMAC handshake; while legacy is off it accepts this PC itself only.
+
+**Pairing.** A local client calls `pair.begin` (or the PC's `/pair` page shows) a one-time code: 10 characters of
+`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, shown `XXXXX-XXXXX`, valid 10 minutes, at most 3 at a time. Input is normalised
+(uppercase, `-` and spaces removed, `O`→`0`, `I` and `L`→`1`). The QR link is `<base>/?m=<machineId>#pair=<code>`. A new
+device opens `/ws` and sends as its FIRST message `pair.exchange {code, name, kind: computer|phone|browser}`. On a
+match it receives the event `pair.waiting {pc, expires}` while the PC asks its user; then either
+`{deviceId, token, machineId, name, scope:"full", routes}` (socket closed 1000) or `E_DENIED` (closed 4403). A wrong
+code is `E_PAIR` (closed 4401) and counts as a failed auth; after 10 wrong codes every live code is void. Each code
+works once. The device then connects again with `auth {token}`.
+
+`auth` results add `deviceId` (`"local"`, `"legacy"` or `"d_…"`), `scope` (`"full"`) and `routes` `[{kind, url}]` (origins this PC
+can be reached on: `tailscale`, `relay`, `manual`). `auth` may carry `probe:true` (a short status socket: no `device.connected`
+or `devices.changed`). Clients save routes only after filtering (`tailscale`: `*.ts.net`; `relay`: the origin they used;
+`manual`: never from the wire).
+
+`devices.list {}` → `{devices:[{id, name, kind, scope, createdAt, lastSeen, via, online, current}],
+legacy:{enabled, lastSeen, online}, pending:[…] (this PC only), you}`. `devices.revoke {id}` (this PC, or the device
+itself); `devices.rename {id, name}`, `devices.kick {id}`, `devices.legacy {enabled}`, `pair.begin
+{scope?}`, `pair.approve {req, allow}` (this PC only). `relay.share {}` → `{url, key}` (this PC or a paired computer);
+`relay.set {url|null, key?, default?}` and `relay.makeDefault {}` (this PC only). Events to this PC's own clients:
+`pair.pending {req, name, kind, via, ip, expires}`, `pair.done {req, result, deviceId?}`, `devices.changed {}`,
+`device.connected {deviceId, name, kind, via}`. Revoking closes that device's sockets with 4401 `revoked`.
+
+### 10.14 Relay 1.1 (several PCs on one relay)
+
+PCs register on `/agent?m=<machineId>` (add `&default=0` for a PC that must never become the default); clients
+connect to `/ws?m=<machineId>`. A client without `m` reaches the default machine (`RELAY_DEFAULT_MACHINE`, else the
+first PC that registered without `default=0`; kept across restarts) when it is online, else the PC registered
+without `m` (an agent older than 1.1) when one is online, else the (offline) default machine. `/ws?pair=<tag>` reaches
+the PC that announced that pairing tag
+(tag = first 32 hex of `sha256("termpocket-pair\n" + normalised code)`). A client never falls back from `m` to another
+PC: an offline or unknown PC closes with 4503 `PC offline` / `unknown PC`; an unknown tag with 4404
+`unknown pairing code`. `GET /healthz` → `{ok, relay, multi:true, pcOnline}`; `GET /healthz?m=<id>` → `{ok, relay,
+multi:true, online, pcOnline, lastSeen, default}`; both with `Access-Control-Allow-Origin: *`. Control messages,
+PC → relay: `{t:"ping",at}`, `{t:"pair",tags:[…]}` (≤3, replaces the PC's set), `{t:"make-default"}`; relay → PC:
+`{t:"hello",relay,multi:true,machine,isDefault}`, `{t:"state",isDefault}`, `{t:"open",id,ip,origin,ua}`,
+`{t:"cancel",id}`, `{t:"pong",at}`. A second connection with the same `m` replaces the first (close 4000 `replaced`).

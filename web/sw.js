@@ -18,7 +18,7 @@
  * Monaco files in the old Monaco cache are moved into the new one first (no second 4.6 MB download).
  */
 
-const VERSION = 'v13'; // + js/device.js, js/wb/backend.js, js/wb/folders.js (folders without VS Code)
+const VERSION = 'v14'; // + js/pairing-client.js; pairing codes; tokens per machine
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
@@ -36,6 +36,7 @@ const CORE = [
   'js/conn.js',
   'js/device.js',
   'js/pair.js',
+  'js/pairing-client.js',
   'js/ui.js',
   'js/icons.js',
   'js/vsstate.js',

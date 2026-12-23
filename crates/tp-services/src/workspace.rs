@@ -3,6 +3,7 @@
 //! `ws` = the first 16 hex characters of sha256(machineId + "\n" + sorted root keys), where a
 //! root key is the canonical real path without a trailing separator, lowercased on Windows.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use serde_json::{json, Value};
 use crate::error::{SvcError, SvcResult};
 use crate::params::{clamp_int, opt_str};
 use crate::rooms::Member;
-use crate::svccore::{Caller, Core, Workspace};
+use crate::svccore::{touch_recent, Caller, Core, Workspace};
 use crate::util::{atomic_write, display, hex, is_lower_hex, json_bytes, load_json, lock};
 use crate::util::{now_ms, quarantine, sha256};
 
@@ -308,10 +309,13 @@ pub fn info(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     Ok(info_value(core, &w))
 }
 
-/// `workspace.close {ws}`: the caller leaves the room.
+/// `workspace.close {ws}`: the caller leaves the room (a presence change when it was in it).
 pub fn close(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     let ws = ws_param(p)?;
-    lock(&core.rooms).leave(ws, caller.link, &caller.client);
+    let removed = lock(&core.rooms).leave(ws, caller.link, &caller.client);
+    if removed {
+        touch_recent(core);
+    }
     Ok(Value::Bool(true))
 }
 
@@ -335,8 +339,11 @@ pub fn recent(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
 fn recent_entry(core: &Core, ws: &str, meta: &Meta, at: u64) -> Value {
     let missing = meta.roots.first().is_none_or(|r| !r.is_dir());
     let members = lock(&core.rooms).members(ws);
-    let open_on: Vec<Value> = members.iter().map(member_value).collect();
-    let live = lock(&core.ptylinks).live_count(ws);
+    let devices = open_on(&members);
+    let (live, attention) = {
+        let links = lock(&core.ptylinks);
+        (links.live_count(ws), links.attention_count(ws))
+    };
     json!({
         "ws": ws,
         "name": meta.name,
@@ -344,13 +351,36 @@ fn recent_entry(core: &Core, ws: &str, meta: &Meta, at: u64) -> Value {
         "machineId": meta.machine_id,
         "lastOpened": at,
         "missing": missing,
-        "openOn": open_on,
-        "terminals": {"live": live},
+        "openOn": devices,
+        "terminals": {"live": live, "attention": attention},
     })
 }
 
+/// One entry per device, oldest first: the earliest member of each device (its `since` and
+/// `via`). A paired device (`d_…`) is one device on every socket; the others ("local",
+/// "legacy", unknown) are told apart by their names too.
+fn open_on(members: &[Member]) -> Vec<Value> {
+    let mut by_device: BTreeMap<String, &Member> = BTreeMap::new();
+    for m in members {
+        let earliest = by_device.entry(device_key(m)).or_insert(m);
+        if m.since < earliest.since {
+            *earliest = m;
+        }
+    }
+    let mut first: Vec<&Member> = by_device.into_values().collect();
+    first.sort_by_key(|m| m.since);
+    first.into_iter().map(member_value).collect()
+}
+
+fn device_key(m: &Member) -> String {
+    if m.device_id.starts_with("d_") {
+        return m.device_id.clone();
+    }
+    format!("{}\n{}", m.device_id, m.device)
+}
+
 fn member_value(m: &Member) -> Value {
-    json!({"device": m.device, "via": m.via, "since": m.since})
+    json!({"device": m.device, "deviceId": m.device_id, "via": m.via, "since": m.since})
 }
 
 /// `workspace.forget {ws}`: removes it from Recent only (state and buffers stay).
@@ -508,6 +538,102 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 1);
         assert!(names[0].starts_with("meta.json.bad-"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    const LAPTOP: &str = "d_0123456789ABCDEFGHJKMNPQRS";
+
+    fn member(link: u64, client: &str, device: &str, device_id: &str, via: &str) -> Caller {
+        Caller {
+            link,
+            client: client.to_string(),
+            via: via.to_string(),
+            device: device.to_string(),
+            device_id: device_id.to_string(),
+            local: false,
+        }
+    }
+
+    /// Joins with a pause, so every member has its own `since`.
+    fn join(core: &Core, ws: &str, caller: &Caller) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        lock(&core.rooms).join(ws, caller);
+    }
+
+    fn entry_of(core: &Arc<Core>, ws: &str) -> Value {
+        let list = recent(core, &json!({}), &Caller::test(1, "c1")).unwrap();
+        let found = list.as_array().unwrap().iter().find(|e| e["ws"] == ws);
+        found.unwrap().clone()
+    }
+
+    #[test]
+    fn open_on_lists_each_device_once() {
+        let (core, base) = test_core("ws-presence");
+        let info = open_path(&core, &display(&folder(&base, "proj")));
+        let ws = info["ws"].as_str().unwrap();
+        // One paired laptop on two engine links (two windows), this PC, two legacy phones (one
+        // of them with two sockets).
+        let joins = [
+            (1, "c1", "LAPTOP-B", LAPTOP, "relay"),
+            (1, "c2", "DESKTOP", "local", "direct"),
+            (2, "c1", "LAPTOP-B", LAPTOP, "tailscale"),
+            (1, "c3", "Phone 1", "legacy", "relay"),
+            (1, "c4", "Phone 2", "legacy", "relay"),
+            (1, "c5", "Phone 1", "legacy", "direct"),
+        ];
+        for (link, client, device, id, via) in joins {
+            join(&core, ws, &member(link, client, device, id, via));
+        }
+        assert_eq!(core.room_size(ws), 6);
+        let entry = entry_of(&core, ws);
+        let open_on = entry["openOn"].as_array().unwrap();
+        let mut devices = Vec::new();
+        for o in open_on {
+            devices.push(o["device"].as_str().unwrap());
+        }
+        assert_eq!(devices, ["LAPTOP-B", "DESKTOP", "Phone 1", "Phone 2"]);
+        let laptop = &open_on[0];
+        assert_eq!(laptop["deviceId"], LAPTOP);
+        assert_eq!(laptop["via"], "relay", "the earliest socket's");
+        let members = lock(&core.rooms).members(ws);
+        assert_eq!(laptop["since"], members[0].since, "the earliest join");
+        assert_eq!(open_on[1]["deviceId"], "local");
+        assert_eq!(open_on[2]["via"], "relay");
+        assert_eq!(open_on[3]["deviceId"], "legacy");
+        // The laptop's first window leaves: it is still there, through the other one, since then.
+        lock(&core.rooms).leave_client(1, "c1");
+        let entry = entry_of(&core, ws);
+        assert_eq!(entry["openOn"].as_array().unwrap().len(), 4);
+        assert_eq!(entry["openOn"][0]["device"], "DESKTOP");
+        let laptop = &entry["openOn"][1];
+        assert_eq!(laptop["deviceId"], LAPTOP);
+        assert_eq!(laptop["via"], "tailscale");
+        // Unknown device ids (an older engine) group by name.
+        join(&core, ws, &member(3, "c1", "Old", "", "direct"));
+        join(&core, ws, &member(3, "c2", "Old", "", "relay"));
+        let entry = entry_of(&core, ws);
+        assert_eq!(entry["openOn"].as_array().unwrap().len(), 5);
+        assert_eq!(entry["openOn"][4]["via"], "direct");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn terminals_count_live_and_attention() {
+        let (core, base) = test_core("ws-terminals");
+        let info = open_path(&core, &display(&folder(&base, "proj")));
+        let ws = info["ws"].as_str().unwrap();
+        let other = "fedcba9876543210";
+        {
+            let mut links = lock(&core.ptylinks);
+            links.link("p1", ws, 1).unwrap();
+            links.link("p2", ws, 2).unwrap();
+            links.link("p3", other, 3).unwrap();
+            let ids = vec!["p2".to_string(), "p3".to_string(), "p4".to_string()];
+            links.set_attention(ids);
+        }
+        let entry = entry_of(&core, ws);
+        assert_eq!(entry["terminals"], json!({"live": 2, "attention": 1}));
+        assert_eq!(entry["openOn"], json!([]));
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

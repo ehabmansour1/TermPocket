@@ -8,9 +8,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod pairing;
 mod tray;
 mod wins;
 
+use std::collections::HashSet;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -40,6 +42,10 @@ const NOT_MOVED: &str = "Move TermPocket into the app first (Welcome page) to op
 const STARTING: &str = "TermPocket is still starting: try again in a moment";
 /// The services' error while the engine has not written config.json's machineId yet.
 const MACHINE_UNKNOWN: &str = "the machine id is not known yet";
+/// Added to the result of "Revert to previous agent": the old agent knows only the master token.
+const REVERT_NOTE: &str = "Computers and phones paired with a code cannot connect until \
+                           TermPocket runs its own engine again; phones paired with the old QR \
+                           link keep working.";
 /// `open <folder>` at the first launch waits this long for the host to finish starting.
 const OPEN_WAIT: Duration = Duration::from_secs(20);
 const OPEN_POLL: Duration = Duration::from_millis(250);
@@ -59,6 +65,8 @@ pub struct Host {
     pc_name: String,
     /// Quitting: status changes no longer reach the tray or the windows.
     exiting: AtomicBool,
+    /// Pairing requests already announced (dialog shown, or left to a focused window's toast).
+    pub pair_shown: Mutex<HashSet<String>>,
 }
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -79,6 +87,7 @@ impl Host {
             autostart_on: Mutex::new(None),
             pc_name: machines::this_pc_name(),
             exiting: AtomicBool::new(false),
+            pair_shown: Mutex::new(HashSet::new()),
         }
     }
 
@@ -103,22 +112,26 @@ impl Host {
     pub fn status(&self) -> HostStatus {
         let migration = migration_info(&self.paths);
         let legacy_port = machines::local_config(&self.paths.config_dir).port;
-        let current = self.engine.status();
+        let mut current = self.engine.status();
+        // A request the engine has already timed out is no longer offered.
+        current.prune_requests(machines::now_ms());
         engine::compose(&current, self.mode(), migration, legacy_port)
     }
 
     /// This PC in the machines list: the engine (or the legacy agent) on loopback.
     pub fn local_machine(&self) -> Machine {
+        let engine = self.engine.status();
         let mut config = machines::local_config(&self.paths.config_dir);
-        if let Some(port) = self.engine.status().port {
+        if let Some(port) = engine.port {
             config.port = port;
         }
         Machine {
             id: LOCAL_ID.into(),
             name: self.pc_name.clone(),
             url: config.url(),
-            last_used: None,
+            machine_id: engine.machine_id,
             local: true,
+            ..Machine::default()
         }
     }
 
@@ -158,6 +171,7 @@ pub fn notify(app: &AppHandle) {
     let status = host.status();
     let _ = app.emit(STATUS_EVENT, &status);
     tray::refresh(app, &host, &status);
+    pairing::on_status(app, &host, &status);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -234,7 +248,8 @@ pub fn run_revert(app: &AppHandle) -> Result<String, String> {
     let declined = |paths: &Paths| migrate::state(paths).state == migrate::Phase::Declined;
     let was_declined = declined(&host.paths);
     host.engine.stop();
-    let result = migrate::revert(&host.paths);
+    let outcome = migrate::revert(&host.paths);
+    let result = outcome.map(|detail| format!("{detail} {REVERT_NOTE}"));
     // A revert that got half way (problems restoring a task) still started the legacy agent and
     // left the state "declined": the engine must stay off, it would take the agent's port.
     let reverted = result.is_ok() || (!was_declined && declined(&host.paths));

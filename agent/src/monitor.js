@@ -9,6 +9,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
+import { MACHINE_RE } from './relayClient.js';
 
 export const MONITOR_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'monitor');
 
@@ -38,9 +39,15 @@ export function monitorAsset(pathname) {
 
 const REDACTED = '[redacted]';
 
-/** Pattern-based redaction: pairing links, token/key query or JSON fields, bearer credentials. */
+/**
+ * Pattern-based redaction: pairing links (`#token=`, `#pair=`), device tokens, token/key query or JSON
+ * fields, bearer credentials.
+ */
 const SECRET_PATTERNS = [
   [/(#token=)[^\s&"'<>\\]+/gi, `$1${REDACTED}`],
+  [/([#&]pair=)[^&\s"'<>\\]+/gi, `$1${REDACTED}`],
+  // (lookarounds instead of \b: a token may end in "-" or "_")
+  [/(?<![A-Za-z0-9_-])d_[0-9A-HJKMNP-TV-Z]{26}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g, REDACTED],
   [/([?&](?:token|key|access_token)=)[^\s&"'<>\\]+/gi, `$1${REDACTED}`],
   [/(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi, `$1${REDACTED}`],
   [/("(?:token|key|relayKey|proof)"\s*:\s*")[^"]*(")/gi, `$1${REDACTED}$2`],
@@ -275,16 +282,20 @@ export async function runSelftest(ctx, { budgetMs = SELFTEST_BUDGET_MS } = {}) {
   const publicUrl = String(config.publicUrl || '').replace(/\/+$/, '');
   if (publicUrl && /^https?:\/\//i.test(publicUrl)) {
     const relay = !!ctx.relayConfigured;
+    // A relay 1.1 routes by machine id (several PCs on one relay): ask about, and connect to, this PC.
+    const m = typeof config.machineId === 'string' && MACHINE_RE.test(config.machineId) ? config.machineId : null;
+    const query = m ? `?m=${encodeURIComponent(m)}` : '';
     await timedStep(steps, `Public endpoint reachable (${publicUrl}/healthz)`, deadline, 5000, async (ms) => {
-      const r = await getJson(`${publicUrl}/healthz`, ms);
+      const r = await getJson(`${publicUrl}/healthz${query}`, ms);
       if (r.status !== 200 || !r.body || r.body.ok !== true) throw new Error(`HTTP ${r.status}: ${r.text.slice(0, 120) || 'empty response'}`);
-      if (relay && r.body.pcOnline !== true) throw new Error('relay is up but reports pcOnline:false — this PC is not connected to it');
+      const online = r.body.online ?? r.body.pcOnline;
+      if (relay && online !== true) throw new Error('relay is up but reports pcOnline:false — this PC is not connected to it');
       return relay ? `HTTP 200, relay ${r.body.relay ?? '?'}, pcOnline: true` : `HTTP 200, version ${r.body.version ?? '?'}`;
     });
     await timedStep(steps, 'Public round trip (phone path): auth + ' + method, deadline, 8000, async (ms) => {
       const marker = markers.create();
       try {
-        return await wsRoundTrip({ url: `${publicUrl.replace(/^http/i, 'ws')}/ws`, token: config.token, clientName: marker, origin: publicUrl, method, timeoutMs: ms });
+        return await wsRoundTrip({ url: `${publicUrl.replace(/^http/i, 'ws')}/ws${query}`, token: config.token, clientName: marker, origin: publicUrl, method, timeoutMs: ms });
       } finally {
         markers.release(marker);
       }

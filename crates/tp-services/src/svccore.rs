@@ -24,6 +24,8 @@ const IDLE_STOP: Duration = Duration::from_secs(60);
 const TICK_SECS: u64 = 15;
 /// Above this many loaded workspaces, idle ones are unloaded.
 const MAX_LOADED: usize = 64;
+/// Presence changes within this time become one `workspace.changed {reason:"recent"}`.
+const RECENT_COALESCE: Duration = Duration::from_secs(1);
 
 /// Who is calling: a `/ws` client of the engine, or the host itself.
 pub struct Caller {
@@ -31,10 +33,12 @@ pub struct Caller {
     pub link: u64,
     /// The engine's client id ("c12"); "" for host-internal calls (never joins a room).
     pub client: String,
-    /// "direct", "relay" or "host".
+    /// "direct", "relay", "tailscale" or "host".
     pub via: String,
     /// The display name other devices see.
     pub device: String,
+    /// The engine's device id: "local", "legacy", "d_…", or "" when unknown.
+    pub device_id: String,
     /// A client on this PC (loopback, no proxy).
     pub local: bool,
 }
@@ -104,6 +108,8 @@ pub struct Core {
     pub(crate) next_link: AtomicU64,
     /// Serialises read-modify-write cycles of recent.json.
     pub(crate) recent_gate: Mutex<()>,
+    /// A presence push is scheduled (see [`touch_recent`]).
+    pub(crate) recent_pending: AtomicBool,
     pub(crate) stopping: AtomicBool,
 }
 
@@ -124,6 +130,7 @@ impl Core {
             ptylinks: Mutex::new(ptylinks),
             next_link: AtomicU64::new(0),
             recent_gate: Mutex::new(()),
+            recent_pending: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
         };
         if let Some(line) = warning {
@@ -270,10 +277,10 @@ impl Core {
         lock(&self.links).iter().any(|l| l.id == id)
     }
 
-    /// The link closed: its clients leave every room.
-    pub fn remove_link(&self, id: u64) {
+    /// The link closed: its clients leave every room. True when someone left a room.
+    pub fn remove_link(&self, id: u64) -> bool {
         lock(&self.links).retain(|l| l.id != id);
-        lock(&self.rooms).drop_link(id);
+        lock(&self.rooms).drop_link(id)
     }
 
     /// Shutting down: the maintenance thread exits.
@@ -289,6 +296,32 @@ impl Core {
 /// `^[0-9A-Za-z_-]{8,64}$`.
 fn valid_machine_id(id: &str) -> bool {
     (8..=64).contains(&id.len()) && id.bytes().all(is_id_byte)
+}
+
+/// Coalesces presence changes: one `workspace.changed {reason:"recent"}` to every client at most
+/// once per second. Never call it while holding `rooms` or `ptylinks`.
+pub(crate) fn touch_recent(core: &Arc<Core>) {
+    if core.recent_pending.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let weak = Arc::downgrade(core);
+    let spawned = std::thread::Builder::new()
+        .name("tp-recent".to_string())
+        .spawn(move || {
+            std::thread::sleep(RECENT_COALESCE);
+            if let Some(core) = weak.upgrade() {
+                emit_recent(&core);
+            }
+        });
+    if spawned.is_err() {
+        emit_recent(core);
+    }
+}
+
+/// Clears the flag before emitting, so a change made meanwhile schedules another push.
+fn emit_recent(core: &Core) {
+    core.recent_pending.store(false, Ordering::SeqCst);
+    core.emit_all("workspace.changed", json!({"reason": "recent"}));
 }
 
 /// One JSON line (with the trailing newline).
@@ -382,6 +415,7 @@ impl Caller {
             client: client.to_string(),
             via: "direct".to_string(),
             device: format!("device-{client}"),
+            device_id: "local".to_string(),
             local: true,
         }
     }
@@ -480,6 +514,50 @@ mod tests {
         core.remove_link(one);
         assert_eq!(core.room_size("0123456789abcdef"), 0);
         assert!(two > one);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    type Rx = tokio::sync::mpsc::UnboundedReceiver<String>;
+
+    /// The `workspace.changed {reason:"recent"}` frames received so far.
+    fn recent_pushes(rx: &mut Rx) -> usize {
+        let mut n = 0;
+        while let Ok(line) = rx.try_recv() {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(frame["ev"], "workspace.changed");
+            assert_eq!(frame["p"], json!({"reason": "recent"}));
+            assert!(frame.get("to").is_none());
+            n += 1;
+        }
+        n
+    }
+
+    /// Waits up to 5 s for the first push, then a little longer for any other.
+    fn wait_pushes(rx: &mut Rx) -> usize {
+        let mut n = 0;
+        for _ in 0..100 {
+            n += recent_pushes(rx);
+            if n > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        n + recent_pushes(rx)
+    }
+
+    #[test]
+    fn presence_changes_are_coalesced() {
+        let (core, base) = test_core("core-recent");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        core.add_link(tx);
+        touch_recent(&core);
+        touch_recent(&core);
+        assert_eq!(recent_pushes(&mut rx), 0, "not yet");
+        assert_eq!(wait_pushes(&mut rx), 1);
+        assert!(!core.recent_pending.load(Ordering::SeqCst));
+        touch_recent(&core);
+        assert_eq!(wait_pushes(&mut rx), 1);
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

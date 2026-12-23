@@ -1,8 +1,10 @@
 //! The tray icon: the host's only UI while no window is open.
 //!
-//! Open TermPocket · Pair a device… · the phone-access status line · Start at login · Revert to
-//! previous agent (only after a migration, within its revert window) · Quit (terminals keep
-//! running) · Quit and end all terminals. The menu is rebuilt when what it shows changes.
+//! Open TermPocket · Pair a device… · the phone-access status line · one item per device waiting
+//! for pairing approval (click: Allow / Deny) · "Last connected: LAPTOP-B via relay" · Start at
+//! login · Revert to previous agent (only after a migration, within its revert window) · Quit
+//! (terminals keep running) · Quit and end all terminals. The menu is rebuilt when what it shows
+//! changes.
 
 use std::thread;
 
@@ -10,16 +12,19 @@ use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, Predefin
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use termpocket_desktop_core::engine::{self, HostStatus};
+use termpocket_desktop_core::engine::{self, DeviceSeen, HostStatus, PairRequest};
 use termpocket_desktop_core::machines::now_ms;
 
-use crate::{lock, wins, Host};
+use crate::{lock, pairing, wins, Host};
 
 const TRAY_ID: &str = "main";
 const NO_KEY: Option<&str> = None;
+/// Menu ids of the pairing requests: this prefix and the request id.
+const PAIR_REQ: &str = "pair-req:";
 
 const OPEN: &str = "Open TermPocket";
 const PAIR: &str = "Pair a device…";
+const GONE: &str = "That pairing request is no longer waiting.";
 const LOGIN: &str = "Start at login";
 const REVERT: &str = "Revert to previous agent";
 const QUIT: &str = "Quit (terminals keep running)";
@@ -32,25 +37,67 @@ terminals your phone uses) and quit TermPocket?";
 pub struct Model {
     status: String,
     pair: bool,
+    /// Devices waiting for approval: (request id, menu label).
+    requests: Vec<(String, String)>,
+    /// "Last connected: LAPTOP-B via relay".
+    last: Option<String>,
     autostart: bool,
     revert: bool,
 }
 
 impl Model {
     fn of(host: &Host, status: &HostStatus) -> Model {
+        let requests = status.pair_requests.iter().map(request_item);
         Model {
             status: engine::status_line(status),
             pair: matches!(status.engine.as_str(), "running" | "legacy"),
+            requests: requests.collect(),
+            last: status.last_device.as_ref().map(last_line),
             autostart: host.autostart_enabled(),
             revert: status.migration.can_revert(now_ms()),
         }
     }
 }
 
+/// How a device reached this PC, for the menu.
+fn route_name(via: &str) -> &'static str {
+    match via {
+        "relay" => "relay",
+        "tailscale" => "Tailscale",
+        "local" => "this PC",
+        _ => "local network",
+    }
+}
+
+/// A device's name in a menu label: a single `&` would mark a mnemonic, `&&` shows one `&`.
+fn menu_name(name: &str) -> String {
+    name.replace('&', "&&")
+}
+
+fn request_item(r: &PairRequest) -> (String, String) {
+    let name = menu_name(&r.name);
+    let label = format!("Pairing request: {name} ({})…", route_name(&r.via));
+    (r.req.clone(), label)
+}
+
+fn last_line(d: &DeviceSeen) -> String {
+    let name = menu_name(&d.name);
+    format!("Last connected: {name} via {}", route_name(&d.via))
+}
+
 fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
     let open = MenuItem::with_id(app, "open", OPEN, true, NO_KEY)?;
     let pair = MenuItem::with_id(app, "pair", PAIR, model.pair, NO_KEY)?;
     let status = MenuItem::with_id(app, "status", &model.status, false, NO_KEY)?;
+    let mut requests: Vec<MenuItem<Wry>> = Vec::new();
+    for (req, label) in &model.requests {
+        let id = format!("{PAIR_REQ}{req}");
+        requests.push(MenuItem::with_id(app, id, label, true, NO_KEY)?);
+    }
+    let mut last = None;
+    if let Some(text) = &model.last {
+        last = Some(MenuItem::with_id(app, "last", text, false, NO_KEY)?);
+    }
     let login = CheckMenuItem::with_id(app, "autostart", LOGIN, true, model.autostart, NO_KEY)?;
     let revert = MenuItem::with_id(app, "revert", REVERT, true, NO_KEY)?;
     let quit = MenuItem::with_id(app, "quit", QUIT, true, NO_KEY)?;
@@ -58,9 +105,17 @@ fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
     let line1 = PredefinedMenuItem::separator(app)?;
     let line2 = PredefinedMenuItem::separator(app)?;
     let line3 = PredefinedMenuItem::separator(app)?;
-    let head: [&dyn IsMenuItem<Wry>; 6] = [&open, &pair, &line1, &status, &login, &line2];
+    let head: [&dyn IsMenuItem<Wry>; 4] = [&open, &pair, &line1, &status];
     let tail: [&dyn IsMenuItem<Wry>; 2] = [&quit, &quit_all];
     let mut items = head.to_vec();
+    for item in &requests {
+        items.push(item);
+    }
+    if let Some(item) = &last {
+        items.push(item);
+    }
+    items.push(&login);
+    items.push(&line2);
     if model.revert {
         items.push(&revert);
         items.push(&line3);
@@ -130,7 +185,12 @@ fn is_left_click(event: &TrayIconEvent) -> bool {
 }
 
 fn on_menu(app: &AppHandle, event: MenuEvent) {
-    match event.id().0.as_str() {
+    let id = event.id().0.as_str();
+    if let Some(req) = id.strip_prefix(PAIR_REQ) {
+        answer_request(app, req);
+        return;
+    }
+    match id {
         "open" => wins::open_any(app),
         "pair" => pair(app),
         "autostart" => toggle_autostart(app),
@@ -158,6 +218,16 @@ fn tell(app: &AppHandle, text: String, kind: MessageDialogKind) {
         .title("TermPocket")
         .kind(kind)
         .show(|_| {});
+}
+
+/// A pairing request's menu item: the Allow / Deny dialog for it, if it is still waiting.
+fn answer_request(app: &AppHandle, req: &str) {
+    let host = app.state::<Host>();
+    let waiting = host.status().pair_requests;
+    match waiting.into_iter().find(|r| r.req == req) {
+        Some(request) => pairing::prompt(app, request),
+        None => tell(app, GONE.into(), MessageDialogKind::Info),
+    }
 }
 
 fn pair(app: &AppHandle) {

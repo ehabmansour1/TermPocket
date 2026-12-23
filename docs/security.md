@@ -1,24 +1,28 @@
 # TermPocket security model
 
-TermPocket is remote control for your PC. Whoever holds the pairing token and can reach the agent can do
-anything you can do on that PC. This page explains what protects it, what doesn't, and what you should do.
+TermPocket is remote control for your PC. Whoever holds a paired device's token (or the master pairing
+token, while legacy pairing is on) and can reach the agent can do anything you can do on that PC. This page explains what protects it, what doesn't, and what you should do.
 To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 
 - [What you are protecting](#what-you-are-protecting)
 - [The pieces and who can talk to them](#the-pieces-and-who-can-talk-to-them)
 - [Defenses](#defenses)
+- [Devices and pairing](#devices-and-pairing)
+- [Several PCs on one relay](#several-pcs-on-one-relay)
 - [What an attacker with the token can do](#what-an-attacker-with-the-token-can-do)
 - [What is out of scope](#what-is-out-of-scope)
 - [Do and don't](#do-and-dont)
-- [Rotate the token (revoke every phone)](#rotate-the-token-revoke-every-phone)
+- [Turn off legacy pairing / revoke a device](#turn-off-legacy-pairing--revoke-a-device)
 - [If a phone is lost or stolen](#if-a-phone-is-lost-or-stolen)
 
 ## What you are protecting
 
 | Secret | Where it lives | What it unlocks |
 |---|---|---|
-| **Pairing token** (32 random bytes, base64url) | `%APPDATA%\TermPocket\config.json` on the PC; the browser storage of each paired phone / laptop; the pairing link and QR code | **Everything:** terminals, files, VS Code, screen, keyboard and mouse, clipboard, processes, power |
-| **Relay key** (`RELAY_KEY`, only with the optional relay) | `relay/.env` on your server; `%APPDATA%\TermPocket\relay.json` on the PC | Registering as "the PC" on your relay — not access to the PC |
+| **Master pairing token** (32 random bytes, base64url; "legacy pairing") | `%APPDATA%\TermPocket\config.json` on the PC; the browser storage of each phone / laptop paired the old way; the old pairing link and QR code | **Everything:** terminals, files, VS Code, screen, keyboard and mouse, clipboard, processes, power. From other devices only while legacy pairing is on |
+| **Device token** (`d_…`, one per paired device) | On the PC only as a SHA-256 hash in `devices.json` (mode 0600); on a computer in the OS keychain; on a phone in that browser's storage | **Everything**, like the master token, until that one device is revoked |
+| **Pairing code** (`XXXXX-XXXXX`, 10 characters) | The PC's memory only, for 10 minutes; the `/pair` page and its QR link | One pairing **request**: nothing is granted until you press Allow on the PC |
+| **Relay key** (`RELAY_KEY`, only with the optional relay) | `relay/.env` on your server; `%APPDATA%\TermPocket\relay.json` on each PC that uses the relay; the answer to `relay.share` (this PC and paired computers only) | Registering as any PC on your relay (and so receiving the logins its devices send meanwhile) — not access to a PC |
 | **Terminals host secret** | `%APPDATA%\TermPocket\ptyhost.json`, readable only by your Windows account | Talking to the terminals host on its named pipe |
 | **Services secret** (desktop app; 32 random bytes, base64url) | In the app's memory only; handed to the engine on its stdin; new on every start; never on disk or in the environment | Talking to the app's file services (folders, files, git, unsaved buffers) on their pipe |
 
@@ -43,9 +47,10 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 
 ### Token authentication
 
-- The first WebSocket message must be `auth` with the token, within **10 seconds**, or the socket is
-  closed (`4401`).
-- The token is compared in **constant time** (`crypto.timingSafeEqual`).
+- The first WebSocket message must be `auth` with a token (or `pair.exchange` with a pairing code, see
+  [Devices and pairing](#devices-and-pairing)), within **10 seconds**, or the socket is closed (`4401`).
+- Tokens and codes are compared in **constant time** (`crypto.timingSafeEqual` on SHA-256 hashes of equal
+  length; an unknown device id still costs one compare).
 - **Rate limit:** 10 failed attempts in 10 minutes from one address → further connections from it are
   closed with `4429`. The limit is checked when the socket opens and again right before every token check,
   so many parallel sockets get no extra guesses. Clients behind `tailscale serve` or the relay are counted
@@ -95,15 +100,20 @@ check this with a decoy server.
 
 ### Local-only pages
 
-- `GET /pair` (the page with the token) is served only when the request comes from loopback, its `Host`
-  is a loopback name, and it carries no proxy header (`X-Forwarded-For`, `Tailscale-User-Login`) — so
-  neither a tailnet device through `tailscale serve`, nor the relay, nor a rebinding page can open it.
+- `GET /pair` (the page with the pairing code, or the token for the standalone agent) is served only when
+  the request comes from loopback, its `Host` is a loopback name, and it carries no proxy header
+  (`X-Forwarded-For`, `Tailscale-User-Login`) — so neither a tailnet device through `tailscale serve`, nor
+  the relay, nor a rebinding page can open it. `/pair?new=1` (a new code) refuses requests from other sites
+  (`Sec-Fetch-Site`), so a web page can't keep replacing the code on your screen.
 - `/status`, `/status/selftest` and `/monitor` follow the same rule, stricter (no `Forwarded`,
   `X-Real-IP`, `X-Forwarded-Host` or relay marker either), refuse requests from other sites (`Origin` /
   `Sec-Fetch-Site`), and the self-test needs a custom header (CSRF guard). The dashboard has a strict
   Content-Security-Policy (`default-src 'none'`, only its own scripts and styles).
-- Log lines kept for the dashboard are **redacted**: the token, the relay key, `#token=` links,
-  `?token=` / `?key=` values, `Bearer` values and JSON `token` / `key` fields become `[redacted]`.
+- Pairing codes, device tokens, `#pair=` links, the relay key and the services secret are **never logged**.
+  As a safety net, log lines are **redacted** both for the dashboard and on the engine's stderr (which the
+  desktop app copies into `engine.log`): the token, device tokens, pairing codes, the relay key, `#token=` and
+  `#pair=` links, `?token=` / `?key=` values, `Bearer` values and JSON `token` / `key` fields become
+  `[redacted]`. The logs name devices and routes, never their tokens.
 - The tray monitor never reads the token or the relay key.
 
 ### Terminals host pipe
@@ -144,7 +154,8 @@ In the desktop app, folders, files, git, editor state and unsaved buffers are se
 
 The relay requires `Authorization: Bearer <RELAY_KEY>` (≥ 32 characters, compared in constant time) for the
 PC's sockets, with 10 failures per address per 10 minutes. Phones don't need the relay key — they still log
-in to the agent with the pairing token, end to end. Details: [relay.md](relay.md#security-notes).
+in to the agent with their own token, end to end. Details: [relay.md](relay.md#security-notes) and
+[Several PCs on one relay](#several-pcs-on-one-relay).
 
 ### The app
 
@@ -163,9 +174,64 @@ in to the agent with the pairing token, end to end. Details: [relay.md](relay.md
 - `TERMPOCKET_DRYRUN_INPUT=1` (and demo mode) turns every input and state-changing action into a log line —
   that is how the tests run.
 
+## Devices and pairing
+
+Every phone, browser and computer you pair gets **its own device token**, so you can revoke one device
+without touching the others.
+
+- **Pairing by code.** The PC shows a one-time code (`XXXXX-XXXXX`: 10 characters, about 50 bits) and a QR
+  link (tray › **Pair a device…**). A code is valid for **10 minutes**, works **once**, and at most 3 are live.
+  The new device sends the code as its first message; the PC then **asks you** (dialog, toast, tray) with the
+  device's name, kind, route and address. Only **Allow** creates the device; no answer in 2 minutes means no.
+  A code someone else saw (the relay, a shoulder) is useless without your Allow. If the PC asks about a
+  device you are not pairing right now, press **Deny**.
+- **Guessing.** A wrong code counts as a failed login (10 per address per 10 minutes, then `4429`), and
+  after 10 wrong codes every live code is void (one click on **New code** makes another).
+- **On the PC** only a SHA-256 hash of each device token is stored, in `devices.json` (mode 0600, written
+  atomically). The token itself goes to the device once, at pairing.
+- **Only this PC decides.** Pairing, approving, renaming, disconnecting, the legacy switch and relay changes
+  are accepted only from TermPocket on this PC itself: a direct loopback connection with no proxy header and
+  a loopback `Host`. Connections through the relay, `tailscale serve` or the LAN never count as this PC. A
+  TCP forward that adds no header (`tailscale serve --tcp`, `--tls-terminated-tcp`, an SSH tunnel) is kept
+  out by the `Host` check for browsers only: a program holding a token could send a loopback `Host` and be
+  taken for this PC, so don't expose the agent's port that way (use `tailscale serve` over HTTPS or the
+  relay). A paired device can revoke only itself. Every paired device
+  has **full** access (a terminal can do anything you can), so pair only devices you trust like this PC.
+- **Revoking** a device (Welcome › **Devices**) deletes its entry and closes its open connections at once
+  (`4401 revoked`); its token stops working everywhere.
+- **Legacy pairing** (the master token in `config.json`, used by phones paired before devices existed) stays
+  **on** by default so those phones keep working. Turning it off closes and refuses every master-token
+  connection from other devices — the VS Code socket (`/vscode`) included, since it can open terminals.
+  This PC itself and the dashboard's self-test keep it. If `devices.json` is ever damaged, it is moved
+  aside as `devices.json.corrupt`, legacy pairing is turned **on** again (so old phones are never locked
+  out) and the Devices card says so; computers paired by code must then pair again.
+
+## Several PCs on one relay
+
+One relay can serve several PCs (relay 1.1 or later): each PC registers with its own machine id and devices
+connect to `?m=<machineId>`. Things to know:
+
+- **All PCs share `RELAY_KEY`.** Whoever has it can register as any of your PCs, take its place on the relay
+  for a while, and collect the tokens that devices send to that PC meanwhile. So the key is handed out
+  (`relay.share`, "Use the same relay on this PC") only to **this PC and paired computers**, never to phones,
+  browsers or old master-token devices; a computer that received it is marked "had your relay key", and
+  revoking it reminds you to **change `RELAY_KEY`** on the relay and in `relay.json` on your PCs
+  ([relay.md](relay.md#security-notes)).
+- **The relay is not a trust boundary.** Its operator can read what it carries, including pairing codes and
+  the tokens in every login (which it could replay). Use your own server, or Tailscale.
+- **Machine ids are not secrets** and not proof of identity: the app checks the id a PC answers with to catch
+  misrouting, not impersonation. `/healthz?m=<id>` only says whether that PC is online.
+- **Routes from the wire are filtered**: a device saves a Tailscale address only for `*.ts.net` names and a
+  relay address only when it is the relay it used itself, so a compromised relay can't leave a lasting
+  redirect.
+- A relay never sends a device that asked for one PC to another PC, and a second PC set up through the app
+  never becomes the target of old phone links unless you say so (**Old phone links open this PC**).
+- `relay.set` keeps a copy of a hand-made `relay.json` (`relay.json.bak`) and removes only a `relay.json` the
+  app wrote itself.
+
 ## What an attacker with the token can do
 
-Assume someone has your token **and** can reach the agent (they are on your tailnet, on your relay, or on
+Assume someone has a device token (or the master token while legacy pairing is on) **and** can reach the agent (they are on your tailnet, on your relay, or on
 your LAN when you bound to `0.0.0.0`). They can, as your Windows account:
 
 - open terminals and run any program — so read, change or delete anything your account can, and install
@@ -197,7 +263,9 @@ So: **the token is as sensitive as your Windows password while you are logged in
 ## Do and don't
 
 - ✅ Use **Tailscale** with `tailscale serve`. Keep `"host": "127.0.0.1"`.
-- ✅ Treat the pairing link and QR code like a password; don't post screenshots of them.
+- ✅ Treat pairing codes, the pairing link and its QR code like a password; don't post screenshots of them.
+- ✅ Press **Deny** when the PC asks about a device you are not pairing right now.
+- ✅ Once every device is paired with a code, turn **legacy pairing** off (Welcome › Devices).
 - ✅ Keep Windows, Node.js, VS Code, Tailscale and TermPocket updated.
 - ✅ Watch the tray icon's **new device** and **failed pairing** notifications.
 - ✅ Turn Remote Desktop clipboard sync off if your laptop's clipboard holds secrets — and remember that
@@ -210,22 +278,36 @@ So: **the token is as sensitive as your Windows password while you are logged in
   network, add it to `allowedHosts`, and make sure the proxy keeps the original `Host` (or sends
   `X-Forwarded-Host`).
 
-## Rotate the token (revoke every phone)
+## Turn off legacy pairing / revoke a device
+
+- **One device:** Welcome › **Devices** › **Revoke** next to it (or **Forget this PC** on that device, which
+  revokes itself). Its connections close at once and its token stops working. If it had your relay key, also
+  change `RELAY_KEY` ([relay.md](relay.md#security-notes)).
+- **Every device paired the old way:** Welcome › **Devices** › turn **Legacy pairing** off. Master-token
+  connections from other devices are closed and refused; this PC and devices paired with a code keep working.
+  Turn it back on at any time.
+- **Everything at once:** revoke every device, then rotate the master token (below).
+
+### Rotate the token (revoke every phone)
+
+The master token still opens TermPocket on this PC itself and, while legacy pairing is on, everywhere.
 
 1. Open `%APPDATA%\TermPocket\config.json` and delete the `"token"` line (keep the JSON valid).
 2. Restart the agent (tray icon → **Restart agent**, or `scripts\start-agent.cmd`). It writes a new random
    token. Terminals keep running in the terminals host.
 3. VS Code windows reconnect by themselves — the extension re-reads `config.json`.
-4. Pair your phones and laptops again from `http://127.0.0.1:8765/pair`. Every old pairing is dead.
+4. Pair your phones and laptops again from `http://127.0.0.1:8765/pair`. Every pairing that used the old
+   master token is dead; devices paired with a code have their own tokens (revoke those on the Devices card).
 
-Menu → **Forget this device** in the app only removes the token from that one browser; it does not revoke
-anything.
+Menu → **Forget this device** in the app removes the token from that one browser (a device paired with a
+code also revokes itself on the PC when the PC is reachable); it does not change the master token.
 
 To rotate the relay key, see [relay.md](relay.md#security-notes).
 
 ## If a phone is lost or stolen
 
-1. [Rotate the token](#rotate-the-token-revoke-every-phone).
+1. Welcome › **Devices** › **Revoke** that phone. If it was paired the old way (master token), turn legacy
+   pairing off or [rotate the token](#rotate-the-token-revoke-every-phone).
 2. Remove the device from your tailnet in the [Tailscale admin console](https://login.tailscale.com/admin/machines).
 3. If you use the relay and the phone could have seen `relay.json`'s key (it can't, normally — phones never
    get it), rotate the relay key too.

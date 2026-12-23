@@ -6,8 +6,9 @@
 // only JSON status lines ({"t":"ready"|"relay"|"tailscale"|"pair"|"fatal", ...}), every log line goes to
 // stderr, and the agent exits when its stdin reaches EOF (the app went away) as well as on SIGTERM.
 // The app writes control lines to stdin: `{"t":"svc","pipe","secret"}` connects the file services
-// (svcClient.js, PROTOCOL.md §10.12). Exiting never ends the terminals: they live in the PTY host, which
-// is a separate process.
+// (svcClient.js, PROTOCOL.md §10.12) and `{"t":"pair.decide","req","allow"}` answers a pairing request
+// (pairing.js, PROTOCOL.md §10.13). Exiting never ends the terminals: they live in the PTY host, which is a
+// separate process.
 
 import './legacyEnv.js'; // first: old VSCONTROL_* variables → TERMPOCKET_* before anything reads them
 import fs from 'node:fs';
@@ -17,17 +18,21 @@ import { execFile } from 'node:child_process';
 import qrcode from 'qrcode-terminal';
 import { loadConfig } from './config.js';
 import { createAgentServer, createPhoneRegistry, pairingLink, VERSION } from './server.js';
+import { createDeviceStore } from './devices.js';
+import { createPairing } from './pairing.js';
+import { createRelayAdmin } from './relayAdmin.js';
 import { createPtyManager } from './pty.js';
 import { createVscodeHub } from './vscodeHub.js';
 import { loadRelayConfig, startRelayClient } from './relayClient.js';
-import { createLogRing } from './monitor.js';
+import { createLogRing, redactSecrets } from './monitor.js';
 import { createDemoHelper, DEMO_IDENTITY, isDemo } from './demo.js';
 import { createSvcForwarder } from './svcClient.js';
 
 // ------------------------------------------------------------------------------------------------
 // Logging: concise timestamped lines. A logger is {info, warn, error, debug, child(scope)};
 // debug lines are printed only when TERMPOCKET_DEBUG=1. INFO/WARN/ERROR lines are also kept (redacted)
-// in a 200-line ring buffer for the local monitor (GET /status).
+// in a 200-line ring buffer for the local monitor (GET /status). The printed line is redacted the same way:
+// in managed mode the desktop app copies stderr verbatim into engine.log.
 // ------------------------------------------------------------------------------------------------
 
 const DEBUG = /^(1|true|yes)$/i.test(process.env.TERMPOCKET_DEBUG ?? '');
@@ -102,7 +107,8 @@ export function createLogger(scope = '') {
   const prefix = scope ? ` [${scope}]` : '';
   const write = (level, args) => {
     const text = format(args);
-    const line = `${stamp()} ${level}${prefix} ${text}`;
+    // No code path logs a secret on purpose; this is the safety net (tokens, codes, #pair= links, the relay key).
+    const line = redactSecrets(`${stamp()} ${level}${prefix} ${text}`, logRing.secrets);
     if (level !== 'DEBUG') {
       try {
         logRing.push(level, scope, text);
@@ -194,6 +200,16 @@ async function detectTailscaleUrl(port) {
     }
   }
   return null;
+}
+
+/** The https origin of a ws(s):// or http(s):// URL, or null. */
+function httpOriginOf(url) {
+  try {
+    const u = new URL(String(url).replace(/^ws/i, 'http'));
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : null;
+  } catch {
+    return null;
+  }
 }
 
 function lanAddresses() {
@@ -309,8 +325,152 @@ async function main() {
   // the server, because it adds `ws` to the pty.* methods the server copies.
   const svc = MANAGED ? createSvcForwarder({ log: log.child('svc'), registry, pty, hostname: os.hostname(), machineId: config.machineId, version: VERSION }) : null;
 
-  const handlerSets = [pty, hub, system, screen, svc].filter(Boolean);
-  disposables.push(...handlerSets);
+  // ---- Devices, pairing and the relay (PROTOCOL.md §10.13–10.14) -------------------------------------
+  // publicUrl as the user set it (config.json / TERMPOCKET_PUBLIC_URL), before any runtime change.
+  const userPublicUrl = config.publicUrl || null;
+  /** relay.json in use ({url, key, mayDefault, app}), or null. */
+  let relayConfig = null;
+  let relayClient = null;
+  /** What the relay said about itself (hello/state): version, multi (1.1+), isDefault. */
+  let relayInfo = { version: null, multi: null, isDefault: null };
+  /** Bumped on every relay (re)start: a disposed client's late state reports are ignored. */
+  let relayGen = 0;
+  let tailscaleUrl = null;
+  let boundPort = config.port;
+  /** Assigned right below; the hooks that use it only run once it exists. */
+  let server = null;
+
+  const relayOrigin = () => (relayConfig ? httpOriginOf(relayConfig.url) : null);
+  /** Origins this PC can be reached on (auth result, pairing result): relay, Tailscale, the user's publicUrl. */
+  function routes() {
+    const out = [];
+    const seen = new Set();
+    const add = (kind, url) => {
+      const origin = url ? httpOriginOf(url) : null;
+      if (!origin || seen.has(origin)) return;
+      seen.add(origin);
+      out.push({ kind, url: origin });
+    };
+    add('relay', relayOrigin());
+    add('tailscale', tailscaleUrl);
+    add('manual', userPublicUrl);
+    return out;
+  }
+  /**
+   * Base of the pairing QR link: the relay only when it is 1.1+ (it serves the PWA that understands #pair=;
+   * a 1.0 relay serves an old one), else Tailscale, else the user's publicUrl.
+   */
+  function linkBase() {
+    if (relayConfig && relayInfo.multi === true) return relayOrigin();
+    return tailscaleUrl || userPublicUrl || null;
+  }
+  /** http://<LAN address>:<port> when the agent listens on every interface (else the LAN cannot reach it). */
+  function lanUrls() {
+    if (config.host !== '0.0.0.0' && config.host !== '::') return [];
+    return lanAddresses()
+      .filter((a) => !a.tailscale)
+      .map((a) => `http://${a.address}:${boundPort}`);
+  }
+  /** The self-test and the banner use one public base: the user's, else the relay, else Tailscale. */
+  function recomputePublicUrl() {
+    config.publicUrl = userPublicUrl || relayOrigin() || tailscaleUrl || undefined;
+  }
+
+  const devices = createDeviceStore({ file: config.configDir ? path.join(config.configDir, 'devices.json') : null, log: log.child('devices') });
+  const pairing = createPairing({
+    devices,
+    log: log.child('pairing'),
+    hostname: demo ? DEMO_IDENTITY.hostname : os.hostname(),
+    machineId: config.machineId ?? null,
+    routes,
+    linkBase,
+    relayOld: () => !!relayConfig && relayInfo.multi === false,
+    lanUrls,
+    onLine: emit,
+    onLocalEvent: (ev, p) => server?.notifyLocal(ev, p),
+    setPairTags: (tags) => relayClient?.setPairTags(tags),
+    onSecret: (secret) => logRing.addSecret(secret),
+  });
+
+  function startRelay(cfg) {
+    stopRelay();
+    const gen = ++relayGen;
+    relayConfig = cfg;
+    relayInfo = { version: null, multi: null, isDefault: null };
+    logRing.addSecret(cfg.key);
+    let settle = () => {};
+    const firstState = new Promise((resolve) => (settle = resolve));
+    const onState = (state, detail, info) => {
+      if (gen !== relayGen) return;
+      const i = info && typeof info === 'object' ? info : {};
+      relayInfo = {
+        version: typeof i.version === 'string' && i.version ? i.version : null,
+        multi: typeof i.multi === 'boolean' ? i.multi : null,
+        isDefault: typeof i.isDefault === 'boolean' ? i.isDefault : null,
+      };
+      emit({
+        t: 'relay',
+        state,
+        ...(detail ? { detail } : {}),
+        url: typeof i.url === 'string' && i.url ? i.url : relayOrigin(),
+        ...(relayInfo.version ? { version: relayInfo.version } : {}),
+        ...(relayInfo.multi !== null ? { multi: relayInfo.multi } : {}),
+        ...(relayInfo.isDefault !== null ? { isDefault: relayInfo.isDefault } : {}),
+        ...(cfg.app ? { app: true } : {}),
+      });
+      if (state === 'connected' || state === 'error') settle({ state, detail: detail ?? null });
+    };
+    const client = startRelayClient({ relay: cfg, port: boundPort, log: log.child('relay'), machineId: config.machineId ?? null, onState });
+    relayClient = client;
+    monitor.relayConfigured = true;
+    monitor.relay = () => client.status();
+    recomputePublicUrl();
+    pairing.republish(); // the live codes' tags to the new client
+    return firstState;
+  }
+
+  /** Stop the relay client (quietly: relay.set and shutdown say what happens next). */
+  function stopRelay() {
+    relayGen += 1;
+    const client = relayClient;
+    relayClient = null;
+    relayConfig = null;
+    relayInfo = { version: null, multi: null, isDefault: null };
+    if (client) {
+      try {
+        client.dispose();
+      } catch (err) {
+        log.warn(`relay client dispose failed: ${err.message}`);
+      }
+    }
+    monitor.relayConfigured = false;
+    monitor.relay = null;
+    recomputePublicUrl();
+  }
+
+  /** relay.set: start with the new relay.json, or stop (null). Resolves with the first connected/error state. */
+  function restartRelay(cfg) {
+    if (!cfg) {
+      stopRelay();
+      emit({ t: 'relay', state: 'off' });
+      return Promise.resolve({ state: 'off', detail: null });
+    }
+    return startRelay(cfg);
+  }
+
+  const relayAdmin = createRelayAdmin({
+    configDir: config.configDir ?? null,
+    devices,
+    getRelay: () => relayConfig,
+    restart: restartRelay,
+    makeDefault: () => (relayClient ? relayClient.makeDefault() : false),
+    invalidateHosts: () => server?.invalidateHosts(),
+    onChanged: () => server?.notifyLocal('devices.changed', {}),
+    log: log.child('relay'),
+  });
+
+  const handlerSets = [pty, hub, system, screen, svc, relayAdmin].filter(Boolean);
+  disposables.push(...handlerSets, { dispose: () => stopRelay() }, pairing, devices);
 
   // Local monitor (/status, /monitor): log tail, windows helper and (once started) the relay bridge.
   const monitor = {
@@ -321,7 +481,19 @@ async function main() {
     relayConfigured: false,
     secrets: () => logRing.secrets,
   };
-  const server = createAgentServer({ config, log: log.child('server'), handlerSets, registry, monitor });
+  server = createAgentServer({
+    config,
+    log: log.child('server'),
+    handlerSets,
+    registry,
+    monitor,
+    devices,
+    pairing,
+    // The desktop app's /pair page shows a pairing code; the standalone agent keeps its token QR code.
+    pairingMode: MANAGED ? 'code' : 'legacy',
+    routes,
+    onDeviceConnected: (d) => emit({ t: 'device.connected', id: d.id, name: d.name, ...(d.kind ? { kind: d.kind } : {}), via: d.via, at: Date.now() }),
+  });
   svc?.setOnChange(() => registry.broadcast('features.changed', { features: server.features() }));
 
   let shuttingDown = false;
@@ -358,13 +530,19 @@ async function main() {
 
   /**
    * A control line on stdin (managed mode). `{"t":"svc","pipe":"…","secret":"…"}`: the host's services
-   * endpoint; the secret is kept in memory only (and redacted from every log line). Anything else is ignored.
+   * endpoint; the secret is kept in memory only (and redacted from every log line).
+   * `{"t":"pair.decide","req":"r_…","allow":true|false}`: the user's answer in the host's dialog (an unknown or
+   * already decided request is ignored). Anything else is ignored.
    */
   function onControlLine(line) {
     let m = null;
     try {
       m = JSON.parse(line);
     } catch {
+      return;
+    }
+    if (m && m.t === 'pair.decide') {
+      if (typeof m.req === 'string' && /^r_[A-Za-z0-9_-]{8,40}$/.test(m.req) && typeof m.allow === 'boolean') pairing.decide(m.req, m.allow, 'host');
       return;
     }
     if (!m || m.t !== 'svc' || !svc) return;
@@ -390,7 +568,7 @@ async function main() {
     // The app holds our stdin open; EOF (or a broken pipe) means it went away: stop, terminals keep running.
     process.stdin.on('end', () => shutdown('stdin closed'));
     process.stdin.on('error', () => shutdown('stdin error'));
-    // Control lines from the app (one JSON object per line): today only the services endpoint.
+    // Control lines from the app (one JSON object per line): the services endpoint, pairing answers.
     let pendingInput = '';
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', (chunk) => {
@@ -429,9 +607,13 @@ async function main() {
   managedReady = true;
   emit({ t: 'ready', machineId: config.machineId ?? null, version: VERSION, port: bound.port, host: config.host });
   emit({ t: 'pair', url: `${loopbackUrl(config.host, bound.port)}/pair` });
+  boundPort = bound.port;
+  // A damaged devices.json was reset with legacy pairing on (fail-open for old phones): say so once.
+  if (devices.warning()) emit({ t: 'devices.warning', detail: devices.warning() });
 
   // Public relay (relay.json in the config dir): outbound bridge so the PC is reachable without
-  // opening ports. Its https URL becomes the pairing base unless publicUrl is set explicitly.
+  // opening ports. Its https URL becomes the public base unless publicUrl is set explicitly. relay.set
+  // (relayAdmin.js) restarts or stops it later.
   let relay = null;
   try {
     relay = config.configDir ? loadRelayConfig(config.configDir) : null;
@@ -443,25 +625,15 @@ async function main() {
     emit({ t: 'relay', state: 'error', detail: `relay disabled: ${err.message}` });
   }
   if (!relay && !monitor.relayConfigured) emit({ t: 'relay', state: 'off' });
-  if (relay) {
-    logRing.addSecret(relay.key);
-    const onState = MANAGED ? (state, detail) => emit(detail ? { t: 'relay', state, detail } : { t: 'relay', state }) : null;
-    const relayClient = startRelayClient({ relay, port: bound.port, log: log.child('relay'), onState });
-    disposables.push(relayClient);
-    monitor.relayConfigured = true;
-    monitor.relay = () => relayClient.status();
-    if (!config.publicUrl) config.publicUrl = relay.url.replace(/^ws/i, 'http');
-  }
+  if (relay) startRelay(relay);
 
-  // Managed mode always looks for Tailscale (the app shows it next to the relay); it only becomes the
-  // pairing base when nothing else is configured, as before.
-  const tailscaleUrl = config.publicUrl && !MANAGED ? null : await detectTailscaleUrl(bound.port).catch(() => null);
+  // Managed mode always looks for Tailscale (the app shows it next to the relay and it is a route of the
+  // auth result); it only becomes the public base when nothing else is configured, as before.
+  tailscaleUrl = config.publicUrl && !MANAGED ? null : await detectTailscaleUrl(bound.port).catch(() => null);
   const detected = config.publicUrl ? null : tailscaleUrl;
-  if (detected) {
-    // Runtime only (not persisted): makes the banner QR and the /pair page use the https URL.
-    config.publicUrl = detected;
-    log.info(`tailscale serve detected: ${detected}`);
-  }
+  // Runtime only (not persisted): makes the banner QR, the /pair page and the self-test use the https URL.
+  recomputePublicUrl();
+  if (detected) log.info(`tailscale serve detected: ${detected}`);
   emit(tailscaleUrl ? { t: 'tailscale', state: 'on', url: tailscaleUrl } : { t: 'tailscale', state: 'off' });
   if (MANAGED) log.info(`listening on ${config.host}:${bound.port} (managed; config ${config.configPath})`);
   else printBanner(config, bound.port, detected);

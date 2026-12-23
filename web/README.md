@@ -17,7 +17,10 @@ styles.css            all styles (dark default, light variant via prefers-color-
 sw.js                 versioned cache-first app shell (bump VERSION when the file list changes)
 manifest.webmanifest  install metadata + icons
 js/conn.js            WebSocket RPC client: auth-first, request/response, events, binary, backoff
-js/pair.js            #token= capture, token storage (localStorage "termpocket.token"), pairing screen
+js/pair.js            pairing screen (code or link), tokens per PC ("termpocket.token.<machine id>"), ?m= in
+                      the address, #pair= / #token= links, the one-shot 4503 fallback for older PCs
+js/pairing-client.js  pairing codes (normalise, relay tag = SHA-256 with a pure-JS fallback), pairing links,
+                      pair.exchange → device token (shared with the desktop app's "Add a PC")
 js/vsstate.js         shared live list of VS Code windows
 js/terminals.js       Terminals tab (agent PTYs + per-window VS Code terminals)
 js/termview.js        full-screen xterm view of an agent PTY (extra keys, sticky Ctrl/Alt, fit, command line)
@@ -47,6 +50,8 @@ js/wb/palette.js      quick input: Quick Open (Ctrl+P), Command Palette (Ctrl+Sh
 js/wb/problems.js     PROBLEMS panel view (grouped by file, filter, click = open at line) + shared diagnostics model
 js/wb/wbterminal.js   TERMINAL panel view: the window's terminals as tabs (right), mirrored → termview.js, ordinary →
                       vsterm.js Live view (both embedded, Dark Modern colours / Consolas), "+" = terminals.create, trash = dispose
+js/wb/devices.js      Devices card of the desktop app's Welcome page (rename / disconnect / revoke, legacy
+                      pairing switch, pairing requests) + the "wants to connect" / "connected" notifications
 js/wb/scm.js          SOURCE CONTROL view (git.status / show / stage / unstage / discard / commit) + shared git model
 js/wb/search.js       SEARCH view (file names via fs.search, tree / list)
 js/wb/statusbar.js    status bar items (remote, branch / sync, problems, Ln/Col, indentation, encoding, EOL, language, bell)
@@ -70,12 +75,24 @@ Checks: `node web/tools/check-refs.mjs` (add `--strict` to require `vendor/*`).
 
 * **Security:** every remote string is rendered via `textContent`/text nodes; the ANSI renderer
   builds spans with inline colour styles — no `innerHTML` with remote data anywhere.
+* **Pairing (PROTOCOL §10.13):** the PC shows a one-time code (tray › Pair a device…). The pairing screen
+  takes the code (or a `#pair=` / `#token=` link, or a raw token) and sends `pair.exchange` as the first
+  frame on `/ws?pair=<tag>` (a relay with several PCs finds the PC that shows the code; the tag is a hash,
+  so the code never reaches proxy logs). The PC asks its user; on Allow the device gets its own token,
+  stored as `termpocket.token.<machine id>`, and the address becomes `?m=<machine id>` (the socket goes to
+  `/ws?m=…`). A phone paired with the old link keeps its token: once an M3 PC (auth `features` include
+  `devices`) answers it, the token is **copied** to `termpocket.token.<id>` (the old key stays for a
+  rolled-back relay or a stale service worker). A `/ws?m=` socket closed with 4503 while the token is the
+  master token is retried once on `/ws` (the PC runs an older engine in the relay's legacy slot).
 * **Reconnect:** backoff 0.5 s → 15 s with jitter (60 s after close code 4429); close code 4401 or
-  `bad token` stops retrying and shows the pairing screen. A cheap `pty.list` probe detects
+  `bad token` stops retrying, forgets that PC's token and shows the pairing screen with the reason
+  (`revoked`: removed from the PC's devices; `legacy pairing turned off`; else a rejected token). A cheap `pty.list` probe detects
   half-open sockets after 40 s of silence or when the app returns to the foreground.
   On reconnect the open terminal view re-attaches (`pty.attach`, screen reset + scrollback) and the
   screen stream restarts if the Screen tab is visible.
-* **Terminal size:** agent-only PTYs auto-fit to the phone (`pty.resize`, debounced). PTYs mirrored
+* **Terminal size:** agent-only PTYs auto-fit to the phone (`pty.resize`, debounced); focusing a terminal
+  (or its window) fits it again and sends its size even when it did not change here, so the device in use
+  owns the size after another device resized the terminal. PTYs mirrored
   in VS Code keep their PC size (horizontal scroll) until the user taps *Fit*, so opening one on the
   phone doesn't reflow the VS Code terminal. Sticky Ctrl/Alt: tap = next key, tap again = lock,
   third tap = off. Arrow/PgUp/PgDn keys auto-repeat on long-press.

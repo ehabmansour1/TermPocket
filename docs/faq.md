@@ -165,7 +165,9 @@ PC, so keep it like a password. Full threat model: [security.md](security.md).
 ### What happens if someone sees my QR code?
 They have your token. They would still need to reach the agent (be on your tailnet or relay), but rotate
 the token: delete `token` from `config.json`, restart the agent, pair again.
-[How](security.md#rotate-the-token-revoke-every-phone).
+[How](security.md#rotate-the-token-revoke-every-phone). A pairing **code** someone saw is harmless: it works
+once, for 10 minutes, and only after you press **Allow** on the PC; a device paired with a code can be
+revoked on its own ([Devices](security.md#turn-off-legacy-pairing--revoke-a-device)).
 
 ### Does TermPocket send my code or data anywhere?
 No. No telemetry, no analytics, no accounts, no CDN. Traffic goes only between your devices (or through

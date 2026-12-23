@@ -2,13 +2,20 @@
 // can run Node.js behind an HTTPS reverse proxy) so phones/laptops can reach the PC without opening any
 // port at home. Tailscale is the default way to connect; the relay is for devices without Tailscale.
 //
-//   phone/laptop ──wss /ws──► relay ◄──wss /agent (control)── the agent's relay client (agent/src/relayClient.js) ──► agent :8765/ws
-//                                 ◄──wss /agent/data?id=…──┘ (one data socket per client)
+//   phone/laptop ──wss /ws?m=<id>──► relay ◄──wss /agent?m=<id> (control)── the agent's relay client (agent/src/relayClient.js) ──► agent :8765/ws
+//                                       ◄──wss /agent/data?id=…&m=<id>──┘ (one data socket per client)
 //
 // The relay is a dumb, authenticated pipe: every client connection is spliced 1:1 onto a data socket
 // that the PC bridge opens on request, and the bridge splices that onto a fresh local /ws connection
 // to the agent. The agent's own token auth (first message) still protects everything end to end.
 // The relay additionally serves the PWA static files so they don't use the PC's upload bandwidth.
+//
+// Relay 1.1 (PROTOCOL.md §10.14) serves several PCs: each registers on /agent?m=<machineId> (plus
+// &default=0 for a PC that must never become the default); clients pick one with /ws?m=<machineId>.
+// A client without m reaches the default machine when it is online, else the PC registered without m
+// (an agent older than 1.1: the "legacy slot") when it is online, else the offline default (4503).
+// /ws?pair=<tag> reaches the PC that announced that pairing tag. An m or pair client is never routed to
+// another PC. Agents older than 1.1 keep working (legacy slot), as do clients without m.
 //
 // Config (env or .env file next to this script):
 //   RELAY_KEY   shared secret the PC bridge must present (required, ≥ 32 chars)
@@ -16,6 +23,10 @@
 //   HOST        listen address (default 127.0.0.1). The relay speaks plain HTTP/WebSocket: put an HTTPS
 //               reverse proxy (nginx, Caddy, your host's web panel) in front of it for wss://
 //   WEB_ROOT    static PWA dir (default ./web — copy the repository's web/ folder there)
+//   RELAY_DATA  folder for machines.json (default ./data; created with mode 0700). Not writable, or inside
+//               WEB_ROOT: the state is kept in memory only (a WARN line says so).
+//   RELAY_DEFAULT_MACHINE  fixed default machine id (empty = the first PC that registered without default=0)
+//   RELAY_MAX_MACHINES     max known machine ids, online + remembered (1–256, default 16)
 //
 // The PC side is configured in <agent config dir>/relay.json: { "url": "wss://pc.example.com", "key": "<RELAY_KEY>" }.
 
@@ -29,23 +40,39 @@ import { WebSocketServer } from 'ws';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 loadDotEnv(path.join(HERE, '.env'));
 
+const MACHINE_RE = /^[0-9A-Za-z_-]{8,64}$/;
+const TAG_RE = /^[0-9a-f]{32}$/;
+/** The slot of a PC that registered without m (an agent older than 1.1). Cannot match MACHINE_RE. */
+const LEGACY = '~legacy';
+
 const KEY = process.env.RELAY_KEY || '';
 const PORT = Number(process.env.PORT || 0);
 const HOST = process.env.HOST || '127.0.0.1';
 const WEB_ROOT = path.resolve(HERE, process.env.WEB_ROOT || 'web');
-const VERSION = '1.0.0';
+const RELAY_DATA = path.resolve(HERE, process.env.RELAY_DATA || 'data');
+const VERSION = readVersion();
 
 if (KEY.length < 32) { console.error('RELAY_KEY missing or too short'); process.exit(1); }
 if (!PORT) { console.error('PORT missing'); process.exit(1); }
+
+const ENV_DEFAULT = (process.env.RELAY_DEFAULT_MACHINE || '').trim() || null;
+if (ENV_DEFAULT !== null && !MACHINE_RE.test(ENV_DEFAULT)) {
+  console.error('RELAY_DEFAULT_MACHINE must be a machine id (8-64 characters of 0-9 A-Z a-z _ -), or empty');
+  process.exit(1);
+}
+const MAX_MACHINES = readMaxMachines();
 
 const MAX_PAYLOAD = 16 * 1024 * 1024;
 const PAIR_TIMEOUT_MS = 15_000;          // bridge must open the data socket within this
 const MAX_PENDING_BYTES = 4 * 1024 * 1024; // client bytes buffered before the data socket exists
 const HIGH_WATER = 8 * 1024 * 1024;      // pause the source when the destination buffers this much
 const LOW_WATER = 1 * 1024 * 1024;
-const MAX_CLIENTS = 32;
+const MAX_CLIENTS = 64;                  // all PCs together
+const MAX_CLIENTS_PER_MACHINE = 32;
 const CONN_RATE = { windowMs: 60_000, max: 60 }; // new client sockets per IP per minute
 const AGENT_FAIL_RATE = { windowMs: 600_000, max: 10 };
+const MAX_TAGS = 3;                      // pairing tags per PC
+const TAG_TTL_MS = 11 * 60_000;          // a pairing code lives 10 minutes on the PC
 
 const log = (lvl, ...a) => console.log(new Date().toISOString(), lvl, ...a);
 
@@ -56,6 +83,25 @@ function loadDotEnv(file) {
       if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^['"]|['"]$/g, '');
     }
   } catch { /* optional */ }
+}
+
+function readVersion() {
+  try {
+    const v = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8')).version;
+    if (typeof v === 'string' && v) return v;
+  } catch { /* falls through */ }
+  return '1.1.0';
+}
+
+function readMaxMachines() {
+  const raw = (process.env.RELAY_MAX_MACHINES || '').trim();
+  if (!raw) return 16;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 256) {
+    console.error('RELAY_MAX_MACHINES must be a whole number from 1 to 256');
+    process.exit(1);
+  }
+  return n;
 }
 
 function keyMatches(given) {
@@ -99,6 +145,89 @@ function makeLimiter({ windowMs, max }) {
 const connLimiter = makeLimiter(CONN_RATE);
 const agentFailLimiter = makeLimiter(AGENT_FAIL_RATE);
 
+/** `machine` for logs: "legacy" or the last 6 characters of the id (ids are not secret, but keep logs short). */
+const label = (key) => (key === LEGACY ? 'legacy' : `…${key.slice(-6)}`);
+
+// ---------------------------------------------------------------- persisted state (RELAY_DATA/machines.json)
+
+/** Is `child` the folder `parent` or inside it (case-insensitive where the file system usually is)? */
+function isInside(child, parent) {
+  const fold = (p) => (process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p);
+  const c = fold(path.resolve(child));
+  const p = fold(path.resolve(parent));
+  return c === p || c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
+}
+
+const STATE_FILE = path.join(RELAY_DATA, 'machines.json');
+const DATA_IN_WEB = isInside(RELAY_DATA, WEB_ROOT);
+const persist = prepareDataDir();
+/** machines[id] = { first, lastSeen } (ms). `default` is never LEGACY. */
+let state = { v: 1, default: null, machines: Object.create(null) };
+let lastSaveWarn = 0;
+
+function prepareDataDir() {
+  if (DATA_IN_WEB) {
+    log('WARN', `RELAY_DATA (${RELAY_DATA}) is inside WEB_ROOT: the machine list is kept in memory only (set RELAY_DATA to a folder outside ${WEB_ROOT})`);
+    return false;
+  }
+  try {
+    fs.mkdirSync(RELAY_DATA, { recursive: true, mode: 0o700 });
+    fs.accessSync(RELAY_DATA, fs.constants.W_OK);
+    return true;
+  } catch (e) {
+    log('WARN', `RELAY_DATA (${RELAY_DATA}) is not writable (${e.code || e.message}): the machine list is kept in memory only, so the default PC is chosen again after a restart`);
+    return false;
+  }
+}
+
+function loadState() {
+  if (!persist) return;
+  let text;
+  try {
+    text = fs.readFileSync(STATE_FILE, 'utf8');
+  } catch (e) {
+    if (e.code !== 'ENOENT') log('WARN', `cannot read ${STATE_FILE} (${e.code || e.message}); starting with an empty machine list`);
+    return;
+  }
+  let raw = null;
+  try { raw = JSON.parse(text.replace(/^\uFEFF/, '')); } catch { raw = null; }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !raw.machines || typeof raw.machines !== 'object' || Array.isArray(raw.machines)) {
+    const bad = `${STATE_FILE}.corrupt`;
+    try { fs.renameSync(STATE_FILE, bad); } catch { /* best effort */ }
+    log('WARN', `${STATE_FILE} is not valid; moved it to ${path.basename(bad)} and started with an empty machine list`);
+    return;
+  }
+  const num = (v) => (Number.isFinite(v) && v >= 0 ? Math.floor(v) : null);
+  const machinesIn = Object.create(null);
+  for (const [id, e] of Object.entries(raw.machines)) {
+    if (!MACHINE_RE.test(id) || !e || typeof e !== 'object') continue;
+    machinesIn[id] = { first: num(e.first), lastSeen: num(e.lastSeen) };
+  }
+  state = {
+    v: 1,
+    default: typeof raw.default === 'string' && MACHINE_RE.test(raw.default) ? raw.default : null,
+    machines: machinesIn,
+  };
+}
+
+/** Atomic write (tmp + rename, 0600). On register, unregister, default change and eviction only. */
+function saveState() {
+  if (!persist) return;
+  const tmp = `${STATE_FILE}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, STATE_FILE);
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    if (Date.now() - lastSaveWarn > 60_000) {
+      lastSaveWarn = Date.now();
+      log('WARN', `cannot write ${STATE_FILE} (${e.code || e.message}); the machine list stays in memory`);
+    }
+  }
+}
+
+loadState();
+
 // ---------------------------------------------------------------- static files
 
 const MIME = {
@@ -129,6 +258,8 @@ function serveStatic(req, res) {
   }
   const file = path.join(WEB_ROOT, pathname);
   if (!file.startsWith(WEB_ROOT + path.sep)) { res.writeHead(404).end('not found'); return; }
+  // Never serve the relay's state folder (nothing is written there in that case, but an older file may be).
+  if (DATA_IN_WEB && isInside(file, RELAY_DATA)) { res.writeHead(404).end('not found'); return; }
   fs.stat(file, (err, st) => {
     if (err || !st.isFile()) { res.writeHead(404).end('not found'); return; }
     const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
@@ -142,18 +273,80 @@ function serveStatic(req, res) {
   });
 }
 
-// ---------------------------------------------------------------- state
+// ---------------------------------------------------------------- routing state
 
-let agent = null;               // { ws, ip, since }
-const pending = new Map();      // id -> { client, queue: [{data,isBinary}], bytes, timer }
+const machines = new Map();   // key (machine id or LEGACY) → { ws, ip, since, mayDefault, tags: Set<string> } (online control sockets)
+const pairTags = new Map();   // tag → { key, until }
+const pending = new Map();    // id → { client, machine: key, queue, bytes, timer, onMsg }
+const perMachine = new Map(); // key → open client count
 let clientCount = 0;
 
-function sendCtl(obj) {
-  if (agent && agent.ws.readyState === 1) agent.ws.send(JSON.stringify(obj));
+/** The default machine id (may be offline), or null. */
+const defaultKey = () => ENV_DEFAULT ?? state.default;
+
+/** Target of a client without m or pair (D1): an online default, else the online legacy slot, else the offline default. */
+function noMTarget() {
+  const d = defaultKey();
+  if (d && machines.has(d)) return d;
+  if (machines.has(LEGACY)) return LEGACY;
+  return d;
+}
+
+function sendCtl(key, obj) {
+  const a = machines.get(key);
+  if (a && a.ws.readyState === 1) a.ws.send(JSON.stringify(obj));
+}
+
+/** Tells every registered (non-legacy) PC whether it is the default now. */
+function pushDefaultState() {
+  for (const key of machines.keys()) {
+    if (key !== LEGACY) sendCtl(key, { t: 'state', isDefault: defaultKey() === key });
+  }
+}
+
+/** Looks a pairing tag up (expired → none). */
+function tagTarget(tag) {
+  const e = pairTags.get(tag);
+  if (!e) return null;
+  if (e.until <= Date.now()) { pairTags.delete(tag); return null; }
+  return e.key;
+}
+
+/** Removes every tag `key` owns. */
+function dropTags(key) {
+  for (const [tag, e] of pairTags) if (e.key === key) pairTags.delete(tag);
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [tag, e] of pairTags) if (e.until <= now) pairTags.delete(tag);
+}, 60_000).unref();
+
+/**
+ * Room for a new machine id: when the known ids (online + remembered) reach RELAY_MAX_MACHINES, forget the
+ * remembered, offline, non-default one seen longest ago. Returns false when none can be forgotten.
+ */
+function makeRoomFor(key) {
+  if (key === LEGACY || machines.has(key) || state.machines[key]) return true;
+  const known = new Set(Object.keys(state.machines));
+  for (const k of machines.keys()) if (k !== LEGACY) known.add(k);
+  if (known.size < MAX_MACHINES) return true;
+  let victim = null;
+  let oldest = Infinity;
+  for (const [id, e] of Object.entries(state.machines)) {
+    if (machines.has(id) || id === state.default || id === ENV_DEFAULT) continue;
+    const seen = e.lastSeen ?? e.first ?? 0;
+    if (seen < oldest) { oldest = seen; victim = id; }
+  }
+  if (victim === null) return false;
+  delete state.machines[victim];
+  saveState();
+  log('INFO', `forgot PC ${label(victim)} (RELAY_MAX_MACHINES=${MAX_MACHINES} reached)`);
+  return true;
 }
 
 // Splice two sockets with simple back-pressure.
-function splice(a, b, label) {
+function splice(a, b, tag) {
   const pump = (src, dst) => {
     src.on('message', (data, isBinary) => {
       if (dst.readyState !== 1) return;
@@ -177,19 +370,37 @@ function splice(a, b, label) {
   };
   a.on('close', closeOther(b)); b.on('close', closeOther(a));
   a.on('error', () => {}); b.on('error', () => {});
-  log('INFO', `spliced ${label}`);
+  log('INFO', `spliced ${tag}`);
 }
 
 // ---------------------------------------------------------------- servers
 
+function healthz(req, res, url) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cache-Control', 'no-store');
+  let m = null;
+  try { m = new URL(url, 'http://x').searchParams.get('m'); } catch { m = ''; }
+  if (m === null) {
+    const d = defaultKey();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, relay: VERSION, multi: true, pcOnline: machines.has(LEGACY) || (d !== null && machines.has(d)) }));
+    return;
+  }
+  if (!MACHINE_RE.test(m)) {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false }));
+    return;
+  }
+  const online = machines.has(m);
+  const lastSeen = online ? Date.now() : (state.machines[m]?.lastSeen ?? null);
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ ok: true, relay: VERSION, multi: true, online, pcOnline: online, lastSeen, default: defaultKey() === m }));
+}
+
 const server = http.createServer((req, res) => {
   securityHeaders(res);
   const url = req.url || '/';
-  if (url === '/healthz' || url.startsWith('/healthz?')) {
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ ok: true, relay: VERSION, pcOnline: !!agent }));
-    return;
-  }
+  if (url === '/healthz' || url.startsWith('/healthz?')) { healthz(req, res, url); return; }
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
   if ((url === '/robots.txt' || url.startsWith('/robots.txt?')) && process.env.RELAY_ALLOW_INDEXING !== '1') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=86400' });
@@ -208,12 +419,21 @@ server.on('upgrade', (req, socket, head) => {
   let u;
   try { u = new URL(req.url, 'http://x'); } catch { socket.destroy(); return; }
   const reject = (code, msg) => { socket.write(`HTTP/1.1 ${code} ${msg}\r\nConnection: close\r\n\r\n`); socket.destroy(); };
+  const m = u.searchParams.get('m');
+  if (m !== null && !MACHINE_RE.test(m)) return reject(400, 'Bad Request');
+  const tag = u.searchParams.get('pair');
+  if (tag !== null && !TAG_RE.test(tag)) return reject(400, 'Bad Request');
 
   if (u.pathname === '/ws') {
     if (connLimiter.blocked(ip)) return reject(429, 'Too Many Requests');
     connLimiter.hit(ip);
     if (clientCount >= MAX_CLIENTS) return reject(503, 'Busy');
-    wssClient.handleUpgrade(req, socket, head, ws => onClient(ws, req, ip));
+    let target;
+    let why;
+    if (m !== null) { target = m; why = 'm'; }
+    else if (tag !== null) { target = tagTarget(tag); why = 'pair'; }
+    else { target = noMTarget(); why = 'none'; }
+    wssClient.handleUpgrade(req, socket, head, ws => onClient(ws, req, ip, target, why));
     return;
   }
   if (u.pathname === '/agent' || u.pathname === '/agent/data') {
@@ -221,19 +441,43 @@ server.on('upgrade', (req, socket, head) => {
     const auth = req.headers.authorization || '';
     const given = auth.startsWith('Bearer ') ? auth.slice(7) : '';
     if (!keyMatches(given)) { agentFailLimiter.hit(ip); log('WARN', `bad relay key from ${ip}`); return reject(401, 'Unauthorized'); }
-    if (u.pathname === '/agent') wssAgent.handleUpgrade(req, socket, head, ws => onAgent(ws, ip));
-    else wssData.handleUpgrade(req, socket, head, ws => onData(ws, u.searchParams.get('id')));
+    if (u.pathname === '/agent') {
+      const key = m ?? LEGACY;
+      const mayDefault = u.searchParams.get('default') !== '0';
+      if (!makeRoomFor(key)) { log('WARN', `refused PC ${label(key)} from ${ip}: RELAY_MAX_MACHINES=${MAX_MACHINES} PCs are online`); return reject(503, 'Too many PCs'); }
+      wssAgent.handleUpgrade(req, socket, head, ws => onAgent(ws, ip, key, mayDefault));
+    } else {
+      wssData.handleUpgrade(req, socket, head, ws => onData(ws, u.searchParams.get('id'), m ?? LEGACY));
+    }
     return;
   }
   reject(404, 'Not Found');
 });
 
-function onClient(ws, req, ip) {
+function onClient(ws, req, ip, target, why) {
   clientCount++;
-  ws.on('close', () => { clientCount--; });
-  if (!agent) { ws.close(4503, 'PC offline'); return; }
+  let countedFor = null;
+  ws.on('close', () => {
+    clientCount--;
+    if (countedFor !== null) {
+      const n = (perMachine.get(countedFor) || 1) - 1;
+      if (n > 0) perMachine.set(countedFor, n); else perMachine.delete(countedFor);
+    }
+  });
+  ws.on('error', () => {});
+  if (!target || !machines.has(target)) {
+    // After the upgrade (browsers cannot read HTTP statuses of a refused upgrade).
+    if (why === 'pair' && !target) ws.close(4404, 'unknown pairing code');
+    else if (why === 'm' && !state.machines[target]) ws.close(4503, 'unknown PC');
+    else ws.close(4503, 'PC offline');
+    return;
+  }
+  if ((perMachine.get(target) || 0) >= MAX_CLIENTS_PER_MACHINE) { ws.close(1013, 'too many connections to this PC'); return; }
+  perMachine.set(target, (perMachine.get(target) || 0) + 1);
+  countedFor = target;
+
   const id = crypto.randomBytes(16).toString('base64url');
-  const entry = { client: ws, queue: [], bytes: 0, timer: null };
+  const entry = { client: ws, machine: target, queue: [], bytes: 0, timer: null, onMsg: null };
   pending.set(id, entry);
   const onMsg = (data, isBinary) => {
     entry.bytes += data.length;
@@ -242,45 +486,87 @@ function onClient(ws, req, ip) {
   };
   entry.onMsg = onMsg;
   ws.on('message', onMsg);
-  ws.on('close', () => { if (pending.get(id) === entry) { clearTimeout(entry.timer); pending.delete(id); sendCtl({ t: 'cancel', id }); } });
-  ws.on('error', () => {});
+  ws.on('close', () => { if (pending.get(id) === entry) { clearTimeout(entry.timer); pending.delete(id); sendCtl(target, { t: 'cancel', id }); } });
   entry.timer = setTimeout(() => {
     if (pending.get(id) === entry) { pending.delete(id); ws.close(4504, 'PC did not answer'); }
   }, PAIR_TIMEOUT_MS);
-  sendCtl({ t: 'open', id, ip, origin: req.headers.origin || '', ua: String(req.headers['user-agent'] || '').slice(0, 200) });
+  sendCtl(target, { t: 'open', id, ip, origin: req.headers.origin || '', ua: String(req.headers['user-agent'] || '').slice(0, 200) });
 }
 
-function onAgent(ws, ip) {
-  if (agent) { log('INFO', 'new PC bridge replaces the old one'); try { agent.ws.close(4000, 'replaced'); } catch {} }
-  const me = { ws, ip, since: Date.now(), alive: true };
-  agent = me;
-  log('INFO', `PC bridge connected from ${ip}`);
+function onAgent(ws, ip, key, mayDefault) {
+  const old = machines.get(key);
+  if (old) {
+    log('INFO', `PC ${label(key)} replaced by a new connection from ${ip}`);
+    dropTags(key);
+    try { old.ws.close(4000, 'replaced'); } catch { /* ignore */ }
+  }
+  const now = Date.now();
+  const me = { ws, ip, since: now, mayDefault, tags: new Set(), alive: true };
+  machines.set(key, me);
+  if (key !== LEGACY) {
+    const e = state.machines[key] ?? (state.machines[key] = { first: now, lastSeen: now });
+    e.lastSeen = now;
+    if (!state.default && mayDefault) state.default = key;
+    saveState();
+  }
+  log('INFO', `PC ${label(key)} connected from ${ip}${key !== LEGACY && defaultKey() === key ? ' (default)' : ''}`);
   ws.on('pong', () => { me.alive = true; });
   ws.on('message', (data) => {
-    let m; try { m = JSON.parse(data); } catch { return; }
-    if (m && m.t === 'ping') sendCtl({ t: 'pong', at: m.at });
+    if (machines.get(key) !== me) return;
+    let msg;
+    try { msg = JSON.parse(data); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.t === 'ping') {
+      if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'pong', at: msg.at }));
+    } else if (msg.t === 'pair') {
+      const tags = msg.tags;
+      if (!Array.isArray(tags) || tags.length > MAX_TAGS || !tags.every((t) => typeof t === 'string' && TAG_RE.test(t))) return;
+      dropTags(key);
+      me.tags = new Set(tags);
+      const until = Date.now() + TAG_TTL_MS;
+      for (const t of me.tags) pairTags.set(t, { key, until });
+    } else if (msg.t === 'make-default' && key !== LEGACY) {
+      state.default = key;
+      saveState();
+      if (ENV_DEFAULT !== null && ENV_DEFAULT !== key) log('WARN', 'make-default ignored: RELAY_DEFAULT_MACHINE is set');
+      else log('INFO', `PC ${label(key)} is now the default`);
+      pushDefaultState();
+    }
   });
   ws.on('close', () => {
-    if (agent === me) {
-      agent = null;
-      log('INFO', 'PC bridge disconnected');
-      for (const [id, e] of pending) { clearTimeout(e.timer); e.client.close(4503, 'PC offline'); pending.delete(id); }
+    if (machines.get(key) !== me) return;
+    machines.delete(key);
+    dropTags(key);
+    if (key !== LEGACY) {
+      const e = state.machines[key];
+      if (e) e.lastSeen = Date.now();
+      saveState();
+    }
+    log('INFO', `PC ${label(key)} disconnected`);
+    for (const [id, e] of pending) {
+      if (e.machine !== key) continue;
+      clearTimeout(e.timer);
+      pending.delete(id);
+      e.client.close(4503, 'PC offline');
     }
   });
   ws.on('error', () => {});
-  sendCtl({ t: 'hello', relay: VERSION });
+  if (ws.readyState === 1) {
+    ws.send(JSON.stringify({ t: 'hello', relay: VERSION, multi: true, machine: key === LEGACY ? null : key, isDefault: key !== LEGACY && defaultKey() === key }));
+  }
 }
 
-function onData(ws, id) {
+function onData(ws, id, machine) {
   const entry = id && pending.get(id);
-  if (!entry) { ws.close(4404, 'unknown id'); return; }
+  // A data socket only answers a client routed to the PC that opens it (the entry stays for that PC).
+  if (!entry || entry.machine !== machine) { ws.close(4404, 'unknown id'); return; }
   pending.delete(id);
   clearTimeout(entry.timer);
   const client = entry.client;
   client.off('message', entry.onMsg);
   if (client.readyState !== 1) { ws.close(1000); return; }
   for (const m of entry.queue) ws.send(m.data, { binary: m.isBinary });
-  splice(client, ws, id.slice(0, 6));
+  splice(client, ws, `${id.slice(0, 6)} (${label(machine)})`);
 }
 
 // Keep-alive: proxies drop idle sockets; also reap dead ones.
@@ -295,6 +581,6 @@ setInterval(() => {
   }
 }, 25_000).unref();
 
-server.listen(PORT, HOST, () => log('INFO', `TermPocket relay ${VERSION} on ${HOST}:${PORT}, web ${WEB_ROOT}`));
+server.listen(PORT, HOST, () => log('INFO', `TermPocket relay ${VERSION} on ${HOST}:${PORT}, web ${WEB_ROOT}, data ${persist ? RELAY_DATA : '(memory only)'}${ENV_DEFAULT ? `, default PC ${label(ENV_DEFAULT)} (RELAY_DEFAULT_MACHINE)` : ''}`));
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { log('INFO', `${sig}, exiting`); process.exit(0); });
 process.on('uncaughtException', (e) => log('ERROR', 'uncaught', e && e.stack || e));

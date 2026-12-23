@@ -151,8 +151,8 @@ class RawClient {
     });
   }
 
-  static async open(port, { device } = {}) {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  static async open(port, { device, headers } = {}) {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, headers ? { headers } : undefined);
     await new Promise((resolve, reject) => {
       ws.once('open', resolve);
       ws.once('error', reject);
@@ -217,10 +217,15 @@ const clients = [];
 
 function fakeSpawn(shell, args, opts) {
   let onExit = null;
+  let onData = null;
   const proc = {
     pid: 4000 + spawned.length,
     cwd: opts.cwd,
-    onData() {},
+    onData: (cb) => (onData = cb),
+    /** Output of the fake shell. */
+    emitData(d) {
+      onData?.(d);
+    },
     onExit: (cb) => (onExit = cb),
     write() {},
     resize() {},
@@ -276,6 +281,8 @@ describe('services forwarder (fake host)', () => {
 
   test('auth.device is cleaned', () => {
     assert.equal(cleanDevice('  LAPTOP-A\u0007\n '), 'LAPTOP-A');
+    // C1 controls too (the desktop host refuses a pair.request name with any control character).
+    assert.equal(cleanDevice('LAP\u0085TOP\u009b-B\u007f'), 'LAPTOP-B');
     assert.equal(cleanDevice('x'.repeat(100)).length, 64);
     assert.equal(cleanDevice(42), '');
     assert.equal(cleanDevice(undefined), '');
@@ -301,7 +308,7 @@ describe('services forwarder (fake host)', () => {
     a = await client({ device: 'Phone A' });
     assert.match(a.info.clientId, /^c\d+$/);
     assert.ok(!a.info.features.includes('fs'));
-    assert.deepEqual(a.info.features, ['pty', 'vscode']);
+    assert.deepEqual(a.info.features, ['pty', 'vscode', 'devices']);
     const f = await a.call('fs.list', { ws: 'w' });
     assert.equal(f.ok, false);
     assert.equal(f.code, 'E_NOSVC');
@@ -318,16 +325,18 @@ describe('services forwarder (fake host)', () => {
     assert.equal(svc.start({ pipe, secret }), true);
     assert.equal(svc.start({ pipe: 'other', secret }), false, 'the first start wins');
     const ev = await a.waitEvent('features.changed', (p) => p.features.includes('fs'));
-    assert.deepEqual(ev.p.features, ['pty', 'vscode', ...SVC_FEATURES]);
+    assert.deepEqual(ev.p.features, ['pty', 'vscode', 'devices', ...SVC_FEATURES]);
     b = await client({ device: '' });
     for (const f of ['fs', 'git', 'workspace', 'state', 'buffer']) assert.ok(b.info.features.includes(f), f);
     assert.notEqual(b.info.clientId, a.info.clientId);
     // The engine introduced itself.
     const eng = await waitFor(() => fake.ops('engine')[0], 5000, 'engine op');
     assert.deepEqual(eng, { op: 'engine', machineId: '01TESTMACHINE0000000000000', hostname: 'TEST-PC', version: '9.9.9' });
-    // And reported the live terminals once the PTY manager was ready.
+    // And reported the live terminals once the PTY manager was ready, and which of them rang the bell.
     const live = await waitFor(() => fake.ops('pty.live')[0], 5000, 'pty.live op');
     assert.ok(Array.isArray(live.sessions));
+    const att = await waitFor(() => fake.ops('pty.attention')[0], 5000, 'pty.attention after ready');
+    assert.deepEqual(att, { op: 'pty.attention', ids: [] });
     // A re-auth also returns the clientId and the live features.
     const re = await b.ok('auth', { token: TOKEN });
     assert.equal(re.clientId, b.info.clientId);
@@ -343,6 +352,18 @@ describe('services forwarder (fake host)', () => {
     assert.equal(r.client.via, 'direct');
     assert.equal(r.client.name, 'test');
     assert.equal(r.client.local, true, 'a direct loopback socket without proxy headers');
+    assert.equal(r.client.deviceId, 'local', 'this PC itself (PROTOCOL.md §10.13)');
+    // Through tailscale serve (a loopback proxy with Tailscale-User-Login): via tailscale, another device.
+    const ts = await client({ device: 'Phone T', headers: { 'X-Forwarded-For': '100.64.0.7', 'Tailscale-User-Login': 'someone@example.com' } });
+    const rt = await ts.ok('fs.list', { ws: 'w' });
+    assert.equal(rt.client.via, 'tailscale');
+    assert.equal(rt.client.local, false);
+    assert.equal(rt.client.deviceId, 'legacy', 'the master token from another device');
+    // Through the relay bridge.
+    const rl = await client({ headers: { 'X-Forwarded-For': '203.0.113.20', 'X-TermPocket-Via': 'relay' } });
+    assert.equal((await rl.ok('fs.list', { ws: 'w' })).client.via, 'relay');
+    ts.close();
+    rl.close();
     const rb = await b.ok('git.status', { ws: 'w' });
     assert.equal(rb.client.id, b.info.clientId);
     assert.equal(rb.client.device, '');
@@ -445,6 +466,33 @@ describe('services forwarder (fake host)', () => {
     assert.ok(!(await a.ok('pty.list', { ws: WS })).some((x) => x.id === s.id));
   });
 
+  test('a BEL rings: Session.attention and pty.attention {ids} to the host; pty.input clears it', async () => {
+    const s = await a.ok('pty.create', { cwd: root });
+    assert.equal(s.attention, false);
+    const proc = spawned.find((x) => x.pid === s.pid) ?? spawned.at(-1);
+    const sent = () => fake.ops('pty.attention');
+    // A BEL that only ends an OSC string (a shell setting the title) is not a bell.
+    proc.emitData('\x1b]0;my title\x07prompt> ');
+    await delay(100);
+    assert.equal((await a.ok('pty.list', {})).find((x) => x.id === s.id).attention, false);
+    assert.ok(!sent().some((x) => x.ids.includes(s.id)));
+
+    proc.emitData('build finished\x07');
+    await a.waitEvent('pty.changed', (p) => p.sessions.some((x) => x.id === s.id && x.attention === true));
+    await waitFor(() => sent().at(-1)?.ids.includes(s.id), 5000, 'pty.attention with the terminal');
+    assert.equal((await a.ok('pty.attach', { id: s.id })).session.attention, true);
+    const count = sent().length;
+    proc.emitData('again\x07');
+    await delay(100);
+    assert.equal(sent().length, count, 'unchanged set: nothing sent');
+
+    a.events.length = 0;
+    await a.ok('pty.input', { id: s.id, d: 'x' });
+    await a.waitEvent('pty.changed', (p) => p.sessions.some((x) => x.id === s.id && x.attention === false));
+    await waitFor(() => sent().length > count && !sent().at(-1).ids.includes(s.id), 5000, 'pty.attention without it');
+    await a.ok('pty.kill', { id: s.id });
+  });
+
   test('a closed socket is reported to the host', async () => {
     const c = await client();
     const id = c.info.clientId;
@@ -470,7 +518,7 @@ describe('services forwarder (fake host)', () => {
     const frames = await Promise.all(a.hung);
     for (const f of frames) assert.equal(f.code, 'E_NOSVC');
     const ev = await b.waitEvent('features.changed', (p) => !p.features.includes('fs'));
-    assert.deepEqual(ev.p.features, ['pty', 'vscode']);
+    assert.deepEqual(ev.p.features, ['pty', 'vscode', 'devices']);
     assert.equal((await b.call('fs.roots', {})).code, 'E_NOSVC');
     // The slots are free again.
     assert.equal(svc.monitorStatus().svc.connected, false);

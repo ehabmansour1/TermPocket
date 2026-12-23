@@ -5,14 +5,26 @@
 //
 // Enabled when <configDir>/relay.json exists:
 //   { "url": "wss://pc.example.com", "key": "<RELAY_KEY>" }
-// Relay protocol (control socket /agent, JSON text frames):
-//   relay → PC  {t:"hello"} · {t:"open", id, ip, origin, ua} · {t:"cancel", id} · {t:"pong"}
-//   PC → relay  {t:"ping", at}
-// Data socket: /agent/data?id=<id>, both with header  Authorization: Bearer <key>.
+//   optional: "default": false (this PC must never become the relay's default machine),
+//             "app": true (written by the app's relay.set; the app may remove it again)
+// Relay protocol (control socket /agent[?m=<machineId>[&default=0]], JSON text frames, PROTOCOL.md §10.14):
+//   relay → PC  {t:"hello", relay, multi, machine, isDefault} · {t:"state", isDefault}
+//               {t:"open", id, ip, origin, ua} · {t:"cancel", id} · {t:"pong", at}
+//   PC → relay  {t:"ping", at} · {t:"pair", tags:[…]} (≤3, replaces this PC's set) · {t:"make-default"}
+// Data socket: /agent/data?id=<id>[&m=<machineId>], both with header  Authorization: Bearer <key>.
+// A relay older than 1.1 ignores m, default, pair and make-default (one PC per relay).
 
 import fs from 'node:fs';
 import path from 'node:path';
 import WebSocket from 'ws';
+
+import { writeJsonAtomic } from './config.js';
+
+/** A machine id the relay accepts in `?m=` (the same rule as config.js and relay/server.js). */
+export const MACHINE_RE = /^[0-9A-Za-z_-]{8,64}$/;
+/** A pairing tag: the first 32 hex characters of sha256("termpocket-pair\n" + code). */
+const TAG_RE = /^[0-9a-f]{32}$/;
+const MAX_TAGS = 3;
 
 const HIGH_WATER = 8 * 1024 * 1024;
 const LOW_WATER = 1024 * 1024;
@@ -22,40 +34,176 @@ const PING_MS = 25_000;
 // /status reports the control socket as not connected once no pong arrived for this long (a silently
 // dropped connection is only torn down after SILENCE_MS; the monitor should not show green until then).
 const STALE_MS = PING_MS + 20_000;
+const BACKOFF_MS = 1000;
+const MAX_BACKOFF_MS = 30_000;
+/** After close 4000 "replaced" (another PC with the same id, or a relay 1.0 shared by two PCs). */
+const REPLACED_RETRY_MS = 30_000;
+const REPLACED_ERROR = "another PC with the same machine id took this PC's place on the relay (or the relay is older than 1.1 and another PC uses it)";
 
-/** Reads and validates relay.json; returns null when the relay is not configured. */
-export function loadRelayConfig(configDir) {
-  const file = path.join(configDir, 'relay.json');
-  let text;
-  try { text = fs.readFileSync(file, 'utf8'); } catch { return null; }
-  let cfg;
-  try { cfg = JSON.parse(text.replace(/^﻿/, '')); } catch (e) { throw new Error(`${file}: invalid JSON (${e.message})`); }
-  const url = String(cfg?.url ?? '').trim().replace(/\/+$/, '');
-  const key = String(cfg?.key ?? '');
-  if (!/^wss?:\/\//i.test(url)) throw new Error(`${file}: "url" must start with wss:// (or ws:// for local tests)`);
-  if (key.length < 32) throw new Error(`${file}: "key" missing or shorter than 32 characters`);
-  return { url, key, file };
+const RELAY_FILE = 'relay.json';
+const URL_RE = /^wss?:\/\//i;
+const MIN_KEY = 32;
+
+/** Normalises and checks a relay url / key; throws with a readable message (prefixed by `where`). */
+function checkRelay(url, key, where) {
+  const u = String(url ?? '').trim().replace(/\/+$/, '');
+  const k = String(key ?? '');
+  if (!URL_RE.test(u)) throw new Error(`${where}"url" must start with wss:// (or ws:// for local tests)`);
+  if (k.length < MIN_KEY) throw new Error(`${where}"key" missing or shorter than ${MIN_KEY} characters`);
+  return { url: u, key: k };
 }
 
 /**
- * @param {{relay: {url: string, key: string}, port: number, log: object, pingMs?: number, silenceMs?: number,
- *          staleMs?: number, onState?: (state: 'connecting'|'connected'|'error', detail: string|null) => void}} opts
- *   (the timing options exist for tests). onState is called whenever the control socket's state changes
- *   (consecutive duplicates are dropped; never after dispose): 'connecting' until the first connection or
- *   while retrying without an error, 'connected', or 'error' with the reason (kept while retrying, so a
- *   flapping relay does not flicker). The detail never contains the key.
- * @returns {{dispose(): void, status(): {configured: true, url: string, connected: boolean, since: number|null,
- *            sessions: number, lastError: string|null, reconnects: number}}}
+ * Reads and validates relay.json; returns null when the relay is not configured (no file).
+ * @returns {{url: string, key: string, mayDefault: boolean, app: boolean, file: string}|null}
+ *   mayDefault = json.default !== false; app = json.app === true (written by relay.set).
+ * @throws on an invalid file.
  */
-export function startRelayClient({ relay, port, log, pingMs = PING_MS, silenceMs = SILENCE_MS, staleMs = STALE_MS, onState = null }) {
+export function loadRelayConfig(configDir) {
+  const file = path.join(configDir, RELAY_FILE);
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return null; }
+  let cfg;
+  try { cfg = JSON.parse(text.replace(/^\uFEFF/, '')); } catch (e) { throw new Error(`${file}: invalid JSON (${e.message})`); }
+  const { url, key } = checkRelay(cfg?.url, cfg?.key, `${file}: `);
+  return { url, key, mayDefault: cfg?.default !== false, app: cfg?.app === true, file };
+}
+
+/** Was this relay.json written by the app (`"app": true`)? An unreadable or invalid file counts as hand-made. */
+function isAppWritten(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))?.app === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Writes relay.json (the app's relay.set): validates url (^wss?://) and key (≥32 characters), copies an
+ * existing relay.json to relay.json.bak, then writes {url, key, default?: false, app: true} atomically with
+ * mode 0600. Returns what loadRelayConfig would now return. A file the app wrote itself does not replace an
+ * existing relay.json.bak, so the copy of a hand-made relay.json survives repeated relay.set calls.
+ */
+export function writeRelayConfig(configDir, { url, key, mayDefault = true } = {}) {
+  const checked = checkRelay(url, key, '');
+  const file = path.join(configDir, RELAY_FILE);
+  fs.mkdirSync(configDir, { recursive: true });
+  const bak = `${file}.bak`;
+  if (fs.existsSync(file) && !(isAppWritten(file) && fs.existsSync(bak))) {
+    fs.copyFileSync(file, bak);
+    try { fs.chmodSync(bak, 0o600); } catch { /* not supported everywhere */ }
+  }
+  const json = { url: checked.url, key: checked.key, ...(mayDefault === false ? { default: false } : {}), app: true };
+  writeJsonAtomic(file, json);
+  return { url: checked.url, key: checked.key, mayDefault: mayDefault !== false, app: true, file };
+}
+
+/**
+ * Renames relay.json to relay.json.removed (replacing an older .removed). A missing relay.json is fine.
+ * Callers check `app` first (relay.set {url:null}). Returns true when a file was renamed.
+ */
+export function removeRelayConfig(configDir) {
+  const file = path.join(configDir, RELAY_FILE);
+  try {
+    fs.renameSync(file, `${file}.removed`);
+    return true;
+  } catch (err) {
+    if (err.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+/** The relay's https origin for a ws(s):// url (no path, never the key). */
+function httpOrigin(url) {
+  return new URL(String(url).replace(/^ws/i, 'http')).origin;
+}
+
+/**
+ * GET <http(s) form of url>/healthz[?m=<machineId>] with a timeout.
+ * @returns {Promise<{ok: boolean, version: string|null, multi: boolean, online: boolean|null, lastSeen: number|null}>}
+ *   multi is true only for relay 1.1+; online is the machine's state with a machineId (or the relay's
+ *   pcOnline), null when the relay does not say.
+ * @throws Error(reason) on a network failure, a timeout, an HTTP error or an answer that is not a relay's.
+ */
+export async function probeRelay(url, { machineId = null, timeoutMs = 5000 } = {}) {
+  let base;
+  try {
+    base = httpOrigin(String(url ?? '').trim());
+  } catch {
+    throw new Error('not a valid relay address');
+  }
+  const m = typeof machineId === 'string' && MACHINE_RE.test(machineId) ? machineId : null;
+  const target = `${base}/healthz${m ? `?m=${encodeURIComponent(m)}` : ''}`;
+  let res;
+  try {
+    res = await fetch(target, { signal: AbortSignal.timeout(timeoutMs), headers: { Accept: 'application/json' }, redirect: 'error' });
+  } catch (err) {
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') throw new Error(`no answer within ${Math.round(timeoutMs / 1000)} s`);
+    const cause = err?.cause;
+    throw new Error(cause?.code || cause?.message || err?.message || 'network error');
+  }
+  if (!res.ok) {
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    throw new Error(`HTTP ${res.status}`);
+  }
+  let body;
+  try {
+    body = await res.json();
+  } catch {
+    throw new Error('the answer is not a TermPocket relay\'s (no JSON from /healthz)');
+  }
+  if (!body || typeof body !== 'object' || typeof body.relay !== 'string') throw new Error('the answer is not a TermPocket relay\'s');
+  const online = typeof body.online === 'boolean' ? body.online : typeof body.pcOnline === 'boolean' ? body.pcOnline : null;
+  return {
+    ok: body.ok === true,
+    version: body.relay,
+    multi: body.multi === true,
+    online,
+    lastSeen: Number.isFinite(body.lastSeen) ? body.lastSeen : null,
+  };
+}
+
+/**
+ * @param {{relay: {url: string, key: string, mayDefault?: boolean}, port: number, log: object, machineId?: string|null,
+ *          pingMs?: number, silenceMs?: number, staleMs?: number, backoffMs?: number, replacedRetryMs?: number,
+ *          onState?: (state: 'connecting'|'connected'|'error', detail: string|null,
+ *                     info: {url: string, version: string|null, multi: boolean|null, isDefault: boolean|null}) => void}} opts
+ *   (the timing options exist for tests). machineId (when it matches MACHINE_RE) registers this PC as `?m=` on
+ *   a relay 1.1; relay.mayDefault === false adds `default=0`. onState is called whenever the control socket's
+ *   state or the relay's hello/state answers change (consecutive duplicates are dropped; never after
+ *   dispose): 'connecting' until the first connection or while retrying without an error, 'connected', or
+ *   'error' with the reason (kept while retrying, so a flapping relay does not flicker). info carries the
+ *   relay's https origin and, once known, its version, multi (true from relay 1.1) and isDefault. Neither
+ *   the detail nor info contains the key.
+ * @returns {{dispose(): void, status(): {configured: true, url: string, connected: boolean, since: number|null,
+ *            sessions: number, lastError: string|null, reconnects: number, relayVersion: string|null,
+ *            multi: boolean|null, isDefault: boolean|null}, setPairTags(tags: string[]): void, makeDefault(): boolean}}
+ */
+export function startRelayClient({
+  relay,
+  port,
+  log,
+  machineId = null,
+  pingMs = PING_MS,
+  silenceMs = SILENCE_MS,
+  staleMs = STALE_MS,
+  backoffMs = BACKOFF_MS,
+  replacedRetryMs = REPLACED_RETRY_MS,
+  onState = null,
+}) {
   const RELAY = relay.url;
   const AUTH = { Authorization: `Bearer ${relay.key}` };
   const PUBLIC_HOST = new URL(RELAY.replace(/^ws/i, 'http')).host;
+  const ORIGIN = httpOrigin(RELAY);
   const LOCAL = `ws://127.0.0.1:${port}/ws`;
+  const M = typeof machineId === 'string' && MACHINE_RE.test(machineId) ? machineId : null;
+  const query = [M ? `m=${encodeURIComponent(M)}` : null, relay.mayDefault === false ? 'default=0' : null].filter(Boolean);
+  const CONTROL_URL = `${RELAY}/agent${query.length ? `?${query.join('&')}` : ''}`;
+  const DATA_SUFFIX = M ? `&m=${encodeURIComponent(M)}` : '';
   const sessions = new Map(); // id -> { local, data }
 
   let ctl = null;
-  let backoff = 1000;
+  let backoff = backoffMs;
   let lastPong = Date.now();
   let retryTimer = null;
   let disposed = false;
@@ -65,6 +213,11 @@ export function startRelayClient({ relay, port, log, pingMs = PING_MS, silenceMs
   let lastError = null;
   let reconnects = 0;
   let lastReported = '';
+  // What the relay said in hello / state (kept across reconnects; every hello refreshes all three).
+  let relayVersion = null;
+  let multi = null;
+  let isDefault = null;
+  let pairTags = [];
 
   /** The control socket's state as onState reports it (same rules as status()). */
   function currentState() {
@@ -79,29 +232,40 @@ export function startRelayClient({ relay, port, log, pingMs = PING_MS, silenceMs
     if (disposed || typeof onState !== 'function') return;
     const [state, detail] = currentState();
     // The "no reply for N s" count changes every tick: compare without it.
-    const key = `${state}|${state === 'error' && /^relay not answering/.test(detail) ? 'stale' : detail}`;
+    const key = `${state}|${state === 'error' && /^relay not answering/.test(detail) ? 'stale' : detail}|${relayVersion}|${multi}|${isDefault}`;
     if (key === lastReported) return;
     lastReported = key;
     try {
-      onState(state, detail);
+      onState(state, detail, { url: ORIGIN, version: relayVersion, multi, isDefault });
     } catch (e) {
       log.warn(`relay state listener failed: ${e.message}`);
     }
   }
 
+  /** Sends a control message when the control socket is open; returns whether it was sent. */
+  function sendCtl(obj) {
+    if (!ctl || ctl.readyState !== WebSocket.OPEN) return false;
+    try {
+      ctl.send(JSON.stringify(obj));
+      return true;
+    } catch {
+      return false; // the close handler reconnects
+    }
+  }
+
   function connect() {
     if (disposed) return;
-    const ws = new WebSocket(`${RELAY}/agent`, { headers: AUTH, handshakeTimeout: 15_000 });
+    const ws = new WebSocket(CONTROL_URL, { headers: AUTH, handshakeTimeout: 15_000 });
     ctl = ws;
     report();
     let refused = false;
     ws.on('open', () => {
-      backoff = 1000;
+      backoff = backoffMs;
       lastPong = Date.now();
       everConnected = true;
       connectedSince = Date.now();
       lastError = null;
-      log.info(`connected to relay ${RELAY}`);
+      log.info(`connected to relay ${RELAY}${M ? ` as ${M}` : ''}`);
       report();
     });
     ws.on('message', (data) => {
@@ -110,6 +274,16 @@ export function startRelayClient({ relay, port, log, pingMs = PING_MS, silenceMs
       if (m?.t === 'open') openSession(m);
       else if (m?.t === 'cancel') closeSession(m.id);
       else if (m?.t === 'pong') { lastPong = Date.now(); report(); }
+      else if (m?.t === 'hello') {
+        relayVersion = String(m.relay ?? '').slice(0, 32) || null;
+        multi = m.multi === true;
+        isDefault = m.isDefault === true;
+        if (pairTags.length) sendCtl({ t: 'pair', tags: pairTags });
+        report();
+      } else if (m?.t === 'state') {
+        isDefault = m.isDefault === true;
+        report();
+      }
     });
     ws.on('pong', () => { lastPong = Date.now(); report(); });
     ws.on('unexpected-response', (_req, res) => {
@@ -125,12 +299,20 @@ export function startRelayClient({ relay, port, log, pingMs = PING_MS, silenceMs
     ws.on('close', (code) => {
       if (ctl === ws) ctl = null;
       if (disposed) return;
-      if (connectedSince !== null && !lastError) lastError = `relay connection closed (${code})`;
+      let wait = backoff;
+      if (code === 4000) {
+        // Replaced: retrying at once would kick the other connection out again, every second.
+        lastError = REPLACED_ERROR;
+        wait = Math.max(backoff, replacedRetryMs);
+        log.warn(`${REPLACED_ERROR}; retrying in ${Math.round(wait / 1000)}s`);
+      } else {
+        if (connectedSince !== null && !lastError) lastError = `relay connection closed (${code})`;
+        log.info(`relay connection closed (${code}); retrying in ${Math.round(wait / 1000)}s`);
+      }
       connectedSince = null;
       reconnects += 1;
-      log.info(`relay connection closed (${code}); retrying in ${Math.round(backoff / 1000)}s`);
-      retryTimer = setTimeout(connect, backoff);
-      backoff = Math.min(backoff * 2, 30_000);
+      retryTimer = setTimeout(connect, wait);
+      backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
       report();
     });
   }
@@ -162,7 +344,7 @@ export function startRelayClient({ relay, port, log, pingMs = PING_MS, silenceMs
     if (typeof origin === 'string' && origin) headers.Origin = origin.slice(0, 200);
     const s = {
       local: new WebSocket(LOCAL, { headers, perMessageDeflate: false }),
-      data: new WebSocket(`${RELAY}/agent/data?id=${encodeURIComponent(id)}`, { headers: AUTH, perMessageDeflate: false }),
+      data: new WebSocket(`${RELAY}/agent/data?id=${encodeURIComponent(id)}${DATA_SUFFIX}`, { headers: AUTH, perMessageDeflate: false }),
     };
     sessions.set(id, s);
     splice(s.local, s.data);
@@ -230,7 +412,28 @@ export function startRelayClient({ relay, port, log, pingMs = PING_MS, silenceMs
       const stale = open && silentMs > staleMs;
       const connected = open && !stale;
       const err = stale ? `relay not answering (no reply for ${Math.round(silentMs / 1000)} s)` : lastError;
-      return { configured: true, url: RELAY, connected, since: connected ? connectedSince : null, sessions: sessions.size, lastError: err, reconnects };
+      return {
+        configured: true,
+        url: RELAY,
+        connected,
+        since: connected ? connectedSince : null,
+        sessions: sessions.size,
+        lastError: err,
+        reconnects,
+        relayVersion,
+        multi,
+        isDefault,
+      };
+    },
+    /** The live pairing tags of this PC (≤3 valid ones are kept); sent now and again after every hello. */
+    setPairTags(tags) {
+      pairTags = Array.isArray(tags) ? [...new Set(tags.filter((t) => typeof t === 'string' && TAG_RE.test(t)))].slice(0, MAX_TAGS) : [];
+      if (!disposed) sendCtl({ t: 'pair', tags: pairTags });
+    },
+    /** Asks the relay to make this PC its default machine (answered by {t:"state"}); false when not connected. */
+    makeDefault() {
+      if (disposed) return false;
+      return sendCtl({ t: 'make-default' });
     },
     dispose() {
       disposed = true;

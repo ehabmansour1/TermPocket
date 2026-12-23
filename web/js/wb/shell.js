@@ -968,6 +968,16 @@ function createStateStore(source, conn) {
     // Changes made by other devices while this one was offline (or the first load failed).
     notifyChange(await reload(null), { device: '', self: false });
   }));
+  // The file services reconnected while /ws stayed up (they restarted): the document may have changed
+  // meanwhile, and patches that failed while they were away are sent again.
+  offs.push(conn.on('features.changed', async (p) => {
+    const features = p && Array.isArray(p.features) ? p.features : [];
+    if (!features.includes('workspace') || disposed) return;
+    if (pendingSet.size || pendingDel.size) send();
+    await ready;
+    if (disposed) return;
+    notifyChange(await reload(null), { device: '', self: false });
+  }));
   if (conn.online) connected = true;
 
   return {

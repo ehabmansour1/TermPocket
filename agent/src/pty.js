@@ -19,6 +19,14 @@ import { isDemo } from './demo.js';
 
 export { shellTitle };
 
+/**
+ * Output that rings the terminal bell: a BEL that is not just the end of an OSC string (`ESC ] … BEL`, used
+ * by shells to set the title). A BEL split across two chunks is accepted noise (a hint, not a guarantee).
+ */
+function hasBell(d) {
+  return d.includes('\x07') && d.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '').includes('\x07');
+}
+
 const BATCH_MS = 16;
 const DEFAULT_COLS = 120;
 const DEFAULT_ROWS = 30;
@@ -76,6 +84,7 @@ export function createPtyManager({ config, log, registry, spawn = nodePty.spawn,
     exited: s.exited,
     exitCode: s.exitCode,
     mirror: s.mirror ? { windowId: s.mirror.windowId } : null,
+    attention: s.attention === true,
   });
 
   const list = () => [...sessions.values()].map(toJson);
@@ -113,6 +122,8 @@ export function createPtyManager({ config, log, registry, spawn = nodePty.spawn,
       exitCode: meta.exitCode ?? null,
       mirror: null,
       mirrorHint: meta.mirrorWindowId || null,
+      /** The terminal rang the bell (BEL outside an OSC string) since the last input (D16). */
+      attention: false,
       pending: '',
       flushTimer: null,
       attached: new Set(),
@@ -326,6 +337,10 @@ export function createPtyManager({ config, log, registry, spawn = nodePty.spawn,
   }
 
   function onData(s, d) {
+    if (!s.attention && hasBell(d)) {
+      s.attention = true;
+      emitChanged();
+    }
     s.pending += d;
     if (!s.flushTimer) s.flushTimer = setTimeout(() => flush(s), BATCH_MS);
   }
@@ -480,6 +495,10 @@ export function createPtyManager({ config, log, registry, spawn = nodePty.spawn,
     if (s.exited) throw new Error('session has exited');
     if (!transport) throw new Error('terminal host is reconnecting; try again in a moment');
     transport.send('input', { sid: s.id, d });
+    if (s.attention) {
+      s.attention = false;
+      emitChanged();
+    }
     return true;
   }
 

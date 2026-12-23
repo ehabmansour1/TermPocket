@@ -159,10 +159,41 @@ function parsePort(value, source) {
   return n;
 }
 
-function writeJsonAtomic(file, obj) {
+/** Error codes of a rename that an antivirus or indexer holding the target briefly can cause (Windows). */
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const RENAME_RETRIES = 3;
+const RENAME_RETRY_MS = 100;
+
+/** Blocks the thread for `ms` (a short, rare wait inside a synchronous write). */
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Writes `obj` as pretty-printed JSON to `file` atomically: a temp file with mode 0600 next to it, then a
+ * rename over the target. The rename is retried up to 3 times, 100 ms apart, on EPERM / EBUSY / EACCES
+ * (Windows: an antivirus or indexer holding the target briefly). The temp file is removed on failure.
+ */
+export function writeJsonAtomic(file, obj) {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, file);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (err) {
+      if (attempt < RENAME_RETRIES && RENAME_RETRY_CODES.has(err.code)) {
+        sleepSync(RENAME_RETRY_MS);
+        continue;
+      }
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        /* best effort */
+      }
+      throw err;
+    }
+  }
 }
 
 /**

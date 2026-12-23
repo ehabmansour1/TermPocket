@@ -1,6 +1,7 @@
 // WebSocket client for the agent's phone socket (/ws) — PROTOCOL §3 / §4.
 //
-//  * First frame is always {"t":"req","id":1,"m":"auth","p":{token, client:"pwa", device?}}.
+//  * First frame is always {"t":"req","id":1,"m":"auth","p":{token, client, device?}} (client "pwa", or
+//    "desktop" from the desktop app).
 //  * Request/response correlation with per-request timeouts (ids restart at 1 per socket).
 //  * Failed responses become RpcError with the frame's `code`/`data` (PROTOCOL §10.5, E_CONFLICT …).
 //  * Server events are re-emitted under their own name (e.g. 'pty.data'); `features.changed` also
@@ -11,7 +12,9 @@
 //    opened in TermPocket, no VS Code) — maps the extension's methods onto the native fs.* calls.
 //
 // Local events:  'status' (status, detail) · 'ready' ({info, reconnect}) · 'down' ·
-//                'unauthorized' ({reason}) · 'binary' (ArrayBuffer) · 'evt' (name, payload)
+//                'closed' ({code, reason}: every socket close, after 'down'; also kept as conn.lastClose) ·
+//                'unauthorized' ({reason: 'not paired'|'bad token'|'revoked'|'legacy off'}) ·
+//                'binary' (ArrayBuffer) · 'evt' (name, payload)
 
 export class Emitter {
   #handlers = new Map();
@@ -75,6 +78,26 @@ const BACKOFF_MAX = 15000;
 const RATE_LIMIT_DELAY = 60000;
 const CONNECT_TIMEOUT = 15000;
 const IDLE_PROBE_AFTER = 40000;
+// After a refused auth the PC closes the socket with 4401 and a reason ("revoked", "legacy pairing
+// turned off", "bad token"): wait this long for that close before giving up on it.
+const AUTH_CLOSE_GRACE = 2000;
+
+/**
+ * The reason of an 'unauthorized' event from the close reason of a 4401 (PROTOCOL §10.13): the PC
+ * revoked this device, or turned legacy pairing off; anything else is a rejected token.
+ */
+export function unauthorizedReason(closeReason) {
+  const r = String(closeReason || '').trim().toLowerCase();
+  if (r === 'revoked') return 'revoked';
+  if (r === 'legacy pairing turned off') return 'legacy off';
+  return 'bad token';
+}
+
+const UNAUTHORIZED_DETAIL = {
+  revoked: 'This device was removed from the PC',
+  'legacy off': 'Legacy pairing was turned off on the PC',
+  'bad token': 'Pairing token rejected',
+};
 
 export function defaultSocketUrl() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -137,14 +160,18 @@ function baseName(p) {
 
 export class Conn extends Emitter {
   /**
-   * @param {{ getToken: () => string|null, url?: string, device?: string }} opts
+   * @param {{ getToken: () => string|null, url?: string, device?: string, client?: string }} opts
    *   device: this device's display name, sent with auth ("Unsaved changes from <device>").
+   *   client: the client kind sent with auth ('pwa', or 'desktop' from the desktop app).
    */
-  constructor({ getToken, url = defaultSocketUrl(), device = '' }) {
+  constructor({ getToken, url = defaultSocketUrl(), device = '', client = 'pwa' }) {
     super();
     this.url = url;
     this.getToken = getToken;
     this.device = typeof device === 'string' ? device.trim().slice(0, 64) : '';
+    this.client = typeof client === 'string' && client.trim() ? client.trim().slice(0, 40) : 'pwa';
+    /** {code, reason, at} of the last socket close, or null. */
+    this.lastClose = null;
     this.status = STATUS.IDLE;
     this.detail = '';
     /** Result of the last successful auth (hostname, version, features…). */
@@ -162,6 +189,8 @@ export class Conn extends Emitter {
     this._lastRx = 0;
     this._probing = false;
     this._authRejected = false;
+    /** ms to wait for the PC's 4401 close (and its reason) after a refused auth. */
+    this.authCloseGrace = AUTH_CLOSE_GRACE;
 
     this._livenessTimer = setInterval(() => this._checkLiveness(), 10000);
     document.addEventListener('visibilitychange', () => {
@@ -296,7 +325,7 @@ export class Conn extends Emitter {
     ws.onopen = () => {
       if (this._ws !== ws) return;
       this._setStatus(STATUS.AUTH);
-      const auth = this.device ? { token, client: 'pwa', device: this.device } : { token, client: 'pwa' };
+      const auth = this.device ? { token, client: this.client, device: this.device } : { token, client: this.client };
       this._rawRequest(ws, 'auth', auth, 12000).then((info) => {
         if (this._ws !== ws) return;
         clearTimeout(this._connectTimer);
@@ -308,9 +337,13 @@ export class Conn extends Emitter {
       }).catch((err) => {
         if (this._ws !== ws) return;
         if (err instanceof RpcError) {
-          // "bad token" — the agent closes with 4401 right after; don't retry.
+          // "bad token" — the agent closes with 4401 right after; don't retry. Wait briefly for that
+          // close: its reason says why ("legacy pairing turned off" while the answer says "bad token").
           this._authRejected = true;
-          this._drop(ws, err.message, 1000);
+          clearTimeout(this._connectTimer);
+          this._connectTimer = setTimeout(() => {
+            if (this._ws === ws) this._drop(ws, err.message, 1000);
+          }, this.authCloseGrace);
         } else {
           this._drop(ws, err.message);
         }
@@ -378,12 +411,16 @@ export class Conn extends Emitter {
     }
   }
 
-  /** Forcefully abandon a socket and run the close logic immediately. */
+  /**
+   * Forcefully abandon a socket and run the close logic immediately. The close is reported as 4401
+   * after a refused auth, 1000 for stop(), else 1006 (no answer / timeout).
+   */
   _drop(ws, reason, code = 4000) {
     if (ws !== this._ws) return;
     ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
     try { ws.close(code, String(reason).slice(0, 100)); } catch { /* ignore */ }
-    this._onClose(ws, this._authRejected ? 4401 : 1006, reason);
+    const reported = this._authRejected ? 4401 : reason === 'stopped' ? 1000 : 1006;
+    this._onClose(ws, reported, reason);
   }
 
   _onClose(ws, code, reason) {
@@ -397,11 +434,18 @@ export class Conn extends Emitter {
     }
     this._pending.clear();
     if (wasOnline) this.emit('down');
+    const closed = {
+      code: Number.isFinite(code) ? code : 1006,
+      reason: typeof reason === 'string' ? reason : String(reason ?? ''),
+    };
+    this.lastClose = { ...closed, at: Date.now() };
+    this.emit('closed', closed);
 
     if (code === 4401 || this._authRejected) {
       this._stopped = true;
-      this._setStatus(STATUS.UNAUTHORIZED, 'Pairing token rejected');
-      this.emit('unauthorized', { reason: 'bad token' });
+      const why = unauthorizedReason(closed.reason);
+      this._setStatus(STATUS.UNAUTHORIZED, UNAUTHORIZED_DETAIL[why]);
+      this.emit('unauthorized', { reason: why });
       return;
     }
     if (this._stopped) return;

@@ -532,6 +532,53 @@ describe('POST /status/selftest', () => {
   });
 });
 
+describe('POST /status/selftest with a machine id (relay 1.1: several PCs on one relay)', () => {
+  test('the public steps ask for this PC: /healthz?m= (online wins over pcOnline) and /ws?m=', async () => {
+    const agent = makeAgent();
+    const port = await agent.start();
+    const machineId = '01TESTMACHINE0000000000000';
+    const seen = { healthz: null, ws: null };
+    const pub = http.createServer((req, res) => {
+      seen.healthz = req.url;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      // A 1.1 relay: `online` is this machine; `pcOnline` (the default machine) must not be what counts.
+      res.end(JSON.stringify({ ok: true, relay: '1.1.0', multi: true, online: true, pcOnline: false }));
+    });
+    const { WebSocketServer } = await import('ws');
+    const wss = new WebSocketServer({ server: pub, path: '/ws' });
+    wss.on('connection', (client, req) => {
+      seen.ws = req.url;
+      const local = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+        headers: { 'X-Forwarded-For': '203.0.113.51', 'X-TermPocket-Via': 'relay', Host: `127.0.0.1:${port}`, Origin: req.headers.origin },
+      });
+      const queue = [];
+      client.on('message', (d, bin) => (local.readyState === WebSocket.OPEN ? local.send(d, { binary: bin }) : queue.push([d, bin])));
+      local.on('open', () => queue.splice(0).forEach(([d, bin]) => local.send(d, { binary: bin })));
+      local.on('message', (d, bin) => client.send(d, { binary: bin }));
+      local.on('close', () => client.close());
+      client.on('close', () => local.close());
+      local.on('error', () => client.terminate());
+    });
+    await new Promise((r) => pub.listen(0, '127.0.0.1', r));
+    const pubUrl = `http://127.0.0.1:${pub.address().port}`;
+    agent.config.allowedHosts = [pubUrl];
+    agent.config.publicUrl = pubUrl;
+    agent.config.machineId = machineId;
+    agent.monitor.relayConfigured = true;
+    try {
+      const r = await request(port, { method: 'POST', pathname: '/status/selftest', headers: { 'X-TermPocket-Monitor': '1' } });
+      const out = JSON.parse(r.text);
+      assert.equal(out.ok, true, r.text);
+      assert.equal(seen.healthz, `/healthz?m=${machineId}`);
+      assert.equal(seen.ws, `/ws?m=${machineId}`);
+    } finally {
+      wss.close();
+      await new Promise((r) => pub.close(r));
+      await agent.stop();
+    }
+  });
+});
+
 describe('log ring, redaction and status hooks', () => {
   test('ring keeps the last 200 lines and redacts secrets and pairing links', () => {
     const ring = createLogRing(200);
@@ -548,6 +595,23 @@ describe('log ring, redaction and status hooks', () => {
     assert.equal(e[e.length - 2].msg, 'open http://x/#token=[redacted] now');
     assert.equal(e[e.length - 2].level, 'WARN');
     assert.equal(e[e.length - 1].msg, '{"token":"[redacted]","other":1}');
+  });
+
+  test('redactSecrets: device tokens and #pair= links (M3)', () => {
+    // A device token may end in "-" or "_" (base64url): still redacted.
+    const tok = `d_0123456789ABCDEFGHJKMNPQRS.${'a'.repeat(42)}-`;
+    assert.equal(redactSecrets(`auth with ${tok} ok`), 'auth with [redacted] ok');
+    assert.equal(redactSecrets(`${tok}`), '[redacted]');
+    assert.equal(redactSecrets(JSON.stringify({ m: `x ${tok}` })), JSON.stringify({ m: 'x [redacted]' }));
+    assert.equal(redactSecrets('scan https://pc.example.com/?m=01ABCDEFGH#pair=7KQ2MX9PDA now'), 'scan https://pc.example.com/?m=01ABCDEFGH#pair=[redacted] now');
+    assert.equal(redactSecrets('x&pair=7KQ2M-X9PDA&y=1'), 'x&pair=[redacted]&y=1');
+    assert.deepEqual(JSON.parse(redactSecrets(JSON.stringify({ m: 'see "https://h/#pair=ABCDEFGHJK"' }))), { m: 'see "https://h/#pair=[redacted]"' });
+    // A machine id or a device id alone is not a secret.
+    assert.equal(redactSecrets('device d_0123456789ABCDEFGHJKMNPQRS revoked'), 'device d_0123456789ABCDEFGHJKMNPQRS revoked');
+    // The ring applies the same patterns.
+    const ring = createLogRing(10);
+    ring.push('INFO ', 'pairing', `link https://pc.example.com/#pair=ABCDE12345 token ${tok}`);
+    assert.equal(ring.entries()[0].msg, 'link https://pc.example.com/#pair=[redacted] token [redacted]');
   });
 
   test('redactSecrets handles query tokens and bearer credentials', () => {

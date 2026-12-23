@@ -1,0 +1,758 @@
+// The PCs card and "Continue where you left off" of the desktop app's Welcome page (M3 spec §8.1).
+//
+//   PCs       every saved PC except the window's own (This PC is listed in windows of another PC):
+//             status dot (online · checking · offline · rejected · not checked), route badge
+//             (Tailscale / relay / address), "offline since 12:40"; Open, Remove (also removes this
+//             computer from that PC's devices when it can be reached), Pair again
+//   Add a PC  by pairing code: the relay's address (or the PC's Tailscale name, or a pasted pairing
+//             link) and the code → pair.exchange → the PC asks its user → token in the keychain;
+//             Advanced: the M2 form (address + token) for PCs without pairing codes
+//   Continue  folders of all PCs that are open on another device or have terminals running;
+//             an offline PC's cached folders greyed under "DESKTOP-PC is offline since 12:40"
+//
+// PCs are checked with short probe sockets (routes.js, D20): when the card is shown, on window
+// focus and every 60 s while it is visible, at most two at a time, never a PC whose pairing was
+// rejected (until it is paired again). Everything OS-level goes through `bridge` (workbench.js).
+// Remote strings are rendered as text only (h() children); tokens never leave memory.
+
+import { h, setChildren } from '../ui.js';
+import { ci } from './base.js';
+import { folderName } from './folders.js';
+import {
+  MACHINE_RE, pickRoute, tryRoute, routeVerdict, filterRoutes, relayHealth, httpOrigin, routeWsUrl,
+  cacheGet, cachePut, cacheDrop, trimRecent, mergeContinue, offlineText,
+} from '../routes.js';
+import { normalizeCode, formatCode, parsePairLink, pairSocketUrl, exchangeCode } from '../pairing-client.js';
+
+const REFRESH_MS = 60000;
+const MIN_REFRESH_GAP_MS = 10000;
+const MAX_PARALLEL = 2;
+// A typed address that refused the saved pairing (another PC may have that address now, or an M2
+// entry points at a relay that serves another PC): each probe there is a failed auth on that PC's
+// limiter (10 per 10 minutes locks this network out), so such a PC is checked at most this often.
+const MANUAL_REJECTED_PAUSE_MS = 15 * 60 * 1000;
+const CONTINUE_MAX = 6;
+const LOCAL_ID = 'local';
+
+const errText = (err) => (err && err.message) || String(err || 'Unknown error');
+const capital = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+const hostOf = (url) => { try { return new URL(url).host; } catch { return String(url || ''); } };
+const cleanName = (s) => String(s || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 64);
+const isLocalEntry = (m) => !!m && (m.local === true || m.id === LOCAL_ID);
+const featuresOf = (info) => (info && Array.isArray(info.features) ? info.features : []);
+
+function button(label, { primary = false, disabled = false, title, icon, onClick, type = 'button' } = {}) {
+  return h('button', {
+    type, class: ['wb-btn', primary ? 'primary' : 'secondary', 'small'], disabled, title: title || null,
+    onClick: (e) => { if (!e.currentTarget.disabled && onClick) onClick(e); },
+  }, icon ? ci(icon) : null, icon ? ' ' : null, label);
+}
+
+/** Routes of a machine_connect answer (`routes`, else the M2 `wsUrl`). */
+function routesOf(r) {
+  if (r && Array.isArray(r.routes) && r.routes.length) return r.routes;
+  return r && typeof r.wsUrl === 'string' && r.wsUrl ? [{ kind: 'manual', wsUrl: r.wsUrl }] : [];
+}
+
+/** A short text for the failures of a probe. */
+function failureText(failed) {
+  const f = (Array.isArray(failed) ? failed : []).find((x) => x && x.reason === 'old-relay')
+    || (Array.isArray(failed) ? failed : []).find((x) => x && x.reason === 'wrong-pc')
+    || (Array.isArray(failed) ? failed : [])[0];
+  if (!f) return '';
+  if (f.reason === 'old-relay') return 'Your relay is older than 1.1 and serves another PC: update the relay (docs/relay.md).';
+  if (f.reason === 'wrong-pc') return `Another PC answered at that address (${f.detail || 'wrong PC'}).`;
+  if (f.reason === 'unknown-pc') return 'The relay has not seen this PC yet.';
+  return f.detail ? capital(String(f.detail)) : '';
+}
+
+/** The text for a failed pairing (PairError codes of pairing-client.js). */
+function pairErrorText(err, origin) {
+  const msg = String((err && err.message) || '');
+  switch (err && err.code) {
+    case 'E_PAIR':
+      return /already used/i.test(msg) ? `${capital(msg)}.`.replace(/\.\.$/, '.') : 'That code is wrong or has expired. Make a new one on the PC (tray › Pair a device…).';
+    case 'E_DENIED':
+      return /nobody answered/i.test(msg)
+        ? 'Nobody answered on the PC within 2 minutes. Try again, and press Allow on that PC.'
+        : 'The PC did not allow this computer.';
+    case 'E_UNKNOWNCODE':
+      return 'No PC on that relay is showing this code. Check the code, or make a new one on the PC (tray › Pair a device…).';
+    case 'E_OLDPC':
+      return 'That PC runs an older TermPocket without pairing codes. Update it, or use Advanced.';
+    case 'E_NOROUTE':
+      return `Could not reach ${hostOf(origin)}. Check the address, and that your relay (or the PC) is online.`;
+    case 'E_OFFLINE':
+      return 'That PC is offline. Start TermPocket on it (or wake it), then try again.';
+    case 'E_BUSY':
+      return msg ? `${capital(msg)}.`.replace(/\.\.$/, '.') : 'Too many pairing requests are waiting on the PC: answer them there first.';
+    case 'E_BADPARAM':
+      return `The PC refused the request (${msg || 'invalid parameter'}).`;
+    case 'E_TIMEOUT':
+      return 'The PC did not answer in time. Try again.';
+    default:
+      return errText(err);
+  }
+}
+
+/**
+ * createPcs({wb, bridge, onChange?}) → {card(), continueRows(), continueData(), refresh(), startAdd(prefill?),
+ *   repair(id), setOwnRecent(list), relayCandidates(), useSameRelay(id), dispose()}
+ * bridge (workbench.js): machine {id, name, local}, deviceName, deviceId, status(), machinesList(),
+ *   machineSave(input), machineDelete(id), machineConnect(id, {probe}), openWindow(id, ws?),
+ *   forgetRemote(id), relayShare(id), relaySet(p), repaired?(id).
+ * onChange() is called when the list, the probes or Continue changed (the Welcome page re-renders
+ * its Continue section and This PC card; card() itself updates in place).
+ */
+export function createPcs({ wb, bridge, onChange = () => {} } = {}) {
+  let all = null;            // every saved machine (machines_list), null = not loaded
+  let shown = null;          // the ones this card lists
+  let listError = '';
+  const states = new Map();  // id → {status, routeKind, lastSeen, detail, recent}
+  let ownRecent = null;
+  let add = null;            // the open Add form: {prefill, phase, el, ...}
+  let offer = null;          // {id, name}: "Use the same relay on this PC"
+  let relayBusy = false;
+  let disposed = false;
+  let lastRefresh = 0;
+  const queue = [];
+  const probing = new Set();
+
+  const listSlot = h('div', { class: 'tpw-pcs-list' });
+  const addSlot = h('div', { class: 'tpw-add' });
+  const cardNode = h('section', { class: ['tpw-card', 'tpw-pcs-card'] }, h('h2', null, 'PCs'), listSlot, addSlot);
+
+  const deviceName = () => cleanName(bridge.deviceName) || 'Computer';
+  const ownMachineId = () => {
+    const st = typeof bridge.status === 'function' ? bridge.status() : null;
+    return st && typeof st.machineId === 'string' && st.machineId ? st.machineId : null;
+  };
+  const relayOff = () => {
+    const st = typeof bridge.status === 'function' ? bridge.status() : null;
+    if (!st || st.engine !== 'running') return false;
+    const s = st.relay && st.relay.state;
+    return !s || s === 'off';
+  };
+  const findSaved = (id) => (all || []).find((m) => m && m.id === id) || null;
+  const nameOf = (m) => (m && (m.name || hostOf(m.url))) || 'PC';
+  const stateOf = (id) => {
+    if (!states.has(id)) states.set(id, { status: 'unchecked', routeKind: null, lastSeen: null, detail: '', recent: null });
+    return states.get(id);
+  };
+  const isShown = () => cardNode.isConnected && cardNode.getClientRects().length > 0;
+  function run(p) {
+    Promise.resolve(p).catch((err) => wb.notify(errText(err), { severity: 'error' }));
+  }
+  function changed() {
+    if (disposed) return;
+    renderList();
+    try { onChange(); } catch (err) { console.warn('[termpocket] pcs onChange', err); }
+  }
+
+  /* -------------------------------------------------------------- the list */
+  async function loadList() {
+    try {
+      const list = await bridge.machinesList();
+      all = (Array.isArray(list) ? list : []).filter((m) => m && typeof m.id === 'string');
+      const own = bridge.machine.id;
+      shown = all.filter((m) => m.id !== own && !(bridge.machine.local && isLocalEntry(m)));
+      shown.sort((a, b) => (isLocalEntry(b) ? 1 : 0) - (isLocalEntry(a) ? 1 : 0));
+      listError = '';
+      for (const id of [...states.keys()]) if (!shown.some((m) => m.id === id)) states.delete(id);
+    } catch (err) {
+      all = all || [];
+      shown = shown || [];
+      listError = errText(err);
+    }
+    changed();
+  }
+
+  function routeBadge(m, kind) {
+    if (isLocalEntry(m)) return 'this PC';
+    if (kind === 'tailscale') return 'Tailscale';
+    if (kind === 'relay') return 'relay';
+    if (kind === 'manual') return 'address';
+    const r = m.routes && typeof m.routes === 'object' ? m.routes : {};
+    if (r.tailscale) return 'Tailscale';
+    if (r.relay) return 'relay';
+    return r.manual || m.url ? 'address' : '';
+  }
+
+  function pcRow(m) {
+    const st = stateOf(m.id);
+    const cached = cacheGet(m.id) || {};
+    const local = isLocalEntry(m);
+    const name = nameOf(m);
+    const status = cached.rejected && !local ? 'rejected' : st.status;
+    const kind = st.routeKind || cached.route || null;
+    const badge = routeBadge(m, kind);
+    let sub;
+    if (status === 'rejected') sub = st.detail === 'revoked' ? `${name} removed this computer — Pair again` : 'Pairing rejected — Pair again';
+    else if (status === 'offline') sub = offlineText(name, st.lastSeen || cached.lastSeen || null);
+    else if (status === 'online') {
+      if (local) sub = 'this computer';
+      else if (kind === 'relay') sub = 'via relay';
+      else if (kind === 'tailscale') sub = 'over Tailscale';
+      else sub = hostOf(m.routes && m.routes.manual ? m.routes.manual : m.url);
+    } else if (status === 'connecting') sub = 'checking…';
+    else sub = 'not checked yet';
+    const dotTitle = { online: 'online', connecting: 'checking', offline: 'offline', rejected: 'pairing rejected', unchecked: 'not checked' }[status] || status;
+    return h('li', { class: 'tpw-pcrow' },
+      h('button', {
+        type: 'button', class: 'tpw-pc', title: `Open ${name} in a new window${st.detail && status === 'offline' ? `\n${st.detail}` : ''}`,
+        onClick: () => run(bridge.openWindow(m.id)),
+      },
+      h('span', { class: ['tpw-dot', `st-${status}`], title: dotTitle, 'aria-label': dotTitle }),
+      ci(local ? 'vm' : 'remote'),
+      h('span', { class: 'tpw-entry-text' },
+        h('span', { class: 'tpw-entry-label' }, name, badge ? h('span', { class: ['tpw-route', kind ? `rt-${kind}` : null] }, badge) : null),
+        h('span', { class: ['tpw-entry-sub', status === 'rejected' && 'tpw-sub-err'] }, sub))),
+      status === 'rejected' && !local
+        ? h('button', { type: 'button', class: ['wb-btn', 'secondary', 'small', 'tpw-row-btn'], onClick: () => run(repair(m.id)) }, 'Pair again')
+        : null,
+      local ? null : h('button', {
+        type: 'button', class: 'tpw-icon-btn', title: `Remove ${name}`, 'aria-label': `Remove ${name}`,
+        onClick: () => run(removePc(m)),
+      }, ci('trash')));
+  }
+
+  function renderList() {
+    const nodes = [];
+    if (shown === null) nodes.push(h('p', { class: 'tpw-note' }, 'Loading…'));
+    else if (!shown.length && !add) nodes.push(h('p', { class: 'tpw-note' }, 'Other PCs with TermPocket can be opened in their own window. Add one with a pairing code from that PC (tray › Pair a device…).'));
+    if (listError) nodes.push(h('p', { class: ['tpw-result', 'tone-err'] }, listError));
+    if (shown && shown.length) nodes.push(h('ul', { class: 'tpw-pcs' }, shown.map(pcRow)));
+    const o = offer;
+    if (o && relayOff() && bridge.machine.local) {
+      nodes.push(h('div', { class: 'tpw-offer' },
+        h('p', null, `Use the same relay as ${o.name} on this PC? Then your other devices can reach this PC through the relay too.`),
+        h('div', { class: 'tpw-actions' },
+          button('Use the same relay on this PC', { primary: true, disabled: relayBusy, onClick: () => run(useSameRelay(o.id)) }),
+          button('Not now', { disabled: relayBusy, onClick: () => { offer = null; changed(); } }))));
+    }
+    setChildren(listSlot, nodes);
+  }
+
+  async function removePc(m) {
+    const name = nameOf(m);
+    const i = await wb.dialog({
+      message: `Remove “${name}”?`,
+      detail: `This computer is also removed from the devices of ${name} when it can be reached now, and the saved pairing is deleted from the keychain. Pair again to add it back.`,
+      buttons: ['Remove', 'Cancel'], type: 'warning', cancelId: 1,
+    });
+    if (i !== 0) return;
+    try { await bridge.forgetRemote(m.id); } catch { /* best effort */ }
+    try {
+      await bridge.machineDelete(m.id);
+      cacheDrop(m.id);
+      states.delete(m.id);
+      if (offer && offer.id === m.id) offer = null;
+    } catch (err) {
+      listError = errText(err);
+    }
+    await loadList();
+  }
+
+  /* -------------------------------------------------------------- probes (D20) */
+  function schedule(id) {
+    if (probing.has(id) || queue.includes(id)) return;
+    queue.push(id);
+    pump();
+  }
+  function pump() {
+    while (!disposed && probing.size < MAX_PARALLEL && queue.length) {
+      const id = queue.shift();
+      probing.add(id);
+      probeOne(id)
+        .catch((err) => console.warn('[termpocket] probe failed', errText(err)))
+        .finally(() => { probing.delete(id); pump(); });
+    }
+  }
+
+  /** A saved PC with a route besides its typed address (Tailscale, the relay; This PC itself). */
+  function hasNonManualRoute(m) {
+    if (isLocalEntry(m)) return true;
+    const r = m.routes && typeof m.routes === 'object' ? m.routes : {};
+    return !!(r.tailscale || r.relay);
+  }
+
+  async function probeOne(id) {
+    const m = (shown || []).find((x) => x.id === id);
+    if (!m || disposed) return;
+    const st = stateOf(id);
+    const cached = cacheGet(id) || {};
+    if (cached.rejected && !isLocalEntry(m)) { st.status = 'rejected'; changed(); return; }
+    const pausedAt = Number(cached.manualRejectedAt) || 0;
+    const manualPaused = pausedAt > 0 && Date.now() - pausedAt >= 0 && Date.now() - pausedAt < MANUAL_REJECTED_PAUSE_MS;
+    // Only a typed address, and it refused the pairing: "Pairing rejected — Pair again" (not cached
+    // as rejected: the address is not verified, D20; checked again after the pause).
+    const refusedAtAddress = () => {
+      st.status = 'rejected';
+      st.detail = 'address';
+      st.lastSeen = cached.lastSeen || null;
+      changed();
+    };
+    if (manualPaused && !hasNonManualRoute(m)) { refusedAtAddress(); return; }
+    if (st.status !== 'online') { st.status = 'connecting'; changed(); }
+    let r;
+    try {
+      r = await bridge.machineConnect(id, { probe: true });
+    } catch (err) {
+      st.status = 'offline';
+      st.detail = errText(err);
+      st.lastSeen = cached.lastSeen || null;
+      changed();
+      return;
+    }
+    const savedMid = typeof m.machineId === 'string' && MACHINE_RE.test(m.machineId) ? m.machineId : null;
+    const mid = r && typeof r.machineId === 'string' && MACHINE_RE.test(r.machineId) ? r.machineId : savedMid;
+    const raced = routesOf(r).filter((x) => !(manualPaused && x.kind === 'manual'));
+    if (!raced.length) { refusedAtAddress(); return; }
+    const res = await pickRoute(raced, {
+      token: r && r.token, device: deviceName(), machineId: mid, probe: true,
+      after: (call, info) => (featuresOf(info).includes('workspace') ? call('workspace.recent', { max: 20 }, 8000) : undefined),
+    });
+    if (disposed) return;
+    const verdict = routeVerdict(res);
+    // A typed address that refused the pairing is left out of the next probes for a while (the
+    // race can also be won by another route meanwhile: pickRoute reports the failures it saw).
+    const manualRefused = (res.failed || []).some((f) => f && f.manualRejected);
+    if (manualRefused) cachePut(id, { manualRejectedAt: Date.now() });
+    if (verdict === 'offline' && manualRefused && !hasNonManualRoute(m)) {
+      refusedAtAddress();
+      return;
+    }
+    if (verdict === 'ok') {
+      const now = Date.now();
+      st.status = 'online';
+      st.routeKind = res.route.kind;
+      st.lastSeen = now;
+      st.detail = '';
+      const patch = { lastSeen: now, route: res.route.kind, rejected: undefined };
+      if (res.route.kind === 'manual') patch.manualRejectedAt = undefined;
+      if (Array.isArray(res.value)) {
+        st.recent = trimRecent(res.value);
+        patch.recent = res.value;
+      }
+      cachePut(id, patch);
+    } else if (verdict === 'rejected' || verdict === 'revoked') {
+      st.status = 'rejected';
+      st.detail = verdict;
+      if (!isLocalEntry(m)) cachePut(id, { rejected: true });
+    } else {
+      st.status = 'offline';
+      st.detail = failureText(res.failed);
+      let seen = cached.lastSeen || null;
+      const relayRoute = routesOf(r).find((x) => x.kind === 'relay');
+      const relayOrigin = httpOrigin(m.routes && m.routes.relay) || (relayRoute ? httpOrigin(relayRoute.wsUrl) : null);
+      if (relayOrigin && mid) {
+        const health = await relayHealth(relayOrigin, mid);
+        if (health && health.lastSeen && (!seen || health.lastSeen > seen)) seen = health.lastSeen;
+      }
+      st.lastSeen = seen;
+    }
+    changed();
+  }
+
+  /** Check every listed PC again (at most every 10 s unless forced). */
+  async function refresh({ force = false } = {}) {
+    if (disposed) return;
+    if (!force && Date.now() - lastRefresh < MIN_REFRESH_GAP_MS) return;
+    lastRefresh = Date.now();
+    await loadList();
+    for (const m of shown || []) schedule(m.id);
+  }
+
+  const timer = setInterval(() => {
+    if (document.visibilityState === 'visible' && isShown()) refresh({ force: true });
+  }, REFRESH_MS);
+  const onFocus = () => { if (isShown()) refresh(); };
+  window.addEventListener('focus', onFocus);
+
+  /* -------------------------------------------------------------- Continue */
+  function continueData() {
+    const own = bridge.machine;
+    const sources = [{
+      pc: { id: own.id, name: own.name || 'This PC', local: !!own.local },
+      recent: ownRecent || [],
+      offline: false,
+      myDeviceId: typeof bridge.deviceId === 'string' && bridge.deviceId ? bridge.deviceId : null,
+    }];
+    for (const m of shown || []) {
+      const st = stateOf(m.id);
+      const cached = cacheGet(m.id) || {};
+      if (st.status === 'rejected' || (cached.rejected && !isLocalEntry(m))) continue;
+      const recent = st.recent || (Array.isArray(cached.recent) ? cached.recent : []);
+      if (!recent.length) continue;
+      sources.push({
+        pc: { id: m.id, name: nameOf(m), local: isLocalEntry(m) },
+        recent,
+        offline: st.status === 'offline',
+        myDeviceId: isLocalEntry(m) ? 'local' : (typeof m.deviceId === 'string' && m.deviceId ? m.deviceId : null),
+      });
+    }
+    return mergeContinue(sources, { myDevice: deviceName(), max: CONTINUE_MAX });
+  }
+
+  function lastSeenOf(id) {
+    const st = states.get(id);
+    return (st && st.lastSeen) || (cacheGet(id) || {}).lastSeen || null;
+  }
+
+  function continueRow(r, showPc) {
+    const label = r.name || folderName(r.path) || r.ws;
+    const pcName = r.pc.name || 'the PC';
+    const notes = [];
+    if (showPc) notes.push(r.pc.local && !bridge.machine.local ? `on ${pcName} (this PC)` : `on ${pcName}`);
+    if (r.others.length) notes.push(`open on ${r.others.join(', ')}`);
+    if (r.live) notes.push(`${r.live} terminal${r.live === 1 ? '' : 's'} running`);
+    if (r.attention) notes.push('needs attention');
+    return h('li', null, h('button', {
+      type: 'button',
+      class: ['tpw-pc', 'tpw-folder', r.offline && 'missing', r.offline && 'offline', r.attention && 'attention'],
+      title: r.offline ? `${pcName} is offline` : (r.path || label),
+      onClick: () => {
+        if (r.offline) wb.notify(`${pcName} is offline. Wake it (or start TermPocket on it) to continue.`, { severity: 'info' });
+        else run(bridge.openWindow(r.pc.id, r.ws));
+      },
+    },
+    ci(r.attention ? 'bell-dot' : 'folder'),
+    h('span', { class: 'tpw-entry-text' },
+      h('span', { class: 'tpw-entry-label' }, label),
+      r.path ? h('span', { class: 'tpw-entry-sub' }, r.path) : null,
+      notes.length ? h('span', { class: 'tpw-entry-sub tpw-folder-note' }, notes.join(' · ')) : null)));
+  }
+
+  /** The Continue rows (li nodes), offline PCs' rows under their "offline since" banner. */
+  function continueRows() {
+    const rows = continueData();
+    const pcsInvolved = new Set(rows.map((r) => r.pc.id));
+    const showPc = pcsInvolved.size > 1 || rows.some((r) => r.pc.id !== bridge.machine.id);
+    const nodes = [];
+    let bannerFor = null;
+    for (const r of rows) {
+      if (r.offline && r.pc.id !== bannerFor) {
+        bannerFor = r.pc.id;
+        nodes.push(h('li', { class: 'tpw-offline-banner' }, ci('debug-disconnect'), h('span', null, offlineText(r.pc.name, lastSeenOf(r.pc.id)))));
+      }
+      nodes.push(continueRow(r, showPc));
+    }
+    return nodes;
+  }
+
+  /* -------------------------------------------------------------- the same relay (D13) */
+  function relayCandidates() {
+    return (all || []).filter((m) => !isLocalEntry(m) && m.routes && m.routes.relay && !(cacheGet(m.id) || {}).rejected)
+      .map((m) => ({ id: m.id, name: nameOf(m) }));
+  }
+
+  async function useSameRelay(id) {
+    if (relayBusy) return;
+    const m = findSaved(id);
+    const name = m ? nameOf(m) : 'that PC';
+    const i = await wb.dialog({
+      message: `Use the same relay as ${name}?`,
+      detail: `This PC gets the relay's address and key from ${name} and connects to the relay as a second PC, so your other devices can reach it through the relay too. Phones paired before keep opening ${name}.`,
+      buttons: ['Use the Relay', 'Cancel'], type: 'info', cancelId: 1,
+    });
+    if (i !== 0) return;
+    relayBusy = true;
+    changed();
+    try {
+      const share = await bridge.relayShare(id);
+      if (!share || typeof share.url !== 'string' || typeof share.key !== 'string') throw new Error(`${name} did not send its relay settings.`);
+      const r = await bridge.relaySet({ url: share.url, key: share.key, default: false });
+      offer = null;
+      wb.notify(`This PC now uses the relay${r && r.version ? ` (version ${r.version})` : ''}.`, { severity: 'info', timeout: 8000 });
+    } catch (err) {
+      wb.notify(errText(err), { severity: 'error' }); // E_RELAY_OLD and E_RELAY are shown verbatim
+    } finally {
+      relayBusy = false;
+      changed();
+    }
+  }
+
+  /* -------------------------------------------------------------- Add a PC */
+  /** Revoke a device this computer just got but cannot keep (best effort, 3 s). */
+  function selfRevoke(origin, machineId, r) {
+    const url = routeWsUrl(origin, machineId);
+    if (!url || !r || typeof r.token !== 'string' || typeof r.deviceId !== 'string') return Promise.resolve();
+    return tryRoute(url, {
+      token: r.token, device: deviceName(), machineId, probe: true, timeoutMs: 3000,
+      after: (call) => call('devices.revoke', { id: r.deviceId }, 3000),
+    }).catch(() => {});
+  }
+
+  /** Is `origin` a relay (its /healthz names a relay version)? */
+  async function isRelay(origin, machineId) {
+    const health = await relayHealth(origin, machineId, { timeoutMs: 4000 });
+    return !!(health && health.relay);
+  }
+
+  function startAdd(prefill = {}) {
+    const p = prefill && typeof prefill === 'object' ? prefill : {};
+    if (add && add.phase === 'waiting') { add.el.scrollIntoView({ block: 'nearest' }); return; }
+    add = {
+      phase: 'form',
+      prefill: {
+        origin: typeof p.origin === 'string' ? p.origin : '',
+        machineId: typeof p.machineId === 'string' && MACHINE_RE.test(p.machineId) ? p.machineId : null,
+        repairId: typeof p.repairId === 'string' ? p.repairId : null,
+        name: typeof p.name === 'string' ? p.name : '',
+        code: typeof p.code === 'string' ? p.code : '',
+      },
+    };
+    renderAdd();
+    changed();
+    requestAnimationFrame(() => {
+      if (!add || !add.el || !add.el.isConnected) return;
+      add.el.scrollIntoView({ block: 'nearest' });
+      (add.prefill.origin ? add.codeInput : add.addrInput).focus();
+    });
+  }
+
+  function closeAdd() {
+    if (add) {
+      add.cancelled = true;
+      // Closing the exchange socket ends a waiting request: the PC mints nothing (PROTOCOL §10.13).
+      if (add.abort) add.abort.abort();
+    }
+    add = null;
+    renderAdd();
+    changed();
+  }
+
+  function renderAdd() {
+    if (!add) {
+      setChildren(addSlot, h('div', { class: 'tpw-actions' }, button('Add a PC…', { icon: 'add', onClick: () => startAdd() })));
+      return;
+    }
+    const session = add;
+    const repairing = !!session.prefill.repairId;
+    const addr = h('input', {
+      type: 'text', class: 'tpw-input', autocomplete: 'off', spellcheck: false, 'aria-label': 'Address',
+      placeholder: 'Address of your relay or the PC\'s Tailscale name — or paste the pairing link',
+    });
+    addr.value = session.prefill.origin || '';
+    addr.spellcheck = false; // h() skips `false` props
+    const code = h('input', {
+      type: 'text', class: ['tpw-input', 'tpw-code'], autocomplete: 'off', spellcheck: false, autocapitalize: 'characters',
+      maxlength: '300', placeholder: 'Pairing code (XXXXX-XXXXX)', 'aria-label': 'Pairing code',
+    });
+    code.spellcheck = false;
+    code.value = session.prefill.code ? (formatCode(normalizeCode(session.prefill.code) || '') || '') : '';
+    let linkMachine = session.prefill.machineId;
+    /** A pasted pairing link fills both fields. */
+    const takeLink = (input) => {
+      const text = input.value.trim();
+      if (!/#pair=|[?&]m=/i.test(text)) return;
+      const link = parsePairLink(text);
+      if (!link || !link.origin) return;
+      addr.value = link.origin;
+      if (link.code) {
+        const c = normalizeCode(link.code);
+        if (c) code.value = formatCode(c);
+      }
+      if (link.machineId) linkMachine = link.machineId;
+    };
+    addr.addEventListener('input', () => takeLink(addr));
+    code.addEventListener('input', () => takeLink(code));
+    const status = h('p', { class: ['tpw-result', 'tone-err'], hidden: true });
+    const waiting = h('div', { class: 'tpw-waiting', hidden: true }, ci('loading', { cls: 'tpw-spin' }), h('span', null, ''));
+    const submit = h('button', { type: 'submit', class: ['wb-btn', 'primary', 'small'] }, repairing ? 'Pair Again' : 'Pair');
+    const cancel = button('Cancel', { onClick: () => closeAdd() });
+    const showError = (text, focus) => {
+      status.textContent = text;
+      status.hidden = !text;
+      if (focus) focus.focus();
+    };
+    const setPhase = (phase, text = '') => {
+      session.phase = phase;
+      const busy = phase !== 'form';
+      addr.disabled = busy;
+      code.disabled = busy;
+      submit.disabled = busy;
+      waiting.hidden = !busy;
+      waiting.lastChild.textContent = text;
+    };
+
+    async function pair() {
+      if (session.phase !== 'form') return;
+      showError('');
+      const link = parsePairLink(addr.value.trim());
+      if (!link || !link.origin) { showError('Enter the address of your relay or the PC\'s Tailscale name.', addr); return; }
+      const c = normalizeCode(code.value) || (link.code ? normalizeCode(link.code) : null);
+      if (!c) { showError('Enter the pairing code shown on the PC (XXXXX-XXXXX).', code); return; }
+      const origin = link.origin;
+      const hint = (link.machineId && MACHINE_RE.test(link.machineId) ? link.machineId : null) || linkMachine || null;
+      const own = ownMachineId();
+      if (hint && own && hint === own) { showError('That is this PC: make the code on the other PC.'); return; }
+      setPhase('waiting', `Connecting to ${hostOf(origin)}…`);
+      let r;
+      try {
+        const url = await pairSocketUrl(origin, { machineId: hint, code: c });
+        session.abort = typeof AbortController === 'function' ? new AbortController() : null;
+        r = await exchangeCode({
+          url, code: c, name: deviceName(), kind: 'computer', client: 'desktop',
+          signal: session.abort ? session.abort.signal : undefined,
+          onWaiting: (w) => {
+            if (add !== session) return;
+            const pc = w && typeof w.pc === 'string' && w.pc ? cleanName(w.pc) : 'the PC';
+            waiting.lastChild.textContent = `Waiting for approval on ${pc}… Press Allow on that PC.`;
+          },
+        });
+      } catch (err) {
+        if (add !== session) return;
+        setPhase('form');
+        showError(pairErrorText(err, origin));
+        return;
+      }
+      const mid = r && typeof r.machineId === 'string' && MACHINE_RE.test(r.machineId) ? r.machineId : null;
+      if (add !== session || session.cancelled) { selfRevoke(origin, mid, r); return; }
+      waiting.lastChild.textContent = 'Saving the pairing…';
+      try {
+        await finishPair(session, origin, r, mid);
+      } catch (err) {
+        if (add !== session) return;
+        setPhase('form');
+        showError(errText(err));
+      }
+    }
+
+    const form = h('form', { class: 'tpw-form', onSubmit: (e) => { e.preventDefault(); run(pair()); } },
+      h('div', { class: 'tpw-sub-h' }, repairing ? `Pair again with ${session.prefill.name || 'the PC'}` : 'Add a PC'),
+      addr, code, status, waiting,
+      h('div', { class: 'tpw-actions' }, submit, cancel),
+      h('p', { class: 'tpw-note' }, 'On the other PC: TermPocket tray › Pair a device… shows the code. That PC asks before this computer is added; the pairing is kept in this computer\'s keychain.'));
+    session.el = form;
+    session.addrInput = addr;
+    session.codeInput = code;
+    // Advanced sits outside the pairing form: Enter in its fields must not start a pairing.
+    setChildren(addSlot, form, repairing ? null : advancedForm());
+  }
+
+  async function finishPair(session, origin, r, mid) {
+    const own = ownMachineId();
+    const fail = async (text) => { await selfRevoke(origin, mid, r); throw new Error(text); };
+    if (!r || typeof r.token !== 'string' || typeof r.deviceId !== 'string') throw new Error('The PC sent an incomplete pairing.');
+    if (mid && own && mid === own) await fail('That is this PC: make the code on the other PC.');
+    const repairId = session.prefill.repairId;
+    const saved = repairId ? findSaved(repairId) : null;
+    const pcName = cleanName(r.name) || hostOf(origin);
+    if (repairId && session.prefill.machineId && mid && mid !== session.prefill.machineId) {
+      await fail(`That code is from ${pcName}, not from ${session.prefill.name || 'the PC you are pairing again'}. Make the code on that PC.`);
+    }
+    const routes = filterRoutes(r.routes, { usedOrigin: origin, saved: saved && saved.routes ? saved.routes : null });
+    const o = httpOrigin(origin);
+    if (o && routes.relay !== o && routes.tailscale !== o) {
+      if (await isRelay(o, mid)) routes.relay = o;
+      else routes.manual = o;
+    }
+    const input = { name: pcName, routes, deviceId: r.deviceId, token: r.token };
+    if (mid) input.machineId = mid;
+    if (repairId) input.id = repairId;
+    let savedNow;
+    try {
+      savedNow = await bridge.machineSave(input);
+    } catch (err) {
+      const text = errText(err);
+      await fail(/keychain/i.test(text)
+        ? `This computer could not store the pairing (keychain): ${text}`
+        : `This computer could not save ${pcName}: ${text}`);
+    }
+    const id = savedNow && typeof savedNow.id === 'string' ? savedNow.id : repairId;
+    if (add === session) add = null;
+    renderAdd();
+    if (id) {
+      // pairedAt: windows of that PC waiting on a rejected pairing reconnect (workbench.js, storage event)
+      cachePut(id, { lastSeen: Date.now(), rejected: undefined, manualRejectedAt: undefined, pairedAt: Date.now() });
+      states.delete(id);
+    }
+    if (repairId && typeof bridge.repaired === 'function') {
+      try { bridge.repaired(repairId); } catch (err) { console.warn('[termpocket] repaired hook', err); }
+    }
+    wb.notify(repairId ? `${pcName} is paired again.` : `${pcName} was added. Its window opens now.`, { severity: 'info', timeout: 5000 });
+    if (bridge.machine.local && relayOff() && routes.relay && id) offer = { id, name: pcName };
+    await refresh({ force: true });
+    if (id) run(bridge.openWindow(id));
+  }
+
+  /** Advanced: the M2 form (address + the PC's pairing token) for PCs without pairing codes. */
+  function advancedForm() {
+    const name = h('input', { type: 'text', class: 'tpw-input', placeholder: 'Name (e.g. Office PC)', autocomplete: 'off', spellcheck: false });
+    const url = h('input', { type: 'text', class: 'tpw-input', placeholder: 'Address, e.g. https://pc.example.com', autocomplete: 'off', spellcheck: false });
+    const token = h('input', { type: 'password', class: 'tpw-input', placeholder: 'Pairing token', autocomplete: 'off' });
+    const err = h('p', { class: ['tpw-result', 'tone-err'], hidden: true });
+    const say = (text, focus) => { err.textContent = text; err.hidden = !text; if (focus) focus.focus(); };
+    const save = async () => {
+      const link = parsePairLink(url.value.trim());
+      const base = link && link.origin ? link.origin : null;
+      if (!base) { say('Enter the PC’s address (http:// or https://).', url); return; }
+      if (!token.value.trim()) { say('Enter the pairing token of that PC.', token); return; }
+      try {
+        const saved = await bridge.machineSave({ name: cleanName(name.value) || hostOf(base), url: base, token: token.value.trim() });
+        token.value = '';
+        if (saved && typeof saved.id === 'string') {
+          cachePut(saved.id, { rejected: undefined, manualRejectedAt: undefined, pairedAt: Date.now() });
+          states.delete(saved.id);
+        }
+        add = null;
+        renderAdd();
+        await refresh({ force: true });
+      } catch (e) {
+        say(errText(e));
+      }
+    };
+    const box = h('div', { class: 'tpw-form' },
+      h('p', { class: 'tpw-note' }, 'For a PC with an older TermPocket (no pairing codes): its address and the token from its pairing page.'),
+      name, url, token, err,
+      h('div', { class: 'tpw-actions' }, button('Save', { onClick: () => run(save()) })),
+      h('p', { class: 'tpw-note' }, 'The token is kept in the system keychain, never in a plain file.'));
+    for (const input of [name, url, token]) {
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); run(save()); } });
+    }
+    return h('details', { class: 'tpw-adv' }, h('summary', null, 'Advanced: address and token'), box);
+  }
+
+  /** Pair a saved PC again (its pairing was rejected or revoked): Add, prefilled, keeping its entry. */
+  async function repair(id) {
+    if (!all) await loadList();
+    const m = findSaved(id);
+    if (!m) { wb.notify('That PC is not saved any more: add it again.', { severity: 'warning' }); startAdd(); return; }
+    const r = m.routes && typeof m.routes === 'object' ? m.routes : {};
+    startAdd({
+      origin: httpOrigin(r.relay) || httpOrigin(r.tailscale) || httpOrigin(r.manual) || httpOrigin(m.url) || '',
+      machineId: m.machineId || null,
+      repairId: m.id,
+      name: nameOf(m),
+    });
+  }
+
+  /* -------------------------------------------------------------- API */
+  renderList();
+  renderAdd();
+  // Only the list here (relay offers, cached Continue rows): the probes start when the Welcome page
+  // is shown (refresh() from welcome.js), so a folder window with editors opens no extra sockets.
+  loadList();
+
+  return {
+    card: () => cardNode,
+    continueRows,
+    continueData,
+    refresh,
+    startAdd,
+    repair: (id) => run(repair(id)),
+    setOwnRecent(list) {
+      ownRecent = Array.isArray(list) ? list : null;
+      try { onChange(); } catch (err) { console.warn('[termpocket] pcs onChange', err); }
+    },
+    relayCandidates,
+    useSameRelay: (id) => run(useSameRelay(id)),
+    dispose() {
+      disposed = true;
+      clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      queue.length = 0;
+    },
+  };
+}

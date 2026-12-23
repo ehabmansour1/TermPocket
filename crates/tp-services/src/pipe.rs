@@ -18,8 +18,8 @@ use crate::auth::{client_proof, ct_eq, new_nonce, server_proof, valid_nonce};
 use crate::error::{SvcError, SvcResult};
 use crate::ptylinks::{valid_pty_id, PtyLinks};
 use crate::rpc;
-use crate::svccore::{to_line, Caller, Core};
-use crate::util::{lock, str_of};
+use crate::svccore::{to_line, touch_recent, Caller, Core};
+use crate::util::{is_id_byte, lock, str_of};
 use crate::workspace::valid_ws;
 
 /// The whole handshake must finish within this time.
@@ -34,6 +34,8 @@ const MAX_INFLIGHT: usize = 64;
 const FEATURES: [&str; 5] = ["fs", "git", "workspace", "state", "buffer"];
 /// A client id is at most this long.
 const CLIENT_ID_MAX: usize = 32;
+/// A `pty.attention` op lists at most this many terminals.
+const ATTENTION_MAX: usize = 1000;
 
 /// Per client of a link: (calls in flight, the client closed meanwhile).
 type ClientCalls = HashMap<String, (usize, bool)>;
@@ -198,7 +200,9 @@ where
         clients: Arc::default(),
     };
     read_loop(&ctx, &mut reader).await;
-    core.remove_link(link);
+    if core.remove_link(link) {
+        touch_recent(&core);
+    }
     core.log(&format!("engine link {link} closed"));
 }
 
@@ -344,7 +348,7 @@ fn on_message(ctx: &LinkCtx, msg: &Value) {
         "call" => on_call(ctx, msg),
         "client.closed" => on_client_closed(ctx, msg),
         "engine" => on_engine(&ctx.core, msg),
-        "pty.link" | "pty.unlink" | "pty.live" => on_pty(&ctx.core, msg),
+        "pty.link" | "pty.unlink" | "pty.live" | "pty.attention" => on_pty(&ctx.core, msg),
         _ => {}
     }
 }
@@ -391,12 +395,16 @@ fn begin_call(clients: &Mutex<ClientCalls>, who: &str) {
 
 /// A call ended. The call joined a room after it succeeded, so a client that closed meanwhile,
 /// or a link that went away meanwhile, leaves again (no member stays behind for good).
-fn end_call(core: &Core, link: u64, clients: &Mutex<ClientCalls>, who: &str) {
+fn end_call(core: &Arc<Core>, link: u64, clients: &Mutex<ClientCalls>, who: &str) {
+    let mut removed = false;
     if !who.is_empty() && finish_call(clients, who) {
-        lock(&core.rooms).leave_client(link, who);
+        removed |= lock(&core.rooms).leave_client(link, who);
     }
     if !core.has_link(link) {
-        lock(&core.rooms).drop_link(link);
+        removed |= lock(&core.rooms).drop_link(link);
+    }
+    if removed {
+        touch_recent(core);
     }
 }
 
@@ -452,7 +460,10 @@ fn on_client_closed(ctx: &LinkCtx, msg: &Value) {
     if let Some(entry) = lock(&ctx.clients).get_mut(&id) {
         entry.1 = true;
     }
-    lock(&ctx.core.rooms).leave_client(ctx.link, &id);
+    let removed = lock(&ctx.core.rooms).leave_client(ctx.link, &id);
+    if removed {
+        touch_recent(&ctx.core);
+    }
 }
 
 /// The engine's client id ("c12"), cut to [`CLIENT_ID_MAX`] characters.
@@ -464,39 +475,68 @@ fn on_engine(core: &Core, msg: &Value) {
     core.set_engine(str_of(msg, "hostname"), str_of(msg, "machineId"));
 }
 
-/// `pty.link`, `pty.unlink` and `pty.live`, applied in order (they are rare and small).
-fn on_pty(core: &Core, msg: &Value) {
+/// `pty.link`, `pty.unlink`, `pty.live` and `pty.attention`, applied in order (they are rare and
+/// small). A change of the links or of the attention set is a presence change for Recent.
+fn on_pty(core: &Arc<Core>, msg: &Value) {
     let saved = {
         let mut links = lock(&core.ptylinks);
         match str_of(msg, "op") {
             "pty.link" => pty_link(&mut links, msg),
             "pty.unlink" => links.unlink(str_of(msg, "id")),
             "pty.live" => pty_live(&mut links, msg),
-            _ => Ok(()),
+            "pty.attention" => Ok(pty_attention(&mut links, msg)),
+            _ => Ok(false),
         }
     };
-    if let Err(line) = saved {
-        core.log(&line);
+    let changed = match saved {
+        Ok(changed) => changed,
+        // Only a change is saved: it happened in memory even though the file was not written.
+        Err(line) => {
+            core.log(&line);
+            true
+        }
+    };
+    if changed {
+        touch_recent(core);
     }
 }
 
-fn pty_link(links: &mut PtyLinks, msg: &Value) -> Result<(), String> {
+fn pty_link(links: &mut PtyLinks, msg: &Value) -> Result<bool, String> {
     let id = str_of(msg, "id");
     let ws = str_of(msg, "ws");
     let created_at = msg.get("createdAt").and_then(Value::as_u64);
     let Some(created_at) = created_at else {
-        return Ok(());
+        return Ok(false);
     };
     if !valid_pty_id(id) || !valid_ws(ws) {
-        return Ok(());
+        return Ok(false);
     }
     links.link(id, ws, created_at)
 }
 
+/// The complete set of terminals that need attention: an array of at most [`ATTENTION_MAX`]
+/// valid pty ids, else the op is ignored. True when the set changed.
+fn pty_attention(links: &mut PtyLinks, msg: &Value) -> bool {
+    let Some(list) = msg.get("ids").and_then(Value::as_array) else {
+        return false;
+    };
+    if list.len() > ATTENTION_MAX {
+        return false;
+    }
+    let mut ids = Vec::with_capacity(list.len());
+    for item in list {
+        match item.as_str() {
+            Some(id) if valid_pty_id(id) => ids.push(id.to_string()),
+            _ => return false,
+        }
+    }
+    links.set_attention(ids)
+}
+
 /// The engine's live terminals; ignored unless `sessions` is an array.
-fn pty_live(links: &mut PtyLinks, msg: &Value) -> Result<(), String> {
+fn pty_live(links: &mut PtyLinks, msg: &Value) -> Result<bool, String> {
     let Some(sessions) = msg.get("sessions").and_then(Value::as_array) else {
-        return Ok(());
+        return Ok(false);
     };
     let mut live = Vec::with_capacity(sessions.len());
     for session in sessions {
@@ -512,10 +552,11 @@ fn pty_live(links: &mut PtyLinks, msg: &Value) -> Result<(), String> {
 /// The caller of a forwarded call, from the engine's `client`.
 fn caller_from(core: &Core, link: u64, client: &Value) -> Caller {
     let id = client_id(client);
-    let mut via = "direct";
-    if str_of(client, "via") == "relay" {
-        via = "relay";
-    }
+    let via = match str_of(client, "via") {
+        "relay" => "relay",
+        "tailscale" => "tailscale",
+        _ => "direct",
+    };
     let local = client.get("local").and_then(Value::as_bool) == Some(true);
     let device = device_name(core, client, via, local);
     Caller {
@@ -523,8 +564,19 @@ fn caller_from(core: &Core, link: u64, client: &Value) -> Caller {
         client: id,
         via: via.to_string(),
         device,
+        device_id: device_id_of(client),
         local,
     }
+}
+
+/// The engine's `deviceId` ("local", "legacy", "d_…"): `^[A-Za-z0-9_-]{1,64}$`, else "".
+fn device_id_of(client: &Value) -> String {
+    let id = str_of(client, "deviceId");
+    let valid = (1..=64).contains(&id.len()) && id.bytes().all(is_id_byte);
+    if !valid {
+        return String::new();
+    }
+    id.to_string()
 }
 
 /// The name other devices see: the client's own, the PC's for a local one, else a generic one.
@@ -540,10 +592,11 @@ fn device_name(core: &Core, client: &Value, via: &str, local: bool) -> String {
         }
         return host;
     }
-    if via == "relay" {
-        return "a device via the relay".to_string();
+    match via {
+        "relay" => "a device via the relay".to_string(),
+        "tailscale" => "a device over Tailscale".to_string(),
+        _ => "another device".to_string(),
     }
-    "another device".to_string()
 }
 
 #[cfg(test)]
@@ -699,21 +752,108 @@ mod tests {
     #[test]
     fn callers_get_a_device_name() {
         let (core, base) = test_core("pipe-device");
-        let client = json!({"id": "c9", "device": " Phone ", "via": "relay"});
+        let phone = "d_0123456789ABCDEFGHJKMNPQRS";
+        let client = json!({"id": "c9", "device": " Phone ", "via": "relay", "deviceId": phone});
         let named = caller_from(&core, 3, &client);
         assert_eq!(named.device, "Phone");
         assert_eq!(named.via, "relay");
         assert_eq!(named.client, "c9");
-        let local = caller_from(&core, 3, &json!({"id": "c1", "local": true}));
+        assert_eq!(named.device_id, phone);
+        let client = json!({"id": "c1", "local": true, "deviceId": "local"});
+        let local = caller_from(&core, 3, &client);
         assert_eq!(local.device, "this PC");
+        assert_eq!(local.device_id, "local");
         core.set_engine("PC-1", "");
         let local = caller_from(&core, 3, &json!({"id": "c1", "local": true}));
         assert_eq!(local.device, "PC-1");
+        assert!(local.device_id.is_empty());
         let relay = caller_from(&core, 3, &json!({"id": "c2", "via": "relay"}));
         assert_eq!(relay.device, "a device via the relay");
-        let other = caller_from(&core, 3, &json!({"id": "c3"}));
+        let client = json!({"id": "c4", "via": "tailscale", "deviceId": "legacy"});
+        let tailnet = caller_from(&core, 3, &client);
+        assert_eq!(tailnet.via, "tailscale");
+        assert_eq!(tailnet.device, "a device over Tailscale");
+        assert_eq!(tailnet.device_id, "legacy");
+        let other = caller_from(&core, 3, &json!({"id": "c3", "via": "host"}));
         assert_eq!(other.device, "another device");
         assert_eq!(other.via, "direct");
+        for bad in [json!("x y"), json!(""), json!(7), json!("d".repeat(65))] {
+            let client = json!({"id": "c5", "deviceId": bad});
+            let caller = caller_from(&core, 3, &client);
+            assert!(caller.device_id.is_empty(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The `workspace.changed {reason:"recent"}` pushes received so far; with `want_one`, waits
+    /// up to 5 s for the first one.
+    fn presence_pushes(rx: &mut UnboundedReceiver<String>, want_one: bool) -> usize {
+        let mut n = 0;
+        for _ in 0..100 {
+            while let Ok(line) = rx.try_recv() {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                if frame["ev"] == "workspace.changed" && frame["p"]["reason"] == "recent" {
+                    n += 1;
+                }
+            }
+            if n > 0 || !want_one {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        n
+    }
+
+    #[test]
+    fn attention_and_presence_changes_reach_recent() {
+        let (core, base) = test_core("pipe-attention");
+        let ws = "0123456789abcdef";
+        let (tx, mut rx) = unbounded_channel::<String>();
+        let link = core.add_link(tx.clone());
+        let ctx = LinkCtx {
+            core: Arc::clone(&core),
+            link,
+            tx,
+            inflight: Arc::new(AtomicUsize::new(0)),
+            clients: Arc::default(),
+        };
+        let linked = json!({"op": "pty.link", "id": "p1", "ws": ws, "createdAt": 5});
+        on_message(&ctx, &linked);
+        assert_eq!(presence_pushes(&mut rx, true), 1);
+        let ids = json!({"op": "pty.attention", "ids": ["p1", "p7"]});
+        on_message(&ctx, &ids);
+        assert_eq!(lock(&core.ptylinks).attention_count(ws), 1);
+        assert_eq!(presence_pushes(&mut rx, true), 1);
+        // The same set again, or a malformed one, changes nothing.
+        on_message(&ctx, &ids);
+        let bad = [
+            json!({"op": "pty.attention", "ids": "p1"}),
+            json!({"op": "pty.attention", "ids": ["p1", "bad id"]}),
+            json!({"op": "pty.attention", "ids": ["p1", 3]}),
+            json!({"op": "pty.attention"}),
+        ];
+        for op in &bad {
+            on_message(&ctx, op);
+        }
+        let many: Vec<String> = (0..=ATTENTION_MAX).map(|i| format!("p{i}")).collect();
+        let too_many = json!({"op": "pty.attention", "ids": many});
+        on_message(&ctx, &too_many);
+        assert_eq!(lock(&core.ptylinks).attention_count(ws), 1);
+        std::thread::sleep(Duration::from_millis(1300));
+        assert_eq!(presence_pushes(&mut rx, false), 0);
+        let none = json!({"op": "pty.attention", "ids": []});
+        on_message(&ctx, &none);
+        assert_eq!(lock(&core.ptylinks).attention_count(ws), 0);
+        assert_eq!(presence_pushes(&mut rx, true), 1);
+        // A client that leaves its room is a presence change too.
+        lock(&core.rooms).join(ws, &Caller::test(link, "c1"));
+        let closed = json!({"op": "client.closed", "client": {"id": "c1"}});
+        on_message(&ctx, &closed);
+        assert_eq!(core.room_size(ws), 0);
+        assert_eq!(presence_pushes(&mut rx, true), 1);
+        on_message(&ctx, &closed);
+        std::thread::sleep(Duration::from_millis(1300));
+        assert_eq!(presence_pushes(&mut rx, false), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
 

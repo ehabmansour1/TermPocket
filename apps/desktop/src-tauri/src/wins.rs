@@ -63,6 +63,22 @@ fn latest(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window(&entry.label)
 }
 
+/// Whether an editor window of This PC has the focus (its in-window toast then answers pairing
+/// requests instead of a native dialog).
+pub fn local_window_focused(app: &AppHandle) -> bool {
+    let Some(host) = app.try_state::<Host>() else {
+        return false;
+    };
+    // Copy the labels: asking a window for its focus may wait for the main thread.
+    let labels: Vec<String> = {
+        let entries = lock(&host.windows);
+        let local = entries.iter().filter(|e| e.machine == LOCAL_ID);
+        local.map(|e| e.label.clone()).collect()
+    };
+    let mut windows = labels.iter().filter_map(|l| app.get_webview_window(l));
+    windows.any(|w| matches!(w.is_focused(), Ok(true)))
+}
+
 /// The boot script of an editor window. `device` is this PC's name (what other devices see).
 fn boot_script(machine: &str, ws: Option<&str>, device: &str) -> String {
     let boot = serde_json::json!({ "machineId": machine, "ws": ws, "device": device });

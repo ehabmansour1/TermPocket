@@ -499,7 +499,11 @@ describe('auth', () => {
     assert.equal(info.platform, process.platform);
     assert.equal(info.hostname, os.hostname());
     assert.equal(typeof info.user, 'string');
-    assert.deepEqual(info.features, ['pty', 'vscode', 'sys', 'screen', 'input']);
+    assert.deepEqual(info.features, ['pty', 'vscode', 'sys', 'screen', 'input', 'devices']);
+    // M3 (PROTOCOL.md §10.13): this PC itself, full scope, the routes it can be reached on.
+    assert.equal(info.deviceId, 'local');
+    assert.equal(info.scope, 'full');
+    assert.deepEqual(info.routes, []);
     await phone.close();
   });
 
@@ -512,7 +516,8 @@ describe('auth', () => {
     const again = await phone.request('auth', { token: config.token });
     assert.equal(again.clientId, info.clientId);
     assert.deepEqual(again.features, info.features);
-    assert.deepEqual(server.features(), ['pty', 'vscode', 'sys', 'screen', 'input'], 'no services set: unchanged');
+    assert.deepEqual(server.features(), ['pty', 'vscode', 'sys', 'screen', 'input', 'devices'], 'no services set: unchanged');
+    assert.equal(again.deviceId, 'local');
     await phone.close();
     await other.close();
   });

@@ -11,7 +11,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use termpocket_desktop_core::engine::HostStatus;
-use termpocket_desktop_core::machines::{self, Machine, MachineInput, TokenChange, LOCAL_ID};
+use termpocket_desktop_core::machines::{
+    self, Machine, MachineInput, RouteUrl, TokenChange, LOCAL_ID,
+};
 
 use crate::Host;
 
@@ -27,12 +29,18 @@ const NOT_READY: &str = "TermPocket is still starting: try again in a moment";
 const FOLDER_WAIT: Duration = Duration::from_secs(5);
 
 /// Where a window connects. The token stays in the window's memory.
+///
+/// `routes` lists every way to reach the PC in the order to try them (the window probes them);
+/// `wsUrl` is the first one (what M2 windows used). `machineId` is the PC's engine id, when known:
+/// the window keeps a route only when the PC answers with that id.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     ws_url: String,
+    routes: Vec<RouteUrl>,
     token: String,
     name: String,
+    machine_id: Option<String>,
 }
 
 /// The folder `folder_open` opened: its workspace id and name.
@@ -69,21 +77,34 @@ pub async fn machines_list(host: HostState<'_>) -> Result<Vec<Machine>, String> 
 }
 
 /// Adds or updates a PC; a token, if given, goes to the keychain (blank: forget it).
+///
+/// This PC's own machine id is refused ("That is this PC"). When the token cannot be stored, a PC
+/// this call added is removed again, so the window can give the fresh pairing back (self-revoke).
 #[tauri::command]
 pub async fn machine_save(host: HostState<'_>, machine: MachineInput) -> Result<Machine, String> {
     let change = machines::token_change(machine.token.as_deref())?;
+    let own = host.engine.status().machine_id;
     let _gate = host.machines_gate();
-    let saved = machines::save(&host.machines_file(), &machine)?;
+    let file = host.machines_file();
+    let before = machines::list(&file)?;
+    let saved = machines::save(&file, &machine, own.as_deref())?;
     let stored = match change {
         TokenChange::Keep => Ok(()),
         TokenChange::Set(token) => token_set(&saved.id, &token),
         TokenChange::Clear => token_delete(&saved.id),
     };
-    if let Err(e) = stored {
-        // The PC is saved either way; say why its token is not.
-        return Err(format!("Keychain error: {e}"));
+    let Err(e) = stored else {
+        return Ok(saved);
+    };
+    let added = !before.iter().any(|m| m.id == saved.id);
+    if added {
+        let removed = machines::remove(&file, &saved.id);
+        if let Err(undo) = removed {
+            host.log(&format!("keychain error, PC not removed: {undo}"));
+        }
     }
-    Ok(saved)
+    // An updated PC stays saved; say why its token is not.
+    Err(format!("Keychain error: {e}"))
 }
 
 /// Forgets a PC and its token.
@@ -95,9 +116,15 @@ pub async fn machine_delete(host: HostState<'_>, id: String) -> Result<(), Strin
     token_delete(&id)
 }
 
-/// `{wsUrl, token, name}` for a window's WebSocket. Also marks a saved PC as just used.
+/// `{wsUrl, routes, token, name, machineId}` for a window's WebSocket. Also marks a saved PC as
+/// just used, unless `probe` (Welcome's background status checks must not reorder the list or
+/// rewrite machines.json every minute).
 #[tauri::command]
-pub async fn machine_connect(host: HostState<'_>, id: String) -> Result<Connection, String> {
+pub async fn machine_connect(
+    host: HostState<'_>,
+    id: String,
+    probe: Option<bool>,
+) -> Result<Connection, String> {
     if id == LOCAL_ID {
         return local_connection(&host);
     }
@@ -110,27 +137,44 @@ pub async fn machine_connect(host: HostState<'_>, id: String) -> Result<Connecti
     let Some(token) = token_get(&id)? else {
         return Err(format!("No pairing token is saved for {}", machine.name));
     };
-    machines::touch(&file, &id, machines::now_ms())?;
+    let routes = machines::route_ws_urls(&machine)?;
+    let Some(first) = routes.first() else {
+        return Err(format!("No address is saved for {}", machine.name));
+    };
+    let ws_url = first.ws_url.clone();
+    if probe != Some(true) {
+        machines::touch(&file, &id, machines::now_ms())?;
+    }
     Ok(Connection {
-        ws_url: machines::ws_url(&machine.url)?,
+        ws_url,
+        routes,
         token,
         name: machine.name,
+        machine_id: machine.machine_id,
     })
 }
 
 /// This PC: the engine (or the legacy agent) on loopback, with the token from its config.json.
 fn local_connection(host: &Host) -> Result<Connection, String> {
+    let engine = host.engine.status();
     let mut config = machines::local_config(&host.paths.config_dir);
-    if let Some(port) = host.engine.status().port {
+    if let Some(port) = engine.port {
         config.port = port;
     }
     let Some(token) = config.token.clone() else {
         return Err(NOT_READY.into());
     };
+    let ws_url = config.ws_url();
+    let local = RouteUrl {
+        kind: LOCAL_ID.into(),
+        ws_url: ws_url.clone(),
+    };
     Ok(Connection {
-        ws_url: config.ws_url(),
+        ws_url,
+        routes: vec![local],
         token,
         name: host.pc_name().to_string(),
+        machine_id: engine.machine_id,
     })
 }
 

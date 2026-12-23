@@ -10,8 +10,8 @@
 //   host → engine  {"t":"hello","nonce":sn,"proof":HMAC(secret,"termpocket-svc\n"+cn+"\n"+sn),"protocol":1,"pid"}
 //   engine → host  {"op":"auth","proof":HMAC(secret,"termpocket-svcclient\n"+sn+"\n"+cn)}
 //   host → engine  {"t":"ready","protocol":1,"version","features","ptyWs":{"p3":{"ws","createdAt"}}}
-//   engine → host  {"id","op":"call","m","p","client":{id,via,name,device,local}}
-//                  {"op":"engine"|"client.closed"|"pty.link"|"pty.unlink"|"pty.live",…}
+//   engine → host  {"id","op":"call","m","p","client":{id,via,name,device,local,deviceId}}
+//                  {"op":"engine"|"client.closed"|"pty.link"|"pty.unlink"|"pty.live"|"pty.attention",…}
 //   host → engine  {"t":"res","id","ok","r"|"e","code"?,"data"?} · {"t":"evt","ev","p","to"?:[clientId]}
 //
 // The engine checks the host's proof first (an impostor on the pipe learns nothing); a wrong proof stops
@@ -71,15 +71,31 @@ export function wellFormedJson(text) {
   return text.replace(/(\\+)u[dD][89a-fA-F][0-9a-fA-F]{2}/g, (m, bs) => (bs.length % 2 === 1 ? `${bs}ufffd` : m));
 }
 
-/** The identity sent with every call (`client` of PROTOCOL.md §10.12); `client` may be absent (tests). */
+/** At most this many ids in one `pty.attention` notification. */
+const MAX_ATTENTION_IDS = 1000;
+
+/**
+ * The identity sent with every call (`client` of PROTOCOL.md §10.12); `client` may be absent (tests).
+ * `via` is relay | tailscale | direct; `deviceId` is "local", "legacy", "d_…" or "".
+ */
 function clientInfo(client) {
   return {
     id: typeof client?.id === 'string' ? client.id : '',
-    via: client?.via === 'relay' ? 'relay' : 'direct',
+    via: client?.via === 'relay' || client?.via === 'tailscale' ? client.via : 'direct',
     name: typeof client?.clientName === 'string' ? client.clientName : '',
     device: typeof client?.device === 'string' ? client.device : '',
     local: !!client?.local,
+    deviceId: typeof client?.deviceId === 'string' ? client.deviceId : '',
   };
+}
+
+/** Sorted ids of the sessions whose `attention` flag is set (≤ 1000). */
+function attentionIds(sessions) {
+  const ids = [];
+  for (const s of Array.isArray(sessions) ? sessions : []) {
+    if (s && s.attention === true && typeof s.id === 'string') ids.push(s.id);
+  }
+  return ids.sort().slice(0, MAX_ATTENTION_IDS);
 }
 
 /**
@@ -110,6 +126,16 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
   const ptyWs = new Map();
   /** Inflight counter for calls made without a phone client. */
   const internalClient = { id: '', via: 'direct', clientName: 'engine', device: '', local: true };
+  /** The last `pty.attention` set the host was told (joined ids), null = not sent on this connection. */
+  let attentionSent = null;
+
+  /** Tell the host which terminals rang the bell (the complete set) when it changed, or always (`force`). */
+  function sendAttention(sessions, force = false) {
+    const ids = attentionIds(sessions);
+    const key = ids.join('\n');
+    if (!force && key === attentionSent) return;
+    if (send({ op: 'pty.attention', ids })) attentionSent = key;
+  }
 
   const changed = () => {
     try {
@@ -181,6 +207,7 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
       if (wasOpen) {
         connected = false;
         since = null;
+        attentionSent = null;
         for (const [, entry] of [...pending]) entry.done(noSvc());
         pending.clear();
         // dispose() already reported the change (and nothing reconnects after it).
@@ -274,6 +301,8 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
           if (sock !== s || !connected || !pty || typeof pty.list !== 'function') return;
           const sessions = pty.list();
           send({ op: 'pty.live', sessions: sessions.filter((x) => !x.exited).map(({ id, createdAt }) => ({ id, createdAt })) });
+          // After every ready: the host keeps the attention set in memory only.
+          sendAttention(sessions, true);
           const byId = new Map(sessions.map((x) => [x.id, x]));
           for (const [id, e] of [...ptyWs]) {
             const x = byId.get(id);
@@ -374,6 +403,7 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
       const ids = new Set(p.sessions.map((x) => x?.id));
       // A terminal that left the list (killed, pruned) loses its link.
       for (const id of [...ptyWs.keys()]) if (!ids.has(id)) ptyWs.delete(id);
+      if (connected) sendAttention(p.sessions);
       return broadcast0(ev, { ...p, sessions: p.sessions.map(deco) });
     }
     if (ev === 'pty.exit' && p && typeof p.id === 'string') {

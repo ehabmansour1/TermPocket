@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{SvcError, SvcResult};
 use crate::params::{opt_bool, req_str};
-use crate::svccore::{Caller, Core};
+use crate::svccore::{touch_recent, Caller, Core};
 use crate::util::lock;
 use crate::workspace::valid_ws;
 use crate::{buffer, git, search, state, watch, workspace};
@@ -86,13 +86,16 @@ fn after_success(core: &Arc<Core>, m: &str, p: &Value, result: &Value, caller: &
     join_room(core, ws, caller);
 }
 
-/// Joins the room; the first member starts the watcher.
+/// Joins the room; a new member is a presence change, the first one starts the watcher.
 fn join_room(core: &Arc<Core>, ws: &str, caller: &Caller) {
     if !valid_ws(ws) {
         return;
     }
-    let was_empty = lock(&core.rooms).join(ws, caller);
-    if !was_empty {
+    let joined = lock(&core.rooms).join(ws, caller);
+    if joined.added {
+        touch_recent(core);
+    }
+    if !joined.first {
         return;
     }
     let Ok(w) = core.workspace_by_id(ws) else {

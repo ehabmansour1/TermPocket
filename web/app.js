@@ -4,7 +4,10 @@
 
 import { Conn, STATUS } from './js/conn.js';
 import { deviceName } from './js/device.js';
-import { captureTokenFromHash, getToken, clearToken, showPairScreen, isPairScreenOpen } from './js/pair.js';
+import {
+  captureFromHash, getToken, forgetToken, forgetDevice, currentMachine, phoneSocketUrl, maybeRememberMachine,
+  fallbackWithoutMachine, usingFallback, endFallback, deviceKind, showPairScreen, isPairScreenOpen,
+} from './js/pair.js';
 import { createVsState } from './js/vsstate.js';
 import { createTerminalsTab } from './js/terminals.js';
 import { createCodeTab } from './js/code.js';
@@ -52,9 +55,12 @@ syncViewport();
 
 /* ----------------------------------------------------------------- boot */
 
-const tokenFromLink = captureTokenFromHash();
-// `device` is this device's display name for other devices ("Unsaved changes from Phone").
-const conn = new Conn({ getToken, device: deviceName() });
+// #token= (old pairing link: stored at once) or #pair= (pairing code: exchanged before connecting).
+const fromLink = captureFromHash();
+const tokenFromLink = !!(fromLink && fromLink.token);
+// `device` is this device's display name for other devices ("Unsaved changes from Phone"). The socket
+// goes to /ws?m=<machine id> once this origin knows which PC it talks to (pair.js).
+const conn = new Conn({ getToken, url: phoneSocketUrl(), device: deviceName() });
 const vs = createVsState(conn);
 
 const app = {
@@ -218,6 +224,16 @@ conn.on('status', renderStatus);
 let announcePairing = tokenFromLink; // a fresh pairing link: confirm once the PC accepted it
 conn.on('ready', ({ info, reconnect }) => {
   renderStatus();
+  if (usingFallback() && info.machineId && info.machineId !== currentMachine()) {
+    // The 4503 fallback (/ws without m) reached another PC: go back to this PC's own address.
+    endFallback();
+    conn.stop();
+    conn.url = phoneSocketUrl();
+    conn.start();
+    return;
+  }
+  // The first auth without a known machine: an M3 PC gives its id; from now on /ws?m=<id>.
+  if (maybeRememberMachine(info)) conn.url = phoneSocketUrl();
   if (announcePairing) {
     announcePairing = false;
     toast(`Paired with ${info.hostname || 'your PC'}`, { type: 'ok' });
@@ -227,25 +243,58 @@ conn.on('ready', ({ info, reconnect }) => {
     conn.request('sys.info').then((si) => app.noteSysInfo(si)).catch(() => {});
   }
 });
-conn.on('unauthorized', ({ reason }) => {
-  renderStatus();
-  openPairing(reason === 'bad token' ? 'The PC rejected this pairing token. Pair again with the current link.' : undefined);
+// The PC still runs an older engine (relay legacy slot): /ws?m= gets 4503, so try /ws once (pair.js).
+conn.on('closed', (close) => {
+  if (!fallbackWithoutMachine(close)) return;
+  conn.url = phoneSocketUrl();
+  setTimeout(() => conn.reconnectNow(), 0);
 });
 
-function openPairing(error) {
+function unauthorizedText(reason) {
+  const self = deviceKind() === 'phone' ? 'This phone' : 'This browser';
+  if (reason === 'revoked') return `${self} was removed from the PC’s devices. Pair again.`;
+  if (reason === 'legacy off') return 'Legacy pairing was turned off on the PC. Pair again with a code.';
+  if (reason === 'bad token') return 'The PC rejected this pairing. Pair again with a code from your PC (TermPocket tray › Pair a device…).';
+  return undefined;
+}
+
+let forgetting = false; // Menu › Forget this device is revoking this device on the PC
+conn.on('unauthorized', ({ reason }) => {
+  if (forgetting) { renderStatus(); return; }
+  if (usingFallback()) {
+    // The 4503 fallback reached a PC that does not know this token: one failure, no more. Keep the
+    // token (this PC never rejected it) and wait for it on its own address again.
+    endFallback();
+    conn.url = phoneSocketUrl();
+    setTimeout(() => conn.start(), 0);
+    return;
+  }
+  renderStatus();
+  if (reason !== 'not paired') forgetToken(currentMachine());
+  openPairing(unauthorizedText(reason));
+});
+
+function openPairing(error, pair = null) {
   if (isPairScreenOpen()) return;
   showPairScreen({
     error,
+    pair,
+    // A #pair= link opened on a device that is already paired: it can go back to that pairing.
+    onCancel: pair && getToken() ? () => { conn.url = phoneSocketUrl(); conn.start(); } : null,
     onPaired: () => {
       announcePairing = true;
       conn.stop();
+      conn.url = phoneSocketUrl();
       conn.start();
     },
   });
 }
 
 renderStatus();
-if (getToken()) {
+if (fromLink && 'pair' in fromLink) {
+  // A #pair= link: exchange the code first (the PC asks its user), then connect with the new token.
+  openPairing(undefined, fromLink);
+} else if (getToken()) {
   conn.start();
 } else {
   openPairing();
@@ -268,6 +317,7 @@ function showMenu() {
     ['User', online ? info.user : '—'],
     ['Agent', info.version ? `v${info.version} · ${info.platform || ''}` : '—'],
     ['Address', location.host],
+    ['Pairing', online ? pairingLabel(info.deviceId) : '—'],
     ['App', `v${APP_VERSION}`],
   ];
   const s = sheet({
@@ -312,19 +362,37 @@ function showMenu() {
           onClick: async () => {
             const ok = await confirmDialog({
               title: 'Forget this device?',
-              message: 'The pairing token is removed from this phone. You’ll need the pairing link or QR code to connect again.',
+              message: 'The pairing is removed from this device (and from the PC’s devices when it is online). You’ll need a new pairing code to connect again.',
               confirmText: 'Forget', danger: true, iconName: 'unlink',
             });
             if (!ok) return;
             s.close();
-            conn.stop();
-            clearToken();
+            // A device paired by code removes itself from the PC's devices (best effort).
+            const own = conn.online && conn.info && typeof conn.info.deviceId === 'string' && conn.info.deviceId.startsWith('d_')
+              ? conn.info.deviceId : null;
+            forgetting = true; // the PC closes this socket with 4401 "revoked": not an error here
+            try {
+              if (own) await conn.request('devices.revoke', { id: own }, { timeout: 3000 }).catch(() => {});
+              conn.stop();
+              forgetDevice(currentMachine());
+            } finally {
+              forgetting = false;
+            }
             renderStatus();
             openPairing();
           },
         })),
-      h('p', { class: 'menu-foot' }, 'Your PC is reached over Tailscale; nothing passes through third-party servers.')),
+      h('p', { class: 'menu-foot' }, 'Your PC is reached over Tailscale or your own relay; nothing passes through third-party servers.')),
   });
+}
+
+/** The menu's "Pairing" row from the auth result's deviceId. */
+function pairingLabel(deviceId) {
+  if (typeof deviceId !== 'string') return 'pairing link';
+  if (deviceId.startsWith('d_')) return 'paired by code';
+  if (deviceId === 'legacy') return 'legacy pairing link';
+  if (deviceId === 'local') return 'this PC';
+  return deviceId;
 }
 
 /**

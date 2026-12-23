@@ -1,6 +1,6 @@
 {
   "name": "termpocket-desktop",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "TermPocket: one program for Windows and macOS that hosts your terminals for the phone app and opens a VS Code-like editor (Tauri 2).",
   "license": "MIT",
   "private": true,

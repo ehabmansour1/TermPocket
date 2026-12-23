@@ -21,6 +21,9 @@ type LinkMap = BTreeMap<String, (String, u64)>;
 
 pub struct PtyLinks {
     links: LinkMap,
+    /// Terminals that rang the bell since their last input (the engine's `pty.attention`; memory
+    /// only).
+    attention: HashSet<String>,
     file: PathBuf,
 }
 
@@ -34,25 +37,39 @@ impl PtyLinks {
             Ok(None) => {}
             Err(line) => warning = Some(line),
         }
-        (PtyLinks { links, file }, warning)
+        let loaded = PtyLinks {
+            links,
+            attention: HashSet::new(),
+            file,
+        };
+        (loaded, warning)
     }
 
-    pub fn link(&mut self, id: &str, ws: &str, created_at: u64) -> Result<(), String> {
+    /// Links a terminal to `ws`; `Ok(true)` when the links changed (an error means they changed
+    /// in memory but could not be saved).
+    pub fn link(&mut self, id: &str, ws: &str, created_at: u64) -> Result<bool, String> {
         let entry = (ws.to_string(), created_at);
+        if self.links.get(id) == Some(&entry) {
+            return Ok(false);
+        }
         self.links.insert(id.to_string(), entry);
         self.prune();
-        self.save()
+        self.save()?;
+        Ok(true)
     }
 
-    pub fn unlink(&mut self, id: &str) -> Result<(), String> {
+    /// Unlinks a terminal; `Ok(true)` when it was linked.
+    pub fn unlink(&mut self, id: &str) -> Result<bool, String> {
         if self.links.remove(id).is_none() {
-            return Ok(());
+            return Ok(false);
         }
-        self.save()
+        self.save()?;
+        Ok(true)
     }
 
-    /// The `pty.live` op: drops every link whose `(id, createdAt)` is not in `live`.
-    pub fn retain_live(&mut self, live: &[(String, u64)]) -> Result<(), String> {
+    /// The `pty.live` op: drops every link whose `(id, createdAt)` is not in `live`; `Ok(true)`
+    /// when one was dropped.
+    pub fn retain_live(&mut self, live: &[(String, u64)]) -> Result<bool, String> {
         let pairs = live.iter().map(|(id, at)| (id.as_str(), *at));
         let keep: HashSet<(&str, u64)> = pairs.collect();
         let mut stale = Vec::new();
@@ -62,12 +79,35 @@ impl PtyLinks {
             }
         }
         if stale.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         for id in &stale {
             self.links.remove(id);
         }
-        self.save()
+        self.save()?;
+        Ok(true)
+    }
+
+    /// The `pty.attention` op: the complete set of terminals that rang the bell. True when it
+    /// differs from the previous one.
+    pub fn set_attention(&mut self, ids: Vec<String>) -> bool {
+        let next: HashSet<String> = ids.into_iter().collect();
+        if next == self.attention {
+            return false;
+        }
+        self.attention = next;
+        true
+    }
+
+    /// The number of live terminals linked to `ws` that need attention.
+    pub fn attention_count(&self, ws: &str) -> usize {
+        let mut count = 0;
+        for (id, (w, _)) in &self.links {
+            if w == ws && self.attention.contains(id) {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// `{"p3": {"ws": …, "createdAt": …}}` (the `ptyWs` of the `ready` line).
@@ -145,12 +185,13 @@ mod tests {
         let file = temp_file("ptylinks-basic");
         let (mut links, warning) = PtyLinks::load(file.clone());
         assert!(warning.is_none());
-        links.link("p1", WS, 100).unwrap();
-        links.link("p2", WS, 200).unwrap();
-        links.link("p3", "fedcba9876543210", 300).unwrap();
+        assert!(links.link("p1", WS, 100).unwrap());
+        assert!(links.link("p2", WS, 200).unwrap());
+        assert!(links.link("p3", "fedcba9876543210", 300).unwrap());
+        assert!(!links.link("p3", "fedcba9876543210", 300).unwrap());
         assert_eq!(links.live_count(WS), 2);
-        links.unlink("p2").unwrap();
-        links.unlink("p-none").unwrap();
+        assert!(links.unlink("p2").unwrap());
+        assert!(!links.unlink("p-none").unwrap());
         let want = json!({
             "p1": {"ws": WS, "createdAt": 100},
             "p3": {"ws": "fedcba9876543210", "createdAt": 300},
@@ -169,9 +210,10 @@ mod tests {
         links.link("p2", WS, 200).unwrap();
         links.link("p3", WS, 300).unwrap();
         let live = vec![("p1".to_string(), 100), ("p2".to_string(), 999)];
-        links.retain_live(&live).unwrap();
+        assert!(links.retain_live(&live).unwrap());
         let want = json!({"p1": {"ws": WS, "createdAt": 100}});
         assert_eq!(links.snapshot(), want);
+        assert!(!links.retain_live(&live).unwrap());
         let (again, _) = PtyLinks::load(file.clone());
         assert_eq!(again.live_count(WS), 1);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
@@ -190,6 +232,31 @@ mod tests {
         assert!(!links.links.contains_key("p0"));
         assert!(links.links.contains_key("p1"));
         assert!(links.links.contains_key("new"));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn attention_counts_linked_terminals_only() {
+        let file = temp_file("ptylinks-attention");
+        let (mut links, _) = PtyLinks::load(file.clone());
+        links.link("p1", WS, 100).unwrap();
+        links.link("p2", WS, 200).unwrap();
+        links.link("p3", "fedcba9876543210", 300).unwrap();
+        assert_eq!(links.attention_count(WS), 0);
+        let ids = vec!["p1".to_string(), "p3".to_string(), "p9".to_string()];
+        assert!(links.set_attention(ids.clone()));
+        assert!(!links.set_attention(ids));
+        assert_eq!(links.attention_count(WS), 1);
+        assert_eq!(links.attention_count("fedcba9876543210"), 1);
+        assert_eq!(links.attention_count("0000000000000000"), 0);
+        links.unlink("p1").unwrap();
+        assert_eq!(links.attention_count(WS), 0);
+        // Memory only: neither the file nor the `ready` snapshot carries it.
+        let (again, _) = PtyLinks::load(file.clone());
+        assert_eq!(again.attention_count("fedcba9876543210"), 0);
+        assert!(links.snapshot()["p3"].get("attention").is_none());
+        assert!(links.set_attention(Vec::new()));
+        assert_eq!(links.attention_count("fedcba9876543210"), 0);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 

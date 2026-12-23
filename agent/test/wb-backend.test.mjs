@@ -176,7 +176,7 @@ test('wb-backend: events are filtered by ws', async () => {
   conn.emit('git.changed', { ws: WS, n: 4 });
   conn.emit('state.changed', { ws: WS, n: 5, keys: [] });
   conn.emit('buffer.changed', { ws: OTHER, n: 6 });
-  conn.emit('workspace.changed', { reason: 'recent', n: 7 }); // no ws: for everybody
+  conn.emit('workspace.changed', { reason: 'other', n: 7 }); // no ws (and not Recent): for everybody
   assert.deepEqual(seen, [['fs.changed', 2, WS], ['git.changed', 4, WS], ['state.changed', 5, WS], ['workspace.changed', 7, WS]]);
 
   // diagnostics.changed / editor.changed never fire for a folder
@@ -240,6 +240,41 @@ test('wb-backend: every (re)connect rejoins the folder with workspace.info', asy
   conn.emit('ready', { reconnect: true });
   await tick();
   assert.equal(conn.calls.filter((c) => c.m === 'workspace.info').length, 1, 'no rejoin after dispose');
+});
+
+test('wb-backend: features.changed with workspace rejoins the folder (the file services came back)', async () => {
+  const { conn, source } = folderSource({ 'workspace.info': { ...INFO, name: 'again' } });
+  source.start();
+  conn.emit('features.changed', { features: ['pty', 'fs'] }); // services gone: nothing to rejoin
+  await tick();
+  assert.equal(conn.calls.filter((c) => c.m === 'workspace.info').length, 0);
+  conn.emit('features.changed', { features: ['pty', 'fs', 'git', 'workspace', 'state', 'buffer'] });
+  await tick();
+  const joins = conn.calls.filter((c) => c.m === 'workspace.info');
+  assert.equal(joins.length, 1);
+  assert.deepEqual(joins[0].p, { ws: WS });
+  assert.equal(source.workspace.name, 'again');
+  source.dispose();
+  conn.emit('features.changed', { features: ['workspace'] });
+  await tick();
+  assert.equal(conn.calls.filter((c) => c.m === 'workspace.info').length, 1, 'no rejoin after dispose');
+  // A window without a folder has no room to rejoin.
+  const { conn: c2 } = folderSource({}, { info: null });
+  c2.emit('features.changed', { features: ['workspace'] });
+  await tick();
+  assert.equal(c2.calls.length, 0);
+});
+
+test('wb-backend: workspace.changed {reason:recent} without ws does not reach the folder\'s listeners', () => {
+  const { conn, source } = folderSource({});
+  const seen = [];
+  source.onEvent('workspace.changed', (p) => seen.push(p));
+  conn.emit('workspace.changed', { reason: 'recent' }); // presence / Recent of the PC: not this folder
+  conn.emit('workspace.changed', { reason: 'recent', n: 2 });
+  assert.equal(seen.length, 0);
+  conn.emit('workspace.changed', { ws: WS, reason: 'info', info: INFO, n: 3 });
+  conn.emit('workspace.changed', { ws: OTHER, reason: 'info', n: 4 });
+  assert.deepEqual(seen.map((p) => p.n), [3]);
 });
 
 test('wb-backend: the state member drives state.get / state.patch / state.changed of this folder', async () => {

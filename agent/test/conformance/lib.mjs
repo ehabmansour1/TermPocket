@@ -10,6 +10,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +23,9 @@ export const SVC_BIN = process.env.TERMPOCKET_TEST_SVC_BIN || '';
 export const SKIP = SVC_BIN ? false : 'set TERMPOCKET_TEST_SVC_BIN to the tp-svc binary (cargo build -p tp-services --bin tp-svc)';
 
 export const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'index.js');
+/** The relay (relay/server.js) the two-PC tests start; it needs its own node_modules (npm ci in relay/). */
+export const RELAY_SERVER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'relay', 'server.js');
+export const RELAY_AVAILABLE = fs.existsSync(path.join(path.dirname(RELAY_SERVER), 'node_modules', 'ws'));
 export const MACHINE_ID = '01CONFORMANCE000000000000A';
 export const SVC_FEATURES = ['fs', 'git', 'workspace', 'state', 'buffer'];
 export const IS_WIN = process.platform === 'win32';
@@ -216,10 +220,18 @@ async function spawnSvc(home, data, gitEnv, onChild = () => {}) {
 }
 
 /** Write a test config.json (the agent's field names; tp-svc reads `machineId` from it). */
-function writeConfig(home, token) {
+function writeConfig(home, token, machineId = MACHINE_ID) {
   fs.writeFileSync(
     path.join(home, 'config.json'),
-    `${JSON.stringify({ port: 0, host: '127.0.0.1', token, machineId: MACHINE_ID, defaultShell: IS_WIN ? 'cmd.exe' : '/bin/sh' }, null, 2)}\n`,
+    `${JSON.stringify({ port: 0, host: '127.0.0.1', token, machineId, defaultShell: IS_WIN ? 'cmd.exe' : '/bin/sh' }, null, 2)}\n`,
+  );
+}
+
+/** Write relay.json: {url, key} plus `"default": false` when `mayDefault === false`. */
+function writeRelayJson(home, { url, key, mayDefault = true }) {
+  fs.writeFileSync(
+    path.join(home, 'relay.json'),
+    `${JSON.stringify({ url, key, ...(mayDefault === false ? { default: false } : {}) }, null, 2)}\n`,
   );
 }
 
@@ -272,10 +284,12 @@ export async function closeAll() {
 
 /**
  * Start tp-svc and the engine on fresh temp folders.
- * @param {{ptyHost?: boolean}} [opts] ptyHost: run a real (detached) PTY host on a test pipe, so terminals
- *   survive an engine restart; it is shut down by close().
+ * @param {{ptyHost?: boolean, machineId?: string, relay?: {url: string, key: string, mayDefault?: boolean}}} [opts]
+ *   ptyHost: run a real (detached) PTY host on a test pipe, so terminals survive an engine restart; it is
+ *   shut down by close(). machineId: this stack's id in config.json (default MACHINE_ID). relay: write
+ *   relay.json so the engine registers with that relay (a test relay from startRelay(), never a real one).
  */
-export async function startStack({ ptyHost = false } = {}) {
+export async function startStack({ ptyHost = false, machineId = MACHINE_ID, relay = null } = {}) {
   if (!SVC_BIN) throw new Error('TERMPOCKET_TEST_SVC_BIN is not set');
   if (!fs.existsSync(SVC_BIN)) throw new Error(`TERMPOCKET_TEST_SVC_BIN does not exist: ${SVC_BIN}`);
   const base = fs.mkdtempSync(path.join(REAL_TMP, 'tp-conf-'));
@@ -284,7 +298,8 @@ export async function startStack({ ptyHost = false } = {}) {
   const work = path.join(base, 'work');
   for (const d of [home, data, work]) fs.mkdirSync(d, { recursive: true });
   const token = crypto.randomBytes(32).toString('base64url');
-  writeConfig(home, token);
+  writeConfig(home, token, machineId);
+  if (relay) writeRelayJson(home, relay);
   const gitEnv = makeGitEnv(base);
   const ptyPipe = testPtyPipe();
   const engineExtra = { ...gitEnv, ...(ptyHost ? { TERMPOCKET_PTYHOST: '', TERMPOCKET_PTYHOST_PIPE: ptyPipe, TERMPOCKET_PTYHOST_SPAWN: 'node' } : {}) };
@@ -296,7 +311,7 @@ export async function startStack({ ptyHost = false } = {}) {
     /** A folder for the test's own workspaces (outside the data dir). */
     work,
     token,
-    machineId: MACHINE_ID,
+    machineId,
     gitEnv,
     svc: null,
     engine: null,
@@ -310,6 +325,21 @@ export async function startStack({ ptyHost = false } = {}) {
     get svcLog() {
       return stack.svc ? stack.svc.stderr() : '';
     },
+    /** The parsed stdout lines of the current engine (managed mode: ready, relay, pair.request, …). */
+    get lines() {
+      return stack.engine ? stack.engine.lines : [];
+    },
+  };
+
+  /** Writes one JSON line to the current engine's stdin (managed control lines such as pair.decide). */
+  stack.control = (obj) => {
+    if (!stack.engine) throw new Error('the engine is not running');
+    stack.engine.child.stdin.write(`${JSON.stringify(obj)}\n`);
+  };
+  /** The first stdout line of the current engine matching `pred` (waits; rejects if the engine exits). */
+  stack.nextLine = (pred, what = 'a stdout line', timeoutMs = 30_000) => {
+    if (!stack.engine) throw new Error('the engine is not running');
+    return stack.engine.next(pred, what, timeoutMs);
   };
 
   async function startSvc() {
@@ -332,6 +362,8 @@ export async function startStack({ ptyHost = false } = {}) {
   stack.startSvc = startSvc;
   /** Kill tp-svc (no clean shutdown). */
   stack.killSvc = async () => stopChild(stack.svc, { graceful: false });
+  /** Stop the engine (stdin EOF); tp-svc keeps running. */
+  stack.stopEngine = async () => stopChild(stack.engine);
   /** Stop the engine (stdin EOF) and start a new one with the same tp-svc; `port` changes. */
   stack.restartEngine = async () => {
     await stopChild(stack.engine);
@@ -510,4 +542,177 @@ export function listTree(dir) {
   };
   walk(dir, '');
   return out.sort();
+}
+
+// ------------------------------------------------------------------------------------------------
+// A test relay (relay/server.js) and raw /ws clients through it
+// ------------------------------------------------------------------------------------------------
+
+/** A free TCP port on 127.0.0.1 (the relay needs an explicit PORT). */
+export function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = http.createServer();
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+/**
+ * Start relay/server.js on 127.0.0.1 with a fresh key, an explicit free PORT, its own WEB_ROOT and a temp
+ * RELAY_DATA (`data` reuses a folder, e.g. for a restart), and an empty RELAY_DEFAULT_MACHINE (a developer's
+ * relay/.env must not leak in). Never the user's relay. Resolves {url: "ws://127.0.0.1:<port>", http, port,
+ * key, data, out(), stop()}; stopped by closeAll() too.
+ */
+export async function startRelay({ data = null } = {}) {
+  if (!RELAY_AVAILABLE) throw new Error('relay/node_modules is missing (npm ci in relay/)');
+  const base = fs.mkdtempSync(path.join(REAL_TMP, 'tp-relay-'));
+  const web = path.join(base, 'web');
+  fs.mkdirSync(web, { recursive: true });
+  fs.writeFileSync(path.join(web, 'index.html'), '<!doctype html><title>relay</title>\n');
+  const dataDir = data ?? path.join(base, 'data');
+  const port = await freePort();
+  const key = crypto.randomBytes(32).toString('base64url');
+  const child = spawn(process.execPath, [RELAY_SERVER], {
+    env: {
+      ...cleanEnv(),
+      RELAY_KEY: key,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      WEB_ROOT: web,
+      RELAY_DATA: dataDir,
+      RELAY_DEFAULT_MACHINE: '',
+      RELAY_MAX_MACHINES: '',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let out = '';
+  const collect = (d) => {
+    out += d;
+    if (out.length > 200_000) out = out.slice(-100_000);
+  };
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', collect);
+  child.stderr.on('data', collect);
+  const exited = new Promise((resolve) => {
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+    child.once('error', (e) => resolve({ code: null, signal: null, error: e }));
+  });
+  const relay = {
+    url: `ws://127.0.0.1:${port}`,
+    http: `http://127.0.0.1:${port}`,
+    port,
+    key,
+    data: dataDir,
+    out: () => out,
+    async stop() {
+      open.delete(relay);
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill();
+        await exited;
+      }
+    },
+    async close() {
+      await relay.stop();
+      try {
+        fs.rmSync(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+      } catch {
+        /* best effort */
+      }
+    },
+  };
+  open.add(relay);
+  try {
+    await waitFor(
+      () => {
+        if (child.exitCode !== null || child.signalCode !== null) throw new Error(`the relay exited (${child.exitCode ?? child.signalCode}):\n${out}`);
+        return out.includes('TermPocket relay');
+      },
+      15_000,
+      `the relay to listen\n${out}`,
+    );
+  } catch (err) {
+    await relay.close();
+    throw err;
+  }
+  return relay;
+}
+
+/**
+ * A raw WebSocket client (e.g. through the relay: `${relay.url}/ws?m=<id>`). Resolves once open:
+ * {ws, events, closed: Promise<{code, reason}>, request(m, p, ms) → the whole res frame, call(m, p, ms) → r
+ * (rejects with an Error carrying `code`), waitEvent(ev, pred, ms), close()}. Rejects when the upgrade fails.
+ */
+export async function wsClient(url, { headers = {} } = {}) {
+  const ws = new WebSocket(url, { headers });
+  const closed = new Promise((resolve) => ws.once('close', (code, reason) => resolve({ code, reason: String(reason) })));
+  await new Promise((resolve, reject) => {
+    ws.once('open', resolve);
+    ws.once('error', reject);
+  });
+  ws.on('error', () => {});
+  let nextId = 1;
+  const pending = new Map();
+  const events = [];
+  ws.on('message', (data, isBinary) => {
+    if (isBinary) return;
+    let msg;
+    try {
+      msg = JSON.parse(String(data));
+    } catch {
+      return;
+    }
+    if (msg.t === 'res') {
+      const p = pending.get(msg.id);
+      if (p) {
+        pending.delete(msg.id);
+        p(msg);
+      }
+    } else if (msg.t === 'evt') {
+      events.push(msg);
+    }
+  });
+  closed.then(({ code, reason }) => {
+    for (const [, p] of pending) p({ t: 'res', ok: false, e: `socket closed (${code} ${reason})`, code: 'TEST_CLOSED' });
+    pending.clear();
+  });
+  const client = {
+    ws,
+    events,
+    closed,
+    request(m, p = {}, timeoutMs = 30_000) {
+      if (ws.readyState !== WebSocket.OPEN) return Promise.resolve({ t: 'res', ok: false, e: 'socket not open', code: 'TEST_CLOSED' });
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        const t = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`no answer to ${m} within ${timeoutMs} ms`));
+        }, timeoutMs);
+        pending.set(id, (msg) => {
+          clearTimeout(t);
+          resolve(msg);
+        });
+        ws.send(JSON.stringify({ t: 'req', id, m, p }));
+      });
+    },
+    async call(m, p = {}, timeoutMs) {
+      const f = await client.request(m, p, timeoutMs);
+      if (f.ok) return f.r;
+      throw Object.assign(new Error(f.e), { code: f.code, data: f.data, frame: f });
+    },
+    waitEvent(ev, pred = () => true, timeoutMs = 10_000) {
+      return waitFor(() => events.find((e) => e.ev === ev && pred(e.p ?? {})), timeoutMs, `event ${ev}`);
+    },
+    async close() {
+      open.delete(client);
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close();
+      await Promise.race([closed, delay(1000)]);
+    },
+  };
+  open.add(client);
+  return client;
 }
