@@ -601,12 +601,12 @@ mod os {
         Ok(out)
     }
 
-    /// macOS: the tty's foreground process group is not the shell's own.
-    pub(super) fn foreground_busy(shell_pid: u32, _has_descendants: bool) -> bool {
-        match bsdinfo(shell_pid) {
-            Some(i) => i.e_tpgid != 0 && i.e_tpgid != i.pbi_pgid,
-            None => false,
-        }
+    /// macOS: the tty's foreground process group is not the shell's own, and the table has a
+    /// descendant. The table was taken before this read: a program forked in between already
+    /// holds the terminal but is not in it, and `busy` would come without a program name.
+    pub(super) fn foreground_busy(shell_pid: u32, has_descendants: bool) -> bool {
+        has_descendants
+            && bsdinfo(shell_pid).is_some_and(|i| i.e_tpgid != 0 && i.e_tpgid != i.pbi_pgid)
     }
 
     /// `KERN_PROCARGS2`: argc, the exec path, then argv and the environment.
@@ -768,6 +768,15 @@ mod tests {
         }
         assert_eq!(t.chain_to(12, 10).map(|c| c.len()), Some(1));
         assert_eq!(t.chain_to(12, 99), None);
+    }
+
+    #[test]
+    fn busy_needs_a_descendant_in_the_table() {
+        // A program forked after the table was taken may already hold the terminal (macOS reads
+        // the foreground group after the table): without its row, the shell is not busy yet.
+        let me = std::process::id();
+        let t = ProcTable::from_vec(vec![p(me, 1, "shell", "100")]);
+        assert_eq!(busy_in(&t, me), (false, Vec::new()));
     }
 
     #[test]

@@ -1103,11 +1103,9 @@ impl Registry {
         }
     }
 
-    /// Had any session output or input in the last 2 s (the scan rate, §4.8)?
-    pub(crate) fn recently_active(&self, within: Duration) -> bool {
-        self.all()
-            .iter()
-            .any(|s| s.lock().last_activity.elapsed() < within)
+    /// Had any session output or input at or after `at` (the previous scan check, §4.8)?
+    pub(crate) fn active_since(&self, at: Instant) -> bool {
+        self.all().iter().any(|s| s.lock().last_activity >= at)
     }
 
     /// The checkpoint scan of live sessions (§4.7/§4.8): busy, Claude and `cwdNow`.
