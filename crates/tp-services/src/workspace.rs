@@ -340,9 +340,10 @@ fn recent_entry(core: &Core, ws: &str, meta: &Meta, at: u64) -> Value {
     let missing = meta.roots.first().is_none_or(|r| !r.is_dir());
     let members = lock(&core.rooms).members(ws);
     let devices = open_on(&members);
-    let (live, attention) = {
+    let (live, attention, dormant) = {
         let links = lock(&core.ptylinks);
-        (links.live_count(ws), links.attention_count(ws))
+        let live = links.live_count(ws);
+        (live, links.attention_count(ws), links.dormant_count(ws))
     };
     json!({
         "ws": ws,
@@ -352,7 +353,7 @@ fn recent_entry(core: &Core, ws: &str, meta: &Meta, at: u64) -> Value {
         "lastOpened": at,
         "missing": missing,
         "openOn": devices,
-        "terminals": {"live": live, "attention": attention},
+        "terminals": {"live": live, "attention": attention, "dormant": dormant},
     })
 }
 
@@ -632,8 +633,14 @@ mod tests {
             links.set_attention(ids);
         }
         let entry = entry_of(&core, ws);
-        assert_eq!(entry["terminals"], json!({"live": 2, "attention": 1}));
+        let want = json!({"live": 2, "attention": 1, "dormant": 0});
+        assert_eq!(entry["terminals"], want);
         assert_eq!(entry["openOn"], json!([]));
+        // A terminal that ended with a reboot counts as dormant, not as running.
+        lock(&core.ptylinks).set_dormant(vec!["p1".to_string()]);
+        let entry = entry_of(&core, ws);
+        let want = json!({"live": 1, "attention": 1, "dormant": 1});
+        assert_eq!(entry["terminals"], want);
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

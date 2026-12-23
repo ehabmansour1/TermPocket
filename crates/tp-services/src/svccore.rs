@@ -93,7 +93,8 @@ impl Workspace {
 }
 
 /// Lock order where two are held together: registry, then a workspace's fields, then rooms,
-/// then links, then ptylinks. No lock is held while emitting, running git or walking a tree.
+/// then links, then ptylinks. `pty` is held alone, or before the host link's own lock (a leaf);
+/// never together with any other. No lock is held while emitting, running git or walking a tree.
 pub struct Core {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
@@ -105,6 +106,10 @@ pub struct Core {
     pub(crate) rooms: Mutex<Rooms>,
     pub(crate) links: Mutex<Vec<Link>>,
     pub(crate) ptylinks: Mutex<PtyLinks>,
+    /// The terminals, their attachments and their routing (ptysess.rs).
+    pub(crate) pty: Mutex<crate::ptysess::State>,
+    /// The connection to the terminal host (ptyhost.rs).
+    pub(crate) host: crate::ptyhost::HostLink,
     pub(crate) next_link: AtomicU64,
     /// Serialises read-modify-write cycles of recent.json.
     pub(crate) recent_gate: Mutex<()>,
@@ -130,6 +135,8 @@ impl Core {
             rooms: Mutex::new(Rooms::default()),
             links: Mutex::new(Vec::new()),
             ptylinks: Mutex::new(ptylinks),
+            pty: Mutex::default(),
+            host: crate::ptyhost::HostLink::default(),
             next_link: AtomicU64::new(0),
             recent_gate: Mutex::new(()),
             recent_pending: AtomicBool::new(false),
@@ -255,6 +262,13 @@ impl Core {
         };
         for (_, tx) in self.senders() {
             let _ = tx.send(line.clone());
+        }
+    }
+
+    /// Sends one ready-made line to every engine link.
+    pub(crate) fn broadcast_line(&self, line: &str) {
+        for (_, tx) in self.senders() {
+            let _ = tx.send(line.to_string());
         }
     }
 

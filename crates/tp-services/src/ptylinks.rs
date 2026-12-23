@@ -1,9 +1,10 @@
 //! Which terminal belongs to which workspace, persisted in `<data>/workspaces/ptyws.json`.
 //!
-//! The engine links a terminal when it is created with `ws` (or moved), unlinks it when it
-//! exits, and lists the live ones after every connect, so the links are the live terminals. A
-//! link carries the session's `createdAt`: the engine trusts it only when that matches, so an id
-//! reused by a new ptyhost never inherits an old workspace.
+//! The terminal sessions (ptysess.rs) link a terminal when it is created with `ws` (or moved),
+//! unlink it when it ends for good, and reconcile the links with the terminal host's list after
+//! every change, so the links are the live and dormant terminals (a dormant one comes back after
+//! a reboot, in its folder). A link carries the session's `createdAt`: it is trusted only when
+//! that matches, so an id reused by a new terminal host never inherits an old workspace.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -21,10 +22,19 @@ type LinkMap = BTreeMap<String, (String, u64)>;
 
 pub struct PtyLinks {
     links: LinkMap,
-    /// Terminals that rang the bell since their last input (the engine's `pty.attention`; memory
-    /// only).
+    /// Terminals that rang the bell since their last input (memory only).
     attention: HashSet<String>,
+    /// Terminals that ended with a reboot and wait to be restarted (memory only).
+    dormant: HashSet<String>,
     file: PathBuf,
+}
+
+/// One terminal of the host's list, for [`PtyLinks::retain_live`].
+pub struct LiveKey {
+    pub id: String,
+    pub created_at: u64,
+    pub exited: bool,
+    pub dormant: bool,
 }
 
 impl PtyLinks {
@@ -40,6 +50,7 @@ impl PtyLinks {
         let loaded = PtyLinks {
             links,
             attention: HashSet::new(),
+            dormant: HashSet::new(),
             file,
         };
         (loaded, warning)
@@ -67,11 +78,17 @@ impl PtyLinks {
         Ok(true)
     }
 
-    /// The `pty.live` op: drops every link whose `(id, createdAt)` is not in `live`; `Ok(true)`
-    /// when one was dropped.
-    pub fn retain_live(&mut self, live: &[(String, u64)]) -> Result<bool, String> {
-        let pairs = live.iter().map(|(id, at)| (id.as_str(), *at));
-        let keep: HashSet<(&str, u64)> = pairs.collect();
+    /// The workspace of terminal `id` when its link carries `created_at`.
+    pub fn ws_of(&self, id: &str, created_at: u64) -> Option<String> {
+        let (ws, at) = self.links.get(id)?;
+        (*at == created_at).then(|| ws.clone())
+    }
+
+    /// Reconciles with the host's list: drops every link whose `(id, createdAt)` is not a live or
+    /// dormant terminal of `sessions` (`!exited || dormant`); `Ok(true)` when one was dropped.
+    pub fn retain_live(&mut self, sessions: &[LiveKey]) -> Result<bool, String> {
+        let kept = sessions.iter().filter(|s| !s.exited || s.dormant);
+        let keep: HashSet<(&str, u64)> = kept.map(|s| (s.id.as_str(), s.created_at)).collect();
         let mut stale = Vec::new();
         for (id, (_, at)) in &self.links {
             if !keep.contains(&(id.as_str(), *at)) {
@@ -88,14 +105,24 @@ impl PtyLinks {
         Ok(true)
     }
 
-    /// The `pty.attention` op: the complete set of terminals that rang the bell. True when it
-    /// differs from the previous one.
+    /// The complete set of terminals that rang the bell. True when it differs from the previous
+    /// one.
     pub fn set_attention(&mut self, ids: Vec<String>) -> bool {
         let next: HashSet<String> = ids.into_iter().collect();
         if next == self.attention {
             return false;
         }
         self.attention = next;
+        true
+    }
+
+    /// The complete set of dormant terminals. True when it differs from the previous one.
+    pub fn set_dormant(&mut self, ids: Vec<String>) -> bool {
+        let next: HashSet<String> = ids.into_iter().collect();
+        if next == self.dormant {
+            return false;
+        }
+        self.dormant = next;
         true
     }
 
@@ -110,7 +137,18 @@ impl PtyLinks {
         count
     }
 
-    /// `{"p3": {"ws": …, "createdAt": …}}` (the `ptyWs` of the `ready` line).
+    /// The number of dormant terminals linked to `ws`.
+    pub fn dormant_count(&self, ws: &str) -> usize {
+        let mut count = 0;
+        for (id, (w, _)) in &self.links {
+            if w == ws && self.dormant.contains(id) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// `{"p3": {"ws": …, "createdAt": …}}` (the content of the file).
     pub fn snapshot(&self) -> Value {
         let mut map = Map::new();
         for (id, (ws, at)) in &self.links {
@@ -119,9 +157,15 @@ impl PtyLinks {
         Value::Object(map)
     }
 
-    /// The number of live terminals linked to `ws`.
+    /// The number of running terminals linked to `ws` (a dormant one is not running).
     pub fn live_count(&self, ws: &str) -> usize {
-        self.links.values().filter(|(w, _)| w == ws).count()
+        let mut count = 0;
+        for (id, (w, _)) in &self.links {
+            if w == ws && !self.dormant.contains(id) {
+                count += 1;
+            }
+        }
+        count
     }
 
     fn prune(&mut self) {
@@ -163,7 +207,7 @@ fn parse_links(v: &Value, links: &mut LinkMap) {
     }
 }
 
-/// A pty id from the engine ("p3"): 1–64 of `[A-Za-z0-9_-]`.
+/// A pty id ("p3"): 1–64 of `[A-Za-z0-9_-]`.
 pub fn valid_pty_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(crate::util::is_id_byte)
 }
@@ -178,6 +222,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tp-svc-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("ptyws.json")
+    }
+
+    fn key(id: &str, created_at: u64, exited: bool, dormant: bool) -> LiveKey {
+        LiveKey {
+            id: id.to_string(),
+            created_at,
+            exited,
+            dormant,
+        }
     }
 
     #[test]
@@ -209,13 +262,41 @@ mod tests {
         links.link("p1", WS, 100).unwrap();
         links.link("p2", WS, 200).unwrap();
         links.link("p3", WS, 300).unwrap();
-        let live = vec![("p1".to_string(), 100), ("p2".to_string(), 999)];
+        let live = vec![key("p1", 100, false, false), key("p2", 999, false, false)];
         assert!(links.retain_live(&live).unwrap());
         let want = json!({"p1": {"ws": WS, "createdAt": 100}});
         assert_eq!(links.snapshot(), want);
         assert!(!links.retain_live(&live).unwrap());
         let (again, _) = PtyLinks::load(file.clone());
         assert_eq!(again.live_count(WS), 1);
+        assert_eq!(again.ws_of("p1", 100).as_deref(), Some(WS));
+        assert_eq!(again.ws_of("p1", 101), None);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn retain_live_keeps_dormant_sessions() {
+        let file = temp_file("ptylinks-dormant");
+        let (mut links, _) = PtyLinks::load(file.clone());
+        links.link("p1", WS, 100).unwrap();
+        links.link("p2", WS, 200).unwrap();
+        links.link("p3", WS, 300).unwrap();
+        // p1 runs, p2 ended with a reboot (exited and dormant), p3 really exited.
+        let list = vec![
+            key("p1", 100, false, false),
+            key("p2", 200, true, true),
+            key("p3", 300, true, false),
+        ];
+        assert!(links.retain_live(&list).unwrap());
+        assert_eq!(links.ws_of("p2", 200).as_deref(), Some(WS));
+        assert_eq!(links.ws_of("p3", 300), None);
+        assert!(links.set_dormant(vec!["p2".to_string()]));
+        assert!(!links.set_dormant(vec!["p2".to_string()]));
+        assert_eq!(links.live_count(WS), 1);
+        assert_eq!(links.dormant_count(WS), 1);
+        assert_eq!(links.dormant_count("fedcba9876543210"), 0);
+        assert!(links.set_dormant(Vec::new()));
+        assert_eq!(links.live_count(WS), 2);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
@@ -251,7 +332,7 @@ mod tests {
         assert_eq!(links.attention_count("0000000000000000"), 0);
         links.unlink("p1").unwrap();
         assert_eq!(links.attention_count(WS), 0);
-        // Memory only: neither the file nor the `ready` snapshot carries it.
+        // Memory only: neither the file nor the snapshot carries it.
         let (again, _) = PtyLinks::load(file.clone());
         assert_eq!(again.attention_count("fedcba9876543210"), 0);
         assert!(links.snapshot()["p3"].get("attention").is_none());

@@ -122,8 +122,60 @@ stopped from the tray.
   `scripts\uninstall-autostart.ps1` stops it (and asks first while terminals still run; `-KeepTerminals`
   leaves it running).
 - Ended terminals stay listed until you close them, up to the 32 most recent.
-- `"ptyHost": false` in `config.json` (or `TERMPOCKET_PTYHOST=inprocess`) keeps terminals inside the agent;
-  they then end with it.
+- Older agents only: `"ptyHost": false` in `config.json` (or `TERMPOCKET_PTYHOST=inprocess`) kept terminals
+  inside the agent. With the TermPocket app the terminals live in its own terminal host and these have no effect.
+
+### Terminals in the TermPocket app: restarts, sizes, Claude
+
+With the TermPocket app on the PC, terminals run in its own terminal host (`termpocket-ptyd`). Closing a
+window, a folder or the whole app never ends them, and the same terminals are open on the phone and on your
+other laptop.
+
+**After the PC restarts.** Your terminals come back by themselves, each one in its last folder with its old
+output above the line `── Ended by restart 09:12 · restarted 09:14 ──`. For a moment after the restart the
+terminal shows *Restarted after restart at 09:14* under its name.
+
+- Only shells come back (PowerShell, cmd, bash, zsh, WSL and the like), with a fresh prompt. A program that
+  was running in them (a build, `ping`, `ssh`, a dev server) is not started again.
+- **Claude:** a terminal that was running Claude Code types `claude --resume <id>` (with the flags you had
+  started it with) in Claude's own folder, so the conversation continues. Claude waits for you at its
+  prompt; it does not continue a task by itself. A flag such as `--dangerously-skip-permissions` comes
+  back with it, because you had chosen it; choose **Ask me first** below if you'd rather start those
+  terminals yourself.
+- **After a restart: Ask me first.** In the terminal list's menu (**⋯** next to *PC terminals* on the phone)
+  or the terminal panel's **…** menu on a laptop (**After a Restart: Ask First**), choose whether terminals
+  restart by themselves (the default) or wait. Waiting terminals show **Ended by restart 09:12** with
+  **Restart** and **Remove**; **Restart all (N)** in the list (or **Restart All Terminals** in the panel)
+  starts them all. A terminal that ran a program instead of a shell can only be removed.
+- *Ended unexpectedly 09:12* means the terminal host stopped without a restart (a crash); such terminals
+  come back too.
+- **Remove** forgets a terminal and its saved output for good.
+
+**Sizes.** One device sets a terminal's size at a time, so the phone and the laptop no longer fight over it.
+
+- A laptop or desktop window sets the size when you click into the terminal.
+- The phone shows the terminal at the size the other device set, scaled down to fit (very wide terminals
+  scroll sideways). The line under the name says **Size set by LAPTOP-B · Fit here**; **Fit here** (or
+  menu › **Fit to this phone**) resizes the terminal to the phone once. The laptop takes the size back when
+  you click into it there.
+- Menu › **Control size from this phone** makes the phone set the size whenever you use that terminal
+  (remembered per terminal).
+- The terminal list shows who sets a terminal's size (`size: LAPTOP-B`).
+
+**New Claude terminal.** The new-terminal sheet has a **Claude** choice (laptop: the panel's **∨** menu ›
+**New Claude Terminal**). It opens a shell that starts Claude Code in it; after a restart it resumes that
+conversation. Quitting Claude leaves you at the shell prompt.
+
+**Closing.** Killing a terminal asks first only when something runs in it (a Claude tab always asks).
+
+**Weak connections.** When the phone comes back (unlocked, or after a network change) it catches up from
+where it left off instead of loading the whole history again. Terminals on a hidden tab, or on a locked
+phone, stop sending output after a few seconds.
+
+**Saved output.** Terminal output is kept on the PC (`%LOCALAPPDATA%\TermPocketData\sessions`, readable by
+your Windows user only) so that it survives restarts. `"terminalHistoryOnDisk": false` in `config.json` keeps
+only the folder and Claude conversation of each terminal, without its output. *Quit and end all
+terminals* in the tray ends every terminal and deletes that history; do that before you uninstall the app.
 
 ## VS Code terminals: Live view and mirrored terminals
 
@@ -452,11 +504,11 @@ powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1
 | `host` | `127.0.0.1` | Bind address (env `TERMPOCKET_HOST`). Keep the loopback default when you use `tailscale serve`. |
 | `token` | random | Master token (legacy pairing link). Delete the key and restart to generate a new one; this unpairs every phone paired with the old link. Devices paired with a code are not affected: revoke them in Welcome › Devices. |
 | `defaultShell` | `powershell.exe` | Shell for new terminals. |
-| `scrollbackBytes` | `262144` | Scrollback kept per terminal for re-attaching. |
+| `scrollbackBytes` | `262144` | No effect with the TermPocket app (its terminal host keeps the scrollback); older agents only. |
 | `screen` | `{fps: 2, quality: 50, maxWidth: 1280}` | Default screen-stream settings. |
 | `publicUrl` | – | Base URL used in the pairing link and QR (env `TERMPOCKET_PUBLIC_URL`). |
 | `allowedHosts` | – | Extra host names (or URLs) you open the agent by, e.g. `["mypc.lan"]`. IP addresses, `localhost`, `*.ts.net`, this PC's name, `publicUrl` and the relay URL are always allowed. |
-| `ptyHost` | `true` | `false` runs terminals inside the agent instead of the durable terminals host. |
+| `ptyHost` | `true` | No effect with the TermPocket app; older agents only: `false` ran terminals inside the agent. |
 
 `%APPDATA%\TermPocket\relay.json` enables the [self-hosted relay](relay.md).
 `%APPDATA%\TermPocket\devices.json` lists the devices paired with a code (names and token hashes, never the

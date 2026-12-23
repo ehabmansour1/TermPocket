@@ -4,9 +4,12 @@
 //
 // Without a folder (info null): the terminal shim on the existing pty.* RPC:
 //   terminals.list            → pty.list            (every terminal of the machine)
-//   terminals.create {cwd?}   → pty.create {cwd, cols, rows}
-//   terminals.dispose {tid}   → pty.kill {id}
+//   terminals.create {cwd?, cols?, rows?, profile?} → pty.create {cwd, cols, rows, profile:"claude"}
+//   terminals.dispose {tid}   → pty.kill {id}        (a dormant terminal is removed)
 //   terminals.rename {tid,…}  → pty.rename {id, title}
+//   terminals.restore {tid}   → pty.restore {id}     (pty2: restart a terminal ended by a reboot)
+//   terminals.procs {tid}     → pty.procs {id}       (pty2: {busy, programs, claude})
+//   terminals.policy {restoreAfterRestart?} → pty.policy (pty2: read or set "all" | "ask")
 //   terminals.show            → no-op
 //   diagnostics.list          → [] (answered locally)
 //   everything else           → E_UNSUPPORTED
@@ -14,7 +17,8 @@
 // With a folder (info = its WorkspaceInfo, PROTOCOL §10.7), every call carries its `ws`:
 //   fs.* · git.* · buffer.* · sync.* · workspace.info → the same method with {...p, ws}
 //   terminals.list            → pty.list {ws}                (this folder's terminals)
-//   terminals.create          → pty.create {ws, cwd?, title?, cols?, rows?}
+//   terminals.create          → pty.create {ws, cwd?, title?, cols?, rows?, profile?}
+//   terminals.restore / procs / policy, dispose, rename → as without a folder
 //   terminals.others          → pty.list {} minus this folder's, + {ws, wsName}
 //   terminals.assign {tid}    → pty.assign {id, ws}          ("Move to this Folder")
 //   diagnostics.list / commands.list → []; editor.active → null; editor.open / commands.run → E_UNSUPPORTED
@@ -29,8 +33,12 @@
 import { CAPS, unsupported } from './source.js';
 import { loadRecent, folderName } from './folders.js';
 
-/** pty.list session → the terminal shape of terminals.list (tid = the pty id). */
+/**
+ * pty.list session → the terminal shape of terminals.list (tid = the pty id). The pty2 fields
+ * (PROTOCOL §10.17) are null / false on an older PC.
+ */
 export function terminalOfSession(s) {
+  const obj = (v) => (v && typeof v === 'object' ? v : null);
   return {
     tid: s.id,
     ptyId: s.id,
@@ -45,6 +53,13 @@ export function terminalOfSession(s) {
     createdAt: s.createdAt || null,
     inVscode: !!s.mirror,   // also mirrored in a VS Code window
     ws: typeof s.ws === 'string' && s.ws ? s.ws : null, // the folder it belongs to (PROTOCOL §10.11)
+    uid: typeof s.uid === 'string' && s.uid ? s.uid : null,      // the shell's identity (never changes)
+    startedAt: Number.isFinite(s.startedAt) ? s.startedAt : null, // the current process (set again by Restart)
+    dormant: obj(s.dormant),   // ended by a reboot: {endedAt, reason, restorable, lastCwd, claude}
+    restored: obj(s.restored), // brought back by Restart: {endedAt, at, reason}
+    size: obj(s.size),         // {cols, rows, owner}
+    profile: s.profile === 'claude' ? 'claude' : 'shell',
+    busy: !!s.busy,
   };
 }
 
@@ -127,9 +142,17 @@ export function createWorkspaceSource({ name, views, info = null, device = '', o
         if (p && p.cwd) params.cwd = String(p.cwd);
         if (p && p.name) params.title = String(p.name);
         if (p && p.cols && p.rows) { params.cols = p.cols | 0; params.rows = p.rows | 0; }
+        if (p && p.profile === 'claude') params.profile = 'claude';
         const s = await conn.request('pty.create', params, { timeout: 25000 });
         return { tid: s && s.id, ptyId: s && s.id, session: s };
       },
+      'terminals.restore': async (p) => {
+        const s = await conn.request('pty.restore', { id: String(p && p.tid) }, { timeout: 30000 });
+        return s ? terminalOfSession(s) : null;
+      },
+      'terminals.procs': (p) => conn.request('pty.procs', { id: String(p && p.tid) }),
+      'terminals.policy': (p) => conn.request('pty.policy',
+        p && (p.restoreAfterRestart === 'all' || p.restoreAfterRestart === 'ask') ? { restoreAfterRestart: p.restoreAfterRestart } : {}),
       'terminals.dispose': async (p) => {
         await conn.request('pty.kill', { id: String(p && p.tid) });
         return true;

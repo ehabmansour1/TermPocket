@@ -65,7 +65,9 @@ describe('00 services pipe (tp-svc)', { skip: SKIP }, () => {
     const ready = await c.next((l) => l.t === 'ready', 'ready');
     assert.equal(ready.protocol, 1);
     assert.deepEqual(ready.features, SVC_FEATURES);
-    assert.deepEqual(ready.ptyWs, {});
+    // M5: the services keep the terminals' workspaces themselves (no ptyWs); `pty` describes the host.
+    assert.equal(ready.ptyWs, undefined);
+    assert.equal(typeof ready.pty, 'object');
     assert.equal(typeof ready.version, 'string');
 
     // A call after auth: fs.roots answers, with the home folder first.

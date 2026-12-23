@@ -5,7 +5,8 @@ import {
   emptyState, spinner, pill, relTime, store, basename, shortPath, layerOpen, resizer, clamp,
 } from './ui.js';
 import { icon } from './icons.js';
-import { openTermView } from './termview.js';
+import { openTermView, confirmTerminalKill, hasFeature } from './termview.js';
+import { endedText, ownerLabel, isRestorable } from './termseq.js';
 import { openVsTermView, setMirrorDefault, MIRROR_PROFILE } from './vsterm.js';
 import { createDeck } from './deck.js';
 import { isDesktop, onLayoutChange } from './layout.js';
@@ -25,6 +26,8 @@ export function createTerminalsTab(panel, app) {
   let sessionsError = null;
   const winTerms = new Map(); // windowId → { terminals, loading, error }
   let openViewRef = null;
+  let restoringAll = false;
+  const pty2 = () => hasFeature(conn, 'pty2');
 
   const viewCtx = {
     conn, vs,
@@ -106,6 +109,9 @@ export function createTerminalsTab(panel, app) {
   });
   conn.on('ready', () => refresh());
   conn.on('down', () => { renderSessions(); renderVs(); });
+  // pty2 arrives with the app's terminal host (after the engine): it adds the list's menu.
+  let hadPty2 = pty2();
+  conn.on('features.changed', () => { if (pty2() !== hadPty2) { hadPty2 = pty2(); renderSessions(); } });
 
   renderSessions();
   renderVs();
@@ -146,9 +152,16 @@ export function createTerminalsTab(panel, app) {
   /* ----------------------------------------------------------- render */
 
   function renderSessions() {
+    const restorable = sessions.filter(isRestorable);
     const head = h('div', { class: 'section-head' },
       h('h2', null, icon('terminal', { size: 16 }), 'PC terminals'),
-      h('span', { class: 'section-count' }, sessionsLoaded ? String(sessions.length) : ''));
+      h('span', { class: 'section-count' }, sessionsLoaded ? String(sessions.length) : ''),
+      pty2() || restorable.length ? h('div', { class: 'section-actions' },
+        restorable.length ? btn(`Restart all (${restorable.length})`, {
+          small: true, iconName: 'restart', cls: 'restart-all', disabled: restoringAll || !conn.online,
+          title: 'Start every terminal that ended with the restart again', onClick: () => restartAll(),
+        }) : null,
+        pty2() ? iconBtn('more', 'Terminal settings', () => policyMenu(), { cls: 'sm' }) : null) : null);
     let body;
     if (!sessionsLoaded) body = conn.online ? spinner('Loading terminals…') : h('div', { class: 'muted-note' }, 'Waiting for the PC…');
     else if (sessionsError && !sessions.length) {
@@ -166,13 +179,23 @@ export function createTerminalsTab(panel, app) {
   }
 
   function sessionRow(s) {
+    const dormant = s.dormant && typeof s.dormant === 'object' ? s.dormant : null;
     const meta = [];
     if (s.cols && s.rows) meta.push(`${s.cols}×${s.rows}`);
-    if (s.pid) meta.push(`pid ${s.pid}`);
+    // Who sets the size (pty2), when it is another device or VS Code.
+    const owner = s.size && s.size.owner;
+    const mine = !!(owner && owner.clientId && conn.info && owner.clientId === conn.info.clientId);
+    if (owner && !mine && !dormant && !s.exited) meta.push(`size: ${ownerLabel(owner)}`);
+    if (s.pid && !dormant) meta.push(`pid ${s.pid}`);
     if (s.createdAt) meta.push(relTime(s.createdAt));
     const badges = [];
     if (s.mirror) badges.push(pill(`VS Code · ${vs.label(s.mirror.windowId)}`, 'info'));
-    if (s.exited) badges.push(pill(`exited ${s.exitCode ?? ''}`.trim(), s.exitCode === 0 ? 'muted' : 'warn'));
+    if (s.profile === 'claude') badges.push(pill('Claude', 'info'));
+    if (dormant) {
+      badges.push(pill(endedText(dormant, { lower: true }), 'warn', dormant.restorable === false
+        ? 'It ran a program, not a shell: it is not started again'
+        : `Restart starts it again in ${dormant.lastCwd || 'its folder'}${dormant.claude ? ' and resumes Claude' : ''}`));
+    } else if (s.exited) badges.push(pill(`exited ${s.exitCode ?? ''}`.trim(), s.exitCode === 0 ? 'muted' : 'warn'));
     const key = `pty:${s.id}`;
     const isOpen = !!deck && deck.has(key);
     return h('div', { class: ['row', 'card-row', s.exited && 'dim', isOpen && 'open', isOpen && deck.active === key && 'current'], 'data-pty': s.id },
@@ -379,15 +402,78 @@ export function createTerminalsTab(panel, app) {
   }
 
   function sessionMenu(s) {
+    const dormant = s.dormant && typeof s.dormant === 'object' ? s.dormant : null;
     actionSheet({
       title: s.title || s.id,
-      subtitle: [s.shell, s.cwd].filter(Boolean).join(' · '),
+      subtitle: dormant ? endedText(dormant) : [s.shell, s.cwd].filter(Boolean).join(' · '),
       actions: [
         { label: 'Open', iconName: 'terminal', onSelect: () => openSession(s) },
+        isRestorable(s) && {
+          label: 'Restart', iconName: 'restart', onSelect: () => restartSession(s),
+          sub: `Start it again in ${dormant.lastCwd || 'its folder'}${dormant.claude ? ' and resume Claude' : ''}`,
+        },
         { label: 'Rename…', iconName: 'edit', onSelect: () => renameSession(s) },
-        s.exited
-          ? { label: 'Remove from list', iconName: 'trash', danger: true, onSelect: () => killSession(s, false) }
-          : { label: 'Kill terminal', iconName: 'trash', danger: true, onSelect: () => killSession(s, true) },
+        dormant
+          ? { label: 'Remove', sub: 'Forget this terminal and its output', iconName: 'trash', danger: true, onSelect: () => killSession(s, false) }
+          : s.exited
+            ? { label: 'Remove from list', iconName: 'trash', danger: true, onSelect: () => killSession(s, false) }
+            : { label: 'Kill terminal', iconName: 'trash', danger: true, onSelect: () => killSession(s, true) },
+      ],
+    });
+  }
+
+  /** pty.restore: a terminal that ended with a restart starts again (shell, folder, Claude). */
+  async function restartSession(s) {
+    if (!conn.online) { toast('Not connected to the PC', { type: 'warn' }); return; }
+    try {
+      await conn.request('pty.restore', { id: s.id }, { timeout: 30000 });
+      toast(`Restarted “${s.title || s.id}”`, { type: 'ok' });
+    } catch (err) { toastError(err, 'Restart failed'); }
+  }
+
+  /** "Restart all (N)": every restorable dormant terminal, one after the other. */
+  async function restartAll() {
+    if (restoringAll || !conn.online) return;
+    const list = sessions.filter(isRestorable);
+    if (!list.length) return;
+    restoringAll = true;
+    renderSessions();
+    let ok = 0;
+    let failed = null;
+    try {
+      for (const s of list) {
+        if (!conn.online) break;
+        try { await conn.request('pty.restore', { id: s.id }, { timeout: 30000 }); ok++; } catch (err) { failed = failed || err; }
+      }
+    } finally {
+      restoringAll = false;
+      renderSessions();
+    }
+    if (failed) toastError(failed, ok ? `Restarted ${ok} of ${list.length}` : 'Restart failed');
+    else toast(`Restarted ${ok} terminal${ok === 1 ? '' : 's'}`, { type: 'ok' });
+  }
+
+  /** The list's menu (pty2): what happens to the terminals after the PC restarts (pty.policy). */
+  async function policyMenu() {
+    if (!conn.online) { toast('Not connected to the PC', { type: 'warn' }); return; }
+    let cur = 'all';
+    try {
+      const r = await conn.request('pty.policy', {});
+      if (r && r.restoreAfterRestart === 'ask') cur = 'ask';
+    } catch (err) { toastError(err, 'Could not read the setting'); return; }
+    const set = async (v) => {
+      if (v === cur) return;
+      try {
+        await conn.request('pty.policy', { restoreAfterRestart: v });
+        toast(v === 'all' ? 'Terminals restart by themselves after a restart' : 'After a restart, terminals wait for you', { type: 'ok' });
+      } catch (err) { toastError(err, 'Could not change the setting'); }
+    };
+    actionSheet({
+      title: 'After a restart',
+      subtitle: 'When the PC restarts, its terminals come back in their folders, with their output',
+      actions: [
+        { label: `${cur === 'all' ? '●' : '○'} Restart my terminals`, sub: 'Each shell starts again in its folder; Claude resumes its conversation', onSelect: () => set('all') },
+        { label: `${cur === 'ask' ? '●' : '○'} Ask me first`, sub: 'They wait, with Restart and Remove', onSelect: () => set('ask') },
       ],
     });
   }
@@ -400,16 +486,10 @@ export function createTerminalsTab(panel, app) {
   }
 
   async function killSession(s, ask) {
-    if (ask) {
-      const ok = await confirmDialog({
-        title: 'Kill this terminal?',
-        message: `“${s.title || s.id}” and anything running in it will be terminated${s.mirror ? ', and its VS Code terminal closed' : ''}.`,
-        confirmText: 'Kill', danger: true, iconName: 'trash',
-      });
-      if (!ok) return;
-    }
-    try { await conn.request('pty.kill', { id: s.id }); toast(s.exited ? 'Removed' : 'Terminal killed', { type: 'ok' }); }
-    catch (err) { toastError(err, 'Kill failed'); }
+    // pty2: ask only when something runs in it (or it is a Claude tab); before, always for a live one.
+    if (ask && !(await confirmTerminalKill(conn, s, s.mirror ? ', and its VS Code terminal closed' : ''))) return;
+    try { await conn.request('pty.kill', { id: s.id }); toast(s.exited || s.dormant ? 'Removed' : 'Terminal killed', { type: 'ok' }); }
+    catch (err) { toastError(err, s.dormant ? 'Remove failed' : 'Kill failed'); }
   }
 
   function vsMenu(w, t) {
@@ -476,6 +556,18 @@ export function createTerminalsTab(panel, app) {
     customShell.addEventListener('input', renderChips);
     renderChips();
 
+    // pty2: a Claude terminal = the shell plus `claude --session-id <uuid>` typed into it; after a
+    // restart it resumes the same conversation.
+    let profile = 'shell';
+    const kindChips = h('div', { class: 'chips' });
+    const renderKinds = () => setChildren(kindChips, [['shell', 'Shell'], ['claude', 'Claude']].map(([v, label]) => h('button', {
+      type: 'button', class: ['chip', profile === v && 'active'],
+      onClick: () => { profile = v; renderKinds(); },
+    }, label)));
+    renderKinds();
+    const kindField = pty2() ? h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Start'), kindChips,
+      h('div', { class: 'field-hint' }, 'Claude starts Claude Code in the shell; after a restart it resumes the conversation.')) : null;
+
     const titleIn = h('input', { class: 'input', type: 'text', placeholder: 'Title (optional)', autocomplete: 'off' });
     const cwdIn = h('input', { class: 'input mono', type: 'text', placeholder: 'Working directory (default: home)', autocomplete: 'off', spellcheck: false, autocapitalize: 'off' });
     cwdIn.value = last.cwd || '';
@@ -493,6 +585,7 @@ export function createTerminalsTab(panel, app) {
       title: 'New terminal',
       subtitle: 'Runs on the PC; survives disconnects',
       content: h('div', { class: 'form' },
+        kindField,
         h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Shell'), shellChips, customShell),
         h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Title'), titleIn),
         h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Folder'), cwdIn, cwdChips),
@@ -506,6 +599,7 @@ export function createTerminalsTab(panel, app) {
       if (titleIn.value.trim()) params.title = titleIn.value.trim();
       if (cwdIn.value.trim()) params.cwd = cwdIn.value.trim();
       if (winSel.value) params.vscodeWindowId = winSel.value;
+      if (profile === 'claude' && pty2()) params.profile = 'claude';
       createBtn.disabled = true;
       try {
         const sess = await conn.request('pty.create', params);
@@ -585,19 +679,34 @@ export function createTerminalsTab(panel, app) {
     }
   }
 
+  /** Call onActivate / onDeactivate of the deck's shown tab (the Terminals app tab shown / hidden). */
+  function deckActiveApi(hook) {
+    const it = deck && deck.active ? deck.get(deck.active) : null;
+    try { if (it && it.api && typeof it.api[hook] === 'function') it.api[hook](); } catch (err) { console.error(err); }
+  }
+
   if (isDesktop()) ensureDeck();
 
   return {
     onShow() {
+      const wasVisible = visible;
       visible = true;
       const pending = reopenOnShow;
       reopenOnShow = null;
-      if (isDesktop()) { ensureDeck(); requestAnimationFrame(() => deck.focusActive()); }
+      if (isDesktop()) {
+        ensureDeck();
+        if (!wasVisible) deckActiveApi('onActivate');
+        requestAnimationFrame(() => deck.focusActive());
+      }
       if (pending && pending.vst) reopenVst(pending.vst);
       else if (pending && conn.online) openSession(sessions.find((s) => s.id === pending) || { id: pending });
       if (conn.online && !sessionsLoaded) refresh();
     },
-    onHide() { visible = false; },
+    onHide() {
+      // Another app tab covers the deck: its shown terminal stops streaming after a grace period.
+      if (visible) deckActiveApi('onDeactivate');
+      visible = false;
+    },
     /** Open a session (desktop: as a tab) — used by the Code tab's "Terminal here". */
     openSession,
   };

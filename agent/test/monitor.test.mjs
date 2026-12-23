@@ -1,6 +1,7 @@
 // Local monitor tests: GET /status, POST /status/selftest, GET /monitor/ (loopback only), the log
 // ring buffer with secret redaction, and the status() hooks of pty / hub / screen / helper / relay.
-// Uses fake handler sets and a fake PTY spawn — never touches the real desktop or the live agent.
+// Uses fake handler sets and the terminals facade over a fake services pipe — never touches the real desktop,
+// a terminal host or the live agent.
 //
 // Run with: npm test   (or node --test test/monitor.test.mjs)
 
@@ -15,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 
 import { createAgentServer, createPhoneRegistry, isDirectLoopbackNoProxy, phoneVia, VERSION } from '../src/server.js';
-import { createPtyManager } from '../src/pty.js';
+import { createPtyFacade } from '../src/ptyFacade.js';
 import { createVscodeHub } from '../src/vscodeHub.js';
 import { createLogRing, redactSecrets, createSelftestMarkers, MONITOR_ROOT } from '../src/monitor.js';
 import { createWinHelper } from '../src/winhelper.js';
@@ -26,15 +27,36 @@ const quietLog = { info() {}, warn() {}, error() {}, debug() {} };
 const TOKEN = crypto.randomBytes(32).toString('base64url');
 const RELAY_KEY = crypto.randomBytes(32).toString('base64url');
 
-/** Fake @lydell/node-pty spawn: no real process. */
-function fakeSpawn() {
+const PTYD_STARTED = 1_790_000_000_000;
+
+/**
+ * A fake services forwarder (createSvcForwarder's surface used by ptyFacade.js) whose terminal host is a
+ * termpocket-ptyd that reports itself: pty.create answers a Session with pid 4242, pty.attach {session, buffer}.
+ */
+function fakeSvc() {
+  let n = 0;
+  const sessions = new Map();
   return {
-    pid: 4242,
-    onData() {},
-    onExit() {},
-    write() {},
-    resize() {},
-    kill() {},
+    connected: true,
+    features: () => ['fs', 'git', 'workspace', 'state', 'buffer', 'pty2'],
+    ptyInfo: () => ({ mode: 'ptyd', pid: 5555, version: '0.5.0', startedAt: PTYD_STARTED }),
+    setPtyTap(tap) {
+      tap.connected?.();
+    },
+    send: () => true,
+    onClientClose() {},
+    async call(m, p) {
+      if (m === 'pty.list') return [...sessions.values()];
+      if (m === 'pty.create') {
+        const s = { id: `p${++n}`, title: p.title ?? 'cmd', shell: 'cmd.exe', cwd: p.cwd ?? 'C:\\', cols: 120, rows: 30, pid: 4242, createdAt: Date.now(), exited: false, exitCode: null, mirror: null, attention: false, ws: null };
+        sessions.set(s.id, s);
+        return s;
+      }
+      const s = sessions.get(p?.id);
+      if (!s) throw new Error(`no such session: ${p?.id}`);
+      if (m === 'pty.attach') return { session: s, buffer: '' };
+      return true;
+    },
   };
 }
 
@@ -100,7 +122,7 @@ async function waitFor(fn, ms = 5000) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// A test agent: real server + pty manager (fake spawn) + hub + fake system/screen handler sets.
+// A test agent: real server + terminals facade (fake services) + hub + fake system/screen handler sets.
 // ------------------------------------------------------------------------------------------------
 
 function makeAgent({ rateLimit, publicUrl } = {}) {
@@ -115,7 +137,7 @@ function makeAgent({ rateLimit, publicUrl } = {}) {
     publicUrl: publicUrl ?? undefined,
   };
   const registry = createPhoneRegistry();
-  const pty = createPtyManager({ config, log: quietLog, registry, spawn: fakeSpawn });
+  const pty = createPtyFacade({ svc: fakeSvc(), registry, log: quietLog });
   const hub = createVscodeHub({ log: quietLog, registry, pty, version: VERSION });
   const streaming = new Set();
   const system = {
@@ -261,14 +283,9 @@ describe('GET /status', () => {
       assert.deepEqual(pb.attached, []);
       assert.equal(pb.streaming, true);
       assert.deepEqual(s.screen, { streams: 1 });
-      assert.deepEqual(s.terminals, [{ id: sess.id, title: 'Build', pid: 4242, exited: false, mirror: false, attachedClients: 1 }]);
-      // Where the terminals live (§2.1 ptyHost): this test agent keeps them in-process.
-      assert.equal(s.ptyHost.mode, 'inprocess');
-      assert.equal(s.ptyHost.running, true);
-      assert.equal(s.ptyHost.pid, process.pid);
-      assert.equal(s.ptyHost.sessions, 1);
-      assert.equal(s.ptyHost.live, 1);
-      assert.equal(s.ptyHost.lastError, null);
+      assert.deepEqual(s.terminals, [{ id: sess.id, title: 'Build', pid: 4242, exited: false, dormant: false, mirror: false, attachedClients: 1 }]);
+      // Where the terminals live (§2.1 ptyHost): the app's terminal host, as the services describe it.
+      assert.deepEqual(s.ptyHost, { mode: 'ptyd', running: true, pid: 5555, sessions: 1, live: 1, dormant: 0, startedAt: PTYD_STARTED, version: '0.5.0', lastError: null });
     } finally {
       await closeWs(a.ws);
       await closeWs(b.ws);

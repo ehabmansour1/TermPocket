@@ -478,8 +478,9 @@ export function othersOpenOn(openOn, { myDeviceId = null, myDevice = '' } = {}) 
  * sources: [{pc: {id, name, local}, recent: RecentEntry[], offline: boolean, myDeviceId?}]
  *   (a source's own myDeviceId wins: this device has another id on every PC).
  * A folder of a reachable PC qualifies when it is open on another device or has terminals
- * running (or needing attention); an offline PC also shows its most recent cached folders
- * (up to 3 per PC). Row: {pc, ws, name, path, others, live, attention, offline, lastOpened}.
+ * running (or needing attention, or waiting to be restarted after a reboot: `dormant`); an offline
+ * PC also shows its most recent cached folders (up to 3 per PC).
+ * Row: {pc, ws, name, path, others, live, attention, dormant, offline, lastOpened}.
  */
 export function mergeContinue(sources, { myDeviceId = null, myDevice = '', max = 6 } = {}) {
   const live = [];
@@ -505,11 +506,12 @@ export function mergeContinue(sources, { myDeviceId = null, myDevice = '', max =
         others: othersOpenOn(e.openOn, me),
         live: num(t.live),
         attention: num(t.attention),
+        dormant: num(t.dormant),
         offline: !!src.offline,
         lastOpened: num(e.lastOpened),
       });
     }
-    const active = (r) => r.others.length > 0 || r.live > 0 || r.attention > 0;
+    const active = (r) => r.others.length > 0 || r.live > 0 || r.attention > 0 || r.dormant > 0;
     if (!src.offline) {
       live.push(...rows.filter(active));
     } else {

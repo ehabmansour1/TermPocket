@@ -53,8 +53,16 @@ Start with the **tray icon** (green / amber / red, hover for the reason) and the
 | Live view of a VS Code terminal says "typing only" or stays empty | Its output can't be read: no shell integration in that terminal (next row), or the program was started before the extension was watching (e.g. a terminal restored after a VS Code reload). Start the program again, or make new terminals phone-visible (mirrored). In many full-screen apps **Ctrl+L** (button in the note) or resizing the VS Code terminal panel makes them redraw. |
 | No command history / exec falls back to "sent as text" | Shell integration isn't active. Windows PowerShell 5.1 blocks VS Code's (signed) shell-integration script under the default **Restricted** policy: run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, or use PowerShell 7 (`pwsh`), or a mirrored terminal. cmd.exe has no shell integration. |
 | The terminal panel flashes on the PC when I open a terminal | That is the snapshot (VS Code's *Select All* + *Copy*, clipboard restored). Turn it off with `termpocket.terminalSnapshot: false`. |
-| "terminal host is reconnecting; try again in a moment" | The agent is reconnecting to the terminals host; it takes a second or two. |
-| Terminals ended when the agent restarted | The terminals host could not start (see `%APPDATA%\TermPocket\ptyhost.log` and the dashboard's *Terminals host* card), so the agent ran them in-process. Or `"ptyHost": false` / `TERMPOCKET_PTYHOST=inprocess` is set. |
+| "terminal host is reconnecting; try again in a moment" | The engine is reconnecting to the app's services, or the services to the terminal host (termpocket-ptyd); it takes a second or two. Your terminals keep running meanwhile. If it stays, look at the terminal host's log (below) and the dashboard's *Terminals host* card. |
+| "terminals need the TermPocket app" | Terminals live in the desktop app's terminal host. An agent started on its own (`npm start`, the old autostart) has no terminals: start the TermPocket app instead. |
+| Terminals don't come back after a reboot; the dashboard (`/status` → `ptyHost.mode`) says "node" | termpocket-ptyd could not start (antivirus quarantine, blocked process creation), so the app runs the older Node terminal host: terminals work, but they do not come back after a reboot. See the ptyd log below; allow `%LOCALAPPDATA%\TermPocketData\runtime\ptyd-<version>\termpocket-ptyd.exe` in your antivirus if it was quarantined. |
+| Terminals came back after a restart, but did not run my program again | By design: only the shell (in its last folder) and a Claude Code conversation are started again, never the command a terminal was running (a dev server, `ssh`, a script). The old output is kept above the "Ended by restart" line. |
+| Terminals stay greyed out ("dormant") after a restart | The setting *after a restart* is "ask", the terminal could not be restarted (it ran a program, not a shell), or more than 32 came back at once. Open it and choose **Restart**, or **Remove** it. With the default setting ("all") terminals restart by themselves. |
+| After going back to an older TermPocket, a restarted terminal shows as ended | The older app saw the terminal end before termpocket-ptyd restarted it; it shows it as exited until the older app reconnects (quit and start it again), or remove it. |
+| A terminal started after a reboot is in the wrong folder | ptyd uses the last folder it knew: from the PowerShell prompt (when `terminalShellIntegration` is on) or from the shell process (`terminalCwdProbe`). With both off, or in a folder that no longer exists, it starts in the shell's start folder, else your home folder. |
+| The terminal history folder is large | `%LOCALAPPDATA%\TermPocketData\sessions` holds each terminal's output, compressed: at most 16 MiB per terminal and 1 GiB in total; dormant terminals are removed after 30 days (and beyond 64). Removing a terminal deletes its history. Set `"terminalHistoryOnDisk": false` in `config.json` to keep no output on disk (a restart still brings back the shell, folder and Claude conversation). |
+| I want to uninstall TermPocket and remove my terminals | Uninstalling never ends terminals (an update runs the uninstaller too, and must never end them): running terminals keep going until they end, and `%LOCALAPPDATA%\TermPocketData` stays. **Before uninstalling**, use tray → **Quit and end all terminals**: it ends every terminal and deletes their history. Then delete `%LOCALAPPDATA%\TermPocketData` if you want nothing left. |
+| Terminal config keys | `defaultShell` (the shell of new terminals). `terminalShellIntegration` (default `true`): the PowerShell prompt reports the current folder. `terminalCwdProbe` (default `true`): the terminal host reads a shell's current folder from its process. `terminalHistoryOnDisk` (default `true`). `scrollbackBytes` and `ptyHost` no longer have an effect. |
 | Garbled full-screen app after old output was trimmed | Press Ctrl+L in it, or resize the terminal. |
 
 ## Screen and Remote Desktop
@@ -94,7 +102,9 @@ See [relay.md → Troubleshooting](relay.md#troubleshooting-the-relay).
 ## Logs and reporting a bug
 
 - Agent: `%APPDATA%\TermPocket\agent.log` (autostart) or its console; `TERMPOCKET_DEBUG=1` for verbose logs.
-- Terminals host: `%APPDATA%\TermPocket\ptyhost.log`. Tray monitor: `%APPDATA%\TermPocket\monitor.log`.
+- Terminal host (termpocket-ptyd): `%LOCALAPPDATA%\TermPocketData\logs\ptyd-<version>.log` (macOS:
+  `~/Library/Application Support/TermPocket/data/logs/`); the Node fallback host: `%APPDATA%\TermPocket\ptyhost.log`.
+  Tray monitor: `%APPDATA%\TermPocket\monitor.log`.
 - VS Code: the **TermPocket** output channel.
 - The dashboard shows the last 200 log lines with secrets removed.
 

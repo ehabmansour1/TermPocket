@@ -1,5 +1,6 @@
 // TermPocket: one program. `--background` (autostart) is the host: tray, the engine (the Node
-// agent, hidden), the file services (tp-services, in-process), migration of a legacy install. A
+// agent, hidden), the file services (tp-services, in-process, which also keep the terminal host
+// termpocket-ptyd running), migration of a legacy install. A
 // normal launch opens an editor window in the running host, or becomes the host and opens one;
 // `open <folder>` opens that folder's window. `migrate --dry-run` / `--revert` run and exit.
 // See apps/desktop/README.md.
@@ -26,6 +27,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use termpocket_desktop_core::engine::{self, EngineSetup, HostMode, HostStatus, Supervisor};
 use termpocket_desktop_core::machines::{self, Machine, LOCAL_ID};
 use termpocket_desktop_core::paths::{self, Paths};
+use termpocket_desktop_core::ptyd;
 use termpocket_desktop_core::synckey;
 use termpocket_desktop_core::{append_log, autostart, migrate, migration_info, Mode};
 use tp_services::OpenedFolder;
@@ -223,6 +225,7 @@ pub fn run_migration(app: &AppHandle) -> Result<String, String> {
         Ok(detail) => {
             host.log(&format!("migration done: {detail}"));
             host.set_mode(HostMode::Managed);
+            start_terminals(app, &host);
             if !host.engine.is_wanted() {
                 let _ = host.engine.start();
             }
@@ -290,17 +293,31 @@ pub fn quit(app: &AppHandle, end_terminals: bool) -> Result<(), String> {
     if editors.keys().any(|label| label.starts_with("wb-")) {
         thread::sleep(BACKUP_GRACE);
     }
-    if end_terminals {
-        let ended = host.engine.end_terminals()?;
-        host.log(&format!("ended all terminals: {ended}"));
-    }
     host.exiting.store(true, Ordering::Relaxed);
     host.engine.stop();
+    // The services stop first: they would otherwise start the terminal host again.
     if let Some(services) = &host.services {
         services.shutdown();
     }
+    if end_terminals {
+        end_all_terminals(&host);
+    }
     app.exit(0);
     Ok(())
+}
+
+/// "Quit and end all terminals": every terminal host on this PC ends its terminals (tp-services
+/// does it without running services).
+fn end_all_terminals(host: &Host) {
+    let cfg = tp_services::EndCfg {
+        config_dir: host.paths.config_dir.clone(),
+        data_dir: host.paths.data_dir.clone(),
+        log: Some(services_logger(&host.paths)),
+    };
+    match tp_services::end_all_terminals(&cfg) {
+        Ok(ended) => host.log(&format!("ended all terminals: {ended}")),
+        Err(e) => host.log(&format!("could not end the terminals: {e}")),
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -528,6 +545,7 @@ fn start_host(app: &AppHandle) {
         }
     } else {
         host.set_mode(HostMode::Managed);
+        start_terminals(app, &host);
         if let Err(e) = host.engine.start() {
             host.log(&format!("engine: {e}"));
         }
@@ -535,6 +553,67 @@ fn start_host(app: &AppHandle) {
         notify(app);
     }
     log_git(&host);
+}
+
+/// Stages termpocket-ptyd and hands it to the file services, which find (or start) the terminal
+/// host, with the engine's Node host as the fallback. Before the engine starts, so its first
+/// terminal call finds the host. Without staged files a running ptyd is still used.
+fn start_terminals(app: &AppHandle, host: &Host) {
+    let Some(services) = &host.services else {
+        return;
+    };
+    let paths = &host.paths;
+    let resources = app.path().resource_dir().ok();
+    let source = ptyd::ptyd_source(resources.as_deref());
+    let mut version = ANY_PTYD.to_string();
+    let mut exe = None;
+    match &source {
+        Some(source) => {
+            version = engine::bundled_version(source, ANY_PTYD);
+            match ptyd::stage_ptyd(source, &paths.runtime_dir, &paths.data_dir) {
+                Ok(staged) => exe = Some(staged_ptyd(host, staged)),
+                Err(e) => host.log(&format!("ptyd: could not copy the terminal host: {e}")),
+            }
+        }
+        None => host.log("ptyd: this build has no terminal host files"),
+    }
+    let node_fallback = match host.engine.prepare() {
+        Ok(dir) => {
+            let script = dir.join("agent").join("src").join("ptyhost.js");
+            Some((dir.join(engine::NODE_BIN), script))
+        }
+        Err(e) => {
+            host.log(&format!("engine: {e}"));
+            None
+        }
+    };
+    let cfg = tp_services::PtydConfig {
+        exe,
+        version,
+        config_dir: paths.config_dir.clone(),
+        node_fallback,
+        plain_child: false,
+    };
+    if let Err(e) = services.set_ptyd(cfg) {
+        host.log(&format!("ptyd: {e}"));
+    }
+}
+
+/// The version a build without ptyd files asks for: any running ptyd will do.
+const ANY_PTYD: &str = "0.0.0";
+
+/// A staged ptyd: logged, old copies collected; returns its exe.
+fn staged_ptyd(host: &Host, staged: ptyd::StagedPtyd) -> PathBuf {
+    let paths = &host.paths;
+    if staged.kept {
+        host.log(ptyd::KEPT_RUNNING);
+    }
+    let line = format!("ptyd: {} at {}", staged.version, staged.exe.display());
+    host.log(&line);
+    if let Some(dir) = staged.exe.parent() {
+        ptyd::gc_ptyd(&paths.runtime_dir, &paths.data_dir, dir);
+    }
+    staged.exe
 }
 
 /// The host checks for git at start (host.log): its path and version, or why it is missing.

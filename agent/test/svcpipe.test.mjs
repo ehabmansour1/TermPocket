@@ -1,10 +1,13 @@
-// The engine's file-services forwarder (svcClient.js, PROTOCOL.md §10.5–10.12) against a FAKE services
+// The engine's services forwarder (svcClient.js, PROTOCOL.md §10.5–10.12, §10.17) against a FAKE services
 // host written in JS: the pipe handshake, forwarding with the caller's client id, error codes on the wire,
-// `to` routing of events, dynamic features, E_NOSVC / E_BUSY, and `ws` on pty.* (an in-process PTY manager
-// with a fake spawn, so no shell starts and this runs on every OS without cargo).
+// `to` routing of events (also to the `vs:<windowId>` pseudo clients of the terminals facade), dynamic
+// features (the `features` line, `pty2`), E_NOSVC / E_BUSY and the D22 exemption of keystroke-like calls, the
+// D21 ordering (a reply reaches the phone before the events that followed it on the pipe), and `pty.*`
+// forwarded through ptyFacade.js with `pty.list` answered from the engine's cache. No shell starts and this
+// runs on every OS without cargo.
 //
-// Isolation from a live install: an in-memory config on port 0, no loadConfig(), the in-process PTY core
-// (no PTY host pipe), and a fake services pipe named termpocket-svc-test-<pid>-<random>.
+// Isolation from a live install: an in-memory config on port 0, no loadConfig(), no terminal host, and a
+// fake services pipe named termpocket-svc-test-<pid>-<random>.
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,13 +19,14 @@ import path from 'node:path';
 import { WebSocket } from 'ws';
 
 import { createAgentServer, createPhoneRegistry, cleanDevice } from '../src/server.js';
-import { createPtyManager } from '../src/pty.js';
+import { createPtyFacade, PTY_RECONNECTING } from '../src/ptyFacade.js';
 import {
   createSvcForwarder,
   svcClientProof,
   svcProof,
   SVC_FEATURES,
   SVC_MAX_INFLIGHT,
+  SVC_MAX_EXEMPT_INFLIGHT,
   SVC_NS,
   timeoutFor,
   wellFormedJson,
@@ -55,12 +59,16 @@ const pipeName = () => {
 
 /**
  * Speaks the host side of §10.12. Answers `call` with `{m, p, client}`; `fs.err` with an E_CONFLICT error;
- * `workspace.resolve` with `{ws, roots:[root]}` (E_NOWS for UNKNOWN_WS); `fs.hang` never. `push(ev, p, to)`
- * sends an event. `badProof` makes the host prove a different secret. `features`: what `ready` advertises
- * (add 'sync' for an M4 host). `send(obj)` writes any line to every connection (e.g. a `{t:"net"}` request).
+ * `workspace.resolve` with `{ws, roots:[root]}` (E_NOWS for UNKNOWN_WS); `fs.hang` and any call with
+ * `p.hang:true` never; `pty.list` with `sessions`; `fs.order` with its reply and `p.then` (lines) written in
+ * ONE chunk. `push(ev, p, to)` sends an event. `badProof` makes the host prove a different secret. `features`:
+ * what `ready` advertises (add 'sync' for an M4 host, 'pty2' for an M5 host with termpocket-ptyd). `send(obj)`
+ * writes any line to every connection (e.g. a `{t:"net"}` request or a `{t:"features"}` line).
  */
 async function startFakeSvc({ pipe, secret, root, badProof = false, features = SVC_FEATURES }) {
   const received = [];
+  /** What pty.list answers. */
+  const sessions = [];
   /** Every line as it arrived on the pipe (before JSON.parse). */
   const rawLines = [];
   const socks = new Set();
@@ -105,11 +113,18 @@ async function startFakeSvc({ pipe, secret, root, badProof = false, features = S
       if (stage === 'auth') {
         if (msg.op !== 'auth' || msg.proof !== svcClientProof(secret, cn, sn)) return sock.destroy();
         stage = 'open';
-        return send({ t: 'ready', protocol: 1, version: 'fake', features, ptyWs: {} });
+        return send({ t: 'ready', protocol: 1, version: 'fake', features });
       }
       if (msg.op !== 'call') return;
       const { id, m, p, client } = msg;
-      if (m === 'fs.hang') return;
+      if (m === 'fs.hang' || p?.hang === true) return;
+      if (m === 'pty.list') return send({ t: 'res', id, ok: true, r: sessions });
+      // A Session (as tp-services answers), with the call echoed in `echo`.
+      if (m === 'pty.create') return send({ t: 'res', id, ok: true, r: { id: 'p9', title: 'sh', shell: 'sh', cwd: root, cols: 80, rows: 24, pid: 9, createdAt: 1, exited: false, exitCode: null, mirror: null, ws: p.ws ?? null, echo: { m, p, client } } });
+      if (m === 'fs.order') {
+        const lines = [{ t: 'res', id, ok: true, r: { m } }, ...(Array.isArray(p.then) ? p.then : [])];
+        return sock.write(lines.map((x) => `${JSON.stringify(x)}\n`).join(''));
+      }
       if (m === 'fs.err') return send({ t: 'res', id, ok: false, e: 'boom', code: 'E_CONFLICT', data: { hash: 'h' } });
       if (m === 'workspace.resolve') {
         if (p.ws === UNKNOWN_WS) return send({ t: 'res', id, ok: false, e: `unknown workspace ${p.ws}: open the folder again`, code: 'E_NOWS' });
@@ -125,6 +140,7 @@ async function startFakeSvc({ pipe, secret, root, badProof = false, features = S
   return {
     received,
     rawLines,
+    sessions,
     get connections() {
       return connections;
     },
@@ -154,8 +170,11 @@ class RawClient {
     this.nextId = 1;
     this.pending = new Map();
     this.events = [];
+    /** Every frame in arrival order. */
+    this.frames = [];
     ws.on('message', (data) => {
       const msg = JSON.parse(String(data));
+      this.frames.push(msg);
       if (msg.t === 'res') {
         const p = this.pending.get(msg.id);
         if (p) {
@@ -214,7 +233,7 @@ class RawClient {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Fixture: a real agent server with an in-process PTY manager (fake spawn) and the forwarder
+// Fixture: a real agent server with the terminals facade and the forwarder
 // ------------------------------------------------------------------------------------------------
 
 const TOKEN = crypto.randomBytes(32).toString('base64url');
@@ -227,32 +246,11 @@ let port;
 let fake;
 let pipe;
 let secret;
-const spawned = [];
 const clients = [];
 
-function fakeSpawn(shell, args, opts) {
-  let onExit = null;
-  let onData = null;
-  const proc = {
-    pid: 4000 + spawned.length,
-    cwd: opts.cwd,
-    onData: (cb) => (onData = cb),
-    /** Output of the fake shell. */
-    emitData(d) {
-      onData?.(d);
-    },
-    onExit: (cb) => (onExit = cb),
-    write() {},
-    resize() {},
-    kill() {
-      onExit?.({ exitCode: 0 });
-    },
-    exit(code) {
-      onExit?.({ exitCode: code });
-    },
-  };
-  spawned.push(proc);
-  return proc;
+/** A Session as tp-services sends it (the keys the engine reads). */
+function session(id, ws = null, extra = {}) {
+  return { id, title: id, shell: 'sh', cwd: '/', cols: 80, rows: 24, pid: 100, createdAt: 1_790_000_000_000, exited: false, exitCode: null, mirror: null, attention: false, ws, ...extra };
 }
 
 async function client(opts) {
@@ -267,8 +265,8 @@ before(async () => {
   fs.mkdirSync(path.join(root, 'sub'));
   const config = { token: TOKEN, port: 0, host: '127.0.0.1', defaultShell: process.platform === 'win32' ? 'cmd.exe' : 'sh', scrollbackBytes: 65536 };
   const registry = createPhoneRegistry();
-  pty = createPtyManager({ config, log: quiet, registry, spawn: fakeSpawn });
-  svc = createSvcForwarder({ log: quiet, registry, pty, hostname: 'TEST-PC', machineId: '01TESTMACHINE0000000000000', version: '9.9.9' });
+  svc = createSvcForwarder({ log: quiet, registry, hostname: 'TEST-PC', machineId: '01TESTMACHINE0000000000000', version: '9.9.9' });
+  pty = createPtyFacade({ svc, registry, log: quiet });
   server = createAgentServer({ config, log: quiet, registry, handlerSets: [pty, svc], authTimeoutMs: 2000 });
   svc.setOnChange(() => registry.broadcast('features.changed', { features: server.features() }));
   ({ port } = await server.listen(0, '127.0.0.1'));
@@ -347,11 +345,9 @@ describe('services forwarder (fake host)', () => {
     // The engine introduced itself.
     const eng = await waitFor(() => fake.ops('engine')[0], 5000, 'engine op');
     assert.deepEqual(eng, { op: 'engine', machineId: '01TESTMACHINE0000000000000', hostname: 'TEST-PC', version: '9.9.9' });
-    // And reported the live terminals once the PTY manager was ready, and which of them rang the bell.
-    const live = await waitFor(() => fake.ops('pty.live')[0], 5000, 'pty.live op');
-    assert.ok(Array.isArray(live.sessions));
-    const att = await waitFor(() => fake.ops('pty.attention')[0], 5000, 'pty.attention after ready');
-    assert.deepEqual(att, { op: 'pty.attention', ids: [] });
+    // The terminals facade loaded the list; the M3 terminal notifications are gone (tp-services owns them).
+    await waitFor(() => fake.received.some((x) => x.op === 'call' && x.m === 'pty.list'), 5000, 'pty.list after ready');
+    for (const op of ['pty.live', 'pty.attention', 'pty.link', 'pty.unlink']) assert.equal(fake.ops(op).length, 0, op);
     // A re-auth also returns the clientId and the live features.
     const re = await b.ok('auth', { token: TOKEN });
     assert.equal(re.clientId, b.info.clientId);
@@ -413,99 +409,77 @@ describe('services forwarder (fake host)', () => {
     assert.ok(!a.events.some((e) => e.ev === 'fs.changed') && !b.events.some((e) => e.ev === 'fs.changed'));
   });
 
-  test('8. pty.create {ws} runs in the first root, pty.list {ws} filters, Session.ws, pty.assign', async () => {
-    const watcher = await client();
-    const s = await a.ok('pty.create', { ws: WS });
-    assert.equal(s.cwd, root);
-    assert.equal(s.ws, WS);
-    assert.equal(spawned.at(-1).cwd, root, 'the shell started in the folder');
-    // The first pty.changed that lists it already carries the workspace.
-    const ch = await watcher.waitEvent('pty.changed', (p) => p.sessions.some((x) => x.id === s.id));
-    assert.equal(ch.p.sessions.find((x) => x.id === s.id).ws, WS);
-
-    // A relative cwd is the folder's, not the agent's.
-    const s2 = await a.ok('pty.create', { ws: WS, cwd: 'sub' });
-    assert.equal(s2.cwd, path.join(root, 'sub'));
-    // A terminal of no workspace.
-    const plain = await a.ok('pty.create', { cwd: root });
-    assert.equal(plain.ws, null);
-
-    const mine = await a.ok('pty.list', { ws: WS });
-    assert.deepEqual(mine.map((x) => x.id).sort(), [s.id, s2.id].sort());
-    const all = await a.ok('pty.list', {});
-    assert.equal(all.find((x) => x.id === plain.id).ws, null);
-    assert.equal(all.find((x) => x.id === s.id).ws, WS);
-    const att = await a.ok('pty.attach', { id: s.id });
-    assert.equal(att.session.ws, WS);
-
-    // An unknown workspace: the services' E_NOWS reaches the client.
-    const bad = await a.call('pty.create', { ws: UNKNOWN_WS });
-    assert.equal(bad.code, 'E_NOWS');
-    assert.equal((await a.call('pty.create', { ws: 5 })).code, 'E_BADPARAM');
-
-    // Move out of the folder, and back in.
-    const moved = await a.ok('pty.assign', { id: s2.id, ws: null });
-    assert.equal(moved.ws, null);
-    assert.deepEqual((await a.ok('pty.list', { ws: WS })).map((x) => x.id), [s.id]);
-    const back = await a.ok('pty.assign', { id: plain.id, ws: WS });
-    assert.equal(back.ws, WS);
-    const unknown = await a.call('pty.assign', { id: 'p999', ws: null });
-    assert.equal(unknown.ok, false);
-    assert.equal(unknown.e, 'unknown terminal: p999');
-    assert.equal((await a.call('pty.assign', { id: s.id, ws: UNKNOWN_WS })).code, 'E_NOWS');
-    assert.equal((await a.call('pty.assign', { id: s.id })).code, 'E_BADPARAM');
-
-    // 9. The host was told, with createdAt.
-    const links = fake.ops('pty.link');
-    const l1 = links.find((x) => x.id === s.id);
-    assert.deepEqual(l1, { op: 'pty.link', id: s.id, ws: WS, createdAt: s.createdAt });
-    assert.ok(Number.isFinite(l1.createdAt));
-    assert.ok(links.some((x) => x.id === plain.id && x.ws === WS));
-    assert.ok(fake.ops('pty.unlink').some((x) => x.id === s2.id));
-
-    // An exited terminal: unlinked for the host (Recent counts running ones), still in its folder here.
-    const proc = spawned.find((x) => x.pid === s.pid) ?? spawned[0];
-    proc.exit(3);
-    await a.waitEvent('pty.exit', (p) => p.id === s.id);
-    await waitFor(() => fake.ops('pty.unlink').some((x) => x.id === s.id), 5000, 'pty.unlink on exit');
-    const after = await a.ok('pty.list', { ws: WS });
-    const ex = after.find((x) => x.id === s.id);
-    assert.ok(ex && ex.exited && ex.ws === WS, 'the exited terminal stays in its folder');
-    // Moving an exited terminal is local: the host's links count running terminals only.
-    const linksBefore = fake.ops('pty.link').length;
-    assert.equal((await a.ok('pty.assign', { id: s.id, ws: WS })).ws, WS);
-    await delay(100);
-    assert.equal(fake.ops('pty.link').length, linksBefore, 'no pty.link for an exited terminal');
-    // Killed: it leaves the list and its link.
-    await a.ok('pty.kill', { id: s.id });
-    assert.ok(!(await a.ok('pty.list', { ws: WS })).some((x) => x.id === s.id));
+  test('8. pty.* is forwarded with the caller; pty.list answers from the cache and filters ws locally', async () => {
+    const created = await a.ok('pty.create', { ws: WS, cwd: 'sub', cols: 90, rows: 30 });
+    assert.equal(created.id, 'p9');
+    assert.equal(created.ws, WS);
+    const r = created.echo;
+    assert.equal(r.m, 'pty.create', 'forwarded');
+    assert.deepEqual(r.p, { ws: WS, cwd: 'sub', cols: 90, rows: 30 }, 'verbatim: the services resolve ws and cwd');
+    assert.equal(r.client.id, a.info.clientId);
+    for (const m of ['pty.attach', 'pty.assign', 'pty.rename', 'pty.claimSize', 'pty.setVisible', 'pty.procs', 'pty.restore', 'pty.policy']) {
+      const x = await a.ok(m, { id: 'p1', ws: null });
+      assert.equal(x.m, m);
+      assert.equal(x.client.id, a.info.clientId, m);
+    }
+    // The services' broadcasts fill the engine's cache (and reach every phone unchanged).
+    fake.push('pty.changed', { sessions: [session('p1', WS), session('p2'), session('p3', WS, { exited: true, exitCode: 0 })] });
+    await b.waitEvent('pty.changed', (p) => p.sessions.length === 3);
+    const before = fake.received.filter((x) => x.m === 'pty.list').length;
+    assert.deepEqual((await a.ok('pty.list', { ws: WS })).map((x) => x.id), ['p1', 'p3']);
+    assert.deepEqual((await a.ok('pty.list', {})).map((x) => x.id), ['p1', 'p2', 'p3']);
+    assert.equal(fake.received.filter((x) => x.m === 'pty.list').length, before, 'pty.list never reaches the services');
+    // pty.exit marks the cached session.
+    fake.push('pty.exit', { id: 'p2', exitCode: 4 });
+    await a.waitEvent('pty.exit', (p) => p.id === 'p2');
+    const p2 = (await a.ok('pty.list', {})).find((x) => x.id === 'p2');
+    assert.deepEqual([p2.exited, p2.exitCode], [true, 4]);
   });
 
-  test('a BEL rings: Session.attention and pty.attention {ids} to the host; pty.input clears it', async () => {
-    const s = await a.ok('pty.create', { cwd: root });
-    assert.equal(s.attention, false);
-    const proc = spawned.find((x) => x.pid === s.pid) ?? spawned.at(-1);
-    const sent = () => fake.ops('pty.attention');
-    // A BEL that only ends an OSC string (a shell setting the title) is not a bell.
-    proc.emitData('\x1b]0;my title\x07prompt> ');
-    await delay(100);
-    assert.equal((await a.ok('pty.list', {})).find((x) => x.id === s.id).attention, false);
-    assert.ok(!sent().some((x) => x.ids.includes(s.id)));
+  test('pty.data addressed to a phone reaches only it; to a vs: pseudo client, no phone', async () => {
+    fake.push('pty.data', { id: 'p1', d: 'hello', seq: 5 }, [a.info.clientId, 'vs:w1']);
+    await a.waitEvent('pty.data', (p) => p.d === 'hello');
+    await delay(50);
+    assert.ok(!b.events.some((e) => e.ev === 'pty.data'));
+  });
 
-    proc.emitData('build finished\x07');
-    await a.waitEvent('pty.changed', (p) => p.sessions.some((x) => x.id === s.id && x.attention === true));
-    await waitFor(() => sent().at(-1)?.ids.includes(s.id), 5000, 'pty.attention with the terminal');
-    assert.equal((await a.ok('pty.attach', { id: s.id })).session.attention, true);
-    const count = sent().length;
-    proc.emitData('again\x07');
-    await delay(100);
-    assert.equal(sent().length, count, 'unchanged set: nothing sent');
+  test('D21: a reply and the events after it in one chunk: the phone gets the reply first, events in order', async () => {
+    for (let i = 0; i < 5; i++) {
+      a.frames.length = 0;
+      const tag = `round-${i}`;
+      const then = [
+        { t: 'evt', ev: 'pty.data', p: { id: 'p1', d: `${tag}-1` }, to: [a.info.clientId] },
+        { t: 'evt', ev: 'pty.data', p: { id: 'p1', d: `${tag}-2` } },
+      ];
+      const f = await a.frame('fs.order', { ws: 'w', then });
+      assert.equal(f.ok, true);
+      // A second write right behind it: its events must not overtake the rest of the first chunk.
+      fake.push('pty.data', { id: 'p1', d: `${tag}-3` }, [a.info.clientId]);
+      await waitFor(() => a.frames.some((x) => x.p?.d === `${tag}-3`), 5000, 'the last event');
+      const order = a.frames.map((x) => (x.t === 'res' ? 'res' : x.p?.d)).filter((x) => x === 'res' || String(x).startsWith(tag));
+      assert.deepEqual(order, ['res', `${tag}-1`, `${tag}-2`, `${tag}-3`]);
+    }
+  });
 
-    a.events.length = 0;
-    await a.ok('pty.input', { id: s.id, d: 'x' });
-    await a.waitEvent('pty.changed', (p) => p.sessions.some((x) => x.id === s.id && x.attention === false));
-    await waitFor(() => sent().length > count && !sent().at(-1).ids.includes(s.id), 5000, 'pty.attention without it');
-    await a.ok('pty.kill', { id: s.id });
+  test('the features line: pty2 appears and goes with features.changed', async () => {
+    b.events.length = 0;
+    fake.send({ t: 'features', features: [...SVC_FEATURES, 'pty2', 'unknown-thing'] });
+    const on = await b.waitEvent('features.changed', (p) => p.features.includes('pty2'));
+    assert.deepEqual(on.p.features, ['pty', 'vscode', 'devices', ...SVC_FEATURES, 'pty2'], 'only the features the engine knows');
+    assert.ok(svc.features().includes('pty2'));
+    assert.equal(pty.hostStatus().mode, 'ptyd');
+    const c = await client();
+    assert.ok(c.info.features.includes('pty2'), 'a new auth lists it');
+    // The same set again: no event.
+    const changes = () => b.events.filter((e) => e.ev === 'features.changed').length;
+    const n = changes();
+    fake.send({ t: 'features', features: [...SVC_FEATURES, 'pty2'] });
+    await delay(100);
+    assert.equal(changes(), n);
+    c.close();
+    fake.send({ t: 'features', features: [...SVC_FEATURES] });
+    await b.waitEvent('features.changed', (p) => !p.features.includes('pty2'));
+    assert.ok(!svc.features().includes('pty2'));
   });
 
   test('a closed socket is reported to the host', async () => {
@@ -524,7 +498,23 @@ describe('services forwarder (fake host)', () => {
     assert.equal(f.e, 'too many requests');
     // Another socket is not affected.
     assert.equal((await b.call('fs.list', { ws: 'w' })).ok, true);
+    // D22: keystroke-like terminal calls are not counted against those 16 (a separate cap of 256).
+    for (let i = 0; i < 20; i++) hung.push(a.call(i % 2 ? 'pty.input' : 'pty.resize', { id: 'p1', d: 'x', cols: 80, rows: 24, hang: true, i }, 60_000));
+    await waitFor(() => fake.received.filter((x) => (x.m === 'pty.input' || x.m === 'pty.resize') && x.p.hang).length === 20, 5000, '20 exempt calls at the host');
     a.hung = hung;
+  });
+
+  test('the exempt cap: 256 keystroke-like calls in flight per socket, then E_BUSY', async () => {
+    const owner = { id: 'cap-test' };
+    const calls = [];
+    for (let i = 0; i < SVC_MAX_EXEMPT_INFLIGHT; i++) calls.push(svc.call('pty.input', { id: 'p1', d: 'x', hang: true }, owner).catch((e) => e));
+    await assert.rejects(svc.call('pty.input', { id: 'p1', d: 'x' }, owner), (err) => err.code === 'E_BUSY');
+    // Ordinary calls of the same owner still have their own 16.
+    const plain = svc.call('fs.list', { ws: 'w' }, owner);
+    assert.equal((await plain).m, 'fs.list');
+    // A number as the 4th argument is still a timeout (pre-M5 callers).
+    await assert.rejects(svc.call('fs.hang', { ws: 'w' }, owner, 50), (err) => err.code === 'E_TIMEOUT');
+    a.capped = calls;
   });
 
   test('7. the host goes away: pending calls fail with E_NOSVC, features.changed without fs', async () => {
@@ -532,6 +522,11 @@ describe('services forwarder (fake host)', () => {
     await fake.kill();
     const frames = await Promise.all(a.hung);
     for (const f of frames) assert.equal(f.code, 'E_NOSVC');
+    for (const f of frames.filter((x) => x.e !== undefined && /terminal/.test(x.e))) assert.equal(f.e, PTY_RECONNECTING);
+    for (const err of await Promise.all(a.capped)) assert.equal(err.code, 'E_NOSVC');
+    // pty.list still answers, from the cache.
+    assert.deepEqual((await b.ok('pty.list', {})).map((x) => x.id), ['p1', 'p2', 'p3']);
+    assert.equal(pty.hostStatus().mode, 'none');
     const ev = await b.waitEvent('features.changed', (p) => !p.features.includes('fs'));
     assert.deepEqual(ev.p.features, ['pty', 'vscode', 'devices']);
     assert.equal((await b.call('fs.roots', {})).code, 'E_NOSVC');
@@ -664,8 +659,13 @@ describe('services forwarder: Upload/Get transport (feature sync)', () => {
     assert.equal(timeoutFor('sync.status'), 60_000);
     assert.equal(timeoutFor('sync.preview'), 60_000);
     assert.equal(timeoutFor('git.commit'), 70_000);
-    for (const m of ['sync.dismiss', 'sync.list', 'fs.read', 'workspace.open', null]) assert.equal(timeoutFor(m), 30_000, String(m));
+    for (const m of ['sync.dismiss', 'sync.list', 'fs.read', 'workspace.open', 'pty.attach', 'pty.input', null]) assert.equal(timeoutFor(m), 30_000, String(m));
+    assert.equal(timeoutFor('pty.create'), 25_000);
+    assert.equal(timeoutFor('pty.restore'), 25_000);
     assert.ok(SVC_NS.has('sync'));
+    assert.ok(SVC_NS.has('pty'));
+    assert.equal(typeof f.forward('pty.input'), 'function');
+    assert.equal(f.forward('pty.list'), null, 'pty.list is answered by the engine (ptyFacade.js)');
     assert.equal(typeof f.forward('sync.status'), 'function');
     assert.equal(f.forward('syncnet.status'), null, 'syncnet.* is answered by the engine, never forwarded');
   });

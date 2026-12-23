@@ -17,9 +17,14 @@
 // attach here without moving it; context menu: Move to this Folder = terminals.assign). The order
 // and the active terminal live in the folder's state document (wb.state key `terminals`), adopted
 // live when another device changes them.
+// Terminals v2 (feature `pty2`): a terminal ended by a reboot is dormant ("(ended by restart 09:12)",
+// Restart Terminal / Restart All Terminals / Remove Terminal), killing asks only when something runs
+// (terminals.procs), "New Claude Terminal", the "After a Restart" setting (terminals.policy), and new
+// terminals are created at the panel's size (no fit afterwards).
 
-import { h, store, clamp, resizer, debounce, VSCODE_TERM_THEME, VSCODE_TERM_FONT } from '../ui.js';
-import { openTermView } from '../termview.js';
+import { h, store, clamp, resizer, debounce, VSCODE_TERM_THEME, VSCODE_TERM_FONT, VSCODE_TERM_FONT_SIZE, VSCODE_TERM_LOOK } from '../ui.js';
+import { openTermView, hasFeature } from '../termview.js';
+import { endedText, isRestorable } from '../termseq.js';
 import { openVsTermView, setMirrorDefault, getMirrorDefault, MIRROR_PROFILE } from '../vsterm.js';
 import {
   ensureCss, useShell, cicon, createTree, contextMenu, onVsc, registerCommand, actionBtn, windowFolders, errText,
@@ -39,6 +44,19 @@ export { VSCODE_TERM_THEME };
 
 /** The workbench drives a VS Code window (else: the machine's own terminals, see above). */
 const vscodeMode = (wb) => typeof wb.can !== 'function' || wb.can('vscode');
+
+/** " (ended by restart 09:12)" / " (exited)" after a durable terminal's name, or ''. */
+function termDesc(t) {
+  if (!t.pty) return '';
+  if (t.dormant) return ` (${endedText(t.dormant, { lower: true })})`;
+  return t.exited ? ' (exited)' : '';
+}
+
+/** "Ended by restart 09:12 — Restart starts it again in C:\proj and resumes Claude". */
+function dormantTip(d) {
+  if (d.restorable === false) return `${endedText(d)} — it ran a program, not a shell, so it is not started again`;
+  return `${endedText(d)} — Restart starts it again in ${d.lastCwd || 'its folder'}${d.claude ? ' and resumes Claude' : ''}`;
+}
 
 function callT(wb, m, p, ms = CALL_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
@@ -78,6 +96,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   const views = new Map(); // tid → { pane, api, kind, state }
   const fitOnOpen = new Set(); // tids of mirrored terminals created here: fit them to the panel once
   const offs = [];
+  /** The PC's terminal host speaks terminals v2 (dormant / restore / procs / policy / Claude). */
+  const pty2 = () => !vsc && hasFeature(conn, 'pty2');
+  let restoringAll = false;
 
   const ctx = {
     conn,
@@ -138,7 +159,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       row.append(
         h('span', { class: 'wbc-term-ico' }, cicon(t.isMirror ? 'remote' : 'terminal', { size: 16 })),
         h('span', { class: 'wbc-label' }, t.name || 'Terminal'),
-        t.pty && t.exited ? h('span', { class: 'wbc-term-desc' }, ' (exited)') : null,
+        termDesc(t) ? h('span', { class: ['wbc-term-desc', t.dormant && 'dormant'] }, termDesc(t)) : null,
         v && v.state ? h('span', { class: ['wbc-term-dot', v.state === 'err' ? 'err' : 'warn'], title: v.state === 'err' ? 'Disconnected' : 'Needs attention' }) : null,
         h('span', { class: 'wbc-row-end wbc-hover-actions' },
           actionBtn('trash', 'Kill Terminal', () => killTerminal(t.tid))));
@@ -177,7 +198,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
         h('span', { class: 'wbc-term-ico' }, cicon('terminal', { size: 16 })),
         h('span', { class: 'wbc-label' }, t.name || 'Terminal'),
         h('span', { class: 'wbc-term-desc' }, ` — ${folderLabel(t)}`),
-        t.exited ? h('span', { class: 'wbc-term-desc' }, ' (exited)') : null,
+        termDesc(t) ? h('span', { class: ['wbc-term-desc', t.dormant && 'dormant'] }, termDesc(t)) : null,
         v && v.state ? h('span', { class: ['wbc-term-dot', v.state === 'err' ? 'err' : 'warn'], title: v.state === 'err' ? 'Disconnected' : 'Needs attention' }) : null);
     },
     onOpen: (n) => select(n.t.tid, { focus: true }),
@@ -203,6 +224,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     return {
       id: t.ptyId || t.tid, title: t.name, cwd: t.cwd, shell: t.shell, pid: t.pid, exited: t.exited,
       exitCode: t.exitCode, createdAt: t.createdAt, mirror: !!t.inVscode,
+      uid: t.uid || undefined, dormant: t.dormant || null, restored: t.restored || null, size: t.size || undefined,
+      profile: t.profile, startedAt: t.startedAt || undefined,
     };
   }
   function setOthersCollapsed(on) {
@@ -216,7 +239,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   function tabTooltip(t) {
     const lines = [t.name || 'Terminal'];
     if (t.pty) {
-      lines.push(t.exited ? `Exited${t.exitCode != null ? ` with code ${t.exitCode}` : ''}` : 'Runs on the PC: closing this window or the app does not end it');
+      if (t.dormant) lines.push(dormantTip(t.dormant));
+      else lines.push(t.exited ? `Exited${t.exitCode != null ? ` with code ${t.exitCode}` : ''}` : 'Runs on the PC: closing this window or the app does not end it');
+      if (t.profile === 'claude') lines.push('Claude terminal: after a restart it resumes the conversation');
       if (t.inVscode) lines.push('Also shown in a VS Code window');
       if (t.shell) lines.push(`Shell: ${t.shell}`);
       if (t.pid) lines.push(`Process ID (PID): ${t.pid}`);
@@ -518,8 +543,31 @@ function mountTerminal(wb, container, hooks, panelCtx) {
 
   /* ---------------------------------------------------------------- actions */
 
-  async function createTerminal({ mirror = true, cwd = null } = {}) {
-    if (!vsc) { createPtyTerminal(cwd); return; }
+  /**
+   * The terminal grid that fits the panel at the desktop terminal font (Consolas 14 px, line height
+   * 1; termview.js): sent with terminals.create so the shell starts at its final size. null while
+   * the panel has no size.
+   */
+  function paneSize() {
+    const r = main.getBoundingClientRect();
+    if (r.width < 120 || r.height < 60) return null;
+    const fs = clamp(Number(store.get('termFontSizeDesk', VSCODE_TERM_FONT_SIZE)) || VSCODE_TERM_FONT_SIZE, 8, 28);
+    const probe = h('span', {
+      'aria-hidden': 'true',
+      style: { position: 'absolute', left: '-9999px', top: '0', visibility: 'hidden', whiteSpace: 'pre', font: `${fs}px ${VSCODE_TERM_FONT}`, lineHeight: 'normal' },
+    }, 'W'.repeat(32));
+    document.body.append(probe);
+    const cell = probe.getBoundingClientRect();
+    probe.remove();
+    const cw = cell.width / 32;
+    const ch = Math.floor(cell.height * (Number(VSCODE_TERM_LOOK.lineHeight) || 1));
+    if (!(cw > 0) || !(ch > 0)) return null;
+    // .wbc-term-pane .term-wrap has 20 px on the left; xterm keeps room for its scrollbar (~14 px).
+    return { cols: clamp(Math.floor((r.width - 20 - 14) / cw), 20, 500), rows: clamp(Math.floor(r.height / ch), 4, 300) };
+  }
+
+  async function createTerminal({ mirror = true, cwd = null, profile = null } = {}) {
+    if (!vsc) { createPtyTerminal(cwd, profile); return; }
     if (!wb.windowId) { notify('Choose a VS Code window first (title bar).', 'warning'); return; }
     const folders = windowFolders(wb);
     const p = { mirror };
@@ -544,18 +592,28 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     }
   }
 
-  /** A new durable terminal of the machine (workspace source): pty.create, then fit it to the panel. */
-  async function createPtyTerminal(cwd = null) {
+  /**
+   * A new durable terminal of the machine (workspace source): pty.create at the panel's size. Before
+   * pty2 it is fitted to the panel afterwards; with pty2 the view owns the size from its attach.
+   * profile 'claude' (pty2): the shell starts `claude` in it ("New Claude Terminal").
+   */
+  async function createPtyTerminal(cwd = null, profile = null) {
     if (!conn.online) { notify('Not connected to the PC.', 'warning'); return; }
+    const v2 = pty2();
+    if (profile === 'claude' && !v2) { notify('Claude terminals need the TermPocket app on the PC (its terminal host).', 'warning'); return; }
     const p = {};
     const folders = windowFolders(wb);
     if (cwd) p.cwd = cwd;
     else if (folders[0]) p.cwd = folders[0];
+    if (profile === 'claude') p.profile = 'claude';
+    if (!visible) wb.panel.show('terminal'); // shown first, so that the size below is the panel's
+    const size = paneSize();
+    if (size) { p.cols = size.cols; p.rows = size.rows; }
     try {
       const r = await callT(wb, 'terminals.create', p, CREATE_TIMEOUT_MS);
       if (r && r.tid) {
         pendingSelect = r.tid;
-        fitOnOpen.add(r.tid);
+        if (!v2) fitOnOpen.add(r.tid);
         if (!visible) wb.panel.show('terminal');
         await refresh({ quiet: true });
         select(r.tid, { focus: true });
@@ -569,18 +627,36 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     }
   }
 
+  /**
+   * A live durable terminal may be running something long (Claude, a build) that the phone also
+   * shows: ask first. With pty2 only when something runs in it (terminals.procs) or it is a Claude
+   * terminal; before, always. A dormant or exited one is removed without asking.
+   */
+  async function confirmKill(t) {
+    if (!t.pty || t.exited) return true;
+    let programs = [];
+    if (pty2()) {
+      let busy = t.profile === 'claude';
+      try {
+        const r = await callT(wb, 'terminals.procs', { tid: t.tid }, 6000);
+        busy = busy || !!(r && (r.busy || (r.claude && r.claude.running)));
+        programs = r && Array.isArray(r.programs) ? r.programs.filter((x) => typeof x === 'string' && x).slice(0, 5) : [];
+      } catch {
+        busy = true; // cannot tell: ask
+      }
+      if (!busy) return true;
+    }
+    return confirm({
+      message: `Kill the terminal “${t.name || t.tid}”?`,
+      detail: `The shell${programs.length ? ` and ${programs.join(', ')}` : ' and any program running in it'} end${t.inVscode ? ', also in VS Code' : ''} and on your phone.`,
+      primary: 'Kill Terminal',
+    });
+  }
+
   async function killTerminal(tid) {
     const t = findTerm(tid);
     if (!t) return;
-    // A durable terminal may be running something long (Claude, a build) that the phone also shows.
-    if (t.pty && !t.exited) {
-      const ok = await confirm({
-        message: `Kill the terminal “${t.name || t.tid}”?`,
-        detail: `The shell and any program running in it end${t.inVscode ? ', also in VS Code' : ''} and on your phone.`,
-        primary: 'Kill Terminal',
-      });
-      if (!ok) return;
-    }
+    if (!(await confirmKill(t))) return;
     try {
       await callT(wb, 'terminals.dispose', { tid });
       // terminals.changed follows; drop it locally right away so the panel reacts instantly.
@@ -591,8 +667,81 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       if (activeTid === tid) activeTid = (terms[Math.min(Math.max(idx, 0), terms.length - 1)] || {}).tid || null;
       render();
     } catch (err) {
-      reportError(err, `Could not kill ${t.name || 'the terminal'}`);
+      reportError(err, `Could not ${t.dormant ? 'remove' : 'kill'} ${t.name || 'the terminal'}`);
     }
+  }
+
+  /** Every dormant terminal Restart can bring back, this folder's first. */
+  const restorableTerms = () => [...terms, ...others].filter((t) => t.pty && isRestorable(t));
+
+  /** terminals.restore: a terminal ended by a reboot starts again (its shell, folder and Claude). */
+  async function restartTerminal(tid, { quiet = false } = {}) {
+    const t = findTerm(tid);
+    if (!t || !t.dormant) return false;
+    try {
+      await callT(wb, 'terminals.restore', { tid }, CREATE_TIMEOUT_MS + 5000);
+      if (!quiet) { setTimeout(() => refresh({ quiet: true }), 200); select(tid, { focus: true }); }
+      return true;
+    } catch (err) {
+      if (!quiet) reportError(err, `Could not restart ${t.name || 'the terminal'}`);
+      throw err;
+    }
+  }
+
+  /** "Restart All Terminals": the dormant ones, one after the other. */
+  async function restartAll() {
+    if (restoringAll) return;
+    const list = restorableTerms();
+    if (!list.length) return;
+    restoringAll = true;
+    let ok = 0;
+    let failed = null;
+    try {
+      for (const t of list) {
+        if (!conn.online) break;
+        try { if (await restartTerminal(t.tid, { quiet: true })) ok++; } catch (err) { failed = failed || err; }
+      }
+    } finally {
+      restoringAll = false;
+      refresh({ quiet: true });
+    }
+    if (failed) reportError(failed, ok ? `Restarted ${ok} of ${list.length} terminals` : 'Could not restart the terminals');
+  }
+
+  /** The "After a Restart" setting (pty2), or null when it cannot be read. */
+  async function readPolicy() {
+    if (!pty2()) return null;
+    try {
+      const r = await callT(wb, 'terminals.policy', {}, 2500);
+      return r && r.restoreAfterRestart === 'ask' ? 'ask' : 'all';
+    } catch (err) {
+      console.warn('[wb] terminals.policy failed', err && err.message);
+      return null;
+    }
+  }
+
+  /** Menu items: what happens to the terminals after the PC restarts. */
+  function policyItems(cur) {
+    if (!cur) return [];
+    const set = (v) => async () => {
+      if (v === cur) return;
+      try {
+        await callT(wb, 'terminals.policy', { restoreAfterRestart: v });
+        notify(v === 'all' ? 'After a restart, terminals start again by themselves.' : 'After a restart, terminals wait for you to restart them.', 'info');
+      } catch (err) { reportError(err, 'Could not change the setting'); }
+    };
+    return ['sep',
+      { label: 'After a Restart: Restart Terminals', checked: cur === 'all', onSelect: set('all') },
+      { label: 'After a Restart: Ask First', checked: cur === 'ask', onSelect: set('ask') }];
+  }
+
+  /** Restart Terminal / Restart All Terminals for a terminal's menu. */
+  function restartItems(t) {
+    const items = [];
+    if (t.pty && isRestorable(t)) items.push({ label: 'Restart Terminal', onSelect: () => { restartTerminal(t.tid).catch(() => {}); } });
+    const n = restorableTerms().length;
+    if (n > 1 || (n === 1 && !(t.pty && isRestorable(t)))) items.push({ label: `Restart All Terminals (${n})`, disabled: restoringAll, onSelect: () => restartAll() });
+    return items.length ? ['sep', ...items] : [];
   }
 
   async function renameTerminal(t) {
@@ -624,10 +773,11 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     try { await callT(wb, 'terminals.show', { tid: t.tid }); } catch (err) { reportError(err, 'Could not show it in VS Code'); }
   }
 
-  function tabMenu(t, x, y, { keys = false } = {}) {
+  function tabMenu(t, x, y, { keys = false, policy = null } = {}) {
     const v = views.get(t.tid);
     const items = [
       vsc ? { label: 'Show in VS Code', onSelect: () => showOnPc(t) } : null,
+      ...restartItems(t),
       'sep',
       { label: 'Rename...', kbd: 'F2', onSelect: () => renameTerminal(t) },
     ];
@@ -656,7 +806,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       // Desktop: no extra-keys row by default (a physical keyboard is there); this brings it back.
       items.push('sep', { label: 'Show Extra Keys', checked: !!v.api.keysShown, onSelect: () => { v.api.toggleKeys(); } });
     }
-    items.push('sep', { label: 'Kill Terminal', kbd: 'Delete', onSelect: () => killTerminal(t.tid) });
+    items.push(...policyItems(policy));
+    items.push('sep', { label: t.pty && t.dormant ? 'Remove Terminal' : 'Kill Terminal', kbd: 'Delete', onSelect: () => killTerminal(t.tid) });
     contextMenu(x, y, items);
   }
 
@@ -672,22 +823,29 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     }
   }
 
-  function otherMenu(t, x, y) {
+  function otherMenu(t, x, y, { policy = null } = {}) {
     const v = views.get(t.tid);
     const items = [
       { label: 'Open Here', onSelect: () => select(t.tid, { focus: true }) },
       { label: 'Move to this Folder', onSelect: () => moveHere(t) },
+      ...restartItems(t),
     ];
     if (v && v.api && v.api.fit) items.push('sep', { label: 'Fit Terminal to Panel', onSelect: () => { select(t.tid); v.api.fit(); } });
-    items.push('sep', { label: 'Kill Terminal', kbd: 'Delete', onSelect: () => killTerminal(t.tid) });
+    items.push(...policyItems(policy));
+    items.push('sep', { label: t.dormant ? 'Remove Terminal' : 'Kill Terminal', kbd: 'Delete', onSelect: () => killTerminal(t.tid) });
     contextMenu(x, y, items);
   }
 
-  async function profileMenu(anchor) {
+  async function profileMenu(anchor, { policy = null } = {}) {
     const r = anchor.getBoundingClientRect();
     if (!vsc) {
+      const n = restorableTerms().length;
       contextMenu(r.left, r.bottom + 2, [
         { label: 'New Terminal', kbd: 'Ctrl+Shift+`', onSelect: () => createTerminal() },
+        pty2() ? { label: 'New Claude Terminal', onSelect: () => createTerminal({ profile: 'claude' }) } : null,
+        n ? 'sep' : null,
+        n ? { label: `Restart All Terminals (${n})`, disabled: restoringAll, onSelect: () => restartAll() } : null,
+        ...policyItems(policy),
         'sep',
         { label: 'Refresh', onSelect: () => refresh() },
       ]);
@@ -711,13 +869,18 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     ]);
   }
 
-  /** "…" in the panel title: the active terminal's actions, plus the extra-keys row toggle. */
-  function moreMenu(anchor) {
+  /**
+   * "…" in the panel title: the active terminal's actions, plus the extra-keys row toggle and (pty2)
+   * the "After a Restart" setting.
+   */
+  async function moreMenu(anchor) {
+    const policy = await readPolicy();
+    if (disposed) return;
     const t = findTerm(activeTid);
     const r = anchor.getBoundingClientRect();
-    if (t && others.includes(t)) otherMenu(t, r.left, r.bottom + 2);
-    else if (t) tabMenu(t, r.left, r.bottom + 2, { keys: true });
-    else profileMenu(anchor);
+    if (t && others.includes(t)) otherMenu(t, r.left, r.bottom + 2, { policy });
+    else if (t) tabMenu(t, r.left, r.bottom + 2, { keys: true, policy });
+    else profileMenu(anchor, { policy });
   }
 
   /** Once ever: an ordinary terminal opened here while new terminals are not phone-visible → tip. */
@@ -864,6 +1027,13 @@ function registerImpl(wb) {
   registerCommand(wb, 'workbench.action.terminal.rename', 'Rename...', () => { if (view) view.renameActive(); }, { category: 'Terminal' });
   registerCommand(wb, 'workbench.action.terminal.focusNext', 'Focus Next Terminal Group', () => { if (view) { show(); view.next(1); } }, { category: 'Terminal' });
   registerCommand(wb, 'workbench.action.terminal.focusPrevious', 'Focus Previous Terminal Group', () => { if (view) { show(); view.next(-1); } }, { category: 'Terminal' });
+  if (!vsc) {
+    // Terminals v2: a shell that starts Claude Code (and resumes its conversation after a restart).
+    registerCommand(wb, 'workbench.action.terminal.newClaude', 'Create New Claude Terminal', () => {
+      show();
+      if (view) view.createTerminal({ profile: 'claude' });
+    }, { category: 'Terminal' });
+  }
   if (vsc) registerCommand(wb, 'workbench.action.terminal.showInVsCode', 'Show Active Terminal in VS Code on the PC', () => { if (view) view.showActiveOnPc(); }, { category: 'Terminal' });
   // Explorer "Open in Integrated Terminal": a terminal started in that folder (arg {path} or a path).
   if (typeof wb.can === 'function' && wb.can('pty')) {

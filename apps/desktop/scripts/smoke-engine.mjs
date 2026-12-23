@@ -7,19 +7,22 @@
 //   1. layout: node(.exe), agent/, web/, VERSION, and every file matches MANIFEST.sha256;
 //   2. PTY gate, direct: the bundled Node loads @lydell/node-pty from the staged node_modules and
 //      runs a shell in a pseudo-terminal (on macOS: the darwin prebuild and its spawn-helper);
-//   3. engine run 1: `node agent/src/index.js --managed` with a temporary TERMPOCKET_HOME and a free
+//   3. PTY gate, Node terminal host: the bundled Node runs agent/src/ptyhost.js (the cold fallback the
+//      app launches when termpocket-ptyd cannot start, D3) on a test pipe with a temporary home; a v1
+//      client spawns a shell, sees its marker, kills it, and shuts the host down;
+//   4. engine run 1: `node agent/src/index.js --managed` with a temporary TERMPOCKET_HOME and a free
 //      TERMPOCKET_PORT. It must print {"t":"ready"} (JSON lines only on stdout), answer /healthz,
-//      accept the token from config.json on /ws (auth result carries the same machineId) and list
-//      terminals; PTY gate, engine: a terminal created with pty.create prints a marker. Then stdin
-//      is closed and the engine must exit with code 0;
-//   4. engine run 2, same home: same machineId, the terminal from run 1 is still listed (terminals
-//      outlive the engine), then SIGTERM (macOS) / stdin close (Windows) must exit with code 0;
-//   5. cleanup: the terminals host of the temporary home is shut down, the home deleted.
+//      accept the token from config.json on /ws (auth result carries the same machineId). Since M5 the
+//      engine has no terminals of its own (they live in the app's termpocket-ptyd, reached through the
+//      services pipe, which this test does not start): pty.list is [] and pty.create fails with E_NOSVC.
+//      Then stdin is closed and the engine must exit with code 0, without having started any terminal host;
+//   5. engine run 2, same home: same machineId, then SIGTERM (macOS) / stdin close (Windows) must exit 0;
+//   6. cleanup: the temporary homes are deleted (the gate's host was shut down in step 3).
 //
-// The PTY checks are the macOS PTY gate: with --pty-gate auto (default) a failure on macOS is a
-// warning, not a failed build (the Mac app then ships as editor and client only until M5, and the UI
-// says so); elsewhere it fails the run. Results go to stdout and, in GitHub Actions, to the job
-// summary. Exit code 1 when a required check failed.
+// The node-pty checks (2, 3) are the PTY gate of the fallback host: with --pty-gate auto (default) a
+// failure on macOS is a warning, not a failed build (terminals there then depend on termpocket-ptyd
+// alone); elsewhere it fails the run. Results go to stdout and, in GitHub Actions, to the job summary.
+// Exit code 1 when a required check failed.
 //
 // Node built-ins only (ws is loaded from the staged engine's node_modules).
 
@@ -30,6 +33,7 @@ import { createRequire } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifyManifest } from './engine-manifest.mjs';
 
@@ -62,13 +66,7 @@ const EXIT_TIMEOUT_MS = 15_000;
 
 /** {name, ok, soft, detail} */
 const results = [];
-/**
- * Set when the direct PTY gate failed and PTY failures are warnings (macOS): the engine imports
- * node-pty at start, so its own checks cannot pass either and are reported as warnings too.
- */
-let softAll = false;
 function record(name, ok, detail = '', { soft = false } = {}) {
-  soft = soft || softAll;
   results.push({ name, ok, soft, detail: String(detail) });
   const mark = ok ? 'PASS' : soft ? 'WARN' : 'FAIL';
   console.log(`[${mark}] ${name}${detail ? ` - ${detail}` : ''}`);
@@ -131,9 +129,11 @@ function markerCommand(tag, holdSeconds) {
 // ------------------------------------------------------------------------------------------------
 
 function checkLayout() {
-  const want = [NODE, join(AGENT, 'src', 'index.js'), join(AGENT, 'package.json'), join(AGENT, 'node_modules', 'ws'), join(AGENT, 'node_modules', '@lydell', 'node-pty'), join(ENGINE, 'web', 'index.html'), join(ENGINE, 'web', 'vendor', 'xterm.js'), join(ENGINE, 'VERSION')];
+  const want = [NODE, join(AGENT, 'src', 'index.js'), join(AGENT, 'src', 'ptyFacade.js'), join(AGENT, 'src', 'ptyhost.js'), join(AGENT, 'package.json'), join(AGENT, 'node_modules', 'ws'), join(AGENT, 'node_modules', '@lydell', 'node-pty'), join(ENGINE, 'web', 'index.html'), join(ENGINE, 'web', 'vendor', 'xterm.js'), join(ENGINE, 'VERSION')];
   const missing = want.filter((f) => !existsSync(f));
   if (!record('layout', missing.length === 0, missing.length ? `missing: ${missing.join(', ')}` : ENGINE)) return false;
+  // M5: the engine never loads node-pty; its old PTY manager is gone from the bundle.
+  record('layout: no agent/src/pty.js (M5)', !existsSync(join(AGENT, 'src', 'pty.js')), existsSync(join(AGENT, 'src', 'pty.js')) ? 'the pre-M5 PTY manager is still staged' : 'absent');
   const problems = verifyManifest(ENGINE);
   record('MANIFEST.sha256', problems.length === 0, problems.length ? problems.slice(0, 5).join('; ') : 'every file matches');
   const version = readFileSync(join(ENGINE, 'VERSION'), 'utf8').trim();
@@ -163,7 +163,71 @@ function ptyDirect() {
 }
 
 // ------------------------------------------------------------------------------------------------
-// 3./4. The engine in --managed mode
+// 3. PTY gate, Node terminal host (the D3 fallback: bundled Node + agent/src/ptyhost.js + node-pty)
+// ------------------------------------------------------------------------------------------------
+
+/** A terminal-host pipe of this test only (never the app's or the old agent's). */
+function testHostPipe() {
+  const tag = `termpocket-ptyhost-smoke-${process.pid}-${randomBytes(4).toString('hex')}`;
+  return IS_WIN ? `\\\\.\\pipe\\${tag}` : join(os.tmpdir(), `${tag}.sock`);
+}
+
+async function ptyHostGate() {
+  const home = mkdtempSync(join(os.tmpdir(), 'tp-smoke-host-'));
+  const pipe = testHostPipe();
+  const client = await import(pathToFileURL(join(AGENT, 'src', 'ptyhostClient.js')).href);
+  const host = spawn(NODE, [join(AGENT, 'src', 'ptyhost.js'), '--pipe', pipe, '--home', home, '--idle-ms', '60000'], { cwd: home, stdio: 'ignore', windowsHide: true });
+  const hostExit = new Promise((r) => host.once('exit', (code) => r(code)));
+  host.once('error', () => {});
+  let t = null;
+  try {
+    // The host writes ptyhost.json after it listens; connect as soon as it does.
+    const start = Date.now();
+    for (;;) {
+      try {
+        t = await client.connectPtyHost({ pipe, configDir: home, timeoutMs: 3000 });
+        break;
+      } catch (err) {
+        if (host.exitCode !== null) throw new Error(`the host exited with code ${host.exitCode}`);
+        if (Date.now() - start > 20_000) throw err;
+        await delay(200);
+      }
+    }
+    recordPty('PTY gate: Node terminal host starts (bundled node + agent/src/ptyhost.js)', t.hello?.protocol === 1, `pid ${t.hello?.pid}, version ${t.hello?.version}`);
+    const { shell, args: shellArgs, marker } = markerCommand('HOST', 30);
+    let out = '';
+    let sid = null;
+    const seen = new Promise((resolveSeen) => {
+      t.onEvent((e) => {
+        if (e.ev === 'data' && e.sid === sid) out += e.d;
+        if (out.includes(marker)) resolveSeen(true);
+      });
+    });
+    const meta = await t.request('spawn', { shell, args: shellArgs, cwd: home, cols: 80, rows: 24, title: 'smoke' });
+    sid = meta.id;
+    const buf = await t.request('buffer', { sid });
+    out += buf?.buffer || '';
+    const ok = out.includes(marker) || (await withTimeout(seen, 20_000, 'terminal output').catch(() => false));
+    recordPty('PTY gate: spawn and output through the Node terminal host', !!ok, `${sid} ${JSON.stringify(out.slice(-160))}`);
+    await t.request('kill', { sid });
+    const left = (await t.request('list')).sessions.filter((x) => x.id === sid);
+    recordPty('PTY gate: kill through the Node terminal host', left.length === 0, left.length ? 'still listed' : 'removed');
+  } catch (err) {
+    recordPty('PTY gate: Node terminal host', false, err.message);
+  } finally {
+    t?.close();
+    try {
+      await withTimeout(client.shutdownPtyHost({ pipe, configDir: home, timeoutMs: 5000 }), 10_000, 'host shutdown');
+    } catch {
+      /* not running, or hung: killed below */
+    }
+    if ((await withTimeout(hostExit, 10_000, 'host exit').catch(() => null)) === null && host.exitCode === null) host.kill('SIGKILL');
+    await removeDir(home);
+  }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 4./5. The engine in --managed mode
 // ------------------------------------------------------------------------------------------------
 
 class Engine {
@@ -273,7 +337,7 @@ async function openWs(port) {
     if (msg.t === 'res' && pending.has(msg.id)) {
       const p = pending.get(msg.id);
       pending.delete(msg.id);
-      msg.ok ? p.resolve(msg.r) : p.reject(new Error(msg.e || 'error'));
+      msg.ok ? p.resolve(msg.r) : p.reject(Object.assign(new Error(msg.e || 'error'), msg.code ? { code: msg.code } : {}));
     } else if (msg.t === 'evt') {
       events.push(msg);
       for (const l of [...listeners]) l(msg);
@@ -353,7 +417,6 @@ async function runEngine() {
   const home = mkdtempSync(join(os.tmpdir(), 'tp-smoke-'));
   const port = await freePort();
   let machineId = null;
-  let keptPty = null; // terminal id created in run 1, expected again in run 2
   try {
     // ---- run 1 ----
     const one = await startEngine(home, port, 1);
@@ -374,33 +437,15 @@ async function runEngine() {
         const auth = await ws.request('auth', { token: readToken(home), client: 'smoke' });
         record('run 1: /ws auth with the config.json token', !!auth, `protocol ${auth?.protocol ?? '?'}`);
         record('run 1: auth result machineId = ready machineId', auth?.machineId === machineId, `auth ${auth?.machineId}, ready ${machineId}`);
-        const list = await ws.request('pty.list');
-        record('run 1: pty.list', Array.isArray(list), Array.isArray(list) ? `${list.length} terminal(s)` : JSON.stringify(list));
-
-        // PTY gate through the engine: create, attach, read the marker; keep it for run 2.
-        const { shell, args: shellArgs, marker } = markerCommand('ENGINE', 90);
-        try {
-          const s = await ws.request('pty.create', { shell, args: shellArgs, cwd: home, cols: 80, rows: 24, title: 'smoke' }, 30_000);
-          keptPty = s.id;
-          let out = '';
-          const seen = new Promise((resolveSeen) => {
-            const check = (msg) => {
-              if (msg.ev === 'pty.data' && msg.p?.id === s.id) out += msg.p.d;
-              if (out.includes(marker)) {
-                ws.listeners.delete(check);
-                resolveSeen(true);
-              }
-            };
-            ws.listeners.add(check);
-          });
-          const att = await ws.request('pty.attach', { id: s.id });
-          out += att?.buffer || '';
-          for (const l of [...ws.listeners]) l({});
-          await withTimeout(seen, 20_000, 'terminal output').catch(() => null);
-          recordPty('PTY gate: pty.create through the engine', out.includes(marker), `${s.id} ${JSON.stringify(out.slice(-160))}`);
-        } catch (err) {
-          recordPty('PTY gate: pty.create through the engine', false, err.message);
-        }
+        // M5 (D23): no terminals in the engine itself until the app's services connect.
+        const list = await ws.request('pty.list').catch((err) => err);
+        record('run 1: pty.list is [] (no services pipe)', Array.isArray(list) && list.length === 0, Array.isArray(list) ? `${list.length} terminal(s)` : String(list?.message ?? list));
+        const created = await ws.request('pty.create', { cols: 80, rows: 24, cwd: home }, 30_000).then(
+          (r) => ({ ok: true, r }),
+          (err) => ({ ok: false, err }),
+        );
+        const noSvc = !created.ok && created.err.code === 'E_NOSVC' && /terminal host is reconnecting|terminals need the TermPocket app/.test(created.err.message);
+        record('run 1: pty.create fails with E_NOSVC (no services pipe)', noSvc, created.ok ? `created ${created.r?.id}` : `${created.err.code ?? 'no code'}: ${created.err.message}`);
       } finally {
         await ws.close();
       }
@@ -408,6 +453,7 @@ async function runEngine() {
       record('run 1', false, `${err.message}\n${engine.tail()}`);
     }
     await stopEngine(engine, 1, 'stdin');
+    record('run 1: the engine started no terminal host', !existsSync(join(home, 'ptyhost.json')), existsSync(join(home, 'ptyhost.json')) ? 'ptyhost.json in the test home' : 'no ptyhost.json');
 
     // ---- run 2: same home ----
     const two = await startEngine(home, port, 2);
@@ -418,11 +464,7 @@ async function runEngine() {
       try {
         await ws.request('auth', { token: readToken(home), client: 'smoke' });
         const list = await ws.request('pty.list');
-        if (keptPty) {
-          const alive = Array.isArray(list) && list.some((s) => s.id === keptPty);
-          recordPty('terminal from run 1 survives the engine restart', alive, `${keptPty} in [${(list || []).map((s) => s.id).join(', ')}]`);
-          await ws.request('pty.kill', { id: keptPty }).catch(() => {});
-        }
+        record('run 2: pty.list is []', Array.isArray(list) && list.length === 0, JSON.stringify(list).slice(0, 120));
       } finally {
         await ws.close();
       }
@@ -431,36 +473,21 @@ async function runEngine() {
     }
     await stopEngine(two.engine, 2, IS_WIN ? 'stdin' : 'sigterm');
   } finally {
-    await cleanup(home);
+    await removeDir(home);
   }
 }
 
-/** End the temporary home's terminals host (it outlives the engine by design), delete the home. */
-async function cleanup(home) {
-  try {
-    const client = await import(pathToFileURL(join(AGENT, 'src', 'ptyhostClient.js')).href);
-    const pipe = client.defaultPipeName(home); // the name the engine used (no TERMPOCKET_PTYHOST_PIPE)
-    const stopped = await withTimeout(client.shutdownPtyHost({ pipe, configDir: home, timeoutMs: 5000 }), 10_000, 'ptyhost shutdown');
-    console.log(`smoke-engine: terminals host of the test home ${stopped ? 'shut down' : 'was not running'}`);
-  } catch (err) {
-    console.log(`smoke-engine: terminals host shutdown: ${err.message}`);
-    // Last resort: the pid the test home's own ptyhost.json names (only this test's host).
-    try {
-      const info = JSON.parse(readFileSync(join(home, 'ptyhost.json'), 'utf8').replace(/^\uFEFF/, ''));
-      if (Number.isInteger(info?.pid) && info.pid > 0) process.kill(info.pid);
-    } catch {
-      /* gone already */
-    }
-  }
+/** Delete a temporary folder (Windows may hold a handle for a moment). */
+async function removeDir(dir) {
   for (let i = 0; i < 10; i++) {
     try {
-      rmSync(home, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
       return;
     } catch {
       await delay(500);
     }
   }
-  console.log(`smoke-engine: could not delete ${home}`);
+  console.log(`smoke-engine: could not delete ${dir}`);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -468,12 +495,12 @@ async function cleanup(home) {
 function summary() {
   const hard = results.filter((r) => !r.ok && !r.soft);
   const soft = results.filter((r) => !r.ok && r.soft);
-  const ptyResults = results.filter((r) => r.name.startsWith('PTY gate') || r.name.startsWith('terminal from run 1'));
+  const ptyResults = results.filter((r) => r.name.startsWith('PTY gate'));
   const ptyOk = ptyResults.length > 0 && ptyResults.every((r) => r.ok);
   const where = `${process.platform}-${process.arch}`;
   const ptyLine = ptyOk
-    ? `PTY gate: **pass** on ${where}: this build can host terminals.`
-    : `PTY gate: **FAIL** on ${where}${PTY_SOFT ? ' (not fatal here)' : ''}: ${process.platform === 'darwin' ? 'the Mac build ships as editor and client only until M5 (termpocket-ptyd), and the app must say so.' : 'the engine cannot host terminals.'}`;
+    ? `PTY gate: **pass** on ${where}: the bundled node-pty and the Node fallback terminal host work.`
+    : `PTY gate: **FAIL** on ${where}${PTY_SOFT ? ' (not fatal here)' : ''}: the Node fallback terminal host (D3) cannot run terminals on this build${process.platform === 'darwin' ? '; terminals depend on termpocket-ptyd alone' : ''}.`;
   console.log(`\nsmoke-engine: ${results.length - hard.length - soft.length}/${results.length} passed, ${hard.length} failed, ${soft.length} warning(s)`);
   console.log(ptyLine.replace(/\*\*/g, ''));
   if (process.env.GITHUB_STEP_SUMMARY) {
@@ -487,7 +514,8 @@ function summary() {
 async function main() {
   console.log(`smoke-engine: ${ENGINE} (pty gate: ${PTY_GATE}${PTY_SOFT ? ', failures are warnings' : ''})`);
   if (checkLayout()) {
-    if (!ptyDirect() && PTY_SOFT) softAll = true;
+    ptyDirect();
+    await ptyHostGate();
     await runEngine();
   }
   process.exit(summary() ? 0 : 1);

@@ -1,8 +1,9 @@
-# Rust workspace: the TermPocket Desktop app (Tauri 2) and the shared crates, which have started with
-# tp-services (the file services the app host runs in-process).
+# Rust workspace: the TermPocket Desktop app (Tauri 2) and the shared crates: tp-services (the file
+# services the app host runs in-process), tp-ipc (the terminal-host pipe: auth, framing, names, info
+# files, protocol types) and termpocket-ptyd (the terminal host, its own process and lifetime).
 [workspace]
 resolver = "2"
-members = ["apps/desktop/src-tauri", "crates/tp-services"]
+members = ["apps/desktop/src-tauri", "crates/tp-services", "crates/tp-ipc", "crates/ptyd"]
 
 [workspace.package]
 edition = "2021"
@@ -10,9 +11,17 @@ license = "MIT"
 repository = "https://github.com/ehabmansour1/TermPocket"
 
 # Small, fast desktop binaries (the app is a thin shell around a webview).
+# Never build the whole workspace with --release: termpocket-ptyd refuses panic = "abort" (D1).
 [profile.release]
 codegen-units = 1
 lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# termpocket-ptyd only (`cargo build -p termpocket-ptyd --profile release-ptyd`): a panic in the VT
+# model or one session's reader must unwind and leave every other terminal running.
+[profile.release-ptyd]
+inherits = "release"
+panic = "unwind"
+opt-level = 3

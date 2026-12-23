@@ -1,4 +1,6 @@
 node_modules/
+# The fake Claude CLI of the conformance tests (agent/test/conformance/ptylib.mjs) is a fixture, not a dependency.
+!agent/test/fixtures/fake-claude/node_modules/
 *.vsix
 .tmp/
 e2e/artifacts/

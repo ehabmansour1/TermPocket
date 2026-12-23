@@ -1,5 +1,5 @@
 //! The method table: one call from the engine (or the host) to its handler, then the caller
-//! joins the workspace's room.
+//! joins the workspace's room (`pty.*` calls never do).
 
 use std::sync::Arc;
 
@@ -77,6 +77,7 @@ fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
         "sync.dismiss" => sync::dismiss(core, p, caller),
         "sync.export" => synclive::export(core, p, caller),
         "sync.import" => synclive::import(core, p, caller),
+        _ if m.starts_with("pty.") => crate::ptyrpc::call(core, m, p, caller),
         _ => Err(SvcError::new("E_NOMETHOD", format!("unknown method: {m}"))),
     }
 }
@@ -88,7 +89,7 @@ fn browse_mode(p: &Value) -> bool {
 
 /// The caller joins the room of the call's `ws` (`workspace.open`: the returned one).
 fn after_success(core: &Arc<Core>, m: &str, p: &Value, result: &Value, caller: &Caller) {
-    if caller.client.is_empty() || NO_JOIN.contains(&m) {
+    if caller.client.is_empty() || NO_JOIN.contains(&m) || m.starts_with("pty.") {
         return;
     }
     let mut source = p;
@@ -165,6 +166,13 @@ mod tests {
         let text = json!("text");
         let bad = dispatch(&core, "state.get", &text, &me).err().unwrap();
         assert_eq!(bad.code, "E_BADPARAM");
+        // A terminal call names a workspace but never joins its room.
+        let assign = json!({"id": "p1", "ws": ws});
+        let e = dispatch(&core, "pty.assign", &assign, &other);
+        let e = e.err().unwrap();
+        assert_eq!(e.message, "unknown terminal: p1");
+        dispatch(&core, "pty.list", &p, &other).unwrap();
+        assert_eq!(core.room_size(&ws), 1);
         crate::watch::stop(&core.workspace_by_id(&ws).unwrap());
         std::fs::remove_dir_all(&base).unwrap();
     }

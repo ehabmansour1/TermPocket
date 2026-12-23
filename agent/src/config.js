@@ -9,6 +9,13 @@
 // Env overrides (TERMPOCKET_PORT, TERMPOCKET_HOST, TERMPOCKET_PUBLIC_URL) apply at runtime only and are
 // never written back to disk.
 //
+// Terminal keys (M5): `defaultShell` is read by the desktop app's services (tp-services) for new terminals
+// (the engine itself has no terminals since M5). `scrollbackBytes` (still validated) and `ptyHost` (left as
+// written) are still accepted, so older files stay valid, but they have no effect since M5: the terminal host
+// (termpocket-ptyd) sizes its own history, and it always runs outside the engine. The other
+// terminal keys (`terminalShellIntegration`, `terminalCwdProbe`, `terminalHistoryOnDisk`) are read only by
+// the services; this file leaves them as the user wrote them.
+//
 // TermPocket used to be called "VS Control". For existing installs:
 //   * every TERMPOCKET_* variable still accepts its old VSCONTROL_* name (envValue / applyLegacyEnv);
 //   * the settings in the old folder %APPDATA%\VSControl are copied into %APPDATA%\TermPocket once, on the
@@ -24,6 +31,7 @@ export const DEFAULTS = Object.freeze({
   port: 8765,
   host: '127.0.0.1',
   defaultShell: 'powershell.exe',
+  /** No effect since M5 (the terminal host keeps its own history); read and kept valid only. */
   scrollbackBytes: 262144,
   screen: Object.freeze({ fps: 2, quality: 50, maxWidth: 1280 }),
 });
@@ -278,6 +286,7 @@ export function loadConfig({ env = process.env, migrate = true } = {}) {
   } else {
     delete config.publicUrl;
   }
+  // scrollbackBytes: no effect since M5 (see the header); still validated, so the file stays well-formed.
   const sb = Number(config.scrollbackBytes);
   config.scrollbackBytes = Number.isFinite(sb) && sb >= 1024 ? Math.floor(sb) : DEFAULTS.scrollbackBytes;
   if (typeof config.defaultShell !== 'string' || !config.defaultShell) config.defaultShell = DEFAULTS.defaultShell;

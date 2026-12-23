@@ -1,0 +1,428 @@
+//! The `pty.*` methods (PROTOCOL.md §10.17). The ones a keystroke or a view change sends
+//! ([`inline`]) run in order on the engine link's reader task and never wait for the host; the
+//! others ([`call`]) run on the blocking pool like every other method, and never join a room.
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+use tokio::sync::mpsc::unbounded_channel;
+
+use crate::error::{SvcError, SvcResult};
+use crate::ptyhost::{args, config_flag, config_text, home_dir, Hook, HostErr, Reply};
+use crate::ptysess::{self, clamp_js, cut_utf16, id_param, no_such, pty_error, Responder};
+use crate::svccore::{Caller, Core};
+use crate::util::{display, read_json};
+
+/// A spawn may take this long (the host writes its state before it answers).
+const SPAWN_WAIT: Duration = Duration::from_secs(20);
+/// `pty.create` waits at most this long for the new shell's pid.
+const PID_WAIT: Duration = Duration::from_secs(3);
+/// `restore`, `procs`, `policy` and a waited inline call.
+const HOST_WAIT: Duration = Duration::from_secs(20);
+/// Default size of a new terminal.
+const DEFAULT_COLS: i64 = 120;
+const DEFAULT_ROWS: i64 = 30;
+/// A title is cut to this many UTF-16 units.
+const TITLE_MAX: usize = 200;
+
+/// The calls of §7.1 handled on the reader task, in arrival order. False when `m` is not one of
+/// them; otherwise the answer goes through `out` (at once, or when the host answers).
+pub(crate) fn inline(
+    core: &Arc<Core>,
+    m: &str,
+    p: &Value,
+    caller: &Caller,
+    out: Responder,
+) -> bool {
+    match m {
+        "pty.attach" => ptysess::attach(core, p, caller, out),
+        "pty.setVisible" => set_visible(core, p, caller, out),
+        "pty.input" => out.send(ptysess::input(core, p)),
+        "pty.resize" => out.send(ptysess::claim_size(core, p, caller, true)),
+        "pty.claimSize" => out.send(claim_size(core, p, caller)),
+        "pty.detach" => out.send(ptysess::detach(core, p, caller)),
+        _ => return false,
+    }
+    true
+}
+
+/// Every other `pty.*` method (blocking: it may wait for the host).
+pub(crate) fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
+    match m {
+        "pty.list" => Ok(list(core, p)),
+        "pty.create" => create(core, p),
+        "pty.kill" => ptysess::kill(core, &id_param(p)),
+        "pty.rename" => ptysess::rename(core, p),
+        "pty.assign" => assign(core, p),
+        "pty.restore" => restore(core, p),
+        "pty.procs" => procs(core, p),
+        "pty.policy" => policy(core, p),
+        _ => waited(core, m, p, caller),
+    }
+}
+
+/// An inline method that did not come from an engine link (tests, the host): waits for its
+/// answer. Data for an attachment made this way goes nowhere.
+fn waited(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
+    let (done, answer) = std::sync::mpsc::channel::<SvcResult>();
+    let (tx, _lines) = unbounded_channel::<String>();
+    let out = Responder::waiting(tx, done);
+    if !inline(core, m, p, caller, out) {
+        return Err(SvcError::new("E_NOMETHOD", format!("unknown method: {m}")));
+    }
+    match answer.recv_timeout(HOST_WAIT) {
+        Ok(result) => result,
+        Err(_) => Err(HostErr::Timeout.svc()),
+    }
+}
+
+/// Methods of pipe v2 only: on the Node host they are E_UNSUPPORTED (§6.7); with no host at all
+/// the caller is asked to try again.
+fn need_pty2(core: &Core) -> Result<(), SvcError> {
+    if core.host.pty2() {
+        return Ok(());
+    }
+    if core.host.status().mode == "node" {
+        let message = "the terminal host runs in basic mode and cannot do this";
+        return Err(SvcError::new("E_UNSUPPORTED", message));
+    }
+    Err(HostErr::Gone.svc())
+}
+
+/// `pty.setVisible {visible:false}` → true; `{visible:true, since?, viewer?}` = `pty.attach`.
+fn set_visible(core: &Arc<Core>, p: &Value, caller: &Caller, out: Responder) {
+    if let Err(e) = need_pty2(core) {
+        return out.send(Err(e));
+    }
+    if p.get("visible").and_then(Value::as_bool) == Some(false) {
+        return out.send(ptysess::hide(core, p, caller));
+    }
+    ptysess::attach(core, p, caller, out);
+}
+
+fn claim_size(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
+    need_pty2(core)?;
+    ptysess::claim_size(core, p, caller, false)
+}
+
+/// `pty.list {ws?}`.
+fn list(core: &Core, p: &Value) -> Value {
+    let ws = p.get("ws").and_then(Value::as_str);
+    let ws = ws.filter(|ws| !ws.is_empty());
+    ptysess::list(core, ws)
+}
+
+/// `pty.create {shell?, args?, cwd?, cols?, rows?, title?, ws?, profile?, vscodeWindowId?}`.
+fn create(core: &Arc<Core>, p: &Value) -> SvcResult {
+    let ws = match p.get("ws") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(ws)) if ws.is_empty() => None,
+        Some(Value::String(ws)) => Some(ws.clone()),
+        Some(_) => return Err(SvcError::bad_param("ws")),
+    };
+    let claude = p.get("profile").and_then(Value::as_str) == Some("claude");
+    if claude {
+        need_pty2(core)?;
+    }
+    let given = p.get("cwd").and_then(Value::as_str).map(str::trim);
+    let given = given.filter(|c| !c.is_empty());
+    let base = match &ws {
+        Some(ws) => workspace_root(core, ws)?,
+        None => home_dir(),
+    };
+    let cwd = match given {
+        Some(given) => absolute(&base, Path::new(given)),
+        None => base,
+    };
+    let shown = display(&cwd);
+    match std::fs::metadata(&cwd) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(pty_error(&format!("cwd is not a directory: {shown}"))),
+        Err(_) => return Err(pty_error(&format!("cwd does not exist: {shown}"))),
+    }
+    let window = p.get("vscodeWindowId").and_then(Value::as_str);
+    let window = window.filter(|w| !w.is_empty());
+    let window = window.map(|w| cut_utf16(w, TITLE_MAX));
+    let mut spawn = Map::new();
+    if let Some(shell) = shell_for(core, p) {
+        spawn.insert("shell".to_string(), Value::from(shell));
+    }
+    match p.get("args") {
+        Some(Value::Array(list)) => {
+            let list = list.iter().map(js_string).map(Value::from).collect();
+            spawn.insert("args".to_string(), Value::Array(list));
+        }
+        Some(Value::String(line)) if !line.trim().is_empty() => {
+            spawn.insert("args".to_string(), Value::from(line.as_str()));
+        }
+        _ => {}
+    }
+    spawn.insert("cwd".to_string(), Value::from(shown.as_str()));
+    let cols = clamp_js(p.get("cols"), 2, 1000).unwrap_or(DEFAULT_COLS);
+    let rows = clamp_js(p.get("rows"), 1, 500).unwrap_or(DEFAULT_ROWS);
+    spawn.insert("cols".to_string(), Value::from(cols));
+    spawn.insert("rows".to_string(), Value::from(rows));
+    let title = p.get("title").and_then(Value::as_str).map(str::trim);
+    if let Some(title) = title.filter(|t| !t.is_empty()) {
+        let title = cut_utf16(title, TITLE_MAX);
+        spawn.insert("title".to_string(), Value::from(title));
+    }
+    let mirror = window.clone().map_or(Value::Null, Value::from);
+    spawn.insert("mirrorWindowId".to_string(), mirror);
+    if claude {
+        spawn.insert("profile".to_string(), Value::from("claude"));
+    }
+    if !config_flag(core, "terminalShellIntegration") {
+        spawn.insert("integration".to_string(), Value::Bool(false));
+    }
+    let hook: Hook = Box::new(move |core: &Arc<Core>, reply: &Reply| {
+        if let Ok(meta) = reply {
+            ptysess::spawned(core, meta, ws.as_deref(), window.as_deref());
+        }
+    });
+    let meta = core.host.call("spawn", spawn, SPAWN_WAIT, Some(hook));
+    let meta = meta.map_err(|e| e.svc())?;
+    let id = meta.get("id").and_then(Value::as_str).unwrap_or_default();
+    core.log(&format!("terminals: {id} started"));
+    ptysess::wait_pid(core, id, PID_WAIT);
+    Ok(ptysess::session(core, id).unwrap_or(meta))
+}
+
+/// The shell to ask for: the parameter, else config.json's `defaultShell` (never
+/// `powershell.exe` on macOS, an old default). The Node host needs one (its own default is
+/// powershell.exe everywhere); ptyd picks its own.
+fn shell_for(core: &Core, p: &Value) -> Option<String> {
+    let given = p.get("shell").and_then(Value::as_str).map(str::trim);
+    if let Some(shell) = given.filter(|s| !s.is_empty()) {
+        return Some(shell.to_string());
+    }
+    let configured = config_text(core, "defaultShell");
+    let usable = |s: &String| !cfg!(target_os = "macos") || !is_powershell(s);
+    if let Some(shell) = configured.filter(usable) {
+        return Some(shell);
+    }
+    if ptysess::is_v2(core) {
+        return None;
+    }
+    Some(os_shell())
+}
+
+fn is_powershell(shell: &str) -> bool {
+    let name = Path::new(shell).file_name().map(|n| n.to_string_lossy());
+    name.is_some_and(|n| n.eq_ignore_ascii_case("powershell.exe"))
+}
+
+/// The shell a terminal gets when nobody chose one (for the Node host).
+fn os_shell() -> String {
+    if cfg!(windows) {
+        return "powershell.exe".to_string();
+    }
+    match std::env::var("SHELL") {
+        Ok(shell) if !shell.trim().is_empty() => shell,
+        _ => "/bin/zsh".to_string(),
+    }
+}
+
+/// JavaScript's `String(v)` for an argument.
+fn js_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "null".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Node's `path.resolve(base, given)`: absolute, `.` and `..` resolved without touching the disk.
+fn absolute(base: &Path, given: &Path) -> PathBuf {
+    let joined = base.join(given);
+    let mut out = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            // The root (or a drive's root) has no parent: it stays.
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The first folder of workspace `ws`.
+fn workspace_root(core: &Core, ws: &str) -> Result<PathBuf, SvcError> {
+    let w = core.workspace_by_id(ws)?;
+    match w.roots.first() {
+        Some(root) => Ok(root.clone()),
+        None => {
+            let message = format!("unknown workspace {ws}: open the folder again");
+            Err(SvcError::new("E_NOWS", message))
+        }
+    }
+}
+
+/// `pty.assign {id, ws|null}`: moves a terminal into a workspace, or out of every one.
+fn assign(core: &Arc<Core>, p: &Value) -> SvcResult {
+    let id = id_param(p);
+    let Some((at, _, _)) = ptysess::status_of(core, &id) else {
+        return Err(ptysess::unknown_terminal(&id));
+    };
+    let ws = match p.get("ws") {
+        Some(Value::Null) => None,
+        Some(Value::String(ws)) if !ws.is_empty() => Some(ws.as_str()),
+        _ => return Err(SvcError::bad_param("ws")),
+    };
+    if let Some(ws) = ws {
+        workspace_root(core, ws)?;
+    }
+    // It may have gone (or been replaced) meanwhile: assign checks createdAt again.
+    ptysess::assign(core, &id, at, ws)
+}
+
+/// `pty.restore {id, cols?, rows?}` → Session: a dormant terminal starts again.
+fn restore(core: &Arc<Core>, p: &Value) -> SvcResult {
+    need_pty2(core)?;
+    let id = id_param(p);
+    if ptysess::status_of(core, &id).is_none() {
+        return Err(no_such(&id));
+    }
+    let mut host_args = args(json!({"sid": id}));
+    if let Some(cols) = clamp_js(p.get("cols"), 2, 1000) {
+        host_args.insert("cols".to_string(), Value::from(cols));
+    }
+    if let Some(rows) = clamp_js(p.get("rows"), 1, 500) {
+        host_args.insert("rows".to_string(), Value::from(rows));
+    }
+    let hook: Hook = Box::new(|core: &Arc<Core>, reply: &Reply| {
+        if let Ok(meta) = reply {
+            ptysess::update(core, meta);
+        }
+    });
+    let meta = core.host.call("restore", host_args, HOST_WAIT, Some(hook));
+    let meta = meta.map_err(|e| e.svc())?;
+    core.log(&format!("terminals: {id} restarted"));
+    Ok(ptysess::session(core, &id).unwrap_or(meta))
+}
+
+/// `pty.procs {id}` → `{busy, programs, claude}` (a fresh scan).
+fn procs(core: &Arc<Core>, p: &Value) -> SvcResult {
+    need_pty2(core)?;
+    let id = id_param(p);
+    if ptysess::status_of(core, &id).is_none() {
+        return Err(no_such(&id));
+    }
+    let host_args = args(json!({"sid": id}));
+    let reply = core.host.call("procs", host_args, HOST_WAIT, None);
+    reply.map_err(|e| e.svc())
+}
+
+/// `pty.policy {restoreAfterRestart?}` → `{restoreAfterRestart}`: reads `<data>/ptyd/policy.json`
+/// or writes through the host.
+fn policy(core: &Arc<Core>, p: &Value) -> SvcResult {
+    need_pty2(core)?;
+    let wanted = match p.get("restoreAfterRestart") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(v)) if v == "all" || v == "ask" => Some(v.clone()),
+        Some(_) => return Err(SvcError::bad_param("restoreAfterRestart")),
+    };
+    let Some(wanted) = wanted else {
+        let stored = read_json(&core.data_dir.join("ptyd").join("policy.json"));
+        let value = stored.as_ref().and_then(|s| s.get("restoreAfterRestart"));
+        let value = value.and_then(Value::as_str).filter(|v| *v == "ask");
+        return Ok(json!({"restoreAfterRestart": value.unwrap_or("all")}));
+    };
+    let history = config_flag(core, "terminalHistoryOnDisk");
+    let body = json!({"restoreAfterRestart": wanted, "historyOnDisk": history});
+    let host_args = args(body);
+    let reply = core.host.call("policy", host_args, HOST_WAIT, None);
+    reply.map_err(|e| e.svc())?;
+    Ok(json!({"restoreAfterRestart": wanted}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cwd_resolves_like_node() {
+        let base = if cfg!(windows) {
+            PathBuf::from(r"C:\work\proj")
+        } else {
+            PathBuf::from("/work/proj")
+        };
+        assert_eq!(absolute(&base, Path::new("src")), base.join("src"));
+        let up = absolute(&base, Path::new("../other/./x"));
+        assert_eq!(up, base.parent().unwrap().join("other").join("x"));
+        let far = absolute(&base, Path::new("../../../../.."));
+        assert_eq!(far.parent(), None);
+        let root = if cfg!(windows) { r"D:\elsewhere" } else { "/elsewhere" };
+        assert_eq!(absolute(&base, Path::new(root)), PathBuf::from(root));
+    }
+
+    #[test]
+    fn args_become_strings() {
+        assert_eq!(js_string(&json!("a b")), "a b");
+        assert_eq!(js_string(&json!(3)), "3");
+        assert_eq!(js_string(&json!(true)), "true");
+        assert_eq!(js_string(&json!(null)), "null");
+        assert!(is_powershell(r"C:\Windows\PowerShell.exe"));
+        assert!(!is_powershell("pwsh"));
+    }
+
+    #[test]
+    fn without_a_host_calls_ask_to_try_again() {
+        let (core, base) = crate::svccore::test_core("ptyrpc-none");
+        let me = Caller::test(1, "c1");
+        let p = json!({"id": "p1", "d": "x"});
+        let e = call(&core, "pty.input", &p, &me).unwrap_err();
+        assert_eq!(e.message, "no such session: p1");
+        let e = call(&core, "pty.claimSize", &p, &me).unwrap_err();
+        assert_eq!(e.code, "E_PTYHOST");
+        let e = call(&core, "pty.restore", &p, &me).unwrap_err();
+        assert_eq!(e.code, "E_PTYHOST");
+        let e = call(&core, "pty.nope", &p, &me).unwrap_err();
+        assert_eq!(e.code, "E_NOMETHOD");
+        assert_eq!(call(&core, "pty.list", &p, &me).unwrap(), json!([]));
+        let home = json!({"cwd": "definitely-missing-folder-x", "shell": "sh"});
+        let e = call(&core, "pty.create", &home, &me).unwrap_err();
+        let missing = e.message.starts_with("cwd does not exist: ");
+        assert!(missing, "{}", e.message);
+        let e = call(&core, "pty.create", &json!({"ws": 3}), &me).unwrap_err();
+        assert_eq!(e.code, "E_BADPARAM");
+        let e = call(&core, "pty.create", &json!({}), &me).unwrap_err();
+        assert_eq!(e.code, "E_PTYHOST");
+        let e = call(&core, "pty.assign", &json!({"id": "p1"}), &me).unwrap_err();
+        assert_eq!(e.message, "unknown terminal: p1");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn basic_mode_refuses_the_pipe_v2_calls() {
+        let (core, base) = crate::svccore::test_core("ptyrpc-basic");
+        let (tx, _host) = unbounded_channel::<String>();
+        let status = crate::ptyhost::Status {
+            mode: "node",
+            version: "1.0.0".to_string(),
+            pid: 7,
+            started_at: 1,
+        };
+        let _gen = core.host.connect(tx, status);
+        let p1 = json!({"id": "p1", "createdAt": 1, "cols": 80, "rows": 24, "exited": false});
+        ptysess::on_host_ready(&core, false, &json!({"pid": 7, "sessions": [p1]}));
+        let me = Caller::test(1, "c1");
+        let size = json!({"id": "p1", "cols": 90, "rows": 20, "visible": true});
+        let v2_only = ["pty.claimSize", "pty.setVisible", "pty.restore"];
+        for m in v2_only.into_iter().chain(["pty.procs"]) {
+            let e = call(&core, m, &size, &me).unwrap_err();
+            assert_eq!(e.code, "E_UNSUPPORTED", "{m}");
+        }
+        let claude = json!({"profile": "claude"});
+        let e = call(&core, "pty.create", &claude, &me).unwrap_err();
+        assert_eq!(e.code, "E_UNSUPPORTED");
+        // The pre-M5 resize still works.
+        assert_eq!(call(&core, "pty.resize", &size, &me).unwrap(), json!(true));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

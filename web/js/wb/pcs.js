@@ -411,6 +411,7 @@ export function createPcs({ wb, bridge, onChange = () => {} } = {}) {
     if (showPc) notes.push(r.pc.local && !bridge.machine.local ? `on ${pcName} (this PC)` : `on ${pcName}`);
     if (r.others.length) notes.push(`open on ${r.others.join(', ')}`);
     if (r.live) notes.push(`${r.live} terminal${r.live === 1 ? '' : 's'} running`);
+    if (r.dormant) notes.push(`${r.dormant} terminal${r.dormant === 1 ? '' : 's'} to restart`);
     if (r.attention) notes.push('needs attention');
     return h('li', null, h('button', {
       type: 'button',

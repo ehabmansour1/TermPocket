@@ -1,6 +1,6 @@
 [package]
 name = "tp-services"
-description = "TermPocket file services: workspaces, files, git, state and unsaved buffers (in-process in the app host)"
+description = "TermPocket file services: workspaces, files, git, state, unsaved buffers and terminals (in-process in the app host)"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
@@ -36,7 +36,29 @@ aes-gcm = { version = "0.10", default-features = false, features = ["aes", "allo
 hkdf = "0.12"      # NOT 0.13 (hmac 0.13 / digest 0.11 would be a second, incompatible hmac)
 flate2 = "1.1"     # default rust_backend = miniz_oxide, pure Rust; no zstd (D5)
 base64 = "0.23"    # URL_SAFE_NO_PAD for record bodies, STANDARD for export pages
+# M5: the terminal-host pipe (auth, framing, pipes, names, info files), shared with termpocket-ptyd.
+tp-ipc = { path = "../tp-ipc" }
 
 [target.'cfg(windows)'.dependencies]
 # Win32_Storage_FileSystem: GetDriveTypeW (no trash on drives without a Recycle Bin, §2.5).
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
+# M5 (ptylaunch.rs, starting termpocket-ptyd outside every job): Threading and JobObjects
+# (CreateProcessW, IsProcessInJob), RemoteDesktop (ProcessIdToSessionId), Security (the
+# CreateProcessW signature), Com, Rpc, Ole, Variant and Wmi (Win32_Process.Create).
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_UI_Shell",
+  "Win32_Storage_FileSystem",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_JobObjects",
+  "Win32_System_Ole",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Rpc",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_System_Wmi",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# M5 (ptylaunch.rs): posix_spawn with POSIX_SPAWN_SETSID; already in Cargo.lock (0.2.192).
+libc = "0.2"

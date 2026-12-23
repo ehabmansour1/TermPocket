@@ -1,0 +1,57 @@
+[package]
+name = "termpocket-ptyd"
+description = "TermPocket terminal host: ConPTY / openpty sessions that outlive the app, with scrollback on disk"
+# PTYD_VERSION (D28): bump on every change to crates/ptyd or crates/tp-ipc. It names the pipe, the
+# info and lock files and the staged runtime folder; a higher version adopts the lower ones.
+version = "2.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "ptyd"
+path = "src/lib.rs"
+doctest = false
+
+# Built with `--profile release-ptyd` (panic = "unwind"): one malformed escape sequence must never
+# end every terminal. main.rs refuses to compile with panic = "abort".
+[[bin]]
+name = "termpocket-ptyd"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+tp-ipc = { path = "../tp-ipc" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "io-util", "net", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The VT model (WP3). Pure Rust; its vte is re-exported as alacritty_terminal::vte.
+alacritty_terminal = { version = "0.26", default-features = false }
+flate2 = "1.1"     # raw deflate segments of the scrollback log (pure Rust miniz_oxide backend)
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Win32_Graphics_Gdi: WNDCLASSW / RegisterClassW (boot.rs, the hidden end-session window) are gated on it.
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Console",
+  "Win32_System_Pipes",
+  "Win32_System_Shutdown",
+  "Win32_System_Threading",
+  "Win32_System_IO",
+  "Win32_System_Environment",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_SystemInformation",
+  "Win32_System_Time",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_LibraryLoader",
+  "Wdk_System_Threading",
+] }

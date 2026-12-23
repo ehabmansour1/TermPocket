@@ -17,7 +17,7 @@ import { createAgentServer, createPhoneRegistry, VERSION, LEGACY_OFF, agentProof
 import { createDeviceStore, DEVICE_ID_RE, DEVICE_TOKEN_RE } from '../src/devices.js';
 import { createPairing, normalizeCode, formatCode, pairTag, E_DENIED_TIMEOUT, E_PAIR_USED } from '../src/pairing.js';
 import { createRelayAdmin } from '../src/relayAdmin.js';
-import { createPtyManager } from '../src/pty.js';
+import { createPtyFacade } from '../src/ptyFacade.js';
 import { createVscodeHub } from '../src/vscodeHub.js';
 import { createLogRing } from '../src/monitor.js';
 
@@ -60,11 +60,6 @@ async function waitFor(fn, timeoutMs = 5000, what = 'condition') {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
     await delay(15);
   }
-}
-
-/** Fake @lydell/node-pty spawn (as core.test.mjs): no real process. */
-function fakeSpawn() {
-  return { pid: 4242, onData() {}, onExit() {}, write() {}, resize() {}, kill() {} };
 }
 
 /** A minimal RPC peer: `call` resolves with the whole response frame; events are recorded. */
@@ -177,7 +172,8 @@ async function stack({ approvalMs = 120_000, now, rateLimit, pairingMode = 'code
     approvalMs,
   });
   const registry = createPhoneRegistry();
-  const pty = createPtyManager({ config, log: log.child('pty'), registry, spawn: fakeSpawn });
+  // The terminals of an engine without the app (D23): the pty.* methods exist, no terminal ever starts.
+  const pty = createPtyFacade({ svc: null, registry, log: log.child('pty') });
   const hub = createVscodeHub({ log: log.child('vscode'), registry, pty, version: VERSION, callTimeoutMs: 400 });
   const relayAdmin = createRelayAdmin({ configDir: dir, devices, getRelay: () => relay, onChanged: () => server?.notifyLocal('devices.changed', {}), log: log.child('relay') });
   server = createAgentServer({

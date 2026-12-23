@@ -5,6 +5,15 @@
 // arrows, font size ±, fit-to-screen (pty.resize), a command-line input box,
 // paste, copy-out, rename/kill. Falls back to a plain ANSI log if xterm.js is
 // missing from web/vendor/.
+//
+// Terminals v2 (feature `pty2`, PROTOCOL §10.17), used when the PC advertises it:
+//  * attach with `since` (termseq.js): a reconnect costs a delta, else a snapshot of the screen;
+//  * roles: desktop views are size owners (focus claims the size, pty.claimSize), phones are viewers
+//    (rendered at the terminal's size, scaled down) unless "Control size from this phone" is on;
+//  * a view whose tab or page is hidden stops its pty.data after 2.5 s (pty.setVisible);
+//  * a terminal ended by a reboot is dormant: a banner with Restart (pty.restore) / Remove / Close;
+//  * the kill confirmation is shown only when something runs (pty.procs).
+// Without `pty2` everything behaves as before.
 
 import {
   h, iconBtn, btn, store, toast, toastError, openView, actionSheet, promptDialog, confirmDialog,
@@ -12,6 +21,7 @@ import {
   TERM_THEME, MONO_FONT, renderAnsi, edgeFade, VSCODE_TERM_THEME, VSCODE_TERM_FONT, VSCODE_TERM_FONT_SIZE, VSCODE_TERM_LOOK,
 } from './ui.js';
 import { createKeyBar, createCmdLine } from './termkeys.js';
+import { createSeqGate, endedText, restoredText, ownerLabel } from './termseq.js';
 
 const FONT_KEY = 'termFontSize';
 const DESK_FONT_KEY = 'termFontSizeDesk'; // desktop (VS Code look): its own size, default 14 like VS Code
@@ -19,13 +29,80 @@ const CMDLINE_KEY = 'termCmdline';
 const DESK_CMDLINE_KEY = 'termCmdlineDesk';
 const DESK_XKEYS_KEY = 'termXkeysDesk';
 const MIN_FONT = 8;
+const PHONE_MIN_FONT = 7; // a phone showing another device's size: below this the view scrolls
 const MAX_FONT = 28;
 const DESK_MIN_HEIGHT_FONT = 11; // desktop fixed size: rows that don't fit at this size scroll instead
+const HIDE_GRACE_MS = 2500;      // a hidden view keeps its stream this long (tab flips stay instant)
+const CLAIM_FREE_MS = 300;       // the size owner left: visible owner views claim after this
+const RESTORED_NOTE_MS = 10000;
+const RESTORED_RECENT_MS = 120000;
+const RETRY_MS = 2000;
+/** store key (localStorage termpocket.ptyOwner.<uid>): this phone controls that terminal's size. */
+const ownerKey = (uid) => `ptyOwner.${uid}`;
+
+/**
+ * The views of one terminal in this page (the Terminals deck and the Code tab's panel can both show
+ * it). The PC keeps ONE attachment per connection and id, so a view must not hide (pty.setVisible
+ * false) or detach that attachment while another view of the same terminal still uses it.
+ * conn → Map<id, Set<peer>>; peer: { live, shown, conceal() }.
+ */
+const pageViews = new WeakMap();
+function peersOf(conn, id) {
+  let byId = pageViews.get(conn);
+  if (!byId) { byId = new Map(); pageViews.set(conn, byId); }
+  let set = byId.get(id);
+  if (!set) { set = new Set(); byId.set(id, set); }
+  return set;
+}
+function dropPeer(conn, id, peer) {
+  const byId = pageViews.get(conn);
+  const set = byId && byId.get(id);
+  if (!set) return;
+  set.delete(peer);
+  if (!set.size) byId.delete(id);
+}
+
+/** conn.has(feature), also for a connection object without it (reads info.features). */
+export function hasFeature(conn, feature) {
+  if (conn && typeof conn.has === 'function') return conn.has(feature);
+  const f = conn && conn.info && Array.isArray(conn.info.features) ? conn.info.features : null;
+  return !!f && f.includes(feature);
+}
+
+/**
+ * Before killing a live terminal: with pty2, ask only when something runs in it (pty.procs) or it is
+ * a Claude tab; before pty2, always ask (as before). Resolves true when the kill may go ahead.
+ * @param {object} conn  the connection   @param {object} s  the Session   @param {string} [extra] message tail
+ */
+export async function confirmTerminalKill(conn, s, extra = '') {
+  let programs = [];
+  if (hasFeature(conn, 'pty2')) {
+    let busy = s.profile === 'claude';
+    try {
+      const r = await conn.request('pty.procs', { id: s.id }, { timeout: 5000 });
+      busy = busy || !!(r && (r.busy || (r.claude && r.claude.running)));
+      programs = r && Array.isArray(r.programs) ? r.programs.filter((x) => typeof x === 'string' && x).slice(0, 5) : [];
+    } catch {
+      busy = true; // cannot tell: ask, as before
+    }
+    if (!busy) return true;
+  }
+  const running = programs.length ? ` (running ${programs.join(', ')})` : '';
+  return confirmDialog({
+    title: 'Kill this terminal?',
+    message: `“${s.title || s.id}”${running} and anything running in it will be terminated${extra}.`,
+    confirmText: 'Kill', danger: true, iconName: 'trash',
+  });
+}
+
+function coarsePointer() {
+  try { return !!(window.matchMedia && window.matchMedia('(hover: none) and (pointer: coarse)').matches); } catch { return false; }
+}
 
 /**
  * Open the terminal view.
  * @param {object} ctx   { conn, getSession(id), windowsPty?, vs, look?: 'vscode'|'app' (default: 'vscode' when embedded,
- *                        i.e. desktop), termTheme? (xterm theme), termFont? (font family) }
+ *                        i.e. desktop), termTheme? (xterm theme), termFont? (font family), phone? (role default) }
  * @param {{ id: string, title?: string, embed?: {host: HTMLElement, onClosed?: Function},
  *           onTitle?: (title: string, tip: string) => void, onState?: (tone: string|null) => void }} opts
  *   embed → desktop split view: the terminal lives in a tab pane, the physical keyboard goes straight
@@ -37,8 +114,10 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   // Desktop terminals look like VS Code's integrated terminal (colours, Consolas 14 px, cursor).
   const vsLook = ctx.look ? ctx.look === 'vscode' : embedded;
   const fontKey = vsLook ? DESK_FONT_KEY : FONT_KEY;
+  // A phone views another device's size by default (pty2); a desktop (or a laptop browser) owns it.
+  const phone = !embedded && (typeof ctx.phone === 'boolean' ? ctx.phone : coarsePointer());
   let session = (ctx.getSession && ctx.getSession(id)) || { id, title: title || id };
-  let fitMode = !session.mirror; // mirrored PTYs keep VS Code's size until the user fits
+  let fitMode = !session.mirror; // pre-pty2: mirrored PTYs keep VS Code's size until the user fits
   let userChoseFit = false;
   const defFont = vsLook ? VSCODE_TERM_FONT_SIZE : 13;
   let fontSize = clamp(Number(store.get(fontKey, defFont)) || defFont, MIN_FONT, MAX_FONT);
@@ -58,10 +137,72 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   let shrinkRaf = 0;
   let stickRaf = 0;
   let followOut = true;
-  // Identity of the shell behind `id`. A restarted agent numbers its sessions from p1 again, so the
-  // id alone could silently re-attach this view to an unrelated new shell after a reconnect.
-  let identity = session.createdAt || null;
-  const sameShell = (s) => !identity || !s || !s.createdAt || s.createdAt === identity;
+  // Identity of the shell behind `id`: its uid (pty2), else createdAt. A restarted pre-M5 agent
+  // numbered its sessions from p1 again, so the id alone could silently re-attach this view to an
+  // unrelated new shell after a reconnect.
+  const identity = { uid: session.uid || null, createdAt: session.createdAt || null };
+  const sameShell = (s) => {
+    if (!s) return true;
+    if (identity.uid && s.uid) return s.uid === identity.uid;
+    return !identity.createdAt || !s.createdAt || s.createdAt === identity.createdAt;
+  };
+
+  /* -------------------------------------------------------- terminals v2 state */
+
+  const gate = createSeqGate();
+  const has = (f) => hasFeature(conn, f);
+  let v2 = has('pty2');      // the last attach used terminals v2
+  let attachToken = 0;
+  let settledToken = 0;      // the last attach call that finished (attachToken > it: one is in flight)
+  let paneActive = true;     // deck / panel: this view's tab is the one shown
+  let docVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+  let hostVisible = true;    // what the PC was last told (pty.setVisible)
+  let deferred = false;      // reconnected while hidden: attach when shown again
+  let hideTimer = 0;
+  let retryTimer = 0;
+  let holdFit = 0;           // a snapshot is being written at its own size: no resize until done
+  let claimDims = null;      // a pty.claimSize in flight: render at that size meanwhile
+  let roleOverride = null;   // desktop "Stop controlling the size from here" (this view only)
+  let restoredSeenAt = null;
+  let restoredUntil = 0;
+  let restoredTimer = 0;
+  let subKey = '';
+
+  const myClient = () => (conn.info && typeof conn.info.clientId === 'string' ? conn.info.clientId : null);
+  let ownerPrefOf = { uid: null, on: false }; // cached: role() runs for every chunk of output
+  const ownerPref = () => {
+    const u = session.uid || null;
+    if (!u) return false;
+    if (ownerPrefOf.uid !== u) ownerPrefOf = { uid: u, on: store.get(ownerKey(u), false) === true };
+    return ownerPrefOf.on;
+  };
+  const role = () => (phone ? (ownerPref() ? 'owner' : 'view') : (roleOverride || 'owner'));
+  const dormantOf = () => (session.dormant && typeof session.dormant === 'object' ? session.dormant : null);
+  function ownsSize() {
+    const o = session.size && session.size.owner;
+    const me = myClient();
+    return !!(o && o.kind !== 'vscode' && me && o.clientId === me);
+  }
+  /** The terminal's size on the PC (Session.size, else cols/rows), or the size being claimed. */
+  function shownSize() {
+    if (claimDims) return claimDims;
+    const s = session.size && typeof session.size === 'object' ? session.size : null;
+    return { cols: (s && s.cols) || session.cols || 0, rows: (s && s.rows) || session.rows || 0 };
+  }
+  const shown = () => paneActive && (embedded || docVisible);
+
+  // This view among the page's views of the same terminal (they share the PC's attachment).
+  const peer = {
+    get live() { return (attached || attachToken > settledToken) && !removed && !view.closed; },
+    get shown() { return peer.live && shown(); },
+    /** Another view hid the shared attachment: this one catches up (since) when it is shown. */
+    conceal() {
+      hostVisible = false;
+      if (hideTimer) { clearTimeout(hideTimer); hideTimer = 0; }
+    },
+  };
+  const peers = peersOf(conn, id); // joined once the view exists (below)
+  const otherPeers = () => [...peers].filter((x) => x !== peer);
 
   /* ---------------------------------------------------------------- DOM */
 
@@ -78,6 +219,8 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   const wrap = h('div', { class: 'term-wrap' }, host);
   const overlay = h('div', { class: 'term-overlay', hidden: true });
   wrap.append(overlay);
+  // The size chip and the "restarted" note where the header is hidden (workbench panel, CSS).
+  const floatEl = h('div', { class: 'term-float', hidden: true });
 
   const keyBar = createKeyBar({ send: (d) => sendInput(d), getTerm: () => term, paste: () => paste(), focus: () => focusTerminal() });
   const keysRow = keyBar.el;
@@ -103,9 +246,10 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
         iconBtn('fit', 'Fit to screen', () => fitNow(), { keepFocus: true }),
         keysToggle,
         iconBtn('more', 'More', () => showMenu()))),
-    bannerSlot, wrap, keysRow, cmdForm);
+    bannerSlot, wrap, keysRow, cmdForm, floatEl);
 
   const view = openView(root, { onClose: cleanup, embed });
+  peers.add(peer);
 
   function setShowKeys(on) {
     showKeys = !!on;
@@ -168,93 +312,233 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   const ro = new ResizeObserver(() => scheduleFit());
   ro.observe(wrap);
 
-  // The focused device owns the size: focusing this terminal (or its window) fits it again and sends
-  // pty.resize even when the local size did not change, so a terminal another device resized meanwhile
-  // gets this view's size back (the PC ignores a resize to the size it already has).
+  // The focused device owns the size: focusing this terminal (or its window) fits it again. With
+  // pty2 that is a pty.claimSize with the fitted size; before, a pty.resize even when the local size
+  // did not change, so a terminal another device resized meanwhile gets this view's size back.
   let lastClaim = 0;
-  const claimSize = () => {
+  const claimOnFocus = () => {
     const now = Date.now();
     if (now - lastClaim < 500) return;
     lastClaim = now;
-    if (fitMode && attached && !exited && !removed && !view.closed) doFit(true);
+    if (!attached || exited || removed || view.closed || holdFit) return;
+    if (!v2) { if (fitMode) doFit(true); return; }
+    if (role() !== 'owner' || !fit || !paneActive) return;
+    const want = fittedSize();
+    if (!want) return;
+    const cur = shownSize();
+    if (ownsSize() && want.cols === cur.cols && want.rows === cur.rows) return;
+    claim(want);
   };
-  window.addEventListener('focus', claimSize);
-  wrap.addEventListener('focusin', claimSize);
-  offs.push(() => window.removeEventListener('focus', claimSize));
+  window.addEventListener('focus', claimOnFocus);
+  wrap.addEventListener('focusin', claimOnFocus);
+  offs.push(() => window.removeEventListener('focus', claimOnFocus));
 
   /* ------------------------------------------------------------- events */
 
   offs.push(conn.on('pty.data', (p) => {
-    if (p.id !== id || !attached) return;
-    write(p.d);
+    if (!p || p.id !== id) return;
+    if (gate.attaching) { gate.accept(p); return; } // applied after the attach reply, if newer
+    if (!attached) return;
+    // Hidden (pty.setVisible false): output still in flight, or resumed by another view of this
+    // terminal in the page, is skipped; showing the view catches up from lastSeq (a delta).
+    if (v2 && !hostVisible) return;
+    if (gate.accept(p)) write(p.d);
   }));
   offs.push(conn.on('pty.exit', (p) => {
-    if (p.id !== id) return;
+    if (!p || p.id !== id) return;
     exited = true;
     session = { ...session, exited: true, exitCode: p.exitCode };
-    write(`\r\n\x1b[2m[process exited with code ${p.exitCode ?? '?'}]\x1b[0m\r\n`);
+    // A terminal ended by a reboot is dormant: its banner says so, no "process exited" line.
+    if (!dormantOf() && !p.dormant) write(`\r\n\x1b[2m[process exited with code ${p.exitCode ?? '?'}]\x1b[0m\r\n`);
     renderState();
   }));
   offs.push(conn.on('pty.changed', (p) => {
-    const list = Array.isArray(p.sessions) ? p.sessions : [];
-    const s = list.find((x) => x.id === id);
+    const list = p && Array.isArray(p.sessions) ? p.sessions : [];
+    const s = list.find((x) => x && x.id === id);
     if (!s || !sameShell(s)) {
-      if (!removed) { removed = true; attached = false; renderState(); }
+      if (!removed) { removed = true; attached = false; gate.reset(); renderState(); }
       return;
     }
-    const sizeChanged = s.cols !== session.cols || s.rows !== session.rows;
-    session = s;
-    exited = !!s.exited;
-    updateTitle();
-    if (sizeChanged && !fitMode) scheduleFit();
-    renderState();
+    applySession(s);
   }));
-  offs.push(conn.on('ready', () => { attach(); }));
+  // The PC's terminal host reconnected and could not send this view a delta: attach again.
+  offs.push(conn.on('pty.resync', (p) => {
+    if (!p || p.id !== id || removed || view.closed || !conn.online) return;
+    // Hidden: attach (with since) when shown again; the PC may have lost the attachment.
+    if (!hostVisible) { deferred = true; return; }
+    attach();
+  }));
+  // pty2 comes and goes with the app's terminal host: switch protocols when it changes.
+  offs.push(conn.on('features.changed', () => {
+    if (removed || view.closed || !conn.online || has('pty2') === v2) return;
+    if (!shown()) { deferred = true; hostVisible = false; attached = false; return; }
+    attach();
+  }));
+  offs.push(conn.on('ready', () => {
+    // A view on a hidden tab waits until it is shown (pty2): every hidden tab re-attaching at once
+    // would replay their screens for nothing.
+    if (has('pty2') && !shown() && !removed) { deferred = true; hostVisible = false; attached = false; return; }
+    attach();
+  }));
   offs.push(conn.on('down', () => {
     attached = false;
     setStatus('reconnecting…', 'warn');
   }));
+  const onDocVisibility = () => {
+    docVisible = document.visibilityState !== 'hidden';
+    visibilityChanged();
+  };
+  if (!embedded) {
+    document.addEventListener('visibilitychange', onDocVisibility);
+    offs.push(() => document.removeEventListener('visibilitychange', onDocVisibility));
+  }
 
   if (conn.online) attach();
   else setStatus('offline', 'warn');
 
   /* ------------------------------------------------------------ attach */
 
-  async function attach() {
-    setOverlay('Attaching…');
+  /** pty.attach (or, for a view coming back from hidden, pty.setVisible {visible:true}). */
+  async function attach({ reveal = false } = {}) {
+    const my = ++attachToken;
+    clearTimeout(retryTimer);
+    retryTimer = 0;
+    v2 = has('pty2');
+    if (!attached && (!v2 || gate.lastSeq == null)) setOverlay('Attaching…');
     attached = false;
+    let method = 'pty.attach';
+    const params = { id };
+    if (v2) {
+      if (reveal) { method = 'pty.setVisible'; params.visible = true; }
+      const since = gate.since(session.uid || null);
+      if (since !== undefined) params.since = since;
+      params.viewer = viewerInfo();
+      gate.begin();
+    } else {
+      // Terminals v1 (no seq): no queue, and a later v2 attach must not send a stale `since` (the
+      // stream was applied without positions meanwhile). Also ends a queue a v2 call left open.
+      gate.reset();
+    }
     try {
-      const res = await conn.request('pty.attach', { id });
-      if (view.closed) { conn.request('pty.detach', { id }).catch(() => {}); return; }
+      let res = await conn.request(method, params);
+      if (my !== attachToken) return; // a newer attach owns the view (and the gate's queue)
+      if (reveal && v2 && !(res && typeof res === 'object' && res.session && typeof res.session === 'object')) {
+        // pty.setVisible {visible:true} did not answer like an attach: attach for real.
+        const again = { ...params };
+        delete again.visible;
+        res = await conn.request('pty.attach', again);
+        if (my !== attachToken) return;
+      }
+      if (view.closed) { gate.abort(); releaseAttachment(); return; }
       if (res && res.session && !sameShell(res.session)) {
         // Same id, different shell (the agent restarted): the terminal this view showed is gone.
-        conn.request('pty.detach', { id }).catch(() => {});
+        gate.reset();
+        releaseAttachment();
         setOverlay(null);
         setStatus(null);
         removed = true;
         renderState();
         return;
       }
-      session = (res && res.session) || session;
-      if (session.createdAt) identity = session.createdAt;
+      const r = res && typeof res === 'object' ? res : {};
+      const { apply, queued } = v2 ? gate.end(r) : { apply: 'legacy', queued: [] };
+      const wasDormant = !!dormantOf();
+      if (r.session && typeof r.session === 'object') session = r.session;
+      if (session.uid) identity.uid = session.uid;
+      if (session.createdAt) identity.createdAt = session.createdAt;
       exited = !!session.exited;
       removed = false;
-      if (!userChoseFit && fitMode !== !session.mirror) { fitMode = !session.mirror; applyLayoutMode(); }
-      resetScreen();
-      if (res && res.buffer) write(res.buffer);
+      if (!v2 && !userChoseFit && fitMode !== !session.mirror) fitMode = !session.mirror;
+      if (apply === 'delta') write(typeof r.buffer === 'string' ? r.buffer : '');
+      else if (apply === 'snapshot') applySnapshot(r.snapshot);
+      else { resetScreen(); if (r.buffer) write(r.buffer); }
+      for (const e of queued) write(e && e.d);
       attached = true;
-      lastSent = { cols: session.cols || 0, rows: session.rows || 0 };
+      hostVisible = true;
+      deferred = false;
+      lastSent = shownSize();
       setOverlay(null);
       setStatus(null);
       updateTitle();
+      noteRestored(wasDormant);
       renderState();
-      scheduleFit();
+      applyLayoutMode();
+      if (v2) claimIfFree();
+      if (!shown()) visibilityChanged(); // hidden meanwhile: stop the stream after the grace period
     } catch (err) {
+      if (my !== attachToken) return;
+      gate.abort();
       setOverlay(null);
+      if (view.closed) return;
       if (!conn.online) { setStatus('offline', 'warn'); return; }
+      if (err && (err.code === 'E_PTYHOST' || err.code === 'E_NOSVC')) {
+        // The terminal host is (re)starting: try again shortly, the terminal is not gone.
+        setStatus('terminal host reconnecting…', 'warn');
+        retryTimer = setTimeout(() => {
+          retryTimer = 0;
+          if (view.closed || !conn.online || attached) return;
+          if (shown()) attach();
+          else { deferred = true; hostVisible = false; } // attach when shown again
+        }, RETRY_MS);
+        return;
+      }
+      if (reveal && v2) {
+        // pty.setVisible {visible:true} was refused (the attachment may be gone): attach instead.
+        attach();
+        return;
+      }
       removed = true;
-      renderState(err.message);
+      renderState(err && err.message);
+    } finally {
+      if (my === attachToken) settledToken = my;
     }
+  }
+
+  /**
+   * This view no longer needs the PC's attachment: detach it, unless another view of this terminal in
+   * the page still uses it (then only hide the stream when none of those is shown).
+   */
+  function releaseAttachment() {
+    if (!conn.online) return;
+    const others = otherPeers().filter((x) => x.live);
+    if (!others.length) { conn.request('pty.detach', { id }).catch(() => {}); return; }
+    if (v2 && !others.some((x) => x.shown)) {
+      for (const x of others) x.conceal();
+      conn.request('pty.setVisible', { id, visible: false }).catch(() => {});
+    }
+  }
+
+  /** viewer of an attach: this view's size and role, and how much history it wants. */
+  function viewerInfo() {
+    const r = role();
+    let d = r === 'owner' && fit && !dormantOf() ? fittedSize() : null;
+    if (!d) {
+      const s = shownSize();
+      d = { cols: s.cols || (term ? term.cols : 80), rows: s.rows || (term ? term.rows : 24) };
+    }
+    return { cols: d.cols, rows: d.rows, role: r, lines: phone ? 1000 : 3000 };
+  }
+
+  /**
+   * A snapshot reply: reset, take the snapshot's exact size, then write its vt (built for that size:
+   * its rows rely on autowrap at `cols`). Only after it was parsed may the view fit or claim.
+   */
+  function applySnapshot(snap) {
+    const s = snap && typeof snap === 'object' ? snap : {};
+    const vt = typeof s.vt === 'string' ? s.vt : '';
+    resetScreen();
+    if (!term) { write(vt); return; }
+    const cols = Number.isInteger(s.cols) ? clamp(s.cols, 2, 1000) : 0;
+    const rows = Number.isInteger(s.rows) ? clamp(s.rows, 1, 500) : 0;
+    if (cols && rows && (term.cols !== cols || term.rows !== rows)) term.resize(cols, rows);
+    holdFit++;
+    term.write(vt, () => {
+      holdFit = Math.max(0, holdFit - 1);
+      if (view.closed) return;
+      scheduleFit();
+      scheduleStick(true);
+      if (!holdFit) claimIfFree();
+    });
   }
 
   function resetScreen() {
@@ -264,7 +548,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
 
   function write(d) {
     if (!d) return;
-    if (term) { if (vsLook) term.write(d, scheduleStick); else term.write(d); return; }
+    if (term) { if (shrinks()) term.write(d, scheduleStick); else term.write(d); return; }
     fallbackText += d;
     if (fallbackText.length > 300000) fallbackText = fallbackText.slice(-200000);
     scheduleFallbackRender();
@@ -278,6 +562,117 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
       renderAnsi(fallbackEl, fallbackText);
       if (nearBottom) wrap.scrollTop = wrap.scrollHeight;
     });
+  }
+
+  /** A newer Session for this view (pty.changed, a claim or restore reply). */
+  function applySession(s) {
+    const prev = shownSize();
+    const wasFitting = isFitting();
+    const wasDormant = !!dormantOf();
+    session = s;
+    if (s.uid) identity.uid = s.uid;
+    if (s.createdAt) identity.createdAt = s.createdAt;
+    exited = !!s.exited;
+    updateTitle();
+    if (isFitting() !== wasFitting) applyLayoutMode();
+    else {
+      const now = shownSize();
+      if (!wasFitting && (now.cols !== prev.cols || now.rows !== prev.rows)) scheduleFit();
+    }
+    noteRestored(wasDormant);
+    renderState();
+    // Restarted (here, in a list, or by another device): attach again, so the stream of the new
+    // shell surely reaches this view (a delta from the marker line on), and take the size if free.
+    if (wasDormant && !dormantOf() && v2 && attached && !removed && !view.closed && conn.online) {
+      if (shown()) attach();
+      else {
+        // Hidden: stop the stream now; showing the view catches up from lastSeq.
+        clearTimeout(hideTimer);
+        hideTimer = 0;
+        conceal();
+        hostVisible = false;
+      }
+      return;
+    }
+    claimIfFree();
+  }
+
+  /* ------------------------------------------------------------ visibility (pty2) */
+
+  /** The tab or the page was shown or hidden: stop the stream after a grace period, or resume it. */
+  function visibilityChanged() {
+    if (shown()) {
+      if (hideTimer) { clearTimeout(hideTimer); hideTimer = 0; }
+      if (!hostVisible && !removed && !view.closed && conn.online) reveal();
+      return;
+    }
+    if (hideTimer || !hostVisible) return;
+    hideTimer = setTimeout(() => { hideTimer = 0; conceal(); }, HIDE_GRACE_MS);
+  }
+
+  function conceal() {
+    if (shown() || !v2 || !attached || !hostVisible || removed || view.closed || !conn.online) return;
+    // Another view of this terminal in the page is shown: the shared attachment keeps streaming
+    // (that view hides it, for both, once it is hidden too).
+    if (otherPeers().some((x) => x.shown)) return;
+    hostVisible = false;
+    for (const x of otherPeers()) if (x.live) x.conceal();
+    conn.request('pty.setVisible', { id, visible: false }).catch(() => {});
+  }
+
+  function reveal() {
+    const fresh = deferred; // reconnected while hidden: no attachment exists on the PC yet
+    hostVisible = true;
+    deferred = false;
+    attach({ reveal: !fresh });
+  }
+
+  /* ------------------------------------------------------------ size owner (pty2) */
+
+  /** The size that fits this pane at the chosen font, or null when it has no size (hidden). */
+  function fittedSize() {
+    if (!term || !fit || !wrap.clientWidth || !wrap.clientHeight) return null;
+    if (term.options.fontSize !== fontSize) term.options.fontSize = fontSize; // fit at the chosen font
+    let dims;
+    try { dims = fit.proposeDimensions(); } catch { dims = null; }
+    if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) return null;
+    return { cols: clamp(Math.floor(dims.cols), 20, 500), rows: clamp(Math.floor(dims.rows), 4, 300) };
+  }
+
+  /** pty.claimSize: this view takes the terminal's size (renders at it right away). */
+  async function claim(dims) {
+    if (!v2 || !attached || removed || exited || view.closed || !conn.online) return false;
+    const d = dims || fittedSize();
+    if (!d) return false;
+    const wasFitting = isFitting();
+    claimDims = d;
+    lastSent = d;
+    if (term && (term.cols !== d.cols || term.rows !== d.rows)) term.resize(d.cols, d.rows);
+    if (isFitting() !== wasFitting) applyLayoutMode();
+    try {
+      const s = await conn.request('pty.claimSize', { id, cols: d.cols, rows: d.rows });
+      claimDims = null;
+      if (s && typeof s === 'object' && s.id === id && sameShell(s)) applySession(s);
+      else { applyLayoutMode(); updateSub(); }
+      return true;
+    } catch (err) {
+      claimDims = null;
+      applyLayoutMode();
+      console.warn('[termpocket] pty.claimSize failed', err);
+      return false;
+    }
+  }
+
+  /** Nobody owns the size (the owner left): a visible owner view takes it. */
+  const claimFree = debounce(() => {
+    if (!v2 || role() !== 'owner' || !shown() || !attached || exited || removed || view.closed || claimDims || holdFit) return;
+    const sz = session.size && typeof session.size === 'object' ? session.size : null;
+    if (!sz || sz.owner) return;
+    claim();
+  }, CLAIM_FREE_MS);
+  function claimIfFree() {
+    const sz = session.size && typeof session.size === 'object' ? session.size : null;
+    if (v2 && sz && !sz.owner && !exited && role() === 'owner') claimFree();
   }
 
   /* ------------------------------------------------------------- input */
@@ -330,12 +725,22 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   }
 
   function submitCmd(text) {
+    if (dormantOf()) { toast('This terminal ended with a restart — restart it first', { type: 'warn' }); return false; }
     if (exited || removed) { toast('This terminal has exited', { type: 'warn' }); return false; }
     sendInput(text + '\r');
     return true;
   }
 
   /* --------------------------------------------------------- sizing */
+
+  /** This view fits the terminal to its pane (else: renders at the terminal's size). */
+  function isFitting() {
+    if (!fit) return false;
+    if (!v2) return fitMode;
+    return role() === 'owner' && (ownsSize() || !!claimDims) && !dormantOf();
+  }
+  /** Fixed rendering that scales the font down to the pane (desktop look, or any pty2 viewer). */
+  const shrinks = () => !!term && !isFitting() && (vsLook || v2);
 
   function scheduleFit() {
     if (fitRaf) return;
@@ -344,6 +749,11 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
 
   const sendResize = debounce((cols, rows) => {
     if (!attached || exited || removed || !conn.online) return;
+    if (v2) {
+      // Only the size owner sends sizes; pty.claimSize keeps it the owner.
+      if (ownsSize()) claim({ cols, rows });
+      return;
+    }
     conn.request('pty.resize', { id, cols, rows }).catch((err) => console.warn('[termpocket] pty.resize failed', err));
   }, 150);
 
@@ -351,23 +761,22 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     if (!term) return;
     // A hidden tab (display:none) has no size: never shrink the PC terminal to nothing.
     if (!wrap.clientWidth || !wrap.clientHeight) return;
-    if (fitMode && fit) {
-      if (term.options.fontSize !== fontSize) term.options.fontSize = fontSize; // no shrink while fitting
-      let dims;
-      try { dims = fit.proposeDimensions(); } catch { dims = null; }
-      if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) return;
-      const cols = clamp(Math.floor(dims.cols), 20, 500);
-      const rows = clamp(Math.floor(dims.rows), 4, 300);
+    if (holdFit) return; // a snapshot is being parsed at its own size; its callback fits again
+    if (isFitting()) {
+      const dims = fittedSize();
+      if (!dims) return;
+      const { cols, rows } = dims;
       if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
-      if (force || cols !== lastSent.cols || rows !== lastSent.rows) {
+      if (!claimDims && (force || cols !== lastSent.cols || rows !== lastSent.rows)) {
         lastSent = { cols, rows };
         sendResize(cols, rows);
       }
     } else {
-      const cols = session.cols || term.cols;
-      const rows = session.rows || term.rows;
+      const sz = shownSize();
+      const cols = sz.cols || term.cols;
+      const rows = sz.rows || term.rows;
       if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
-      if (vsLook) scheduleShrink();
+      if (shrinks()) scheduleShrink();
     }
     updateSub();
   }
@@ -377,9 +786,9 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     shrinkRaf = requestAnimationFrame(() => { shrinkRaf = 0; shrinkToPane(pass); });
   }
 
-  /** Desktop fixed size: the font that makes the PTY's grid fit the pane (at most fontSize). */
+  /** Fixed size: the font that makes the PTY's grid fit the pane (at most fontSize). */
   function shrinkToPane(pass) {
-    if (!term || fitMode || view.closed) return;
+    if (!term || isFitting() || view.closed) return;
     const xt = host.querySelector('.xterm');
     const r = xt && xt.getBoundingClientRect();
     if (!r || !r.width || !r.height || !wrap.clientWidth) return;
@@ -387,9 +796,10 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     const w = wrap.clientWidth - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0);
     const hh = wrap.clientHeight - parseFloat(cs.paddingTop || 0) - parseFloat(cs.paddingBottom || 0);
     const cur = term.options.fontSize || fontSize;
+    const minFont = Math.min(phone ? PHONE_MIN_FONT : MIN_FONT, fontSize);
     const byW = (cur * w) / r.width;
     const byH = Math.max((cur * hh) / r.height, Math.min(DESK_MIN_HEIGHT_FONT, fontSize));
-    const next = Math.floor(clamp(Math.min(byW, byH, fontSize), MIN_FONT, fontSize) * 4) / 4;
+    const next = Math.floor(clamp(Math.min(byW, byH, fontSize), minFont, fontSize) * 4) / 4;
     if (Math.abs(next - cur) >= 0.25) {
       term.options.fontSize = next;
       if (pass < 4) scheduleShrink(pass + 1);
@@ -410,7 +820,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
 
   function scheduleStick(force = false) {
     if (force === true) followOut = true;
-    if (stickRaf || !term || fitMode || !vsLook) return;
+    if (stickRaf || !shrinks()) return;
     stickRaf = requestAnimationFrame(() => {
       stickRaf = 0;
       if (!followOut || wrap.scrollHeight <= wrap.clientHeight + 2) return;
@@ -418,10 +828,20 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
       if (c !== true) wrap.scrollTop = Math.max(0, c.top + c.ch * 2 - wrap.clientHeight);
     });
   }
-  if (vsLook) wrap.addEventListener('scroll', () => { followOut = cursorInView() === true; }, { passive: true });
+  wrap.addEventListener('scroll', () => { if (shrinks()) followOut = cursorInView() === true; }, { passive: true });
 
   function fitNow({ quiet = false } = {}) {
     if (!fit) { if (!quiet) toast('Fit addon missing — cannot fit', { type: 'warn' }); return; }
+    if (v2) {
+      // "Fit here": claim the size once (a phone viewer stays a viewer afterwards).
+      if (dormantOf() || exited) return;
+      requestAnimationFrame(() => {
+        const d = fittedSize();
+        if (!d) return;
+        claim(d).then((ok) => { if (ok && !quiet) toast(`Resized to ${d.cols}×${d.rows}`, { timeout: 1400 }); });
+      });
+      return;
+    }
     fitMode = true;
     userChoseFit = true;
     applyLayoutMode();
@@ -432,7 +852,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   }
 
   function applyLayoutMode() {
-    wrap.classList.toggle('fixed', !fitMode || !fit);
+    wrap.classList.toggle('fixed', !isFitting());
     scheduleFit();
   }
 
@@ -447,13 +867,44 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   }
   if (fallbackEl) fallbackEl.style.fontSize = `${fontSize}px`;
 
+  /** "Control size from this phone" (remembered per terminal), or this desktop view's role. */
+  function toggleOwner() {
+    if (phone) {
+      const u = session.uid;
+      if (!u) return;
+      const on = !ownerPref();
+      if (on) store.set(ownerKey(u), true);
+      else store.del(ownerKey(u));
+      ownerPrefOf = { uid: u, on };
+      applyLayoutMode();
+      if (!on) { updateSub(); return; }
+      attach().then(() => { if (attached && !ownsSize()) claim(); });
+      return;
+    }
+    roleOverride = role() === 'owner' ? 'view' : null;
+    applyLayoutMode();
+    if (role() === 'owner') claim();
+    else updateSub();
+  }
+
   /* --------------------------------------------------------- chrome */
 
   function updateTitle() {
     const t = session.title || session.shell || 'Terminal';
     titleEl.textContent = t;
     updateSub();
-    if (onTitle) onTitle(t, [t, session.shell, session.cwd].filter(Boolean).join(' · '));
+    const d = dormantOf();
+    if (onTitle) onTitle(t, [t, session.shell, session.cwd, d ? endedText(d) : ''].filter(Boolean).join(' · '));
+  }
+
+  /** "Size set by LAPTOP-B · Fit here" while another device (or nobody, for a viewer) holds the size. */
+  function sizeChip() {
+    if (!v2 || !attached || exited || removed || !fit || claimDims || ownsSize()) return null;
+    const sz = session.size && typeof session.size === 'object' ? session.size : null;
+    if (!sz) return null;
+    const who = ownerLabel(sz.owner);
+    if (!who && role() === 'owner') return null; // nobody owns it: this view claims it in a moment
+    return { text: who ? `Size set by ${who}` : '' };
   }
 
   function updateSub() {
@@ -463,8 +914,33 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     if (cols && rows) parts.push(`${cols}×${rows}`);
     if (session.shell) parts.push(session.shell);
     if (session.mirror) parts.push('mirrored in VS Code');
-    if (!fitMode && fit) parts.push('fixed size');
-    subEl.textContent = parts.join(' · ');
+    if (!v2 && !fitMode && fit) parts.push('fixed size');
+    const note = restoredUntil > Date.now() ? restoredText(session.restored) : '';
+    const chip = sizeChip();
+    const key = JSON.stringify([parts, note, chip]);
+    if (key === subKey) return;
+    subKey = key;
+    const chipEl = () => (chip ? h('span', { class: 'term-size-chip' },
+      chip.text ? h('span', { class: 'term-size-who' }, chip.text) : null,
+      h('button', { type: 'button', class: 'term-size-fit', title: 'Resize the terminal to this view', onClick: () => fitNow() }, 'Fit here')) : null);
+    setChildren(subEl,
+      note ? h('span', { class: 'term-sub-note' }, note) : null,
+      h('span', { class: 'term-sub-text' }, (note && parts.length ? ' · ' : '') + parts.join(' · ')),
+      chipEl());
+    setChildren(floatEl, note ? h('span', { class: 'term-sub-note' }, note) : null, chipEl());
+    floatEl.hidden = !note && !chip;
+  }
+
+  /** A restart brought this terminal back: say so in the sub-line for 10 s. */
+  function noteRestored(wasDormant) {
+    const r = session.restored && typeof session.restored === 'object' ? session.restored : null;
+    if (!r || !r.at || r.at === restoredSeenAt) return;
+    restoredSeenAt = r.at;
+    if (!wasDormant && Math.abs(Date.now() - r.at) > RESTORED_RECENT_MS) return; // an old restart
+    restoredUntil = Date.now() + RESTORED_NOTE_MS;
+    clearTimeout(restoredTimer);
+    restoredTimer = setTimeout(() => { restoredTimer = 0; restoredUntil = 0; updateSub(); }, RESTORED_NOTE_MS);
+    updateSub();
   }
 
   function setStatus(text, tone = '') {
@@ -483,11 +959,31 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
   }
 
   function renderState(errMsg) {
-    if (onState) onState(removed ? 'err' : exited ? 'exited' : null);
+    const dormant = dormantOf();
+    if (onState) onState(removed ? 'err' : (exited || dormant) ? 'exited' : null);
+    updateSub();
     if (removed) {
       showBanner(banner(errMsg ? `Terminal unavailable: ${errMsg}` : 'This terminal was closed on the PC.', {
         tone: 'err',
         actions: [btn('Close', { small: true, onClick: () => view.close() })],
+      }));
+      cmdInput.disabled = true;
+      return;
+    }
+    if (dormant) {
+      // Ended by a reboot: the last screen stays readable; Restart starts the shell again.
+      const restorable = dormant.restorable !== false;
+      const where = typeof dormant.lastCwd === 'string' && dormant.lastCwd ? ` in ${dormant.lastCwd}` : '';
+      const text = restorable
+        ? `${endedText(dormant)}. Restart starts it again${where}${dormant.claude ? ' and resumes Claude' : ''}.`
+        : `${endedText(dormant)}. It ran a program, not a shell, so it is not started again.`;
+      showBanner(banner(text, {
+        tone: 'warn', iconName: 'restart',
+        actions: [
+          restorable ? btn('Restart', { small: true, variant: 'primary', onClick: () => restart() }) : null,
+          btn('Remove', { small: true, variant: 'ghost', onClick: () => killSession(false) }),
+          btn('Close', { small: true, onClick: () => view.close() }),
+        ].filter(Boolean),
       }));
       cmdInput.disabled = true;
       return;
@@ -507,20 +1003,33 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     if (!fallbackEl) showBanner(null);
   }
 
-  async function killSession(ask) {
-    if (ask) {
-      const ok = await confirmDialog({
-        title: 'Kill this terminal?',
-        message: `“${session.title || id}” and any program running in it will be terminated${session.mirror ? ' (also in VS Code)' : ''}.`,
-        confirmText: 'Kill', danger: true, iconName: 'trash',
-      });
-      if (!ok) return;
+  /** pty.restore: the shell starts again in its last folder (a Claude tab resumes its conversation). */
+  let restarting = false;
+  async function restart() {
+    if (restarting || !conn.online) { if (!conn.online) toast('Not connected to the PC', { type: 'warn' }); return; }
+    restarting = true;
+    try {
+      const s = await conn.request('pty.restore', { id }, { timeout: 30000 });
+      // applySession attaches again when it sees the terminal come back (a delta from the marker
+      // line on); a pty.changed that came first already did.
+      if (s && typeof s === 'object' && s.id === id && sameShell(s)) applySession(s);
+      else attach();
+      requestAnimationFrame(() => focusTerminal());
+    } catch (err) {
+      toastError(err, 'Restart failed');
+    } finally {
+      restarting = false;
     }
+  }
+
+  async function killSession(ask) {
+    // Ask only when something runs in it (pty2: pty.procs), or for a Claude tab; before pty2, always.
+    if (ask && !(await confirmTerminalKill(conn, { ...session, id }, session.mirror ? ' (also in VS Code)' : ''))) return;
     try {
       await conn.request('pty.kill', { id });
       removed = true;
       view.close();
-    } catch (err) { toastError(err, 'Kill failed'); }
+    } catch (err) { toastError(err, dormantOf() ? 'Remove failed' : 'Kill failed'); }
   }
 
   async function rename() {
@@ -570,17 +1079,50 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     requestAnimationFrame(() => { ta.scrollTop = ta.scrollHeight; });
   }
 
-  function showMenu() {
-    actionSheet({
-      title: session.title || 'Terminal',
-      subtitle: [session.shell, session.cwd, session.pid ? `pid ${session.pid}` : ''].filter(Boolean).join(' · '),
-      actions: [
+  /** The size items of the menu: pty2 roles, or the pre-pty2 fit toggle. */
+  function sizeActions() {
+    if (!v2) {
+      return [
         { label: 'Fit to screen', sub: embedded ? 'Resize the PC terminal to this pane' : 'Resize the PC terminal to this phone', iconName: 'fit', onSelect: fitNow },
         fit && {
           label: fitMode ? 'Keep PC size (stop auto-fit)' : 'Auto-fit on rotate / keyboard',
           iconName: 'maximize',
           onSelect: () => { fitMode = !fitMode; userChoseFit = true; applyLayoutMode(); if (fitMode) doFit(true); else updateSub(); },
         },
+      ];
+    }
+    if (dormantOf() || exited || removed) return [];
+    const who = ownerLabel(session.size && session.size.owner);
+    const holder = ownsSize() ? 'This view sets the size' : (who ? `Size set by ${who}` : 'Nobody sets the size now');
+    if (phone) {
+      return [
+        { label: 'Fit to this phone', sub: `${holder}; resize the terminal to this phone once`, iconName: 'fit', onSelect: fitNow },
+        session.uid && fit && {
+          label: role() === 'owner' ? 'Stop controlling size from this phone' : 'Control size from this phone',
+          sub: role() === 'owner' ? 'Show the size other devices set, scaled to fit' : 'This phone sets the size whenever you use this terminal',
+          iconName: 'maximize', onSelect: toggleOwner,
+        },
+      ];
+    }
+    return [
+      { label: 'Fit to this pane', sub: holder, iconName: 'fit', onSelect: fitNow },
+      fit && {
+        label: role() === 'owner' ? 'Keep the size other devices set' : 'Control the size from here',
+        sub: role() === 'owner' ? 'This view stops resizing the terminal' : 'Clicking into this terminal resizes it to this pane',
+        iconName: 'maximize', onSelect: toggleOwner,
+      },
+    ];
+  }
+
+  function showMenu() {
+    const dormant = dormantOf();
+    const restorable = !!dormant && dormant.restorable !== false;
+    actionSheet({
+      title: session.title || 'Terminal',
+      subtitle: dormant ? endedText(dormant) : [session.shell, session.cwd, session.pid ? `pid ${session.pid}` : ''].filter(Boolean).join(' · '),
+      actions: [
+        restorable && { label: 'Restart', sub: dormant.claude ? 'Start the shell again and resume Claude' : 'Start the shell again in its last folder', iconName: 'restart', onSelect: restart },
+        ...sizeActions(),
         { label: showCmdline ? 'Hide command line' : 'Show command line', iconName: 'type',
           onSelect: () => { showCmdline = !showCmdline; cmdForm.hidden = !showCmdline; store.set(cmdKey, showCmdline); scheduleFit(); } },
         embedded && { label: showKeys ? 'Hide extra keys' : 'Show extra keys', iconName: 'keyboard', onSelect: () => setShowKeys(!showKeys) },
@@ -588,9 +1130,11 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
         { label: 'Paste', iconName: 'paste', onSelect: paste },
         { label: 'Clear screen (phone only)', iconName: 'x', onSelect: () => { if (term) term.clear(); else { fallbackText = ''; scheduleFallbackRender(); } } },
         { label: 'Rename…', iconName: 'edit', onSelect: rename, disabled: removed },
-        exited
-          ? { label: 'Remove from list', iconName: 'trash', danger: true, onSelect: () => killSession(false) }
-          : { label: 'Kill terminal', iconName: 'trash', danger: true, onSelect: () => killSession(true), disabled: removed },
+        dormant
+          ? { label: 'Remove', sub: 'Forget this terminal and its output', iconName: 'trash', danger: true, onSelect: () => killSession(false) }
+          : exited
+            ? { label: 'Remove from list', iconName: 'trash', danger: true, onSelect: () => killSession(false) }
+            : { label: 'Kill terminal', iconName: 'trash', danger: true, onSelect: () => killSession(true), disabled: removed },
       ],
     });
   }
@@ -601,12 +1145,18 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     for (const off of offs) off();
     ro.disconnect();
     sendResize.cancel();
+    claimFree.cancel();
+    clearTimeout(hideTimer);
+    clearTimeout(retryTimer);
+    clearTimeout(restoredTimer);
     if (fitRaf) cancelAnimationFrame(fitRaf);
     if (shrinkRaf) cancelAnimationFrame(shrinkRaf);
     if (stickRaf) cancelAnimationFrame(stickRaf);
     if (fallbackRaf) cancelAnimationFrame(fallbackRaf);
-    if (attached && !removed && conn.online) conn.request('pty.detach', { id }).catch(() => {});
+    if (attached && !removed) releaseAttachment();
     attached = false;
+    dropPeer(conn, id, peer);
+    gate.reset();
     try { term && term.dispose(); } catch { /* ignore */ }
   }
 
@@ -615,10 +1165,24 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
     close: () => view.close(),
     back: () => (view.embedded ? view.back() : (view.back(), true)),
     focus: () => { if (!view.closed) focusTerminal(); },
-    onActivate: () => scheduleFit(),
+    /** The view's tab or panel is shown again: resume the stream (pty2) and fit. */
+    onActivate: () => {
+      if (view.closed) return;
+      paneActive = true;
+      visibilityChanged();
+      scheduleFit();
+    },
+    /** The view's tab or panel was hidden: after 2.5 s the PC stops sending its output (pty2). */
+    onDeactivate: () => {
+      if (view.closed) return;
+      paneActive = false;
+      visibilityChanged();
+    },
     /** Resize the PTY (and a mirroring VS Code terminal) to this view, like the Fit button. */
     fit: (o) => { if (!view.closed) fitNow(o && typeof o === 'object' ? o : {}); },
     setFont: (n) => { if (!view.closed) setFont(n); },
+    /** Restart a dormant terminal (pty.restore). */
+    restart: () => { if (!view.closed && dormantOf()) restart(); },
     /** Extra-keys row (desktop: hidden by default; the workbench panel's "…" menu toggles it). */
     toggleKeys: () => { if (!view.closed) setShowKeys(!showKeys); },
     get keysShown() { return showKeys; },

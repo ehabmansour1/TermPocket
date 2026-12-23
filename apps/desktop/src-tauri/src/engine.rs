@@ -1,17 +1,16 @@
 //! The engine: the Node agent, run hidden by the host from a versioned copy of the bundled files.
 //!
 //! - [`stage_runtime`] copies `<resources>/engine` to `<runtime>/engine-<version>/` (copy to a
-//!   temp folder, then rename), so app updates never hit a locked `node.exe`. The Node ptyhost the
-//!   engine starts inherits `process.execPath`, so it runs from that copy too.
+//!   temp folder, then rename), so app updates never hit a locked `node.exe`. The same staging
+//!   copies the terminal host to `<runtime>/ptyd-<version>/` (ptyd.rs, [`Kind`]).
 //! - [`Supervisor`] starts `node agent/src/index.js --managed` with stdin kept open (closing it
 //!   stops the engine; its first line is the file services' endpoint and secret, when the host
 //!   runs them; [`Supervisor::send_control`] writes later lines such as the answer to a pairing
 //!   request), parses the JSON status lines on stdout ([`parse_line`]), restarts it with
 //!   a 1/2/5/30 s backoff, and reports every change to a listener. On Windows the engine runs in a
-//!   job object with `KILL_ON_JOB_CLOSE`, so it dies with the host. The ptyhost is started by the
-//!   engine through WMI, so it is outside that job: stopping the host never ends a terminal. The
-//!   job also lets the engine's children break away silently, so a ptyhost started as a plain
-//!   child (the fallback when WMI fails) is outside it too.
+//!   job object with `KILL_ON_JOB_CLOSE`, so it dies with the host. The terminals are not the
+//!   engine's: they run in termpocket-ptyd, which the file services start outside every job, so
+//!   stopping the host never ends a terminal.
 //! - [`compose`] turns the engine status, the host mode and the migration state into the
 //!   `host-status` payload the windows get.
 
@@ -606,6 +605,21 @@ fn phone_access(status: &HostStatus) -> String {
 // Runtime copies
 // ------------------------------------------------------------------------------------------------
 
+/// What a runtime copy is: its folder prefix and the files a complete copy holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kind {
+    /// `engine-` or `ptyd-`: the copy is `<runtime>/<prefix><version>`.
+    pub prefix: &'static str,
+    /// Files (`/`-separated, relative to the copy) a complete copy has, next to its manifest.
+    pub required: &'static [&'static str],
+}
+
+/// The engine: Node and the agent.
+pub const ENGINE: Kind = Kind {
+    prefix: "engine-",
+    required: &[NODE_BIN, "agent/src/index.js"],
+};
+
 /// The version named by `<source>/VERSION`, else `fallback`.
 pub fn bundled_version(source: &Path, fallback: &str) -> String {
     let text = fs::read_to_string(source.join(VERSION_FILE));
@@ -627,26 +641,33 @@ fn check_version(version: &str) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::InvalidInput, message))
 }
 
-/// Copies the bundled engine to `<runtime_dir>/engine-<version>` unless an identical copy is
-/// there; returns the copy's folder.
+/// Copies a bundled folder (the engine, or ptyd) to `<runtime_dir>/<prefix><version>` unless an
+/// identical copy is there; returns the copy's folder.
 ///
 /// The copy is made in a temp folder and renamed into place, so a half copy never counts. When
 /// the folder exists with other contents and cannot be replaced (a running process holds its
-/// files), the copy goes to `engine-<version>-<content hash>` instead.
-pub fn stage_runtime(source: &Path, runtime_dir: &Path, version: &str) -> io::Result<PathBuf> {
+/// files), the copy goes to `<prefix><version>-<content hash>` instead. A bundle without the
+/// kind's files is refused.
+pub fn stage_runtime(
+    kind: &Kind,
+    source: &Path,
+    runtime_dir: &Path,
+    version: &str,
+) -> io::Result<PathBuf> {
     check_version(version)?;
     let manifest = fs::read(source.join(MANIFEST))?;
-    let target = runtime_dir.join(format!("engine-{version}"));
-    if is_staged(&target, &manifest) {
+    let prefix = kind.prefix;
+    let target = runtime_dir.join(format!("{prefix}{version}"));
+    if is_staged(kind, &target, &manifest) {
         return Ok(target);
     }
-    let alt_name = format!("engine-{version}-{:08x}", fnv32(&manifest));
+    let alt_name = format!("{prefix}{version}-{:08x}", fnv32(&manifest));
     let alt = runtime_dir.join(alt_name);
-    if is_staged(&alt, &manifest) {
+    if is_staged(kind, &alt, &manifest) {
         return Ok(alt);
     }
     fs::create_dir_all(runtime_dir)?;
-    let tmp_name = format!(".engine-{version}.tmp-{}", std::process::id());
+    let tmp_name = format!(".{prefix}{version}.tmp-{}", std::process::id());
     let tmp = runtime_dir.join(tmp_name);
     if tmp.exists() {
         fs::remove_dir_all(&tmp)?;
@@ -654,6 +675,11 @@ pub fn stage_runtime(source: &Path, runtime_dir: &Path, version: &str) -> io::Re
     if let Err(e) = copy_dir(source, &tmp) {
         let _ = fs::remove_dir_all(&tmp);
         return Err(e);
+    }
+    if !is_staged(kind, &tmp, &manifest) {
+        let _ = fs::remove_dir_all(&tmp);
+        let message = format!("the bundle in {} is incomplete", source.display());
+        return Err(io::Error::new(io::ErrorKind::NotFound, message));
     }
     if install(&tmp, &target).is_ok() {
         return Ok(target);
@@ -666,11 +692,19 @@ pub fn stage_runtime(source: &Path, runtime_dir: &Path, version: &str) -> io::Re
 }
 
 /// A complete copy of the files `manifest` lists.
-fn is_staged(dir: &Path, manifest: &[u8]) -> bool {
+pub(crate) fn is_staged(kind: &Kind, dir: &Path, manifest: &[u8]) -> bool {
     let listed = fs::read(dir.join(MANIFEST));
     let same = listed.is_ok_and(|m| m == manifest);
-    let entry = dir.join("agent").join("src").join("index.js");
-    same && dir.join(NODE_BIN).is_file() && entry.is_file()
+    same && kind.required.iter().all(|file| has_file(dir, file))
+}
+
+/// `dir/<a/b/c>` is a file.
+fn has_file(dir: &Path, relative: &str) -> bool {
+    let mut path = dir.to_path_buf();
+    for part in relative.split('/') {
+        path.push(part);
+    }
+    path.is_file()
 }
 
 /// Renames `tmp` to `target`, moving an old `target` out of the way first.
@@ -685,7 +719,7 @@ fn install(tmp: &Path, target: &Path) -> io::Result<()> {
 
 static TRASH_SEQ: AtomicU32 = AtomicU32::new(0);
 
-fn trash_name(dir: &Path) -> PathBuf {
+pub(crate) fn trash_name(dir: &Path) -> PathBuf {
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
     let seq = TRASH_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let trash = format!(".trash-{name}-{}-{seq}", std::process::id());
@@ -734,11 +768,12 @@ fn fnv32(bytes: &[u8]) -> u32 {
     hash
 }
 
-/// Deletes runtime copies other than `keep` that no process uses, and leftover temp folders.
+/// Deletes engine copies other than `keep` that no process uses, and leftover temp folders.
+/// `ptyd-*` copies have their own gc (ptyd.rs `gc_ptyd`).
 ///
-/// Windows: a folder whose files are in use (the engine or a ptyhost runs its `node.exe`) cannot
-/// be renamed, so it is kept. macOS has no such lock: an old copy may still run a ptyhost that
-/// spawns new terminals from it, so only temp leftovers are removed there.
+/// Windows: a folder whose files are in use (the engine, or a Node ptyhost, runs its `node.exe`)
+/// cannot be renamed, so it is kept. macOS has no such lock: an old copy may still run a ptyhost
+/// that spawns new terminals from it, so only temp leftovers are removed there.
 pub fn gc_runtimes(runtime_dir: &Path, keep: &Path) {
     let Ok(entries) = fs::read_dir(runtime_dir) else {
         return;
@@ -812,21 +847,6 @@ struct Shared {
     fatal: Option<String>,
     staged: Option<PathBuf>,
 }
-
-/// Ends every terminal through the engine's own ptyhost client (as uninstall-autostart.ps1 did).
-const END_TERMINALS_JS: &str = r#"
-const { pathToFileURL } = require('node:url');
-const [file, dir] = process.argv.slice(1);
-import(pathToFileURL(file).href)
-  .then(async (m) => {
-    const had = await m.shutdownPtyHost({ pipe: m.resolvePipe(dir), configDir: dir });
-    console.log(had ? 'stopped' : 'none');
-  })
-  .catch((e) => {
-    console.log('error: ' + e.message);
-    process.exitCode = 1;
-  });
-"#;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -975,28 +995,6 @@ impl Supervisor {
         }
     }
 
-    /// Ends every terminal on this PC (the ptyhost's `shutdown`), with the engine's own Node.
-    /// Returns "stopped", or "none" when no ptyhost was running.
-    pub fn end_terminals(&self) -> Result<String, String> {
-        let dir = self.staged_dir()?;
-        let config = &self.inner.setup.paths.config_dir;
-        let src = dir.join("agent").join("src");
-        let mut cmd = Command::new(dir.join(NODE_BIN));
-        cmd.args(["-e", END_TERMINALS_JS]);
-        cmd.arg(src.join("ptyhostClient.js"));
-        cmd.arg(config);
-        cmd.current_dir(dir.join("agent"));
-        cmd.env("TERMPOCKET_HOME", config);
-        cmd.stdin(Stdio::null());
-        hide_window(&mut cmd);
-        let out = cmd.output().map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if out.status.success() && !text.starts_with("error") {
-            return Ok(text);
-        }
-        Err(format!("Could not end the terminals: {text}"))
-    }
-
     /// Stages the runtime copy now (so a later start, e.g. a migration's, is quick).
     pub fn prepare(&self) -> Result<PathBuf, String> {
         self.staged_dir()
@@ -1013,7 +1011,7 @@ impl Supervisor {
             return Err(NO_ENGINE.into());
         };
         let runtime = &setup.paths.runtime_dir;
-        let staged = stage_runtime(source, runtime, &setup.version);
+        let staged = stage_runtime(&ENGINE, source, runtime, &setup.version);
         let dir = staged.map_err(|e| format!("Cannot copy the engine: {e}"))?;
         gc_runtimes(runtime, &dir);
         self.shared().staged = Some(dir.clone());
@@ -1720,19 +1718,21 @@ mod tests {
         assert_eq!(bundled_version(&source, "9.9.9"), "0.2.0");
         assert_eq!(bundled_version(&root, "9.9.9"), "9.9.9");
 
-        let dir = stage_runtime(&source, &runtime, "0.2.0").unwrap();
+        let dir = stage_runtime(&ENGINE, &source, &runtime, "0.2.0").unwrap();
         assert_eq!(dir, runtime.join("engine-0.2.0"));
         let module = dir.join("agent").join("node_modules").join("x");
         assert!(module.join("index.js").is_file());
 
         // Same manifest: kept as it is (a marker file survives).
         fs::write(dir.join("marker"), "x").unwrap();
-        assert_eq!(stage_runtime(&source, &runtime, "0.2.0").unwrap(), dir);
+        let again = stage_runtime(&ENGINE, &source, &runtime, "0.2.0");
+        assert_eq!(again.unwrap(), dir);
         assert!(dir.join("marker").exists());
 
         // Other contents for the same version: replaced.
         fs::write(source.join(MANIFEST), "bb  node\n").unwrap();
-        assert_eq!(stage_runtime(&source, &runtime, "0.2.0").unwrap(), dir);
+        let again = stage_runtime(&ENGINE, &source, &runtime, "0.2.0");
+        assert_eq!(again.unwrap(), dir);
         assert!(!dir.join("marker").exists());
         let manifest = fs::read_to_string(dir.join(MANIFEST)).unwrap();
         assert_eq!(manifest, "bb  node\n");
@@ -1742,16 +1742,30 @@ mod tests {
         fake_engine(&old, "old");
         let leftover = runtime.join(".engine-0.1.0.tmp-1");
         fs::create_dir_all(&leftover).unwrap();
+        // The terminal host's copies have their own gc (ptyd.rs).
+        let ptyd = runtime.join("ptyd-2.0.0");
+        fs::create_dir_all(&ptyd).unwrap();
         gc_runtimes(&runtime, &dir);
         assert!(!leftover.exists());
+        assert!(ptyd.exists());
         // Kept elsewhere: an old copy may still run a ptyhost (Windows removes it unless in use).
         if !cfg!(windows) {
             assert!(old.exists());
         }
         assert!(dir.exists());
 
-        assert!(stage_runtime(&source, &runtime, "../x").is_err());
-        assert!(stage_runtime(&root, &runtime, "0.2.0").is_err());
+        assert!(stage_runtime(&ENGINE, &source, &runtime, "../x").is_err());
+        assert!(stage_runtime(&ENGINE, &root, &runtime, "0.2.0").is_err());
+        // A bundle without the agent is refused, and leaves nothing behind.
+        let broken = root.join("broken");
+        fake_engine(&broken, "cc  node\n");
+        fs::remove_file(broken.join("agent").join("src").join("index.js")).unwrap();
+        assert!(stage_runtime(&ENGINE, &broken, &runtime, "0.3.0").is_err());
+        assert!(!runtime.join("engine-0.3.0").exists());
+        for entry in fs::read_dir(&runtime).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(!name.to_string_lossy().starts_with(".engine-0.3.0"));
+        }
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1771,7 +1785,6 @@ mod tests {
         assert!(waited.is_err());
         engine.stop();
         assert_eq!(engine.status().state, EngineState::Stopped);
-        assert!(engine.end_terminals().is_err());
         let sent = engine.send_control(&decide_line("r_12345678", true));
         assert!(sent.is_err());
         let _ = fs::remove_dir_all(root);

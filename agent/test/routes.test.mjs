@@ -338,20 +338,23 @@ test('routes: mergeContinue filters this device, marks offline rows and caps the
         e('bell', { terminals: { live: 1, attention: 1 }, lastOpened: 50 }),
         e('gone', { missing: true, terminals: { live: 3 } }),
         e('quiet'),
+        e('asleep', { terminals: { live: 0, attention: 0, dormant: 2 }, lastOpened: 150 }), // ended by a reboot (M5)
       ],
     },
     {
       pc: lap, offline: true, myDeviceId: 'd_ME',
       recent: [e('l1', { lastOpened: 10 }), e('l2', { lastOpened: 30 }), e('l3', { lastOpened: 20 }), e('l4', { lastOpened: 5, openOn: [{ device: 'SOMEONE', deviceId: 'd_Z' }] })],
     },
-  ], { myDevice: 'DESKTOP-PC' });
-  assert.deepEqual(rows.map((r) => r.ws), ['bell', 'other', 'terms', 'l2', 'l3', 'l4']);
+  ], { myDevice: 'DESKTOP-PC', max: 8 });
+  assert.deepEqual(rows.map((r) => r.ws), ['bell', 'other', 'terms', 'asleep', 'l2', 'l3', 'l4']);
   assert.deepEqual(rows[1].others, ['LAPTOP-B']);
   assert.equal(rows[0].attention, 1);
   assert.equal(rows[2].live, 2);
-  assert.equal(rows[3].offline, true);
+  assert.equal(rows[3].dormant, 2);
+  assert.equal(rows[2].dormant, 0);
+  assert.equal(rows[4].offline, true);
   assert.equal(rows[0].offline, false);
-  assert.equal(rows[3].pc.name, 'LAPTOP-B');
+  assert.equal(rows[4].pc.name, 'LAPTOP-B');
   assert.equal(mergeContinue([{ pc: lap, offline: true, recent: [e('a'), e('b'), e('c'), e('d')] }], { max: 2 }).length, 2);
   // own device on a remote PC: filtered by its d_ id even under another name
   assert.deepEqual(othersOpenOn([{ device: 'Renamed', deviceId: 'd_ME' }, { device: 'PHONE', deviceId: 'legacy' }], { myDeviceId: 'd_ME', myDevice: 'LAPTOP-B' }), ['PHONE']);

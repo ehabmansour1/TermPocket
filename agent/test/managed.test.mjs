@@ -1,11 +1,13 @@
 // Managed mode (`node agent/src/index.js --managed`, PROTOCOL.md §10): the TermPocket desktop app's
 // "engine". JSON status lines on stdout, logs on stderr, a machineId persisted in config.json and sent in
-// the `auth` result, a `fatal` line on a failed start, and a clean exit on stdin EOF / SIGTERM that leaves
-// the PTY host (and every terminal in it) running. M3: pairing requests answered with a stdin
-// `pair.decide` line (pair.request / pair.done / device.connected lines), secrets never on stderr.
+// the `auth` result, a `fatal` line on a failed start, and a clean exit on stdin EOF / SIGTERM. M3: pairing
+// requests answered with a stdin `pair.decide` line (pair.request / pair.done / device.connected lines),
+// secrets never on stderr. M5: the engine has no terminals of its own (they live in the app's terminal host,
+// reached through the services pipe): before the services connect, pty.list is [] and pty.* fails with
+// E_NOSVC, and no terminal host is ever started.
 //
-// Every agent started here gets its own temp TERMPOCKET_HOME, port 0 (or a port this test owns) and a
-// unique PTY-host pipe, so the user's real config, agent and PTY host are never touched.
+// Every agent started here gets its own temp TERMPOCKET_HOME and port 0 (or a port this test owns), so the
+// user's real config, agent and terminals are never touched.
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -20,7 +22,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 import { generateMachineId, getConfigDir, loadConfig, macConfigDir, MACHINE_ID_RE } from '../src/config.js';
 import { startRelayClient } from '../src/relayClient.js';
-import { shutdownPtyHost, readHostInfo, pidAlive } from '../src/ptyhostClient.js';
+import { readHostInfo } from '../src/ptyhostClient.js';
 import { PROTOCOL_VERSION, VERSION } from '../src/server.js';
 import { DEVICE_TOKEN_RE } from '../src/devices.js';
 
@@ -29,12 +31,7 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 const quiet = { info() {}, warn() {}, error() {}, debug() {} };
 
 let tmp;
-let seq = 0;
 const cleanups = [];
-const pipeName = () =>
-  process.platform === 'win32'
-    ? `\\\\.\\pipe\\termpocket-managed-test-${process.pid}-${Date.now().toString(36)}-${++seq}`
-    : path.join(os.tmpdir(), `termpocket-managed-test-${process.pid}-${++seq}.sock`);
 const newHome = () => fs.mkdtempSync(path.join(tmp, 'home-'));
 
 before(() => {
@@ -75,8 +72,6 @@ function agentEnv(home, extra = {}) {
     TERMPOCKET_HOME: home,
     TERMPOCKET_PORT: '0',
     TERMPOCKET_HOST: '127.0.0.1',
-    TERMPOCKET_PTYHOST: 'inprocess', // no detached process unless a test asks for one
-    TERMPOCKET_PTYHOST_PIPE: pipeName(),
     TERMPOCKET_DRYRUN_INPUT: '1',
     ...extra,
   };
@@ -460,28 +455,30 @@ describe('index.js --managed', () => {
     assert.match(a.stderr(), /shutting down \(SIGTERM\)/);
   });
 
-  test('exiting leaves the PTY host running (terminals survive the engine)', { timeout: 90_000 }, async () => {
+  test('no terminals in the engine: pty.list is [], pty.* E_NOSVC until the services connect, no terminal host', { timeout: 60_000 }, async () => {
     const home = newHome();
-    const pipe = pipeName();
-    // A real detached PTY host on a test-only pipe and config dir (spawned as a plain detached child, so
-    // no WMI process is created; the WMI path itself is covered by ptyhost.test.mjs).
-    const env = agentEnv(home, { TERMPOCKET_PTYHOST: '', TERMPOCKET_PTYHOST_PIPE: pipe, TERMPOCKET_PTYHOST_SPAWN: 'node' });
-    try {
-      const a = startManaged(env);
-      await a.next((l) => l.t === 'ready', 'ready');
-      const info = await waitFor(() => readHostInfo(home), 30_000, 'ptyhost.json');
-      assert.equal(info.pipe, pipe);
-      assert.notEqual(info.pid, a.child.pid);
-      await waitFor(() => /using pty host pid/.test(a.stderr()), 30_000, 'agent connected to the pty host');
-      a.child.stdin.end();
-      assert.equal((await a.exited).code, 0, a.stderr());
-      await delay(300);
-      assert.ok(pidAlive(info.pid), 'the PTY host outlives the agent');
-      assert.equal(await shutdownPtyHost({ pipe, configDir: home }), true);
-      await waitFor(() => !pidAlive(info.pid), 10_000, 'pty host exit');
-    } finally {
-      // Never leave a detached host behind when an assertion above fails.
-      await shutdownPtyHost({ pipe, configDir: home }).catch(() => {});
+    const a = startManaged(agentEnv(home));
+    const ready = await a.next((l) => l.t === 'ready', 'ready');
+    const phone = await rawSocket(ready.port);
+    const auth = await phone.send('auth', { token: readConfig(home).token, client: 'test' });
+    assert.equal(auth.ok, true);
+    assert.ok(auth.r.features.includes('pty'), 'the method family is there; the terminals come with the services');
+    assert.ok(!auth.r.features.includes('pty2'));
+    const list = await phone.send('pty.list', {});
+    assert.deepEqual([list.ok, list.r], [true, []]);
+    for (const m of ['pty.create', 'pty.attach', 'pty.input']) {
+      const r = await phone.send(m, { id: 'p1', d: 'x' });
+      assert.deepEqual([r.ok, r.code, r.e], [false, 'E_NOSVC', 'terminal host is reconnecting; try again in a moment'], m);
     }
+    // /status: no terminal host while the services are not connected.
+    const st = await fetch(`http://127.0.0.1:${ready.port}/status`).then((r) => r.json());
+    assert.equal(st.ptyHost.mode, 'none');
+    assert.equal(st.ptyHost.running, false);
+    phone.ws.close();
+    a.child.stdin.end();
+    assert.equal((await a.exited).code, 0, a.stderr());
+    // The engine never started the old Node terminal host (and never loaded node-pty for it).
+    assert.equal(readHostInfo(home), null, 'no ptyhost.json');
+    assert.ok(!/pty host/i.test(a.stderr()), a.stderr());
   });
 });

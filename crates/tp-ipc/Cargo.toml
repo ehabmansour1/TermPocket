@@ -1,0 +1,36 @@
+[package]
+name = "tp-ipc"
+description = "TermPocket local IPC: the terminal-host pipe (auth, framing, pipes, names, info files, protocol types)"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "tp_ipc"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+# All already in Cargo.lock (tp-services uses the same versions).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"   # NOT 0.11: hmac 0.12 needs digest 0.10
+hmac = "0.12"
+getrandom = "0.3"
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+  "Win32_System_WindowsProgramming",
+  "Win32_Storage_FileSystem",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

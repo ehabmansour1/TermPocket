@@ -154,6 +154,76 @@ test('wb-backend: terminalOfSession keeps the session\'s ws', () => {
   assert.equal(terminalOfSession({ id: 'a', title: 'T' }).name, 'T');
 });
 
+test('wb-backend: terminalOfSession carries the terminals v2 fields (PROTOCOL §10.17)', () => {
+  const dormant = { endedAt: 1766400000000, reason: 'restart', restorable: true, lastCwd: ROOT, claude: true };
+  const restored = { endedAt: 1766400000000, at: 1766400060000, reason: 'restart' };
+  const size = { cols: 120, rows: 30, owner: { kind: 'client', clientId: 'c2', device: 'LAPTOP-B', deviceId: 'd2' } };
+  const t = terminalOfSession({
+    id: 'p3', title: 'claude', uid: 'a'.repeat(32), createdAt: 1, startedAt: 2, exited: true, exitCode: null,
+    dormant, restored, size, profile: 'claude', busy: true,
+  });
+  assert.equal(t.uid, 'a'.repeat(32));
+  assert.equal(t.startedAt, 2);
+  assert.deepEqual(t.dormant, dormant);
+  assert.deepEqual(t.restored, restored);
+  assert.deepEqual(t.size, size);
+  assert.equal(t.profile, 'claude');
+  assert.equal(t.busy, true);
+  assert.equal(t.exited, true, 'a dormant terminal is exited:true, exitCode:null on the wire');
+  assert.equal(t.exitCode, null);
+  // A pre-M5 session: the new fields are empty, never undefined.
+  const old = terminalOfSession({ id: 'p1', title: 'x', createdAt: 1 });
+  assert.deepEqual(
+    [old.uid, old.startedAt, old.dormant, old.restored, old.size, old.profile, old.busy],
+    [null, null, null, null, null, 'shell', false],
+  );
+});
+
+test('wb-backend: terminals.restore / procs / policy and create {profile} map onto pty.*', async () => {
+  const restoredSession = { id: 'p3', uid: 'b'.repeat(32), title: 'sh', exited: false, dormant: null, restored: { endedAt: 1, at: 2, reason: 'restart' } };
+  const answers = {
+    'pty.restore': () => restoredSession,
+    'pty.procs': { busy: true, programs: ['ping.exe'], claude: null },
+    'pty.policy': (p) => ({ restoreAfterRestart: (p && p.restoreAfterRestart) || 'all' }),
+    'pty.create': (p) => ({ id: 'p9', ...p }),
+  };
+  for (const extra of [{}, { info: null }]) {
+    const conn = fakeConn(answers);
+    const source = resolveSource(createWorkspaceSource({ name: 'PC', info: INFO, device: 'PC', ...extra }), fakeHost(conn));
+    const r = await source.call('terminals.restore', { tid: 'p3' });
+    const restore = conn.calls.find((c) => c.m === 'pty.restore');
+    assert.deepEqual(restore.p, { id: 'p3' });
+    assert.ok(restore.opts.timeout >= 25000, 'restore waits as long as the engine (25 s)');
+    assert.equal(r.tid, 'p3');
+    assert.equal(r.dormant, null);
+    assert.deepEqual(r.restored, restoredSession.restored);
+
+    assert.deepEqual(await source.call('terminals.procs', { tid: 'p3' }), { busy: true, programs: ['ping.exe'], claude: null });
+    assert.deepEqual(conn.calls.find((c) => c.m === 'pty.procs').p, { id: 'p3' });
+
+    assert.deepEqual(await source.call('terminals.policy'), { restoreAfterRestart: 'all' });
+    assert.deepEqual(await source.call('terminals.policy', { restoreAfterRestart: 'ask' }), { restoreAfterRestart: 'ask' });
+    await source.call('terminals.policy', { restoreAfterRestart: 'bogus' });
+    assert.deepEqual(conn.calls.filter((c) => c.m === 'pty.policy').map((c) => c.p), [{}, { restoreAfterRestart: 'ask' }, {}]);
+
+    await source.call('terminals.create', { cwd: 'sub', cols: 132, rows: 40, profile: 'claude' });
+    await source.call('terminals.create', { profile: 'other' });
+    const creates = conn.calls.filter((c) => c.m === 'pty.create').map((c) => c.p);
+    const ws = extra.info === null ? {} : { ws: WS };
+    assert.deepEqual(creates[0], { ...ws, cwd: 'sub', cols: 132, rows: 40, profile: 'claude' });
+    assert.deepEqual(creates[1], { ...ws }, 'only "claude" is passed on');
+  }
+});
+
+test('wb-backend: terminals.changed carries dormant terminals', () => {
+  const { conn, source } = folderSource({});
+  const got = [];
+  source.onEvent('terminals.changed', (p) => got.push(p));
+  const dormant = { endedAt: 1, reason: 'crash', restorable: false, lastCwd: ROOT, claude: false };
+  conn.emit('pty.changed', { sessions: [{ id: 'a', ws: WS, exited: true, exitCode: null, dormant }] });
+  assert.deepEqual(got[0].terminals[0].dormant, dormant);
+});
+
 test('wb-backend: answered locally / unsupported', async () => {
   const { conn, source } = folderSource({});
   assert.deepEqual(await source.call('diagnostics.list'), []);

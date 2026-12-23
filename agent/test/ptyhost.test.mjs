@@ -1,8 +1,10 @@
-// Durable PTY sessions (PROTOCOL §4.1 "Durable sessions", §5.3 mirror.rebind, §7): the PTY host
-// process, its authenticated named-pipe protocol, adoption of sessions by a new agent, and the
-// agent hub re-binding a VS Code window's mirrors after an agent restart.
+// The Node PTY host (agent/src/ptyhost.js, PROTOCOL.md §7.1 "Terminal host pipe v1") and its client
+// (ptyhostClient.js). Since M5 the engine no longer uses them: the app's tp-services speaks this pipe to
+// termpocket-ptyd (which reproduces it) or, as a cold fallback (D3), to this Node host; these tests keep the
+// Node host and the reference client honest until both are removed in M6. The engine side of terminals is
+// tested in ptyfacade.test.mjs and the stack in conformance/70-pty and 73-pty2.
 //
-// Every test uses its own temp config dir and a unique pipe name, so the user's real PTY host
+// Every test uses its own temp config dir and a unique pipe name, so the user's real terminal host
 // (if one runs) is never contacted.
 
 import { test, describe, before, after } from 'node:test';
@@ -14,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
 
-import { createPtyManager } from '../src/pty.js';
+import { createPtyFacade } from '../src/ptyFacade.js';
 import { createPtyCore } from '../src/ptycore.js';
 import { startPtyHost, defaultPipeName, hostProof, clientProof } from '../src/ptyhost.js';
 import { connectPtyHost, ensurePtyHost, shutdownPtyHost, readHostInfo, pidAlive, quoteWinArg } from '../src/ptyhostClient.js';
@@ -55,29 +57,17 @@ async function waitFor(fn, timeoutMs = 10_000, what = 'condition') {
   }
 }
 
-/** A phone stand-in for the pty manager's method handlers: records what it is sent. */
-function fakeClient() {
-  const c = {
-    id: Math.random(),
-    events: [],
-    isOpen: () => true,
-    sendJson: (obj) => c.events.push(obj),
-    sendText: (text) => c.events.push(JSON.parse(text)),
-    output: (id) => c.events.filter((e) => e.ev === 'pty.data' && e.p.id === id).map((e) => e.p.d).join(''),
+/** The output of one session that a host connection has seen (its `data` events), and every event. */
+function watch(t) {
+  const events = [];
+  t.onEvent((e) => events.push(e));
+  return {
+    events,
+    output: (sid) => events.filter((e) => e.ev === 'data' && e.sid === sid).map((e) => e.d).join(''),
   };
-  return c;
 }
 
-function fakeRegistry() {
-  const r = { events: [], broadcast: (ev, p) => r.events.push({ ev, p }) };
-  return r;
-}
-
-const baseConfig = (configDir) => {
-  const c = { defaultShell: TEST_SHELL, scrollbackBytes: 262144 };
-  Object.defineProperty(c, 'configDir', { value: configDir, enumerable: false });
-  return c;
-};
+const spawnArgs = (extra = {}) => ({ shell: TEST_SHELL, args: [], cwd: tmp, cols: 90, rows: 20, title: 'Long job', env: {}, ...extra });
 
 // ------------------------------------------------------------------------------------------------
 
@@ -93,7 +83,7 @@ describe('pty host', () => {
     assert.equal(quoteWinArg('C:\\a b\\'), '"C:\\a b\\\\"');
   });
 
-  test('agent restart: a new agent adopts the session with its id and scrollback, input still works', async () => {
+  test('a client restart: a new connection gets the session with its id, size and scrollback, input still works', async () => {
     const home = newHome();
     const pipe = pipeName();
     const host = await startPtyHost({ pipe, configDir: home, log: quietLog });
@@ -102,65 +92,53 @@ describe('pty host', () => {
     assert.equal(info.pid, process.pid);
     assert.match(info.secret, /^[A-Za-z0-9_-]{43}$/);
     try {
-      // ---- agent #1 ----
-      const reg1 = fakeRegistry();
-      const a1 = createPtyManager({ config: baseConfig(home), log: quietLog, registry: reg1, host: { pipe, configDir: home, autoSpawn: false } });
-      await a1.ready;
-      assert.equal(a1.hostStatus().mode, 'host');
-      assert.equal(a1.hostStatus().running, true);
-      const s = await a1.methods['pty.create']({ cwd: tmp, cols: 90, rows: 20, title: 'Long job' });
+      // ---- client #1 (an engine of M4, or tp-services in its fallback mode) ----
+      const c1 = await connectPtyHost({ pipe, configDir: home });
+      assert.equal(c1.hello.protocol, 1);
+      assert.deepEqual(c1.hello.sessions, []);
+      const w1 = watch(c1);
+      const s = await c1.request('spawn', spawnArgs());
       assert.equal(s.id, 'p1');
-      assert.ok(s.pid > 0);
-      const phone1 = fakeClient();
-      await a1.methods['pty.attach']({ id: s.id }, phone1);
-      await a1.methods['pty.input']({ id: s.id, d: 'echo bef^ore restart\r' });
-      await waitFor(() => /before restart/.test(phone1.output(s.id)), 15_000, 'output before restart');
-      await a1.methods['pty.rename']({ id: s.id, title: 'Renamed job' });
-      await a1.methods['pty.resize']({ id: s.id, cols: 100, rows: 28 });
-      await delay(50);
+      await c1.request('input', { sid: s.id, d: 'echo bef^ore restart\r' });
+      await waitFor(() => /before restart/.test(w1.output(s.id)), 15_000, 'output before restart');
+      await c1.request('meta', { sid: s.id, title: 'Renamed job', mirrorWindowId: 'w1' });
+      await c1.request('resize', { sid: s.id, cols: 100, rows: 28 });
+      const pid = await waitFor(async () => (await c1.request('list')).sessions[0].pid, 5000, 'the pid');
 
-      // "Kill the agent": its connection to the host goes away (dispose closes only the pipe client).
-      await a1.dispose();
-      await waitFor(() => host.status().clients === 0, 5000, 'host notices the agent left');
-      assert.equal(host.status().sessions, 1, 'the session survived the agent');
-      // Output produced while no agent is connected is kept in the host's scrollback.
+      // The client goes away: only its connection ends.
+      c1.close();
+      await waitFor(() => host.status().clients === 0, 5000, 'host notices the client left');
+      assert.equal(host.status().sessions, 1, 'the session survived its client');
+      // Output produced while no client is connected is kept in the host's scrollback.
       host.core.handle('input', { sid: s.id, d: 'echo whi^le away\r' });
       await delay(800);
 
-      // ---- agent #2 ----
-      const reg2 = fakeRegistry();
-      const a2 = createPtyManager({ config: baseConfig(home), log: quietLog, registry: reg2, host: { pipe, configDir: home, autoSpawn: false } });
-      await a2.ready;
-      const list = await a2.methods['pty.list']();
+      // ---- client #2 ----
+      const c2 = await connectPtyHost({ pipe, configDir: home });
+      const list = c2.hello.sessions;
       assert.equal(list.length, 1);
-      assert.equal(list[0].id, 'p1', 'same id');
-      assert.equal(list[0].title, 'Renamed job');
-      assert.equal(list[0].cols, 100);
-      assert.equal(list[0].rows, 28);
-      assert.equal(list[0].pid, s.pid);
-      assert.equal(list[0].exited, false);
-      assert.equal(list[0].mirror, null);
-      assert.equal(a2.hostStatus().adopted, 1);
+      assert.deepEqual(
+        [list[0].id, list[0].title, list[0].cols, list[0].rows, list[0].pid, list[0].exited, list[0].mirrorWindowId],
+        ['p1', 'Renamed job', 100, 28, pid, false, 'w1'],
+      );
+      assert.equal(c2.hello.nextId, 2);
+      const w2 = watch(c2);
+      const buf = await c2.request('buffer', { sid: 'p1' });
+      assert.match(buf.buffer, /before restart/, 'scrollback from before the restart');
+      assert.match(buf.buffer, /while away/, 'output produced while no client was connected');
+      await c2.request('input', { sid: 'p1', d: 'echo aft^er restart\r' });
+      await waitFor(() => /after restart/.test(w2.output('p1')), 15_000, 'output after restart');
 
-      const phone2 = fakeClient();
-      const att = await a2.methods['pty.attach']({ id: 'p1' }, phone2);
-      assert.match(att.buffer, /before restart/, 'scrollback from before the restart');
-      assert.match(att.buffer, /while away/, 'output produced while no agent was connected');
-      await a2.methods['pty.input']({ id: 'p1', d: 'echo aft^er restart\r' });
-      await waitFor(() => /after restart/.test(phone2.output('p1')), 15_000, 'output after restart');
-
-      // New sessions never reuse an adopted id.
-      const s2 = await a2.methods['pty.create']({ cwd: tmp });
+      // New sessions never reuse an id.
+      const s2 = await c2.request('spawn', spawnArgs({ title: 'second' }));
       assert.equal(s2.id, 'p2');
-
-      // Exit still reaches the phones of the new agent.
-      await a2.methods['pty.input']({ id: 'p2', d: 'exit 4\r' });
-      await waitFor(() => reg2.events.some((e) => e.ev === 'pty.exit' && e.p.id === 'p2' && e.p.exitCode === 4), 15_000, 'pty.exit');
-      await a2.methods['pty.kill']({ id: 'p2' });
-      await a2.methods['pty.kill']({ id: 'p1' });
-      await waitFor(() => reg2.events.some((e) => e.ev === 'pty.exit' && e.p.id === 'p1'), 5000, 'pty.exit after kill');
+      await c2.request('input', { sid: 'p2', d: 'exit 4\r' });
+      await waitFor(() => w2.events.some((e) => e.ev === 'exit' && e.sid === 'p2' && e.exitCode === 4), 15_000, 'exit event');
+      await c2.request('kill', { sid: 'p2' });
+      await c2.request('kill', { sid: 'p1' });
+      await waitFor(() => w2.events.some((e) => e.ev === 'exit' && e.sid === 'p1'), 5000, 'exit after kill');
       assert.equal(host.status().sessions, 0);
-      await a2.dispose();
+      c2.close();
     } finally {
       await host.close('test done');
     }
@@ -334,7 +312,7 @@ describe('pty host', () => {
     assert.equal(core.liveCount, 1);
     core.dispose();
 
-    // Agent side: a pruned session disappears from pty.list.
+    // A real host: pruned sessions are announced to its clients, and only exited sessions do not keep it alive.
     const home = newHome();
     const pipe = pipeName();
     const hprocs = [];
@@ -346,15 +324,14 @@ describe('pty host', () => {
     let exited = null;
     const host = await startPtyHost({ pipe, configDir: home, log: quietLog, spawn: hostSpawn, idleMs: 300, onExit: (r) => (exited = r) });
     try {
-      const reg = fakeRegistry();
-      const a = createPtyManager({ config: baseConfig(home), log: quietLog, registry: reg, host: { pipe, configDir: home, autoSpawn: false } });
-      await a.ready;
-      for (let i = 0; i < 34; i++) await a.create({ cwd: tmp });
+      const c = await connectPtyHost({ pipe, configDir: home });
+      const w = watch(c);
+      for (let i = 0; i < 34; i++) await c.request('spawn', spawnArgs());
       for (let i = 0; i < 33; i++) hprocs[i].cbs.exit({ exitCode: 0 });
-      await waitFor(async () => (await a.methods['pty.list']()).length === 33, 5000, 'pruned session dropped by the agent');
-      assert.ok(!a.get('p1'), 'oldest exited session gone');
+      await waitFor(() => w.events.some((e) => e.ev === 'removed' && e.sid === 'p1'), 5000, 'the oldest exited session pruned');
+      assert.equal((await c.request('list')).sessions.length, 33, 'at most 32 exited sessions are kept');
       hprocs[33].cbs.exit({ exitCode: 0 });
-      await a.dispose();
+      c.close();
       // Only exited sessions left and no agent: the host exits after idleMs.
       await waitFor(() => exited, 5000, 'idle exit with only exited sessions');
     } finally {
@@ -389,58 +366,47 @@ describe('pty host', () => {
     core.dispose();
   });
 
-  test('a real detached host process: spawned on demand, survives its agent, shut down on request', { timeout: 90_000 }, async () => {
+  test('a real detached host process: spawned on demand, survives its client, shut down on request', { timeout: 90_000 }, async () => {
     const home = newHome();
     const pipe = pipeName();
-    const config = baseConfig(home);
     const method = process.env.TERMPOCKET_TEST_PTYHOST_SPAWN || (process.platform === 'win32' ? 'wmi' : 'node');
     const lines = [];
     const log = { info: (m) => lines.push(m), warn: (m) => lines.push(m), error: (m) => lines.push(m), debug() {} };
-    const a1 = createPtyManager({ config, log, registry: fakeRegistry(), host: { pipe, configDir: home, spawnMethod: method, startTimeoutMs: 30_000, idleMs: 60_000 } });
-    await a1.ready;
-    const st = a1.hostStatus();
     try {
-    assert.equal(st.mode, 'host', `host mode (${st.lastError})`);
-    assert.notEqual(st.pid, process.pid, 'a separate process');
-    assert.ok(pidAlive(st.pid));
-    // Windows: created by the WMI service, outside the agent's job object (Stop-ScheduledTask ends the job).
-    if (method === 'wmi') assert.ok(lines.some((l) => /via WMI/.test(l)), lines.join('\n'));
-    const s = await a1.methods['pty.create']({ cwd: tmp });
-    await a1.methods['pty.input']({ id: s.id, d: 'echo sur^vivor\r' });
-    await delay(1500);
-    await a1.dispose();
+      const c1 = await ensurePtyHost({ pipe, configDir: home, spawnMethod: method, startTimeoutMs: 30_000, idleMs: 60_000, log });
+      const pid = c1.hello.pid;
+      assert.notEqual(pid, process.pid, 'a separate process');
+      assert.ok(pidAlive(pid));
+      assert.equal(readHostInfo(home)?.pid, pid);
+      // Windows: created by the WMI service, outside the caller's job object (Stop-ScheduledTask ends the job).
+      if (method === 'wmi') assert.ok(lines.some((l) => /via WMI/.test(l)), lines.join('\n'));
+      const s = await c1.request('spawn', spawnArgs());
+      await c1.request('input', { sid: s.id, d: 'echo sur^vivor\r' });
+      await delay(1500);
+      c1.close();
 
-    const a2 = createPtyManager({ config, log: quietLog, registry: fakeRegistry(), host: { pipe, configDir: home, autoSpawn: false } });
-    await a2.ready;
-    assert.equal(a2.hostStatus().pid, st.pid, 'same host process');
-    const att = await a2.methods['pty.attach']({ id: s.id }, fakeClient());
-    assert.match(att.buffer, /survivor/);
-    await a2.dispose();
+      const c2 = await ensurePtyHost({ pipe, configDir: home, autoSpawn: false });
+      assert.equal(c2.hello.pid, pid, 'same host process');
+      assert.match((await c2.request('buffer', { sid: s.id })).buffer, /survivor/);
+      c2.close();
 
-    assert.equal(await shutdownPtyHost({ pipe, configDir: home }), true);
-    await waitFor(() => !pidAlive(st.pid), 10_000, 'host exit');
-    assert.equal(await shutdownPtyHost({ pipe, configDir: home }), false, 'nothing left to shut down');
+      assert.equal(await shutdownPtyHost({ pipe, configDir: home }), true);
+      await waitFor(() => !pidAlive(pid), 10_000, 'host exit');
+      assert.equal(await shutdownPtyHost({ pipe, configDir: home }), false, 'nothing left to shut down');
     } finally {
       // Never leave a detached host (and its shell) behind when an assertion above fails.
       await shutdownPtyHost({ pipe, configDir: home }).catch(() => {});
     }
   });
 
-  test('host unavailable → terminals still work in-process', async () => {
+  test('no host and no spawning: ensurePtyHost fails with ENOHOST at once', async () => {
     const home = newHome();
-    const a = createPtyManager({ config: baseConfig(home), log: quietLog, registry: fakeRegistry(), host: { pipe: pipeName(), configDir: home, autoSpawn: false, startTimeoutMs: 300 } });
-    await a.ready;
-    assert.equal(a.hostStatus().mode, 'inprocess');
-    assert.ok(a.hostStatus().lastError);
-    const s = await a.methods['pty.create']({ cwd: tmp });
-    assert.equal(s.exited, false);
-    await a.methods['pty.kill']({ id: s.id });
-    await a.dispose();
+    await assert.rejects(ensurePtyHost({ pipe: pipeName(), configDir: home, autoSpawn: false, startTimeoutMs: 300 }), (err) => err.code === 'ENOHOST');
   });
 });
 
 // ------------------------------------------------------------------------------------------------
-// Hub: a VS Code window re-binds its mirrors to a NEW agent process (§5.3 mirror.rebind)
+// Hub: clipboard.info for the extension's terminal snapshot (an engine without terminals is enough)
 // ------------------------------------------------------------------------------------------------
 
 class Peer {
@@ -493,15 +459,15 @@ class Peer {
   }
 }
 
-async function startAgent(home, pipe) {
-  const config = baseConfig(home);
-  config.token = 'tok-0123456789abcdef0123456789abcdef';
+/** An engine without the app (D23): the hub with the terminals facade and no services pipe. */
+async function startAgent(home) {
+  const config = { token: 'tok-0123456789abcdef0123456789abcdef', port: 0, host: '127.0.0.1' };
+  Object.defineProperty(config, 'configDir', { value: home, enumerable: false });
   const registry = createPhoneRegistry();
-  const pty = createPtyManager({ config, log: quietLog, registry, host: { pipe, configDir: home, autoSpawn: false } });
+  const pty = createPtyFacade({ svc: null, registry, log: quietLog });
   const hub = createVscodeHub({ log: quietLog, registry, pty, version: VERSION, callTimeoutMs: 2000 });
   const server = createAgentServer({ config, log: quietLog, registry, handlerSets: [pty, hub], webRoot: tmp, authTimeoutMs: 2000 });
   const { port } = await server.listen(0, '127.0.0.1');
-  await pty.ready;
   return {
     config,
     pty,
@@ -524,75 +490,9 @@ async function extensionHello(agent, windowId) {
   return ext;
 }
 
-test('hub: mirror.rebind after an agent restart re-binds the window to its surviving PTYs', { timeout: 60_000 }, async () => {
-  const home = newHome();
-  const pipe = pipeName();
-  const host = await startPtyHost({ pipe, configDir: home, log: quietLog });
-  try {
-    const agent1 = await startAgent(home, pipe);
-    const ext1 = await extensionHello(agent1, 'win-A');
-    ext1.requestHandler = async (m) => (m === 'mirror.open' ? { tid: 't1' } : null);
-    const s = await ext1.request('pty.create', { cwd: tmp, title: 'Claude', cols: 100, rows: 30 });
-    assert.deepEqual(s.mirror, { windowId: 'win-A' });
-    await waitFor(() => ext1.events.some((e) => e.m === 'mirror.open'), 5000, 'mirror.open');
-    ext1.notify('mirror.input', { ptyId: s.id, d: 'echo one^one\r' });
-    await waitFor(() => /oneone/.test(ext1.output('mirror.data', s.id)), 15_000, 'mirror output');
-    ext1.close();
-    await agent1.stop(); // the agent goes away; the PTY host keeps the session
-
-    const agent2 = await startAgent(home, pipe);
-    // The new agent has never seen win-A: the hello registers it, then the rebind is accepted.
-    const ext2 = await extensionHello(agent2, 'win-A');
-    const r = await ext2.request('mirror.rebind', { ptyIds: [s.id, 'p999', 42] });
-    assert.equal(r.sessions.length, 2);
-    const ok = r.sessions.find((x) => x.ptyId === s.id);
-    assert.equal(ok.ok, true);
-    assert.equal(ok.session.id, s.id);
-    assert.deepEqual(ok.session.mirror, { windowId: 'win-A' });
-    assert.match(ok.buffer, /oneone/, 'buffer = what the PTY shows');
-    assert.deepEqual(r.sessions.find((x) => x.ptyId === 'p999'), { ptyId: 'p999', ok: false, gone: true, e: 'no such session' });
-    assert.deepEqual(agent2.pty.get(s.id).mirror, { windowId: 'win-A' });
-
-    // Plumbing works again: input from VS Code, output back to VS Code, resize, close → kill.
-    ext2.notify('mirror.input', { ptyId: s.id, d: 'echo two^two\r' });
-    await waitFor(() => /twotwo/.test(ext2.output('mirror.data', s.id)), 15_000, 'mirror output after rebind');
-    assert.ok(!/oneone/.test(ext2.output('mirror.data', s.id)), 'no old output re-sent as mirror.data');
-    ext2.notify('mirror.resize', { ptyId: s.id, cols: 80, rows: 24 });
-    await waitFor(() => agent2.pty.get(s.id).cols === 80, 5000, 'resize');
-
-    // Another window cannot take over a session that a connected window shows.
-    const ext3 = await extensionHello(agent2, 'win-B');
-    const r3 = await ext3.request('mirror.rebind', { ptyIds: [s.id] });
-    assert.equal(r3.sessions[0].ok, false);
-    assert.match(r3.sessions[0].e, /another VS Code window/);
-    // …nor a phone's own (unmirrored) terminal: mirror.closed on it would kill the phone's shell.
-    const phoneTerm = await agent2.pty.methods['pty.create']({ cwd: tmp });
-    const r4 = await ext3.request('mirror.rebind', { ptyIds: [phoneTerm.id] });
-    assert.equal(r4.sessions[0].ok, false);
-    assert.match(r4.sessions[0].e, /not a mirrored terminal/);
-    assert.equal(agent2.pty.get(phoneTerm.id).mirror, null);
-    ext3.notify('mirror.closed', { ptyId: phoneTerm.id });
-    await delay(200);
-    assert.ok(agent2.pty.get(phoneTerm.id), 'the phone terminal survives');
-    await agent2.pty.methods['pty.kill']({ id: phoneTerm.id });
-    ext3.close();
-
-    ext2.notify('mirror.closed', { ptyId: s.id });
-    await waitFor(() => !agent2.pty.get(s.id), 5000, 'session removed');
-    await waitFor(() => host.status().sessions === 0, 5000, 'host session removed');
-    ext2.close();
-    await agent2.stop();
-  } finally {
-    await host.close();
-  }
-});
-
 test('hub: clipboard.info tells the extension whether a text-only restore is faithful (never the text)', async () => {
-  const home = newHome();
-  const pipe = pipeName();
-  const host = await startPtyHost({ pipe, configDir: home, log: quietLog, spawn: () => ({ pid: 1, onData() {}, onExit() {}, write() {}, resize() {}, kill() {} }) });
+  const agent = await startAgent(newHome());
   try {
-    const agent = await startAgent(home, pipe);
     const ext = await extensionHello(agent, 'win-C');
     await assert.rejects(ext.request('clipboard.info', {}), /clipboard not available/);
     let formats = ['UnicodeText', 'Text', 'Locale', 'OEMText'];
@@ -609,8 +509,7 @@ test('hub: clipboard.info tells the extension whether a text-only restore is fai
     formats = [];
     assert.equal((await ext.request('clipboard.info', {})).restorable, true, 'empty clipboard');
     ext.close();
-    await agent.stop();
   } finally {
-    await host.close();
+    await agent.stop();
   }
 });

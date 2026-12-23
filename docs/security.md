@@ -24,7 +24,8 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 | **Device token** (`d_…`, one per paired device) | On the PC only as a SHA-256 hash in `devices.json` (mode 0600); on a computer in the OS keychain; on a phone in that browser's storage | **Everything**, like the master token, until that one device is revoked |
 | **Pairing code** (`XXXXX-XXXXX`, 10 characters) | The PC's memory only, for 10 minutes; the `/pair` page and its QR link | One pairing **request**: nothing is granted until you press Allow on the PC |
 | **Relay key** (`RELAY_KEY`, only with the optional relay) | `relay/.env` on your server; `%APPDATA%\TermPocket\relay.json` on each PC that uses the relay; the answer to `relay.share` (this PC and paired computers only) | Registering as any PC on your relay (and so receiving the logins its devices send meanwhile) — not access to a PC |
-| **Terminals host secret** | `%APPDATA%\TermPocket\ptyhost.json`, readable only by your Windows account | Talking to the terminals host on its named pipe |
+| **Terminal host secret** (32 random bytes, base64url; new on every start of the host) | termpocket-ptyd: `%LOCALAPPDATA%\TermPocketData\ptyd\ptyd-<version>.json`; the Node fallback host (and ptyd's pipe for old installs): `%APPDATA%\TermPocket\ptyhost.json`. Both readable only by your account (Windows: a protected ACL for you and SYSTEM; macOS: mode 0600) | Talking to the terminal host on its pipe: every terminal, its input and its output |
+| **Terminal history** (not a secret you choose, but it holds whatever your terminals printed: tokens, `.env` contents) | `%LOCALAPPDATA%\TermPocketData\sessions\` (macOS: `~/Library/Application Support/TermPocket/data/sessions/`), readable only by your account; excluded from Time Machine. Off with `"terminalHistoryOnDisk": false` in `config.json` | Reading the output of your terminals, also of ended ones |
 | **Services secret** (desktop app; 32 random bytes, base64url) | In the app's memory only; handed to the engine on its stdin; new on every start; never on disk or in the environment | Talking to the app's file services (folders, files, git, unsaved buffers) on their pipe |
 | **Sync key** (Upload/Get; 128 random bits, shown as a 28-character **sync code**) | The OS keychain of each of your computers (Windows Credential Manager, macOS login keychain) and the memory of the app's file services; you type it on your other computers. Never sent over the network, never given to the engine, a phone or the relay, never in a log or a plain file | Reading your uploads — together with a copy of the relay's Upload/Get data |
 | **Relay sync credential** (`s_…` id and secret, one per computer) | `%APPDATA%\TermPocket\sync.json` (mode 0600) on that computer, used only by the engine; on the relay only a hash | Storing and fetching **encrypted** objects and records on your relay as that computer, until it is removed — not reading them (that needs the sync key) |
@@ -35,8 +36,8 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
   your phone ──(Tailscale: WireGuard + HTTPS from tailscale serve)──► 127.0.0.1:8765  agent
   your phone ──(HTTPS to your relay)──► relay ◄──(outbound wss + relay key)── agent
   VS Code extension ──ws://127.0.0.1:8765/vscode (HMAC challenge-response)──► agent
-  agent ──\\.\pipe\termpocket-ptyhost-… (HMAC challenge-response)──► terminals host
-  engine ⇄ \\.\pipe\termpocket-svc-<h> (HMAC challenge-response) ⇄ desktop app's file services
+  engine ⇄ \\.\pipe\termpocket-svc-<h> (HMAC challenge-response) ⇄ desktop app's services (files, terminals)
+  app services ──\\.\pipe\termpocket-ptyd-… (HMAC challenge-response)──► termpocket-ptyd (terminal host)
   tray monitor / dashboard ──http://127.0.0.1:8765/status, /monitor (loopback only)──► agent
 ```
 
@@ -119,14 +120,32 @@ check this with a decoy server.
   codes after `sync code` / `#sk=`, and JSON `token` / `key` / `secret` fields become `[redacted]`. The logs name devices and routes, never their tokens.
 - The tray monitor never reads the token or the relay key.
 
-### Terminals host pipe
+### Terminal host pipe
 
-Durable terminals run in a separate process reached over a named pipe
-(`\\.\pipe\termpocket-ptyhost-<hash of your user name and config folder>`). On start the host writes a
-random secret to `ptyhost.json` and restricts that file to your Windows account (`icacls`). Agent and host
-then prove to each other that they know the secret (HMAC challenge-response, as above, with their own
-labels); the agent checks the host's proof first, so an impostor on the pipe learns nothing. Before
-authentication a connection may send at most 4 KiB.
+Terminals run in a separate process of the desktop app, **termpocket-ptyd** (or, when it cannot start, the Node
+fallback host), reached over a pipe. Only the app's services connect to it; the engine never does (it forwards
+`pty.*` over the services pipe).
+
+- **Names and secret.** ptyd listens on `\\.\pipe\termpocket-ptyd-<version>-<hash of your user name and data
+  folder>-<random>` (macOS: a socket in `~/Library/Application Support/TermPocket/data/ptyd/`, mode 0600) and
+  writes its pipe name and a new random secret to its info file (`ptyd-<version>.json`), which only your account
+  can read. For older installs it also answers on the Node host's pipe name
+  (`\\.\pipe\termpocket-ptyhost-<hash of your user name and config folder>`) and writes `ptyhost.json`.
+- **Local only, per user.** Every pipe gets an ACL for your account and SYSTEM only
+  (`D:P(A;;GA;;;<your SID>)(A;;GA;;;SY)`), rejects remote clients and is created as the first instance of its
+  name. The same applies to the services pipe.
+- **Mutual proof, host first.** Client and host prove to each other that they know the secret (HMAC-SHA256
+  challenge-response with labels of their own); the client checks the host's proof first, so an impostor on the
+  pipe learns nothing. Before authentication a connection may send at most 4 KiB and must finish within 5 s.
+- **A clean environment for your shells.** ptyd builds each shell's environment from your account's own
+  (`CreateEnvironmentBlock` on Windows) and removes every `TERMPOCKET_*` variable, so no secret of the app,
+  the engine or the services reaches a terminal.
+- **Only shells come back after a reboot.** A terminal restored after a restart runs its shell (and, for a
+  Claude Code tab, `claude --resume` with that conversation); a command a terminal was started with (a
+  script, `ssh`, `npm run …`) is never run again by itself.
+- **History on disk.** Terminal output is kept in `TermPocketData\sessions` (compressed, at most 16 MiB per
+  terminal and 1 GiB in total), readable only by you. Set `"terminalHistoryOnDisk": false` in `config.json` to
+  keep only each terminal's shell, folder and Claude conversation on disk.
 
 ### Services pipe (desktop app)
 
@@ -142,7 +161,7 @@ In the desktop app, folders, files, git, editor state and unsaved buffers are se
   memory and hands it to the engine as one line on the engine's stdin. It is never put in an environment
   variable (every terminal would inherit it), a file or a log line.
 - **Mutual proof, host first.** Engine and app prove to each other that they know the secret (HMAC-SHA256
-  challenge-response with labels of their own, as for the terminals host). The engine checks the app's
+  challenge-response with labels of their own, as for the terminal host). The engine checks the app's
   proof first and never sends its own to a process that failed it; after a wrong proof it stops trying.
 - **Before authentication** a connection may send at most 4 KiB per line and must finish within 5 seconds;
   anything else is dropped without a reply.
@@ -338,7 +357,7 @@ The master token still opens TermPocket on this PC itself and, while legacy pair
 
 1. Open `%APPDATA%\TermPocket\config.json` and delete the `"token"` line (keep the JSON valid).
 2. Restart the agent (tray icon → **Restart agent**, or `scripts\start-agent.cmd`). It writes a new random
-   token. Terminals keep running in the terminals host.
+   token. Terminals keep running in the terminal host.
 3. VS Code windows reconnect by themselves — the extension re-reads `config.json`.
 4. Pair your phones and laptops again from `http://127.0.0.1:8765/pair`. Every pairing that used the old
    master token is dead; devices paired with a code have their own tokens (revoke those on the Devices card).

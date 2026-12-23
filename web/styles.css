@@ -653,6 +653,20 @@ body[data-tab="screen"]:not(.has-view) .toasts { bottom: calc(var(--tabbar-h) + 
 .term-status::before { content: ''; position: absolute; inset: -12px -6px; } /* 44px-ish tap target */
 .term-status.warn { background: var(--warn-soft); color: var(--warn); }
 
+/* Terminals v2: "Size set by LAPTOP-B · Fit here" and "Restarted after a restart at 09:14" in the
+   sub-line; .term-float shows the same where the header is hidden (workbench panel, wbc.css). */
+.term-sub-note { color: var(--accent); }
+.term-size-chip { display: inline-flex; align-items: baseline; gap: 6px; margin-left: 8px; color: var(--text-2); }
+.term-size-chip::before { content: '·'; color: var(--text-3); }
+.term-size-fit {
+  font: inherit; color: var(--accent); background: none; border: 0; padding: 0;
+  text-decoration: underline; text-underline-offset: 2px; cursor: pointer; position: relative;
+}
+.term-size-fit::before { content: ''; position: absolute; inset: -10px -6px; } /* a finger-sized target */
+.term-float { display: none; }
+.section-actions .btn.sm.restart-all { min-height: 28px; padding: 0 10px; font-size: 12.5px; }
+.section-head .section-actions { margin-left: auto; }
+
 .term-wrap {
   flex: 1; min-height: 0;
   position: relative;

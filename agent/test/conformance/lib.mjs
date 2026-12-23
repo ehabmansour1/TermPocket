@@ -3,24 +3,35 @@
 //   test ──/ws──► engine (node agent/src/index.js --managed) ──services pipe──► tp-svc (crates/tp-services)
 //
 // Everything is skipped unless TERMPOCKET_TEST_SVC_BIN points at a built `tp-svc` binary
-// (cargo build -p tp-services --bin tp-svc). Every stack gets its own temp config and data folders,
-// port 0, an in-process PTY core (or a PTY host on a test-only pipe) and a unique services pipe, so the
-// user's real install (port 8765, %APPDATA%\TermPocket, its PTY host) is never touched.
+// (cargo build -p tp-services --bin tp-svc). Terminals (M5) live in termpocket-ptyd, which tp-svc launches when
+// TERMPOCKET_TEST_PTYD_BIN points at a built binary (cargo build -p termpocket-ptyd), as a plain child
+// (TERMPOCKET_PTYD_SPAWN=child); a stack can also run the Node fallback host (agent/src/ptyhost.js) instead.
+// Every stack gets its own temp config and data folders (so its own ptyd, info files, sessions and pipes),
+// port 0 and a unique services pipe, and close() shuts down every terminal host it started, so the user's
+// real install (port 8765, %APPDATA%\TermPocket, %LOCALAPPDATA%\TermPocketData, its terminal host) is never
+// touched.
 
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 
-import { shutdownPtyHost } from '../../src/ptyhostClient.js';
+import { generateMachineId, generateToken } from '../../src/config.js';
+import { shutdownPtyHost, readHostInfo } from '../../src/ptyhostClient.js';
+import { hostProof, clientProof, PTYHOST_ENTRY } from '../../src/ptyhost.js';
 
 export const SVC_BIN = process.env.TERMPOCKET_TEST_SVC_BIN || '';
 /** `{skip}` option for every conformance test file. */
 export const SKIP = SVC_BIN ? false : 'set TERMPOCKET_TEST_SVC_BIN to the tp-svc binary (cargo build -p tp-services --bin tp-svc)';
+/** termpocket-ptyd (M5): the terminal host tp-svc launches for the stack (`--ptyd`). */
+export const PTYD_BIN = process.env.TERMPOCKET_TEST_PTYD_BIN || '';
+/** `{skip}` option for tests that need ptyd (and tp-svc). */
+export const SKIP_PTYD = SKIP || (PTYD_BIN ? false : 'set TERMPOCKET_TEST_PTYD_BIN to the termpocket-ptyd binary (cargo build -p termpocket-ptyd)');
 
 export const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'index.js');
 /** The relay (relay/server.js) the two-PC tests start; it needs its own node_modules (npm ci in relay/). */
@@ -66,10 +77,6 @@ export function testPipeName() {
   return IS_WIN ? `\\\\.\\pipe\\termpocket-svc-test-${uniq()}` : path.join(os.tmpdir(), `tp-svc-test-${uniq()}.sock`);
 }
 
-/** A PTY host pipe of our own (never the real host's). */
-function testPtyPipe() {
-  return IS_WIN ? `\\\\.\\pipe\\termpocket-ptyhost-test-${uniq()}` : path.join(os.tmpdir(), `tp-pty-test-${uniq()}.sock`);
-}
 
 // ------------------------------------------------------------------------------------------------
 // Workspace ids and git (the same rules as crates/tp-services, PROTOCOL.md §10.7)
@@ -162,15 +169,13 @@ function cleanEnv() {
   return env;
 }
 
-/** Like managed.test.mjs: a temp home, port 0, loopback, in-process PTY core, dry-run input. */
+/** Like managed.test.mjs: a temp home, port 0, loopback, dry-run input (the engine has no terminals itself). */
 function agentEnv(home, extra = {}) {
   return {
     ...cleanEnv(),
     TERMPOCKET_HOME: home,
     TERMPOCKET_PORT: '0',
     TERMPOCKET_HOST: '127.0.0.1',
-    TERMPOCKET_PTYHOST: 'inprocess',
-    TERMPOCKET_PTYHOST_PIPE: testPtyPipe(),
     TERMPOCKET_DRYRUN_INPUT: '1',
     ...extra,
   };
@@ -220,6 +225,11 @@ function startChild(file, args, env, label) {
   return { child, lines, next, exited, stderr: () => err };
 }
 
+/** Is a child (a startChild() wrapper) still running? */
+function alive(c) {
+  return !!c && c.child.exitCode === null && c.child.signalCode === null;
+}
+
 /** End a child: close stdin (both programs exit on EOF), then kill if it lingers. */
 async function stopChild(c, { graceful = true, timeoutMs = 8000 } = {}) {
   if (!c || c.child.exitCode !== null || c.child.signalCode !== null) return c ? c.exited : null;
@@ -242,8 +252,8 @@ async function stopChild(c, { graceful = true, timeoutMs = 8000 } = {}) {
  * Spawn `tp-svc --config home --data data --pipe <unique>` and read its handoff line
  * `{"t":"svc","pipe","secret"}`. `onChild(child)` gets the process wrapper before the line is read.
  */
-async function spawnSvc(home, data, gitEnv, onChild = () => {}, extraArgs = []) {
-  const s = startChild(SVC_BIN, ['--config', home, '--data', data, '--pipe', testPipeName(), ...extraArgs], { ...cleanEnv(), ...gitEnv }, 'tp-svc');
+async function spawnSvc(home, data, gitEnv, onChild = () => {}, extraArgs = [], extraEnv = {}) {
+  const s = startChild(SVC_BIN, ['--config', home, '--data', data, '--pipe', testPipeName(), ...extraArgs], { ...cleanEnv(), ...gitEnv, ...extraEnv }, 'tp-svc');
   onChild(s);
   const line = await s.next((l) => l.t === 'svc' || l.t === 'fatal', 'the svc handoff line');
   if (line.t === 'fatal') throw new Error(`tp-svc failed to start: ${line.message}\n${s.stderr()}`);
@@ -300,6 +310,148 @@ export async function startSvcOnly() {
   }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Terminal hosts of a stack (M5): termpocket-ptyd, or the Node fallback
+// ------------------------------------------------------------------------------------------------
+
+/** The ptyd info files of a data folder (`<data>/ptyd/ptyd-<V>.json`, PROTOCOL.md §10.18): [{file, info}]. */
+export function ptydInfos(data) {
+  const dir = path.join(data, 'ptyd');
+  let names = [];
+  try {
+    names = fs.readdirSync(dir).filter((n) => /^ptyd-.+\.json$/.test(n));
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const n of names) {
+    try {
+      const info = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8').replace(/^\uFEFF/, ''));
+      if (info && typeof info.pipe === 'string' && typeof info.secret === 'string') out.push({ file: path.join(dir, n), info });
+    } catch {
+      /* being written, or not an info file */
+    }
+  }
+  return out;
+}
+
+/**
+ * One authenticated request on a terminal-host pipe (v1 framing, PROTOCOL.md §7.1): hello, check the host's
+ * proof (never authenticate to anything that cannot prove the secret), auth, then `{id:1, op, …args}`.
+ * Resolves the reply's `r` (rejects on `ok:false`, a refused handshake or a timeout). A rejection carries
+ * `connected` (something accepted the connection on that pipe) and `proven` (it proved the secret: it is the
+ * host that wrote the info file).
+ */
+export function hostRequest({ pipe, secret }, op, args = {}, { want = 1, timeoutMs = 5000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(pipe);
+    const cn = crypto.randomBytes(32).toString('base64url');
+    let sn = null;
+    let buf = '';
+    let done = false;
+    let connected = false;
+    let proven = false;
+    const finish = (err, r) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      sock.destroy();
+      if (err) reject(Object.assign(err, { connected, proven }));
+      else resolve(r);
+    };
+    const timer = setTimeout(() => finish(new Error(`terminal host on ${pipe}: no answer to ${op}`)), timeoutMs);
+    sock.on('error', (e) => finish(Object.assign(new Error(`terminal host on ${pipe}: ${e.message}`), { code: e.code })));
+    sock.on('close', () => finish(new Error(`terminal host on ${pipe} closed the connection`)));
+    sock.on('connect', () => {
+      connected = true;
+      sock.write(`${JSON.stringify(want > 1 ? { op: 'hello', nonce: cn, want } : { op: 'hello', nonce: cn })}\n`);
+    });
+    sock.setEncoding('utf8');
+    sock.on('data', (d) => {
+      buf += d;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          finish(new Error('invalid line from the terminal host'));
+          return;
+        }
+        if (sn === null) {
+          if (msg.t !== 'hello' || typeof msg.nonce !== 'string' || msg.proof !== hostProof(secret, cn, msg.nonce)) {
+            finish(new Error('the terminal host could not prove the secret'));
+            return;
+          }
+          sn = msg.nonce;
+          proven = true;
+          sock.write(`${JSON.stringify({ op: 'auth', proof: clientProof(secret, cn, sn) })}\n`);
+        } else if (msg.t === 'ready') {
+          sock.write(`${JSON.stringify({ ...args, id: 1, op })}\n`);
+        } else if (msg.t === 'res' && msg.id === 1) {
+          if (msg.ok) finish(null, msg.r);
+          else finish(new Error(msg.e || `${op} failed`));
+        }
+      }
+    });
+  });
+}
+
+/** Is a process with this pid alive? */
+export function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+/**
+ * End every terminal host of a stack's own folders: each ptyd of `<data>/ptyd` (authenticated `shutdown`, then a
+ * kill if it lingers) and a Node host (or a ptyd legacy face) of `<home>/ptyhost.json`. Only ever called with a
+ * stack's temp folders.
+ */
+async function shutdownTerminalHosts(home, data) {
+  for (const { info } of ptydInfos(data)) {
+    // A kill only for a ptyd that proved this stack's secret on its pipe (a stale info file's pid may belong to
+    // another process by now): one that answered the shutdown, or proved the secret and then hung.
+    let reached = false;
+    try {
+      await hostRequest(info, 'shutdown', {}, { timeoutMs: 5000 });
+      reached = true;
+    } catch (err) {
+      reached = err.proven === true;
+    }
+    if (reached && Number.isInteger(info.pid) && info.pid !== process.pid) {
+      await waitFor(() => !pidAlive(info.pid), 5000, 'ptyd exit').catch(() => {
+        try {
+          process.kill(info.pid);
+        } catch {
+          /* gone */
+        }
+      });
+    }
+  }
+  const legacy = readHostInfo(home);
+  if (legacy && typeof legacy.pipe === 'string') {
+    const had = await shutdownPtyHost({ pipe: legacy.pipe, configDir: home }).catch(() => false);
+    if (had && Number.isInteger(legacy.pid) && legacy.pid !== process.pid) {
+      await waitFor(() => !pidAlive(legacy.pid), 5000, 'terminal host exit').catch(() => {
+        try {
+          process.kill(legacy.pid);
+        } catch {
+          /* gone */
+        }
+      });
+    }
+  }
+}
+
 /** Open sockets and stacks, closed by closeAll() (call it in `after`). */
 const open = new Set();
 
@@ -316,20 +468,32 @@ export async function closeAll() {
 
 /**
  * Start tp-svc and the engine on fresh temp folders.
- * @param {{ptyHost?: boolean, machineId?: string, relay?: {url: string, key: string, mayDefault?: boolean},
- *          syncKeyFile?: string|null}} [opts]
- *   ptyHost: run a real (detached) PTY host on a test pipe, so terminals survive an engine restart; it is
- *   shut down by close(). machineId: this stack's id in config.json (default MACHINE_ID). relay: write
+ * @param {{ptyd?: boolean, ptyHost?: boolean|'node', machineId?: string,
+ *          relay?: {url: string, key: string, mayDefault?: boolean}, syncKeyFile?: string|null}} [opts]
+ *   ptyd: tp-svc runs termpocket-ptyd (`--ptyd $TERMPOCKET_TEST_PTYD_BIN`, launched as a plain child) and the stack
+ *   waits for `pty2`; it throws when the binary is not set. Default: on when TERMPOCKET_TEST_PTYD_BIN is set (then
+ *   a missing `pty2` only logs), else no terminal host at all. ptyHost: true is ptyd:true (older callers);
+ *   'node' runs only the Node fallback host (`--node-fallback <node> agent/src/ptyhost.js`, terminals v1, no
+ *   `pty2`). Every terminal host is shut down by close(). machineId: this stack's id in config.json (default MACHINE_ID). relay: write
  *   relay.json so the engine registers with that relay (a test relay from startRelay(), never a real one).
  *   syncKeyFile: an absolute path passed to tp-svc as `--sync-key-file` (the Upload/Get key in its stored
  *   form, see syncStoredForm / writeSyncKeyFile; never the keychain). tp-svc reads it when it first needs the
  *   key, so rewrite the file before restartAll() to change the key; a missing file means "no key".
  */
-export async function startStack({ ptyHost = false, machineId = MACHINE_ID, relay = null, syncKeyFile = null } = {}) {
+export async function startStack({ ptyd = undefined, ptyHost = false, machineId = MACHINE_ID, relay = null, syncKeyFile = null } = {}) {
   if (!SVC_BIN) throw new Error('TERMPOCKET_TEST_SVC_BIN is not set');
   if (!fs.existsSync(SVC_BIN)) throw new Error(`TERMPOCKET_TEST_SVC_BIN does not exist: ${SVC_BIN}`);
   if (syncKeyFile !== null && !path.isAbsolute(syncKeyFile)) throw new Error(`syncKeyFile must be an absolute path: ${syncKeyFile}`);
+  // Which terminal host: 'ptyd', 'node' (the fallback) or 'none'; `explicit` makes a missing pty2 fatal.
+  const explicit = ptyd === true || ptyHost === true;
+  const ptyMode = ptyHost === 'node' ? 'node' : explicit || (ptyd === undefined && PTYD_BIN) ? 'ptyd' : 'none';
+  if (ptyMode === 'ptyd' && !PTYD_BIN) throw new Error('TERMPOCKET_TEST_PTYD_BIN is not set');
+  if (ptyMode === 'ptyd' && !fs.existsSync(PTYD_BIN)) throw new Error(`TERMPOCKET_TEST_PTYD_BIN does not exist: ${PTYD_BIN}`);
   const svcArgs = syncKeyFile ? ['--sync-key-file', syncKeyFile] : [];
+  if (ptyMode === 'ptyd') svcArgs.push('--ptyd', PTYD_BIN);
+  if (ptyMode === 'node') svcArgs.push('--node-fallback', process.execPath, PTYHOST_ENTRY);
+  // A plain child of tp-svc (no WMI / Task Scheduler process on CI runners); close() ends it.
+  const svcEnv = ptyMode === 'ptyd' ? { TERMPOCKET_PTYD_SPAWN: 'child' } : {};
   const base = fs.mkdtempSync(path.join(REAL_TMP, 'tp-conf-'));
   const home = path.join(base, 'home');
   const data = path.join(base, 'data');
@@ -339,8 +503,7 @@ export async function startStack({ ptyHost = false, machineId = MACHINE_ID, rela
   writeConfig(home, token, machineId);
   if (relay) writeRelayJson(home, relay);
   const gitEnv = makeGitEnv(base);
-  const ptyPipe = testPtyPipe();
-  const engineExtra = { ...gitEnv, ...(ptyHost ? { TERMPOCKET_PTYHOST: '', TERMPOCKET_PTYHOST_PIPE: ptyPipe, TERMPOCKET_PTYHOST_SPAWN: 'node' } : {}) };
+  const engineExtra = { ...gitEnv };
 
   const stack = {
     base,
@@ -353,6 +516,8 @@ export async function startStack({ ptyHost = false, machineId = MACHINE_ID, rela
     gitEnv,
     /** The --sync-key-file of tp-svc, or null. */
     syncKeyFile,
+    /** The terminal host tp-svc runs: 'ptyd', 'node' (the fallback) or 'none'. */
+    ptyMode,
     svc: null,
     engine: null,
     svcLine: '',
@@ -391,6 +556,7 @@ export async function startStack({ ptyHost = false, machineId = MACHINE_ID, rela
         stack.svc = child;
       },
       svcArgs,
+      svcEnv,
     );
     stack.svcLine = JSON.stringify({ t: 'svc', pipe: s.pipe, secret: s.secret });
     stack.endpoint = { pipe: s.pipe, secret: s.secret };
@@ -403,6 +569,14 @@ export async function startStack({ ptyHost = false, machineId = MACHINE_ID, rela
     const ready = await e.next((l) => l.t === 'ready', 'the ready line');
     stack.port = ready.port;
     await waitConnected(stack);
+    if (ptyMode === 'ptyd') {
+      try {
+        await waitFeature(stack, 'pty2', explicit ? 60_000 : 20_000);
+      } catch (err) {
+        if (explicit) throw err;
+        console.log(`# the stack runs without pty2 (termpocket-ptyd did not connect): ${err.message.split('\n')[0]}`);
+      }
+    }
   }
 
   stack.startSvc = startSvc;
@@ -415,6 +589,29 @@ export async function startStack({ ptyHost = false, machineId = MACHINE_ID, rela
     await stopChild(stack.engine);
     await startEngine();
   };
+  /** The ptyd info files of this stack's data folder. */
+  stack.ptydInfos = () => ptydInfos(data);
+  /**
+   * Kill every running ptyd of this stack hard (no shutdown: its sessions stay on disk, as after a crash). Only a
+   * ptyd that proves this stack's secret on its pipe and reports the info file's pid is killed.
+   */
+  stack.killPtyd = async () => {
+    const pids = [];
+    for (const { info } of ptydInfos(data)) {
+      const st = await hostRequest(info, 'status').catch(() => null);
+      if (st && st.pid === info.pid && info.pid !== process.pid) pids.push(info.pid);
+    }
+    if (!pids.length) throw new Error('no running ptyd of this stack');
+    for (const pid of pids) {
+      try {
+        process.kill(pid, IS_WIN ? undefined : 'SIGKILL');
+      } catch {
+        /* gone */
+      }
+    }
+    await waitFor(() => pids.every((pid) => !pidAlive(pid)), 10_000, 'ptyd killed');
+    return pids;
+  };
   /** Stop both, then start both again on the same folders (a new secret, a new pipe). */
   stack.restartAll = async () => {
     await stopChild(stack.engine);
@@ -426,7 +623,8 @@ export async function startStack({ ptyHost = false, machineId = MACHINE_ID, rela
     open.delete(stack);
     await stopChild(stack.engine);
     await stopChild(stack.svc);
-    if (ptyHost) await shutdownPtyHost({ pipe: ptyPipe, configDir: home }).catch(() => {});
+    // tp-svc leaves its terminal host running on exit (as the app does): end it, it is ours.
+    await shutdownTerminalHosts(home, data).catch(() => {});
     await delay(100);
     try {
       fs.rmSync(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
@@ -446,6 +644,154 @@ export async function startStack({ ptyHost = false, machineId = MACHINE_ID, rela
     throw err;
   }
   return stack;
+}
+
+// ------------------------------------------------------------------------------------------------
+// The app's terminal stack for the end-to-end tests (e2e/durable*.e2e.mjs)
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * tp-svc with termpocket-ptyd and the engine (--managed), wired the way the app wires them, on a GIVEN home and
+ * a FIXED port: an isolated VS Code reads the token from `<home>/config.json` and connects to that port. Same
+ * safety as startStack: only the caller's temp folders, TERMPOCKET_DRYRUN_INPUT, pipes of its own, and
+ * stop() ends the terminal host it started. Its interface follows AgentProcess of e2e/lib/harness.mjs
+ * (start, stop, close, base, token, running, output, mark). Needs TERMPOCKET_TEST_SVC_BIN and
+ * TERMPOCKET_TEST_PTYD_BIN.
+ */
+export class ManagedAgent {
+  /** @param {{home: string, data: string, port: number, logFile?: string|null}} opts */
+  constructor({ home, data, port, logFile = null }) {
+    if (!SVC_BIN || !PTYD_BIN) throw new Error('set TERMPOCKET_TEST_SVC_BIN (cargo build -p tp-services --bin tp-svc) and TERMPOCKET_TEST_PTYD_BIN (cargo build -p termpocket-ptyd)');
+    for (const [name, file] of [['TERMPOCKET_TEST_SVC_BIN', SVC_BIN], ['TERMPOCKET_TEST_PTYD_BIN', PTYD_BIN]]) {
+      if (!fs.existsSync(file)) throw new Error(`${name} does not exist: ${file}`);
+    }
+    this.home = home;
+    this.data = data;
+    this.port = port;
+    this.base = `http://127.0.0.1:${port}`;
+    this.output = '';
+    this.svc = null;
+    this.engine = null;
+    this.svcLine = null;
+    this.runs = 0;
+    this.log = logFile ? fs.createWriteStream(logFile, { flags: 'w' }) : null;
+    for (const d of [home, data]) fs.mkdirSync(d, { recursive: true });
+    const cfg = path.join(home, 'config.json');
+    if (!fs.existsSync(cfg)) {
+      fs.writeFileSync(cfg, `${JSON.stringify({ port, host: '127.0.0.1', token: generateToken(), machineId: generateMachineId() }, null, 2)}\n`);
+    }
+  }
+
+  get token() {
+    return JSON.parse(fs.readFileSync(path.join(this.home, 'config.json'), 'utf8').replace(/^\uFEFF/, '')).token;
+  }
+
+  get running() {
+    return alive(this.engine);
+  }
+
+  get engineLog() {
+    return this.engine ? this.engine.stderr() : '';
+  }
+
+  get svcLog() {
+    return this.svc ? this.svc.stderr() : '';
+  }
+
+  /** Offset into `output` (for log checks after a point). */
+  mark() {
+    return this.output.length;
+  }
+
+  #tap(c, label) {
+    const write = (d) => {
+      const text = String(d)
+        .split(/\r?\n/)
+        .filter((l) => l.trim())
+        .map((l) => `[${label}] ${l}\n`)
+        .join('');
+      this.output += text;
+      if (this.output.length > 4_000_000) this.output = this.output.slice(-2_000_000);
+      this.log?.write(text);
+    };
+    c.child.stdout.on('data', write);
+    c.child.stderr.on('data', write);
+  }
+
+  /** The pid of this stack's running ptyd (from its info file), or null. */
+  ptydPid() {
+    return ptydInfos(this.data).map((x) => x.info.pid).find((pid) => pidAlive(pid)) ?? null;
+  }
+
+  /**
+   * Start tp-svc (with ptyd) unless it runs, then the engine; resolves the engine's pid once /ws lists the
+   * services features and `pty2`.
+   */
+  async start() {
+    this.runs++;
+    const marker = `----- run ${this.runs} -----\n`;
+    this.output += marker;
+    this.log?.write(marker);
+    if (!alive(this.svc)) {
+      const s = await spawnSvc(
+        this.home,
+        this.data,
+        {},
+        (c) => {
+          this.svc = c;
+          this.#tap(c, 'tp-svc');
+        },
+        ['--ptyd', PTYD_BIN],
+        { TERMPOCKET_PTYD_SPAWN: 'child' },
+      );
+      this.svcLine = JSON.stringify({ t: 'svc', pipe: s.pipe, secret: s.secret });
+    }
+    const e = startChild(process.execPath, [AGENT, '--managed'], agentEnv(this.home, { TERMPOCKET_PORT: String(this.port) }), 'engine');
+    this.engine = e;
+    this.#tap(e, 'engine');
+    e.child.stdin.write(`${this.svcLine}\n`);
+    await e.next((l) => l.t === 'ready', 'the ready line', 60_000);
+    await waitConnected(this, 60_000);
+    await waitFeature(this, 'pty2', 60_000);
+    return e.child.pid;
+  }
+
+  /**
+   * Stop the engine. `keepTerminals`: like an engine restart in the app (tp-svc and ptyd keep running, the
+   * terminals with them); otherwise tp-svc stops too and the terminal host is shut down.
+   */
+  async stop({ keepTerminals = false } = {}) {
+    const pid = this.engine?.child.pid;
+    await stopChild(this.engine);
+    if (keepTerminals) return `engine ${pid} stopped (tp-svc and ptyd kept)`;
+    const ptyd = this.ptydPid();
+    await stopChild(this.svc);
+    await shutdownTerminalHosts(this.home, this.data).catch(() => {});
+    return `engine ${pid} and tp-svc stopped${ptyd ? `, ptyd ${ptyd} shut down` : ''}`;
+  }
+
+  close() {
+    this.log?.end();
+  }
+}
+
+/** Wait until a fresh auth on the engine lists `feature` (e.g. `pty2`: tp-svc's terminal host is ptyd). */
+export async function waitFeature(stack, feature, timeoutMs = 30_000) {
+  await waitFor(
+    async () => {
+      let c = null;
+      try {
+        c = await rpc(stack.port, stack.token, { track: false });
+        return c.info.features.includes(feature);
+      } catch {
+        return false;
+      } finally {
+        c?.close();
+      }
+    },
+    timeoutMs,
+    `the feature ${feature}\n--- engine ---\n${stack.engineLog.slice(-3000)}\n--- tp-svc ---\n${stack.svcLog.slice(-3000)}`,
+  );
 }
 
 /** Wait until a fresh auth on the engine lists the services features (the svc pipe is connected). */

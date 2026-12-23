@@ -347,14 +347,18 @@ export function installWelcome(wb, bridge) {
   });
   const liveTerminals = (e) => (e.terminals && Number(e.terminals.live)) || 0;
   const attention = (e) => (e.terminals && Number(e.terminals.attention)) || 0;
+  /** Terminals of the folder that ended with a restart of the PC (pty2: workspace.recent terminals.dormant). */
+  const dormantTerminals = (e) => (e.terminals && Number(e.terminals.dormant)) || 0;
   function recentRow(e) {
     const path = (Array.isArray(e.roots) && e.roots[0]) || '';
     const others = otherDevices(e);
     const live = liveTerminals(e);
+    const dormant = dormantTerminals(e);
     const notes = [];
     if (e.missing) notes.push('folder not found');
     if (others.length) notes.push(`open on ${others.join(', ')}`);
     if (live) notes.push(`${live} terminal${live === 1 ? '' : 's'} running`);
+    if (dormant) notes.push(`${dormant} terminal${dormant === 1 ? '' : 's'} to restart`);
     if (attention(e)) notes.push('needs attention');
     const label = e.name || folderName(path) || e.ws;
     return h('li', null,

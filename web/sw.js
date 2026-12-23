@@ -18,7 +18,7 @@
  * Monaco files in the old Monaco cache are moved into the new one first (no second 4.6 MB download).
  */
 
-const VERSION = 'v14'; // + js/pairing-client.js; pairing codes; tokens per machine
+const VERSION = 'v15'; // + js/termseq.js; terminals v2 (seq, dormant, Restart, size owner)
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
@@ -42,6 +42,7 @@ const CORE = [
   'js/vsstate.js',
   'js/terminals.js',
   'js/termview.js',
+  'js/termseq.js',
   'js/termkeys.js',
   'js/vsterm.js',
   'js/execlog.js',

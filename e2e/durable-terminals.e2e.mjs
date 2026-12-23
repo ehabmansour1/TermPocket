@@ -3,8 +3,10 @@
 // plus the desktop terminal look, the old-extension banner, the watermark fix and the phone layout.
 //
 // Everything runs on this machine, localhost only:
-//   * the real agent on 127.0.0.1:<free port>, temp TERMPOCKET_HOME, TERMPOCKET_DRYRUN_INPUT=1 and its OWN
-//     PTY host pipe (never the user's real terminals host);
+//   * the app's terminal stack the way the app wires it (M5): tp-svc with termpocket-ptyd and the engine
+//     (--managed) on 127.0.0.1:<free port>, temp TERMPOCKET_HOME and data folder, TERMPOCKET_DRYRUN_INPUT=1,
+//     pipes of their own (never the user's real terminal host). Needs TERMPOCKET_TEST_SVC_BIN and
+//     TERMPOCKET_TEST_PTYD_BIN (built binaries; see agent/test/conformance/lib.mjs ManagedAgent);
 //   * ONE isolated VS Code (temp profile, this repo's extension) launched through lib/harness.mjs, which
 //     keeps its windows off-screen and un-activated;
 //   * the real PWA (web/) in a local HEADLESS Google Chrome (playwright-core channel "chrome").
@@ -12,8 +14,8 @@
 // Flow:
 //   1. desktop Code tab → TERMINAL panel → "+" creates a mirrored (phone-visible) terminal; typing in the
 //      PWA produces output and starts a full-screen TUI (alternate screen, live counter, key echo);
-//   2. the TEST agent process is restarted (its PTY host is kept): the session keeps running in the host
-//      (same id, same host pid, pty.list ids stable, new ids continue after the highest), the PWA
+//   2. the TEST engine process is restarted (tp-svc and ptyd keep running): the session keeps running in
+//      ptyd (same id, same ptyd pid, pty.list ids stable, new ids continue after the highest), the PWA
 //      reconnects and re-attaches with the full scrollback, the TUI is still live and takes keys, the
 //      isolated VS Code re-binds its mirror terminal (mirror.rebind) — it shows the output from before
 //      and after the restart and accepts typing;
@@ -32,9 +34,10 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { chromium, devices } from 'playwright-core';
 import {
-  E2E_DIR, AgentProcess, IsolatedVsCode, PhoneClient, assert, createSandbox, removeSandbox, sleep, waitFor,
+  E2E_DIR, IsolatedVsCode, PhoneClient, assert, createSandbox, removeSandbox, sleep, waitFor,
   writeWorkspace, isAlive,
 } from './lib/harness.mjs';
+import { ManagedAgent } from '../agent/test/conformance/lib.mjs';
 
 const argv = process.argv.slice(2);
 const option = (n, d) => {
@@ -62,7 +65,7 @@ function freePort() {
 const PORT = Number(option('--port', 0)) || (await freePort());
 const BASE = `http://127.0.0.1:${PORT}`;
 const dirs = createSandbox('termpocket-durterm-e2e-');
-const agent = new AgentProcess({ home: dirs.home, port: PORT, logFile: path.join(ARTIFACTS, 'durable-terminals-agent.log') });
+const agent = new ManagedAgent({ home: dirs.home, data: path.join(dirs.tmpRoot, 'data'), port: PORT, logFile: path.join(ARTIFACTS, 'durable-terminals-agent.log') });
 const code = new IsolatedVsCode(dirs, { port: PORT, logFile: path.join(ARTIFACTS, 'durable-terminals-vscode.log') });
 const tag = Math.random().toString(36).slice(2, 7);
 const results = [];
@@ -241,14 +244,15 @@ async function main() {
   writeWorkspace(dirs);
   fs.writeFileSync(path.join(dirs.workspace, 'tui.js'), TUI);
 
-  await step('start agent (temp TERMPOCKET_HOME, own PTY host pipe, dry-run input) → separate PTY host', async () => {
+  await step('start tp-svc + ptyd + engine (temp TERMPOCKET_HOME and data, own pipes, dry-run input) → ptyd', async () => {
     const pid = await agent.start();
-    const s = await waitFor(async () => {
+    await waitFor(async () => {
       const st = await status();
-      return st.ptyHost && st.ptyHost.mode === 'host' && st.ptyHost.running ? st : null;
-    }, { timeout: 30000, what: 'ptyHost running' });
-    assert(s.ptyHost.pid && s.ptyHost.pid !== pid, `host pid ${s.ptyHost.pid} vs agent ${pid}`);
-    return `agent ${pid}, PTY host ${s.ptyHost.pid}`;
+      return st.ptyHost && st.ptyHost.mode === 'ptyd' && st.ptyHost.running ? st : null;
+    }, { timeout: 30000, what: 'ptyHost mode ptyd' });
+    const ptyd = agent.ptydPid();
+    assert(ptyd && ptyd !== pid, `ptyd pid ${ptyd} vs engine ${pid}`);
+    return `engine ${pid}, ptyd ${ptyd}`;
   });
   if (!agent.running) throw new Error('agent did not start');
   client = await PhoneClient.open(PORT, agent.token);
@@ -334,35 +338,37 @@ async function main() {
       fs.writeFileSync(path.join(ARTIFACTS, 'durable-terminals-raw.txt'), JSON.stringify(att.buffer.slice(0, 6000)).replace(/\\r\\n/g, '\\r\\n\n'));
     }
     idsBefore = (await client.request('pty.list')).map((s) => s.id).sort();
-    hostPid = (await status()).ptyHost.pid;
-    return `${ptyId} (tid ${mirTid}) in host ${hostPid}; look ${look.size} ${look.font.split(',')[0]}`;
+    hostPid = agent.ptydPid();
+    return `${ptyId} (tid ${mirTid}) in ptyd ${hostPid}; look ${look.size} ${look.font.split(',')[0]}`;
   });
   if (!created) throw new Error('could not create the mirrored terminal');
 
   /* ------------------------------------------------------- 2. restart the TEST agent */
 
-  await step('restart the test agent (PTY host kept): host pid, pty.list ids and the session survive', async () => {
+  await step('restart the test engine (tp-svc and ptyd kept): ptyd pid, pty.list ids and the session survive', async () => {
     restarting = true;
     client.close();
-    const stopped = await agent.stop({ keepPtyHost: true });
-    assert(isAlive(hostPid), 'PTY host survived the agent');
+    const stopped = await agent.stop({ keepTerminals: true });
+    assert(isAlive(hostPid), 'ptyd survived the engine');
     await page.waitForSelector('#statusPill:not([data-status="online"])', { state: 'attached', timeout: 15000 }).catch(() => {});
     await sleep(800);
     await shot('02-desk-agent-down');
     await agent.start();
     client = await PhoneClient.open(PORT, agent.token);
-    const st = await waitFor(async () => {
+    await waitFor(async () => {
       const s = await status();
-      return s.ptyHost && s.ptyHost.running ? s : null;
+      return s.ptyHost && s.ptyHost.mode === 'ptyd' && s.ptyHost.running ? s : null;
     }, { timeout: 20000, what: 'ptyHost after restart' });
-    assert(st.ptyHost.pid === hostPid, `same host pid (${st.ptyHost.pid} vs ${hostPid})`);
-    assert(st.ptyHost.adopted >= 1, `adopted ${st.ptyHost.adopted}`);
-    const list = await client.request('pty.list');
+    assert(agent.ptydPid() === hostPid, `same ptyd pid (${agent.ptydPid()} vs ${hostPid})`);
+    const list = await waitFor(async () => {
+      const l = await client.request('pty.list');
+      return l.some((x) => x.id === ptyId) ? l : null;
+    }, { timeout: 15000, what: 'the session in the engine cache' });
     const idsAfter = list.map((s) => s.id).sort();
     assert(JSON.stringify(idsAfter) === JSON.stringify(idsBefore), `ids ${idsAfter} vs ${idsBefore}`);
     const s = list.find((x) => x.id === ptyId);
     assert(s && !s.exited, `session ${ptyId} alive`);
-    return `${stopped}; ids ${idsAfter.join(',')} stable; adopted ${st.ptyHost.adopted}`;
+    return `${stopped}; ids ${idsAfter.join(',')} stable`;
   });
 
   await step('PWA reconnects and re-attaches: the TUI is still live (counter moves) and takes keys', async () => {
@@ -586,11 +592,11 @@ async function teardown() {
       return note;
     });
   }
-  const hp = await status().then((s) => s.ptyHost && s.ptyHost.pid).catch(() => null);
+  const hp = agent.ptydPid();
   if (client) client.close();
-  await step('stop agent and shut its PTY host down', async () => {
+  await step('stop the engine and tp-svc, shut its ptyd down', async () => {
     const note = await agent.stop();
-    if (hp) await waitFor(() => !isAlive(hp), { timeout: 10000, what: 'PTY host exit' });
+    if (hp) await waitFor(() => !isAlive(hp), { timeout: 10000, what: 'ptyd exit' });
     return note;
   });
   agent.close();

@@ -5,9 +5,10 @@
 //!   `%APPDATA%\TermPocket`, the folder the legacy agent already uses, so a migrated install keeps
 //!   its pairing. macOS: `~/Library/Application Support/TermPocket`. `TERMPOCKET_HOME` (or the
 //!   pre-rename `VSCONTROL_HOME`) replaces it, like `getConfigDir()` in agent/src/config.js.
-//! - `data_dir`: everything that is not configuration: `runtime/` (versioned engine copies),
-//!   `logs/`, `migration.json`. Windows: `%LOCALAPPDATA%\TermPocketData`, outside the installer's
-//!   `$INSTDIR` (`%LOCALAPPDATA%\TermPocket`), so uninstall and repair never reach it. macOS:
+//! - `data_dir`: everything that is not configuration: `runtime/` (versioned engine and ptyd
+//!   copies), `logs/`, `migration.json`, the terminal host's `ptyd/` and `sessions/`. Windows:
+//!   `%LOCALAPPDATA%\TermPocketData`, outside the installer's `$INSTDIR`
+//!   (`%LOCALAPPDATA%\TermPocket`), so uninstall and repair never reach it. macOS:
 //!   `~/Library/Application Support/TermPocket/data`. `TERMPOCKET_DATA` replaces it (tests,
 //!   portable setups).
 //!
@@ -106,6 +107,16 @@ impl Paths {
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.json")
     }
+
+    /// `<data>/sessions`: the terminals termpocket-ptyd keeps (one folder each).
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.data_dir.join("sessions")
+    }
+
+    /// `<data>/ptyd`: termpocket-ptyd's info files, state and policy.
+    pub fn ptyd_dir(&self) -> PathBuf {
+        self.data_dir.join("ptyd")
+    }
 }
 
 /// The user's home folder (`USERPROFILE` on Windows, `HOME` elsewhere).
@@ -198,6 +209,8 @@ mod tests {
         assert_eq!(p.runtime_dir, data.join("runtime"));
         assert_eq!(p.logs_dir, data.join("logs"));
         assert_eq!(p.config_file(), p.config_dir.join("config.json"));
+        assert_eq!(p.sessions_dir(), data.join("sessions"));
+        assert_eq!(p.ptyd_dir(), data.join("ptyd"));
     }
 
     #[test]

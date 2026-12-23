@@ -1,10 +1,10 @@
 //! The tray icon: the host's only UI while no window is open.
 //!
-//! Open TermPocket · Pair a device… · the phone-access status line · one item per device waiting
-//! for pairing approval (click: Allow / Deny) · "Last connected: LAPTOP-B via relay" · Start at
-//! login · Revert to previous agent (only after a migration, within its revert window) · Quit
-//! (terminals keep running) · Quit and end all terminals. The menu is rebuilt when what it shows
-//! changes.
+//! Open TermPocket · Pair a device… · the phone-access status line · the terminals line
+//! ("Terminals: 5 running · 2 to restart") · one item per device waiting for pairing approval
+//! (click: Allow / Deny) · "Last connected: LAPTOP-B via relay" · Start at login · Revert to
+//! previous agent (only after a migration, within its revert window) · Quit (terminals keep
+//! running) · Quit and end all terminals. The menu is rebuilt when what it shows changes.
 
 use std::thread;
 
@@ -14,6 +14,7 @@ use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use termpocket_desktop_core::engine::{self, DeviceSeen, HostStatus, PairRequest};
 use termpocket_desktop_core::machines::now_ms;
+use tp_services::PtyStatus;
 
 use crate::{lock, pairing, wins, Host};
 
@@ -36,6 +37,8 @@ terminals your phone uses) and quit TermPocket?";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
     status: String,
+    /// "Terminals: 5 running · 2 to restart" (none while there is no terminal host).
+    terminals: Option<String>,
     pair: bool,
     /// Devices waiting for approval: (request id, menu label).
     requests: Vec<(String, String)>,
@@ -48,14 +51,29 @@ pub struct Model {
 impl Model {
     fn of(host: &Host, status: &HostStatus) -> Model {
         let requests = status.pair_requests.iter().map(request_item);
+        let pty = host.services.as_ref().map(|s| s.pty_status());
         Model {
             status: engine::status_line(status),
+            terminals: pty.as_ref().and_then(terminals_line),
             pair: matches!(status.engine.as_str(), "running" | "legacy"),
             requests: requests.collect(),
             last: status.last_device.as_ref().map(last_line),
             autostart: host.autostart_enabled(),
             revert: status.migration.can_revert(now_ms()),
         }
+    }
+}
+
+/// The terminals line: running and dormant terminals in termpocket-ptyd, or the fallback.
+fn terminals_line(pty: &PtyStatus) -> Option<String> {
+    match pty.mode {
+        "ptyd" if pty.dormant > 0 => {
+            let (live, dormant) = (pty.live, pty.dormant);
+            Some(format!("Terminals: {live} running · {dormant} to restart"))
+        }
+        "ptyd" => Some(format!("Terminals: {} running", pty.live)),
+        "node" => Some("Terminals: basic mode (see log)".to_string()),
+        _ => None,
     }
 }
 
@@ -94,6 +112,10 @@ fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
         let id = format!("{PAIR_REQ}{req}");
         requests.push(MenuItem::with_id(app, id, label, true, NO_KEY)?);
     }
+    let mut terminals = None;
+    if let Some(text) = &model.terminals {
+        terminals = Some(MenuItem::with_id(app, "terminals", text, false, NO_KEY)?);
+    }
     let mut last = None;
     if let Some(text) = &model.last {
         last = Some(MenuItem::with_id(app, "last", text, false, NO_KEY)?);
@@ -108,6 +130,9 @@ fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
     let head: [&dyn IsMenuItem<Wry>; 4] = [&open, &pair, &line1, &status];
     let tail: [&dyn IsMenuItem<Wry>; 2] = [&quit, &quit_all];
     let mut items = head.to_vec();
+    if let Some(item) = &terminals {
+        items.push(item);
+    }
     for item in &requests {
         items.push(item);
     }

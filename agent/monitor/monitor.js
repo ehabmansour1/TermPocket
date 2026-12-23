@@ -142,8 +142,14 @@ function evaluate() {
     issues.push({ sev: 'warn', text: `Windows helper is not running: ${h.lastError} — screen view, mouse and keyboard may fail (it restarts on next use).` });
   }
   const ph = s.ptyHost ?? {};
-  if (ph.mode === 'inprocess') {
-    issues.push({ sev: 'info', text: `Terminals run inside the agent${ph.lastError ? ` (terminals host unavailable: ${ph.lastError})` : ''} — they end when the agent restarts.` });
+  // M5: terminals live in the app's termpocket-ptyd (mode ptyd), its Node fallback (node) or nowhere (none).
+  if (ph.mode === 'none' && ph.lastError) {
+    issues.push({ sev: 'info', text: `No terminals on this PC: ${ph.lastError}.` });
+  } else if (ph.mode === 'node') {
+    issues.push({ sev: 'info', text: 'Terminals run in basic mode (the Node terminal host): they are not restored after a restart — see the app log.' });
+  }
+  if (ph.dormant > 0) {
+    issues.push({ sev: 'info', text: `${plural(ph.dormant, 'terminal')} ended by a restart — restart them from the Terminals list.` });
   }
   const sec = s.security ?? {};
   if (sec.rateLimitedIps > 0) {
@@ -371,15 +377,24 @@ function renderPtyHost(s) {
     kv($('ptyHostKv'), [['State', 'not reported by this agent version', 'muted']]);
     return;
   }
-  const inProc = p.mode === 'inprocess';
-  const state = inProc ? ['inside agent', 'warn'] : p.running ? ['running', 'ok'] : ['reconnecting', 'warn'];
+  // M5: the app's termpocket-ptyd (ptyd), its Node fallback (node, basic mode) or no host (none).
+  const none = p.mode === 'none';
+  const basic = p.mode === 'node';
+  const state = none ? ['no terminals', 'warn'] : !p.running ? ['reconnecting', 'warn'] : basic ? ['basic mode', 'warn'] : ['running', 'ok'];
   setTag($('ptyHostTag'), state[0], state[1]);
+  const what = none
+    ? 'no terminal host (terminals need the TermPocket app)'
+    : !p.running
+      ? 'reconnecting…'
+      : basic
+        ? 'basic mode (Node terminal host): terminals survive engine restarts, not a reboot'
+        : 'running — terminals survive engine restarts and come back after a reboot';
   kv($('ptyHostKv'), [
-    ['State', inProc ? 'terminals run inside the agent (they end with it)' : p.running ? 'running — terminals survive agent restarts' : 'reconnecting…', inProc || !p.running ? 'warn' : 'ok'],
+    ['State', what, none || basic || !p.running ? 'warn' : 'ok'],
+    ['Host', none ? '—' : basic ? 'Node fallback' : `termpocket-ptyd${p.version ? ` ${p.version}` : ''}`, none ? 'muted' : ''],
     ['PID', p.pid ?? '—'],
-    ['Sessions', `${p.sessions} (${p.live} running)`],
+    ['Sessions', `${p.sessions ?? 0} (${p.live ?? 0} running${p.dormant ? `, ${p.dormant} to restart` : ''})`],
     ['Started', p.startedAt ? `${fmtWhen(p.startedAt)} (${fmtDuration((s.now - p.startedAt) / 1000)})` : '—', p.startedAt ? '' : 'muted'],
-    ['Adopted', p.adopted ? `${p.adopted} session(s) from before this agent started` : 'none', p.adopted ? '' : 'muted'],
     ['Last error', p.lastError ?? 'none', p.lastError ? 'warn' : 'muted'],
   ]);
 }

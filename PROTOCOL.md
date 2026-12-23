@@ -17,7 +17,7 @@ something is ambiguous, pick the simplest behaviour consistent with it and note 
  ┌──────────────────────┐   Tailscale (private VPN)    ┌──────────────────────────────────────────┐
  │  web/  (PWA)         │ ── https://<pc>.<tailnet>.ts.net ──► tailscale serve ─► agent :8765     │
  │  xterm.js terminals  │      WebSocket  /ws                 │  agent/ (Node.js 24, ESM, no build) │
- │  code / screen / sys │                                     │   ├─ PTY sessions (@lydell/node-pty)│
+ │  code / screen / sys │                                     │   ├─ terminals (the app's ptyd)     │
  └──────────────────────┘                                     │   ├─ system + screen (PowerShell)   │
                                                               │   └─ VS Code hub  /vscode  ◄────────┤
                                                               │  vscode-extension/ (1 per window)   │
@@ -28,6 +28,8 @@ something is ambiguous, pick the simplest behaviour consistent with it and note 
   `ws`, `@lydell/node-pty` (prebuilt binaries — do NOT use `node-pty`, it needs a compiler), `qrcode-terminal`,
   `@xterm/xterm`, `@xterm/addon-fit` (only to vendor into `web/vendor/`). Nothing else without strong reason.
   Serves `web/` as static files, hosts the phone WebSocket `/ws` and the VS Code WebSocket `/vscode`.
+  Since M5 the engine never loads node-pty itself: terminals live in the desktop app's termpocket-ptyd (§4.1);
+  node-pty serves only the Node fallback terminal host (`src/ptyhost.js`, §7.1).
 * `vscode-extension/` — plain CommonJS JavaScript (no TypeScript, no bundler), `engines.vscode: ^1.93.0`.
   Uses only the stable VS Code API. Uses Node's global `WebSocket` if present, otherwise the bundled `ws` dep.
   Packaged with `npx @vscode/vsce package` into `vscode-extension/termpocket.vsix`.
@@ -69,6 +71,14 @@ migration: when `TERMPOCKET_HOME` / `VSCONTROL_HOME` is not set, the new dir has
   "screen": { "fps": 2, "quality": 50, "maxWidth": 1280 }
 }
 ```
+
+* Terminal keys (M5): `defaultShell` is read by the app's services (tp-services) for new terminals.
+  `scrollbackBytes` and `ptyHost` are still accepted but have no effect since M5 (the terminal host keeps
+  the last 256 KiB per terminal in memory, and more on disk). Read by the services only:
+  `terminalShellIntegration` (default `true`; `false` starts PowerShell without the prompt wrapper that
+  reports the current folder), `terminalCwdProbe` (default `true`; `false`: ptyd never reads a shell's current
+  folder from its process) and `terminalHistoryOnDisk` (default `true`; `false`: no terminal output on disk,
+  only each terminal's shell, folder and Claude session, §10.18).
 
 * Env overrides: `TERMPOCKET_PORT`, `TERMPOCKET_HOST`.
 * `host` defaults to `127.0.0.1`; the recommended exposure is `tailscale serve --bg 8765`
@@ -163,11 +173,11 @@ site (an `Origin` that is not this same `http://<loopback host>:<port>`, or `Sec
   "phones": [ { "id": 1, "ip": "203.0.113.9", "client": "pwa", "via": "relay",   // or "direct"
                 "connectedAt": 1795213477000, "attached": ["p1"], "streaming": false } ],
   "vscode": [ { "windowId": "…", "name": "my-project", "folders": ["e:\src\my-project"], "connectedAt": 1795213477000 } ],
-  "terminals": [ { "id": "p1", "title": "pwsh", "pid": 4321, "exited": false, "mirror": false, "attachedClients": 1 } ],
+  "terminals": [ { "id": "p1", "title": "pwsh", "pid": 4321, "exited": false, "dormant": false, "mirror": false, "attachedClients": 1 } ],
   "screen": { "streams": 0 },
   "helper": { "running": true, "pid": 999, "restarts": 0, "lastError": null }, // the winhelper starts on demand
-  "ptyHost": { "mode": "host", "running": true, "pid": 5555, "sessions": 2, "live": 1,  // §4.1 durable sessions
-               "startedAt": 1795210000000, "adopted": 2, "reconnects": 0, "lastError": null },
+  "ptyHost": { "mode": "ptyd", "running": true, "pid": 5555, "sessions": 3, "live": 2, "dormant": 1, // §10.17
+               "startedAt": 1795210000000, "version": "0.5.0", "lastError": null },
   "security": { "authFailures": 0, "rateLimitedIps": 0, "lastAuthFailure": { "ip": "…", "at": 1795213400000 } }, // or null
   "devices": { "count": 2, "legacyEnabled": true, "pending": 0 },  // M3 (§10.13): paired devices, open pairing requests
   "log": [ { "at": 1795213474000, "level": "INFO", "scope": "relay", "msg": "connected to relay …" } ] // last 200
@@ -179,13 +189,15 @@ site (an `Origin` that is not this same `http://<loopback host>:<port>`, or `Sec
   loopback peer with a `Tailscale-User-Login` header or a `Host` ending in `.ts.net` (M3), else `direct`.
   M3 adds `device` (display name) and `deviceId` (`local`, `legacy` or `d_…`).
 * `helper.lastError` is `"windows helper not available"` when the helper module could not load.
-* `ptyHost` = where the terminals live (§4.1 Durable sessions). `mode:"host"`: in the separate PTY host
-  process `pid` (`running` = the agent is connected to it right now; `false` while reconnecting);
-  `mode:"inprocess"`: inside the agent (`pid` = the agent's, `running:true`) — because the host could not be
-  reached (`lastError` says why) or it was turned off. `sessions` / `live` = sessions known / not exited;
-  `startedAt` = the host's start (`null` in-process); `adopted` = sessions this agent took over from the
-  host at start-up or after reconnecting; `reconnects` = host connections re-established.
-  If `relay.json` exists but is invalid: `relay.configured: true, connected: false` and the reason in
+* `ptyHost` = where the terminals live (M5, §10.17–10.18). The engine has no terminals of its own: the app's
+  services (tp-services) hold them in a terminal host, and the engine reports what they told it. `mode:"ptyd"`:
+  termpocket-ptyd (feature `pty2`); `mode:"node"`: the Node fallback host (`agent/src/ptyhost.js`, terminals
+  v1); `mode:"none"`: no terminal host — the services pipe is not connected, or the engine runs without the
+  app (`lastError` says which). `running` = the services report a connected host right now; `pid`,
+  `startedAt` and `version` = that host's (`null` when unknown); `sessions` / `live` / `dormant` = terminals
+  known / running / dormant (§10.17) in the engine's cache. `terminals[].dormant` marks a dormant one. The
+  pre-M5 keys `adopted` and `reconnects` are gone; `mode:"host"` and `"inprocess"` are no longer sent.
+* If `relay.json` exists but is invalid: `relay.configured: true, connected: false` and the reason in
   `relay.lastError`.
 * Log lines are INFO/WARN/ERROR only, redacted when stored: the token, the relay key, pairing codes, device
   tokens (`d_….…`), `#pair=` links, `#token=` links,
@@ -251,7 +263,7 @@ Protocol 2 (§10.2, §10.6) adds an optional `device` name to the params and `pr
 `clientId` to the result; with the desktop app's file services `features` changes at run time
 (`features.changed`).
 
-### 4.1 PTY sessions (agent-owned, full interactive terminals)
+### 4.1 PTY sessions (full interactive terminals)
 
 Session object:
 ```json
@@ -268,7 +280,7 @@ Agents without the file services leave it out; clients treat a missing `ws` as `
 | `pty.list` | `{ws?}` | `Session[]` (with `ws`: only that workspace's terminals, §10.11) |
 | `pty.create` | `{shell?, args?, cwd?, cols?, rows?, title?, vscodeWindowId?, ws?}` | `Session` (if `vscodeWindowId` → also opened as a mirrored terminal in that VS Code window, see §5.3; with `ws`, `cwd` defaults to the workspace's first root and a relative `cwd` is resolved against it, §10.11) |
 | `pty.assign` | `{id, ws}` (`ws` a workspace id, or `null`) | `Session`: moves the terminal into that workspace ("Move to this Folder") or out of every workspace; needs the file services (§10.11) |
-| `pty.attach` | `{id}` | `{session, buffer}` — `buffer` = scrollback string (≤ `scrollbackBytes`, trimmed from the front). After this the client receives `pty.data` for that id. |
+| `pty.attach` | `{id}` | `{session, buffer}` — `buffer` = scrollback string (the terminal host's raw ring, last 256 KiB, trimmed from the front; §10.17 adds `since` / `viewer`). After this the client receives `pty.data` for that id. |
 | `pty.detach` | `{id}` | `true` |
 | `pty.input` | `{id, d}` | `true` |
 | `pty.resize` | `{id, cols, rows}` | `true` |
@@ -278,31 +290,35 @@ Agents without the file services leave it out; clients treat a missing `ws` as `
 Events: `pty.data {id, d}` (only to attached clients and the mirroring VS Code window; batch output
 every ≤16 ms per session), `pty.exit {id, exitCode}` (to all phones), `pty.changed {sessions: Session[]}`
 (to all phones, on create/exit/kill/rename/resize). Exited sessions stay listed (with `exited:true`) until
-killed/removed via `pty.kill`. Defaults: shell `config.defaultShell`, cwd = user home, 120×30.
-Env for spawned shells: inherit `process.env` plus `TERM=xterm-256color`, `COLORTERM=truecolor`.
+killed/removed via `pty.kill`. Defaults: shell `config.defaultShell` (read by the services; else
+`powershell.exe -NoLogo` on Windows and the login shell on macOS), cwd = user home, 120×30. The terminal host
+builds each shell's environment (the user's own, not the engine's) and adds `TERM=xterm-256color`,
+`COLORTERM=truecolor` and `TERMPOCKET_PTY=<uid>` (§10.18).
 
-**Durable sessions (PTY host).** The processes, their scrollback rings and session metadata live in a
-separate long-lived **PTY host** process (`agent/src/ptyhost.js`, protocol in §7.1), not in the agent, so a
-terminal — e.g. a long Claude Code session — keeps running when the agent exits, crashes, is updated or is
-restarted / stopped from the tray. The agent is a client of the host; the table above is unchanged:
-* On start the agent connects to the host — starting it first if none runs (Windows: through WMI
-  `Win32_Process.Create`, so it is outside the agent's job object, which `Stop-ScheduledTask` ends; fallback
-  and elsewhere: `child_process.spawn` detached + `windowsHide`, `unref()`'d) — and **adopts** every
-  session the host has: same ids, title, size, pid, scrollback (`pty.list` lists them, `pty.attach` returns
-  the full scrollback incl. output produced while no agent was connected). New ids continue after the
-  highest adopted one (ids never collide). Adopted sessions start with `mirror:null`; a VS Code window that
-  still shows one re-binds it with `mirror.rebind` (§5.3).
-* When the agent loses the host connection it reconnects (1 s → 10 s backoff) and re-adopts; meanwhile
-  `pty.input` etc. fail with `terminal host is reconnecting; try again in a moment`. Sessions the host no
-  longer has are reported as exited (`pty.exit`, `exitCode:null`) and dropped.
-* If the host cannot be started / reached within 20 s, or the pipe's owner fails the authentication, the
-  agent runs the same session core in-process (terminals then end with the agent); `/status` `ptyHost`
-  says which (§2.1). `TERMPOCKET_PTYHOST=inprocess` (or `"ptyHost": false` in `config.json`) forces that.
-* Agent shutdown only closes the pipe connection; it never ends host sessions. The host exits when it has
-  had **no running sessions AND no agent connection for 10 minutes**, or on the authenticated `shutdown` op (used
-  by `scripts/uninstall-autostart.ps1` and tests — that ends every session). The tray's Restart/Stop never
-  touches it (§2.1, `scripts/monitor-tray.ps1`: only processes whose command line runs
-  `agent\src\index.js`).
+**Terminals v2 (feature `pty2`, §10.17).** With the app's terminal host, termpocket-ptyd, a terminal's `id` and
+`createdAt` persist across reboots: after a restart or a crash it comes back **dormant** (its last screen,
+read-only, until it is restarted with `pty.restore`) or is restarted by itself, in its last folder and with its
+folder link (`ws`). §10.17 also adds snapshots and deltas on attach (`since`, `viewer`), the size owner,
+`pty.setVisible`, Claude tabs and `pty.policy`. Clients that ignore the new keys keep working.
+
+**Durable sessions (M5: the app's terminal host).** Terminals do not live in the engine (`agent/src/index.js`).
+In the desktop app the services process (tp-services) owns the `pty.*` methods and runs the terminals in
+**termpocket-ptyd**, a long-lived terminal host (§10.18). The engine forwards every `pty.*` call over the
+services pipe (§10.12) and keeps only a cache of the session list (`agent/src/ptyFacade.js`). So a terminal
+— e.g. a long Claude Code session — keeps running when the engine or the services exit, crash, are updated or
+restarted; the table above is unchanged:
+* `pty.list` is answered from the engine's cache, also while the services are down.
+* While the services pipe is down (managed engine, §10.3) every other call fails with `E_NOSVC`
+  "terminal host is reconnecting; try again in a moment"; while tp-services runs but its terminal host is
+  reconnecting, with `E_PTYHOST` and the same text. When the pipe is back, the engine re-reads the list and
+  sends `pty.resync {id}` to the clients that were attached: they attach again (with `since`, §10.17).
+* Without the app (an engine not started by it), there are no terminals: `pty.list` → `[]` and every other
+  `pty.*` call fails with `E_NOSVC` "terminals need the TermPocket app".
+* When ptyd cannot be started, tp-services runs the Node fallback host (`agent/src/ptyhost.js`, protocol §7.1):
+  terminals v1, without `pty2`. `/status` `ptyHost.mode` says which host runs (§2.1).
+* Stopping, restarting or updating the engine or the services never ends a terminal. ptyd ends them only on the
+  authenticated `shutdown` op (the app's "Quit and end all terminals", the uninstaller, tests) or when the
+  user's session ends (then they come back after the next logon, §10.17).
 
 ### 4.2 VS Code (relayed to an extension window)
 
@@ -538,7 +554,8 @@ The PTY lives in the agent; VS Code shows it through a `vscode.Pseudoterminal`.
   response arrived, the extension sends `mirror.closed` and answers that session's `mirror.open` with
   `{tid:null}` (no terminal is re-created).
 * Resize policy: the most recent `pty.resize`/`mirror.resize` wins.
-* Agent disconnect (v0.5 — the PTYs live in the durable PTY host, §4.1, and survive the agent): the
+* Agent disconnect (v0.5 — the PTYs live in the terminal host, since M5 the app's termpocket-ptyd, §4.1, and
+  survive the agent): the
   extension does NOT end its mirror terminals. Each running one gets a dim line
   `\r\n ESC[2m[TermPocket: reconnecting…]ESC[22m\r\n` and ignores input until it is re-bound (keystrokes typed
   meanwhile are dropped, never replayed later). Exited ones keep showing their exit line.
@@ -549,7 +566,7 @@ The PTY lives in the agent; VS Code shows it through a `vscode.Pseudoterminal`.
   `{sessions: [{ptyId, ok:true, session, buffer} | {ptyId, ok:false, gone, e}]}` (at most 200 ids; ids that
   are not strings are ignored): `ok` → that session is mirrored to this window again (`session.mirror =
   {windowId}`, `mirror.data` / `mirror.exit` flow from the reply on) and `buffer` = its scrollback at the
-  moment of the reply; `gone:true` → no such session (the PTY ended / host restarted); `gone:false` → it
+  moment of the reply; `gone:true` → no such session (the PTY was removed); `gone:false` → it
   exists but is shown by another window (`e:"shown in another VS Code window"`), or it is not a mirror of
   this window at all (`e:"not a mirrored terminal of this window"`: a phone's own terminal, or one mirrored
   elsewhere — only the window recorded in the session's `mirrorWindowId` may re-bind it), or another error.
@@ -653,13 +670,16 @@ agent/
   src/demo.js             demo mode (§9): fake identity + a stand-in helper serving agent/demo/desktop-*.jpg
   src/rpc.js              envelope helpers: makeConn(ws) → {request(m,p,timeoutMs), notify(ev,p), onRequest(handler), onEvent(handler)}
   src/server.js           HTTP static + /healthz + /pair, WS upgrade routing (/ws, /vscode), auth, rate limit
-  src/pty.js              PTY session manager (§4.1, §5.3 agent side) — client of the PTY host, same API
-  src/ptycore.js          session core: ConPTY processes, scrollback rings, metadata (used by the host, or in-process)
-  src/ptyhost.js          the long-lived PTY host process (§4.1 Durable sessions, §7.1); also `startPtyHost()` for tests
-  src/ptyhostClient.js    connect/authenticate to the host, start it if needed, in-process fallback transport
+  src/ptyFacade.js        M5: the engine's thin terminal facade (§4.1, §5.3 agent side): forwards pty.* to the
+                          services, keeps a cache of the session list (pty.list), VS Code mirrors as `vs:<windowId>`
+                          pseudo clients, /status ptyHost; never loads node-pty
+  src/ptycore.js          session core of the Node fallback host: ConPTY processes, scrollback rings, metadata
+  src/ptyhost.js          the Node fallback terminal host (§7.1), run by the services when termpocket-ptyd cannot
+                          start; also `startPtyHost()` for tests
+  src/ptyhostClient.js    connect/authenticate to a v1 terminal host, start it if needed (tests, smoke)
   src/vscodeHub.js        extension connections registry, vsc.* relay, mirror plumbing (§4.2, §5)
-  src/svcClient.js        desktop engine only: forwards workspace/fs/git/state/buffer to the host's file services
-                          over the services pipe, routes their events, adds `ws` to pty.* (§10.5–10.12)
+  src/svcClient.js        desktop engine only: forwards workspace/fs/git/state/buffer and pty.* to the host's
+                          services over the services pipe, routes their events (§10.5–10.12, §10.17)
   src/system.js           §4.3   ─┐  built by the "system/screen" owner
   src/screen.js           §4.4   ─┤
   src/winhelper.js        spawns & talks to the long-lived PowerShell helper (C# via Add-Type) ─┘
@@ -667,10 +687,11 @@ agent/
   scripts/vendor.js       copy xterm UMD files into ../web/vendor/
   demo/                   demo desktop (desktop.html → desktop-1920x1080.jpg / desktop-1280x720.jpg, make-demo-desktop.mjs)
   test/*.mjs              node:test tests (node --test)
-  test/conformance/       engine + tp-svc (crates/tp-services) end to end; needs TERMPOCKET_TEST_SVC_BIN
+  test/conformance/       engine + tp-svc (crates/tp-services) + termpocket-ptyd end to end; needs TERMPOCKET_TEST_SVC_BIN
+                          (and TERMPOCKET_TEST_PTYD_BIN for the terminal tests)
 ```
 
-**Module contract between core (server/pty/vscodeHub) and system/screen:**
+**Module contract between core (server/ptyFacade/vscodeHub) and system/screen:**
 
 ```js
 // src/system.js
@@ -696,7 +717,7 @@ export function createWinHelper({ log }) → {
 
 `client` (passed by server.js to every handler) is:
 `{ id, remote, via, device, local, clientName, sendJson(obj), sendBinary(buffer), get bufferedAmount(), isOpen() }`.
-server.js merges `methods` maps from pty, vscodeHub, system, screen into one dispatch table and calls every
+server.js merges `methods` maps from the pty facade, vscodeHub, system, screen into one dispatch table and calls every
 `onClientClose(client)` when a phone socket closes. A set may also provide `forward(m)` → handler or null (methods it forwards
 without listing them) and `features()` → extra `features` of the auth result (svcClient.js).
 
@@ -705,15 +726,20 @@ responses are single JSON lines on stdout `{"id":1,"ok":true,"r":…}` / `{"id":
 Binary payloads (JPEG) travel as base64 inside the JSON line (local pipe — fine). Must run in the
 interactive user session (the agent is started at logon, not as a service).
 
-### 7.1 PTY host IPC (`ptyhost.js` ⇄ `pty.js`)
+### 7.1 Terminal host pipe v1
+
+Both terminal hosts speak this protocol: the Node host (`agent/src/ptyhost.js`, the reference) and
+termpocket-ptyd (on its own pipe for v1 clients, and on the legacy pipe below for old installs). Since M5 the
+client is the app's services (tp-services), not the engine. termpocket-ptyd also speaks v2 on the same pipe
+after a `want:2` hello: §10.18.
 
 * **Process.** `node agent/src/ptyhost.js --pipe <pipe> --home <configDir> [--scrollback N] [--first-id N]
   [--idle-ms N]`, no console, cwd = user home, logs to `<configDir>\ptyhost.log` (rotated at 1 MB). Ignores
   SIGINT/SIGBREAK/SIGHUP and logs uncaught exceptions instead of exiting. A second host on a pipe that is
-  already served exits at once (code 3); the agent then connects to the first one.
+  already served exits at once (code 3); the client then connects to the first one.
 * **Pipe.** `\\.\pipe\termpocket-ptyhost-<16 hex>` — the hex = SHA-256 of `<user name lower-case>\n<config
   dir resolved, lower-case>`, so each Windows user, and each `TERMPOCKET_HOME` (tests), has its own host. Env
-  `TERMPOCKET_PTYHOST_PIPE` overrides it (agent, tests, e2e). (Other OSes: a socket file in the temp dir.)
+  `TERMPOCKET_PTYHOST_PIPE` (or `--pipe`) overrides it (tests). (Other OSes: a socket file in the temp dir.)
 * **Secret.** On start the host writes `<configDir>\ptyhost.json` = `{pid, pipe, secret, startedAt, version,
   protocol}` (`secret` = 32 random bytes base64url), atomically, then restricts it to the current user
   (`icacls /inheritance:r /grant:r <user>:F`; `chmod 600` elsewhere). It is removed when the host shuts down
@@ -926,20 +952,21 @@ How the desktop app runs the agent. The app starts it with `cwd` = the `agent/` 
   every stderr line (the app copies stderr into its log).
 * **Exit:** on stdin EOF (the app closed the pipe or died), on SIGTERM/SIGINT, and when stdout breaks. Exit
   code 0 after a clean shutdown.
-* **Terminals survive the exit:** they live in the PTY host (§7), a separate process the agent starts
-  outside its own process tree (Windows: WMI `Win32_Process.Create`, so not in the app's job object; macOS:
-  a detached session). The agent never shuts the PTY host down when it exits.
+* **Terminals survive the exit:** since M5 they live in termpocket-ptyd (§10.18), which the app's services
+  start outside the app's job object (Windows) or in a session of their own (macOS); the engine has no
+  terminals of its own and forwards `pty.*` over the services pipe (§4.1, §10.12). Neither the engine nor the
+  services shut the terminal host down when they exit.
 
 ### 10.4 Folders
 
 * `TERMPOCKET_HOME` is honoured on every OS and used as given (resolved), without Windows-only assumptions.
-  The PTY host pipe stays `sha256(user + config dir)` (§7), so an engine using an existing install's config
-  folder reconnects to that install's running PTY host.
+  The Node host's pipe stays `sha256(user + config dir)` (§7.1); termpocket-ptyd's pipes are named after the
+  data folder instead (§10.18).
 * Without `TERMPOCKET_HOME` on macOS (no `APPDATA`) the default is `~/Library/Application Support/TermPocket/`
   (the desktop app's folder), unless `~/AppData/Roaming/TermPocket/config.json` already exists from an older run.
 * The agent finds its files relative to itself: `web/` = `<agent>/../web`, the monitor page =
-  `<agent>/monitor`, the Windows helper = `<agent>/src/winhelper.ps1`, the PTY host =
-  `process.execPath <agent>/src/ptyhost.js`. A copied layout `<dir>/{node(.exe), agent/, web/}` therefore
+  `<agent>/monitor`, the Windows helper = `<agent>/src/winhelper.ps1`, the Node fallback terminal host =
+  `process.execPath <agent>/src/ptyhost.js` (started by the app's services, §7.1). A copied layout `<dir>/{node(.exe), agent/, web/}` therefore
   runs as is; `scripts/` is not needed.
 
 ### 10.5 Errors with a code
@@ -1022,7 +1049,9 @@ when the origin is its own. `device` is a display label.
 
 `pty.create {…, ws?}` (`cwd` defaults to the first root; a relative `cwd` is resolved against it),
 `pty.list {ws?}`, `pty.assign {id, ws|null}`; every Session gains `ws` (`null` when it belongs to no
-workspace).
+workspace). Since M5 the app's services serve all of them (they hold the terminals and the folder links in one
+process); the engine answers `pty.list {ws?}` from its cache, filtered by `ws`. A link survives restarts of
+the engine and of the services, and a reboot (with §10.17).
 
 M3: every Session gains `attention` (boolean): the terminal printed a BEL outside an OSC string (`ESC ] … BEL`
 sets a title and does not count) since the last `pty.input` to it; `pty.input` clears it. A heuristic (a BEL
@@ -1043,17 +1072,41 @@ JSON lines:
 2. The host answers `{"t":"hello","nonce":sn,"proof","protocol":1,"pid"}` with
    `proof = base64url(HMAC-SHA256(secret, "termpocket-svc\n" + cn + "\n" + sn))`. The engine checks it first.
 3. The engine sends `{"op":"auth","proof"}` with `HMAC(secret, "termpocket-svcclient\n" + sn + "\n" + cn)`.
-4. The host answers `{"t":"ready","protocol":1,"version","features","ptyWs"}`.
+4. The host answers `{"t":"ready","protocol":1,"version","features"}` (M5: `features` holds `pty2` while
+   termpocket-ptyd is connected; an optional `pty: {mode:"ptyd"|"node"|"none", pid, version, startedAt}` names
+   the terminal host, for `/status`). Later changes come as `{"t":"features","features":[…]}` (same optional
+   `pty`): the engine updates its features and sends `features.changed` to the clients, as on connect.
 
-Before auth: 4 KiB per line, 5 s. After auth: 24 MiB per line.
+Before auth: 4 KiB per line, 5 s. After auth: 24 MiB per line. **Pipe security (M5):** on Windows the pipe gets a
+per-user DACL `D:P(A;;GA;;;<user SID>)(A;;GA;;;SY)`, rejects remote clients and is created as the first
+instance (a squatter makes the host fail instead of serving it); the macOS socket is mode 0600.
 
 - Calls `{"id","op":"call","m","p","client":{id,via,name,device,local,deviceId}}` → `{"t":"res","id","ok","r"|"e",
   "code"?,"data"?}`. `via` is `relay`, `tailscale` or `direct` (anything else counts as `direct`); `deviceId` is
   `"local"`, `"legacy"`, `"d_…"` or `""` when unknown (M3).
-- Notifications `{"op":"engine"|"client.closed"|"pty.link"|"pty.unlink"|"pty.live"|"pty.attention",…}`.
-  `{"op":"pty.attention","ids":["<pty id>",…]}` (M3) is the **complete** set of terminal ids whose `attention` is
-  true (≤ 1000), sent when it changes and after every `ready`.
-- Events `{"t":"evt","ev","p","to"?:[clientId]}` (with `to`: only those sockets; without: all).
+- **`pty.*` (M5)** is forwarded like the other namespaces: every `pty.*` call goes to the services as is, except
+  `pty.list`, which the engine answers from its cache (fed by `pty.changed` / `pty.exit` and a `pty.list` after
+  every `ready`). `pty.input`, `pty.resize`, `pty.claimSize`, `pty.setVisible` and `pty.detach` are exempt from
+  the per-client in-flight cap (16, `E_BUSY`): they have their own cap of 256 per client, so keystrokes are
+  never refused; the services handle them in order. `pty.create` and `pty.restore` wait up to 25 s.
+- **VS Code windows as pseudo clients (M5).** A mirrored terminal's window acts on it as the client
+  `{"id":"vs:<windowId>","via":"direct","name":"VS Code","device":"<window name>","local":true,"deviceId":""}`
+  (`pty.create` from the extension, `pty.attach` for the mirror, `mirror.input` → `pty.input`, `mirror.resize`
+  → `pty.claimSize`, `mirror.closed` → `pty.kill`). Events addressed `to` a `vs:<windowId>` id (its `pty.data`
+  and `pty.exit`) are routed by the engine to that window (`mirror.data`, `mirror.exit`); they never reach a
+  phone socket.
+- Notifications `{"op":"engine"|"client.closed"|"pty.mirror"|"sync.net"|"sync.push"|"net.res",…}`.
+  `{"op":"pty.mirror","id":"<pty id>","windowId":"…"|null}` (M5): the session is shown in that VS Code window
+  (`Session.mirror`), or no longer (`null`); sent when a mirror opens or closes, and again for every open
+  mirror after a reconnect. `{"op":"client.closed","client":{"id"}}` also ends a window's pseudo client
+  (`vs:<windowId>`) when the window disconnects. The pre-M5 `pty.link`, `pty.unlink`, `pty.live` and
+  `pty.attention` notifications and the `ptyWs` ready key are gone: the services hold the terminals, their
+  folder links and `attention` themselves.
+- Events `{"t":"evt","ev","p","to"?:[clientId]}` (with `to`: only those sockets, or VS Code windows for
+  `vs:<windowId>` ids; without: all).
+- **Ordering (M5).** The engine handles the lines of one connection in order. After a `res` line it handles the
+  lines that arrived with it on the next turn of its event loop, so a caller sees the reply (e.g. a
+  `pty.attach` snapshot) before any `pty.data` event that followed it on the pipe.
 
 ### 10.13 Devices and pairing (feature `devices`)
 
@@ -1148,3 +1201,188 @@ created; `RELAY_KEY` may do both for any device. Errors `{ok:false, code, e}`: 4
 413 `E_TOOBIG`, 429 `E_RATE`, 503 `E_SYNC_OFF` / `E_BUSY`, 507 `E_FULL`. After a `POST /log` the relay sends
 `{t:"sync", seq, tags, dev}` to the other PCs' control sockets; `hello` gains `sync:{api:1, epoch, head}`.
 `/healthz` gains `sync:1|0`.
+
+### 10.17 Terminals v2 (feature `pty2`)
+
+The engine advertises `pty2` while the app's terminal host (termpocket-ptyd) is connected. Without it,
+every call below except the plain forms behaves as before M5. Ids (`pN`) stay the key; `pty.changed`
+stays.
+
+```text
+Session (additive; old clients ignore the new keys):
+  {id, title, shell, cwd, cols, rows, pid, createdAt, exited, exitCode, mirror, attention, ws,
+   uid, startedAt, seq, mirrorWindowId,
+   size: {cols, rows, owner: null | {kind:"client", clientId, device, deviceId} | {kind:"vscode", windowId, device}},
+   dormant: null | {endedAt, reason:"restart"|"crash", restorable, lastCwd, claude},
+   restored: null | {endedAt, at, reason},
+   profile: "shell"|"claude", cwdNow, busy, claude: null | {running, sessionId}}
+  createdAt and uid never change, not even when a terminal is restarted after a reboot; startedAt does.
+  A dormant terminal is sent as exited:true, exitCode:null.
+
+seq: the number of bytes (UTF-8) the terminal has written since it was created. It never goes back,
+including across restarts and host updates. pty.data {id, d, seq}: seq is the offset after d.
+
+pty.attach {id, since?, viewer?: {cols, rows, role:"owner"|"view", lines?}, raw?}
+  → {session, seq, buffer, delta:true}               bytes (since, seq]: append, do not reset
+  | {session, seq, snapshot:{vt, cols, rows, alt, cursor:{x,y,visible}, lines}}
+                                                     reset the terminal, resize it to cols×rows, write vt
+  | {session, seq, buffer}                           raw output (fallback): reset, write
+  Without viewer the reply is the pre-M5 {session, buffer} (raw ring, last 256 KiB).
+  role "owner": if nobody owns the size, the terminal is resized to viewer.cols×rows before the
+  snapshot is taken. role "view": the size never changes. lines: history lines, 100..3000.
+  Ordering: every pty.data received after the reply has seq > reply.seq. Clients drop pty.data with
+  seq <= the last seq they applied.
+pty.setVisible {id, visible:false} → true          stop pty.data for this attachment (events still come)
+pty.setVisible {id, visible:true, since?, viewer?} → same as pty.attach
+pty.claimSize {id, cols, rows} → Session           the caller owns the size. pty.resize is a claim too;
+                                                   the owner is cleared when it detaches or disconnects.
+pty.restore {id} → Session                         restart a dormant terminal: the shell starts again in
+                                                   its last folder; a Claude tab runs claude --resume.
+pty.procs {id} → {busy, programs:[…], claude:null|{running, sessionId}}
+pty.policy {restoreAfterRestart?:"all"|"ask"} → {restoreAfterRestart}   read, or set, what happens after a reboot
+pty.create {…, profile?:"claude"}                  a shell that starts claude --session-id <uuid>
+pty.kill on a dormant terminal removes it. pty.input on it fails with "session has exited".
+Event pty.resync {id}: re-attach (with since) — the host reconnected and could not send a delta.
+Errors: E_PTYHOST "terminal host is reconnecting; try again in a moment"; E_UNSUPPORTED (pty2 call
+while the basic terminal host runs).
+workspace.recent entries: terminals {live, attention, dormant}.
+```
+
+### 10.18 Terminal host pipe v2 (termpocket-ptyd)
+
+termpocket-ptyd is the app's terminal host (M5). It speaks the v1 protocol of §7.1 byte for byte, and v2 after a
+`want:2` hello. Its clients are the app's services (tp-services, v2) and, on the legacy pipe, older installs (v1).
+Clients never compute a ptyd pipe name: they read it from the info file (§10.18.8). Nothing here is visible on
+`/ws` (that is §10.17).
+
+#### 10.18.1 v2 negotiation
+
+- **Client hello:** `{"op":"hello","nonce":cn,"want":2}` (keys in that order).
+- **Host hello:** `protocol` is `2` only if `want ≥ 2` and the host is ptyd; otherwise `1`. A v2 client that receives `protocol:1` speaks v1 for the life of the connection.
+- **Evolution:** v2 only gains ops, keys, events and `host.features`; clients ignore unknown keys and events and check `host.features` before using a newer op. An incompatible change is `protocol:3` behind `want:3`.
+- **Auth:** unchanged.
+- **v2 `ready`:** the v1 keys in v1 order, then `"host"`:
+  ```json
+  {"t":"ready","pid":4120,"version":"2.0.0","protocol":2,"startedAt":1766400000000,"sessions":[Meta2…],"nextId":12,
+   "host":{"kind":"ptyd","bootId":"w1766390000","primary":true,"draining":false,
+           "upstreams":[{"kind":"node","pid":13080,"live":3},{"kind":"ptyd","version":"1.9.0","pid":5120,"live":1}],
+           "legacy":{"pipe":"\\\\.\\pipe\\termpocket-ptyhost-…","on":true},
+           "features":["seq","snapshot","dormant","claude","procs","adopt"]}}
+  ```
+- **Data events:** on a v2 connection, `data` events are sent **only for sessions the connection subscribed to** (`sub`). Every other event (`exit`, `pid`, `meta`, `removed`) still goes to all connections.
+
+#### 10.18.2 Meta2 (v2 connections; the v1 keys keep their v1 order, then these, in this order)
+
+| Key | Type | Meaning |
+|---|---|---|
+| `uid` | string | §10.18.9 |
+| `startedAt` | ms | current process start |
+| `seq` | int | stream offset at the time of the message |
+| `dormant` | null \| `{endedAt, reason:"restart"\|"crash", restorable:bool, lastCwd:string, claude:bool}` | §10.17. With a non-null `dormant`, `exited:true, exitCode:null`. |
+| `restored` | null \| `{endedAt, at, reason}` | set by a restore, cleared at the next exit |
+| `profile` | `"shell"` \| `"claude"` | |
+| `cwdNow` | string \| null | last known folder (the PowerShell prompt wrapper's `cwd` file, or a read of the shell's current folder) |
+| `attention` | bool | BEL outside an OSC string since the last `input` (§10.11) |
+| `busy` | bool | last scan of the shell's child processes; `procs` gives a fresh answer |
+| `claude` | null \| `{running:bool, sessionId:string\|null, source:"hook"\|"pidfile"\|"argv"\|"profile"}` | the Claude Code session running in the terminal, if any |
+| `proxied` | null \| `"node"` \| `"ptyd:<V>"` | adopted session |
+| `signal` | int \| null | Unix signal that ended the process |
+
+#### 10.18.3 v2 operations (in addition to every v1 op, which keeps its v1 semantics)
+
+| op | Args | Result | Notes |
+|---|---|---|---|
+| `sub` | `{sid, since?:int, lines?:int, raw?:bool, adopt?:bool}` | `AttachR` (below) | Subscribes this connection to the sid's `data` and returns the catch-up atomically (I2). Idempotent: a second `sub` re-sends a catch-up. `lines` is clamped to 100..3000 (default 3000). |
+| `unsub` | `{sid}` | `true` | |
+| `snapshot` | `{sid, lines?}` | `AttachR` with mode `snapshot` (or `raw` when the VT is poisoned) | no subscription |
+| `restore` | `{sid, cols?, rows?}` | Meta2 | restarts a dormant terminal (§10.17). Errors: `no such session: <sid>`, `terminal is not dormant`, `terminal cannot be restarted: <reason>` |
+| `procs` | `{sid}` | `{busy:bool, programs:[string≤5], claude:{running, sessionId}\|null}` | fresh scan, ≤ 300 ms |
+| `policy` | `{restoreAfterRestart?:"all"\|"ask", historyOnDisk?:bool}` | `true` | writes `policy.json` (`historyOnDisk` absent → true) |
+| `checkpoint` | `{}` | `true` | flushes logs and meta (fsync) and writes snapshots; used by "Quit" and by tests |
+| `adoptedBy` | `{pid, version}` | `{released:[sid…]}` | the receiver enters **drain** (a newer ptyd took its sessions over) and unloads its dormant and exited sessions, whose sids it returns |
+| `shutdown` | `{keepStore?:bool, ifIdle?:bool}` | `true` | v1 semantics: kills every live session. Without `keepStore`, it also deletes every session directory (`end all terminals`). With `keepStore`, used for a drained upstream, the directories stay. With `ifIdle`, the check and the shutdown are atomic: if any session is live or another client is connected, it fails with `pty host is busy` and nothing happens. |
+| `spawn` (v2 extras) | `{…v1 args, profile?:"shell"\|"claude", envAdd?:{K:V}}` | Meta2 | **No `env` on v2** (ptyd builds each shell's environment): `env` is ignored on a v2 connection. `envAdd` overlays at most 32 entries, and keys matching `^TERMPOCKET_` are refused. |
+| `status` (v2 extras) | | v1 fields + `primary, draining, dormant:<count>, upstreams, legacy, vt:{poisoned:<count>}` | |
+
+**`AttachR`** (the same shape for `sub`, `snapshot` and `restore`-then-`sub`):
+
+```
+{ "session": Meta2, "seq": n, "mode": "delta",    "d": "<utf-8 text: bytes (since, seq]>" }
+{ "session": Meta2, "seq": n, "mode": "snapshot", "snapshot": {"vt":"…","cols":c,"rows":r,"alt":bool,
+                                                                "cursor":{"x":0,"y":0,"visible":true},"lines":L} }
+{ "session": Meta2, "seq": n, "mode": "raw",      "d": "<last ≤ 262144 bytes of the ring>" }
+{ "session": Meta2, "seq": n, "mode": "adopt",    "snapshot": {…}, "d": "<ring tail ending at seq, ≤ 1 MiB>" }
+```
+
+**How the mode is chosen:**
+- `raw:true` → `raw`.
+- `adopt:true` → `adopt`.
+- `since` is an integer with `ringStart ≤ since ≤ seq`, `seq − since ≤ 262144`, on a character boundary of the ring, and not inside a recorded `seq` jump (after a host crash the stream may skip) → `delta` (`since == seq` gives `""`).
+- The VT is healthy → `snapshot`.
+- Otherwise → `raw`.
+
+**Snapshot caps:** at most `lines` history lines plus the screen, and at most 1 MiB of `vt`. When it is over, history lines are dropped from the top.
+
+#### 10.18.4 v2 events
+
+- `{"t":"evt","ev":"data","sid":"p3","d":"…","seq":81234}`: `seq` is the offset **after** `d`. Sent to subscribed v2 connections only.
+- `{"t":"evt","ev":"exit","sid":"p3","exitCode":0,"signal":null}`
+- `meta` carries Meta2. It is also emitted when `dormant`, `restored`, `attention`, `busy`, `claude`, `cwdNow` or `title` change (coalesced to 1 per 250 ms per session), and on restore.
+- `pid` and `removed`: as in v1.
+
+#### 10.18.5 Ordering on v2
+
+- I1–I4 hold.
+- **I5:** after an `AttachR` with `seq = S` on a connection, every `data` event for that sid on the same connection has `seq > S`, and they are contiguous (each one's start = the previous one's end).
+- **I6:** a `restore` reply precedes the restored process's first `data`.
+- **I7:** `meta` for a sid is never reordered against that sid's `data`.
+
+#### 10.18.6 Limits and backpressure
+
+- Each connection has an outbound queue capped at **16 MiB** of pending bytes. Past it, the connection is closed and logged (`client too slow`).
+- `input` is queued per session to a writer thread, with a 4 MiB cap. Past it: `input too large` (with an id; logged once per session without one).
+- **Ctrl+C is never stuck behind a paste:** an `input` that is exactly `"\x03"` while more than 64 KiB is still queued for that session discards the unwritten queue (logged: `input queue dropped for Ctrl+C`) and is written next. On macOS a pty write blocks while the program does not read, and the line discipline acts on Ctrl+C only when it is written.
+- Up to 64 connections. More are refused at accept.
+
+#### 10.18.7 Files
+
+| Path | Writer | Content |
+|---|---|---|
+| `<data>/runtime/ptyd-<V>/termpocket-ptyd(.exe)`, `VERSION`, `MANIFEST.sha256` | host (staging) | the binary; removed only when no ptyd of that version runs |
+| `<data>/ptyd/ptyd-<V>.json` | ptyd V | info file (§10.18.8), user-only |
+| `<data>/ptyd/ptyd-<V>.lock` | ptyd V | single-instance lock: Windows `CreateFileW` share mode 0, macOS `flock(LOCK_EX\|LOCK_NB)`; empty |
+| `<data>/ptyd/s-<V>.sock` | ptyd V (macOS) | socket, 0600; `$TMPDIR/tp-ptyd-<V>-<h16>.sock` if the path exceeds 100 bytes |
+| `<data>/ptyd/state.json` | primary ptyd | `{"v":1,"nextId":N}` |
+| `<data>/ptyd/policy.json` | ptyd on `policy` op | `{"v":1,"restoreAfterRestart":"all"}` (`"all"` \| `"ask"`; absent → `"all"`) |
+| `<data>/ptyd/alive.json` | primary ptyd, every 30 s | `{"pid","version","bootId","at"}` |
+| `<data>/logs/ptyd-<V>.log` (+ `.1`) | ptyd V | `ISO LEVEL [ptyd <pid>] msg`, rotated at 1 MB; DEBUG with `--debug` |
+| `<data>/sessions/<uid>/meta.json`, `log.0`, `log.1`, `snapshot.json` | holder ptyd | session state |
+| `<data>/sessions/<uid>/cwd` | PowerShell prompt wrapper | the current folder, UTF-8, no newline |
+| `<data>/sessions/<uid>/claude.json`, `claude-settings.json` | `hook` subcommand / ptyd | the Claude session of a terminal |
+| `<config>/ptyhost.json` | Node ptyhost, or the legacy face of the newest ptyd (v1 on the Node host's pipe name, for old installs) | Node format, unchanged |
+
+`<data>` = `%LOCALAPPDATA%\TermPocketData`, or `~/Library/Application Support/TermPocket/data`. `<config>` = `%APPDATA%\TermPocket`, or `~/Library/Application Support/TermPocket`. Directories are created with the default user ACL on Windows and 0700 on macOS. Files that contain a secret are 0600 on macOS; on Windows they get a protected DACL with the user SID and SYSTEM (`SetNamedSecurityInfoW`). **`<data>/sessions` counts as secret** (terminal output): it gets that protected, inheritable DACL once at creation (Windows) and 0700 plus `tmutil addexclusion` (sticky xattr `com.apple.metadata:com_apple_backup_excludeItem`) on macOS, so Time Machine does not copy scrollback.
+
+**Atomic writes**: tmp file in the same folder → flush → rename (`MoveFileExW(REPLACE_EXISTING)`). On Windows a rename that fails with a sharing violation or access denied (an antivirus or indexer holding the target) is retried 5 times, 50 ms apart; after that the old file stays and the error is logged.
+
+#### 10.18.8 Names and the info file
+
+- `h16` = the first 16 lowercase hex characters of `sha256(lower(user) + "\n" + lower(dataDir))`. `user` comes from `GetUserNameW`, or `getpwuid_r` on macOS. `dataDir` is the string passed in `--data`. Never recompute `h16` to *find* a pipe: always read it from the info file.
+- **Info file**, JSON, 2-space pretty, written to a tmp file then renamed:
+  `{"pid":n,"pipe":"…","secret":"<43 b64url>","startedAt":ms,"version":"2.0.0","protocol":2,"exe":"<abs path>","dataDir":"…","bootId":"…"}`.
+  - It is written **after** the bind and after the adoption import (sessions of an older host it takes over), so a reader that finds the file can use the pipe.
+  - It is removed on exit only if the `secret` is still ours.
+- **Legacy pipe name** (the legacy face, and adopting Node when `ptyhost.json` has no `pipe`): the name reproduces `defaultPipeName` of `agent/src/ptyhost.js` exactly:
+  - JS `toLowerCase` (Rust `to_lowercase`; both handle final sigma);
+  - lexical `path.resolve`: absolute, `/`→`\` on Windows, `.`/`..` collapsed, no trailing separator except at a root;
+  - `os.userInfo().username` (which is `GetUserNameW`);
+  - macOS: `$TMPDIR` of ptyd, as Node's `os.tmpdir()` (trailing `/` stripped).
+  - Rule for **adopting** Node: when `ptyhost.json` exists, its `pipe` wins (that is where the Node host listens).
+  - Rule for the **legacy face**: always listen on the computed name. Old clients compute it and never read `pipe` from the file; if a stale file names another pipe, the face still uses the computed name and rewrites the file.
+
+#### 10.18.9 Ids
+
+- `id` = `p<N>`. `N` comes from `state.json.nextId`, and the file is written (atomically) **before** the spawn reply. At start: `nextId = max(state.nextId, --first-id, max(N over every known session, live or on disk, own or adopted) + 1, readyNextId of each adopted host)`.
+- `uid` = 32 lowercase hex characters (16 random bytes). It is never reused, and it names the session directory.
+- `createdAt` = ms at first spawn; it never changes. `startedAt` = ms of the current process: equal to `createdAt` at first, then set again on restore. For an adopted session it is the Node `createdAt`.
+- **Collision on adopt:** if an upstream id is already taken by a different `uid`/`createdAt`, the proxied session gets a fresh local `pN`. The mapping local id ↔ upstream sid lives in the proxy. This can only happen when something spawned on the old host after ptyd took over (for example, a reverted old agent).

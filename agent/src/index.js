@@ -7,8 +7,9 @@
 // stderr, and the agent exits when its stdin reaches EOF (the app went away) as well as on SIGTERM.
 // The app writes control lines to stdin: `{"t":"svc","pipe","secret"}` connects the file services
 // (svcClient.js, PROTOCOL.md §10.12) and `{"t":"pair.decide","req","allow"}` answers a pairing request
-// (pairing.js, PROTOCOL.md §10.13). Exiting never ends the terminals: they live in the PTY host, which is a
-// separate process.
+// (pairing.js, PROTOCOL.md §10.13). The terminals live in the app's terminal host (termpocket-ptyd), reached
+// through those services (ptyFacade.js, PROTOCOL.md §10.17), so exiting never ends them. The engine never loads
+// node-pty; without the app (a standalone run) it has no terminals.
 
 import './legacyEnv.js'; // first: old VSCONTROL_* variables → TERMPOCKET_* before anything reads them
 import fs from 'node:fs';
@@ -21,7 +22,7 @@ import { createAgentServer, createPhoneRegistry, pairingLink, VERSION } from './
 import { createDeviceStore } from './devices.js';
 import { createPairing } from './pairing.js';
 import { createRelayAdmin } from './relayAdmin.js';
-import { createPtyManager } from './pty.js';
+import { createPtyFacade } from './ptyFacade.js';
 import { createVscodeHub } from './vscodeHub.js';
 import { loadRelayConfig, startRelayClient } from './relayClient.js';
 import { createLogRing, redactSecrets } from './monitor.js';
@@ -279,17 +280,6 @@ async function main() {
   logRing.addSecret(config.token);
   const startedAt = Date.now();
   const registry = createPhoneRegistry();
-  // Terminals live in the durable PTY host (ptyhost.js) so they survive agent restarts; set
-  // TERMPOCKET_PTYHOST=inprocess (or "ptyHost": false in config.json) to keep them inside the agent.
-  const useHost = config.ptyHost !== false && !/^(0|false|no|off|inprocess)$/i.test(process.env.TERMPOCKET_PTYHOST ?? '');
-  const pty = createPtyManager({
-    config,
-    log: log.child('pty'),
-    registry,
-    host: useHost ? { configDir: config.configDir, pipe: process.env.TERMPOCKET_PTYHOST_PIPE || undefined } : 'inprocess',
-  });
-  const hub = createVscodeHub({ log: log.child('vscode'), registry, pty, version: VERSION });
-
   const [createWinHelper, createSystemHandlers, createScreenHandlers] = await Promise.all([
     importOptional('./winhelper.js', 'createWinHelper'),
     importOptional('./system.js', 'createSystemHandlers'),
@@ -311,19 +301,20 @@ async function main() {
   if (demo) log.warn(`DEMO MODE (TERMPOCKET_DEMO=1): this PC is shown as "${DEMO_IDENTITY.hostname}", the screen as the bundled demo desktop; input and power actions are dry-run`);
   const helper = demo ? tryCreate('demo helper', createDemoHelper, {}) : tryCreate('winhelper', createWinHelper, { log });
   // The extension's terminal snapshot borrows the clipboard: it asks first (clipboard.info) whether the
-  // clipboard holds only text. Only the format names are handed out, never the text.
-  if (helper) {
+  // clipboard holds only text. Only the format names are handed out, never the text. (The hub is created
+  // below, after the services forwarder; this runs once it exists.)
+  const wireClipboard = (hub) => {
+    if (!helper) return;
     hub.setClipboardFormats(async () => {
       const r = await helper.call('clipGet', {}, { timeoutMs: 3000 });
       return { formats: Array.isArray(r && r.formats) ? r.formats : [] };
     });
-  }
+  };
   const system = tryCreate('system', createSystemHandlers, { config, log, helper });
   const screen = tryCreate('screen', createScreenHandlers, { config, log, helper });
 
-  // Managed mode: the desktop host's file services (workspace / fs / git / state / buffer), reached over
-  // its services pipe once the host writes the endpoint to our stdin (PROTOCOL.md §10.12). Created before
-  // the server, because it adds `ws` to the pty.* methods the server copies.
+  // Managed mode: the desktop host's services (workspace / fs / git / state / buffer / sync / pty), reached
+  // over its services pipe once the host writes the endpoint to our stdin (PROTOCOL.md §10.12).
   // Upload/Get (PROTOCOL.md §10.15): the engine is only the HTTPS transport of the services to the relay's
   // /sync/v1 API, with this PC's relay sync credential (<configDir>/sync.json). `svc` is read only from callbacks
   // that run after it exists (createSyncNet calls nothing during construction).
@@ -338,7 +329,20 @@ async function main() {
         onSecret: (s) => logRing.addSecret(s),
       })
     : null;
-  const svc = MANAGED ? createSvcForwarder({ log: log.child('svc'), registry, pty, hostname: os.hostname(), machineId: config.machineId, version: VERSION, syncNet }) : null;
+  const svc = MANAGED ? createSvcForwarder({ log: log.child('svc'), registry, hostname: os.hostname(), machineId: config.machineId, version: VERSION, syncNet }) : null;
+
+  // Terminals (PROTOCOL.md §4.1, §10.17): forwarded to the services, which keep them in the app's terminal
+  // host; the facade keeps the list for pty.list and the VS Code mirror plumbing. Without the app (svc null)
+  // pty.list is [] and every other pty.* says "terminals need the TermPocket app".
+  let hub = null;
+  const pty = createPtyFacade({
+    svc,
+    registry,
+    log: log.child('pty'),
+    windowName: (windowId) => hub?.windows().find((w) => w.windowId === windowId)?.name ?? '',
+  });
+  hub = createVscodeHub({ log: log.child('vscode'), registry, pty, version: VERSION });
+  wireClipboard(hub);
 
   // ---- Devices, pairing and the relay (PROTOCOL.md §10.13–10.14) -------------------------------------
   // publicUrl as the user set it (config.json / TERMPOCKET_PUBLIC_URL), before any runtime change.

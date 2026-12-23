@@ -15,6 +15,8 @@
 //                'closed' ({code, reason}: every socket close, after 'down'; also kept as conn.lastClose) ·
 //                'unauthorized' ({reason: 'not paired'|'bad token'|'revoked'|'legacy off'}) ·
 //                'binary' (ArrayBuffer) · 'evt' (name, payload)
+// has(feature) reads info.features (e.g. 'pty2'). The liveness probe stays pty.list: the engine
+// answers it from its own cache, even while the terminal host reconnects.
 
 export class Emitter {
   #handlers = new Map();
@@ -202,6 +204,15 @@ export class Conn extends Emitter {
   }
 
   get online() { return this.status === STATUS.ONLINE; }
+
+  /**
+   * True when the PC advertises `feature` (auth result `features`, kept current by
+   * features.changed): e.g. has('pty2') while the app's terminal host speaks terminals v2.
+   */
+  has(feature) {
+    const f = this.info && Array.isArray(this.info.features) ? this.info.features : null;
+    return !!f && typeof feature === 'string' && f.includes(feature);
+  }
 
   /** Start connecting (no-op if already running). */
   start() {

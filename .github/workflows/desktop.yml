@@ -3,18 +3,30 @@ name: Desktop
 # TermPocket (apps/desktop, Tauri 2): one program that hosts the TermPocket engine (the Node agent,
 # bundled with its own Node runtime) and opens VS Code-like editor windows.
 #
-# Per OS / architecture: cargo fmt, stage the web workbench (dist/) and the bundled engine
-# (resources/engine/: node, agent + production node_modules, web/), an engine smoke test with the
-# macOS PTY gate, clippy -D warnings, the Rust unit tests, then the installer as an artifact:
+# Per OS / architecture: cargo fmt, build termpocket-ptyd (the terminal host, crates/ptyd, profile
+# release-ptyd with panic=unwind), stage it (resources/ptyd/) and smoke-test it (v1 and v2 handshakes, a
+# shell, Ctrl+C, it outlives its launcher), stage the web workbench (dist/) and the bundled engine
+# (resources/engine/: node, agent + production node_modules, web/), an engine smoke test (the engine has
+# no terminals of its own since M5: pty.list is [] and pty.create fails with E_NOSVC without the app's
+# services) with the node-pty gate of the Node fallback terminal host (agent/src/ptyhost.js), clippy
+# -D warnings, the Rust unit tests, then the installer as an artifact:
 #   Windows x64     NSIS installer (unsigned)
 #   macOS arm64     disk image (ad-hoc signed), cross-built on the Intel runner (see below)
 #   macOS x64       disk image (ad-hoc signed; Intel runner, allowed to fail)
 # One disk image per architecture: the bundled node binary and the node-pty prebuild are per-arch,
 # so there is no universal build while Node is bundled (until M7).
 #
+# No step builds the whole workspace with --release (no `cargo build --release --workspace`, no
+# `cargo test --release`): termpocket-ptyd has a compile_error! guard against the release profile (it
+# must be built with release-ptyd, which keeps panic=unwind). `tauri build` builds only the desktop
+# package, and the ptyd steps use --profile release-ptyd.
+#
 # The `services` job (Windows x64 and macOS x64, independent of `build`) builds the file services
-# alone (crates/tp-services, debug `tp-svc`), runs their unit tests and the Node conformance suite
-# (agent/test/conformance: engine /ws -> services pipe -> tp-services), plus the agent unit tests,
+# alone (crates/tp-services, debug `tp-svc`) and the terminal host (debug termpocket-ptyd), runs their
+# unit tests and the Node conformance suite (agent/test/conformance: engine /ws -> services pipe ->
+# tp-services -> termpocket-ptyd; TERMPOCKET_TEST_PTYD_BIN), on Windows the Task Scheduler breakaway
+# probe (does a ptyd launched from a scheduled task, as the app's logon task does, leave the task's job
+# object and survive /End; it reports the launch method), plus the agent unit tests,
 # the PWA static check and the extension tests on this branch. It also installs the relay's
 # dependencies: the relay tests (agent/test/relay*.test.mjs, relay-sync for its Upload/Get storage
 # /sync/v1) and the two-PC end-to-end tests start the real relay/server.js on 127.0.0.1:
@@ -157,15 +169,33 @@ jobs:
         working-directory: apps/desktop
         run: npm run stage
 
+      # The terminal host, before clippy and the tests: tauri-build checks resources/ptyd at compile time.
+      # Never the release profile (panic=abort): release-ptyd keeps panic=unwind (D1).
+      - name: Build termpocket-ptyd (release-ptyd, panic=unwind)
+        run: cargo build -p termpocket-ptyd --profile release-ptyd ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+
+      - name: Stage ptyd into apps/desktop/resources/ptyd
+        working-directory: apps/desktop
+        run: node scripts/stage-ptyd.mjs --arch ${{ matrix.arch }} --bin ../../target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release-ptyd/termpocket-ptyd${{ runner.os == 'Windows' && '.exe' || '' }}
+
+      # Temporary --home/--data only: v1 handshake, spawn, echo, Ctrl+C, kill; v2 snapshot; it outlives
+      # its launcher; shutdown.
+      - name: ptyd smoke test
+        if: ${{ !matrix.cross }}
+        working-directory: apps/desktop
+        timeout-minutes: 5
+        run: node scripts/smoke-ptyd.mjs
+
       - name: Stage the bundled engine into apps/desktop/resources/engine
         working-directory: apps/desktop
         run: npm run stage:resources -- --arch ${{ matrix.arch }}
 
       # Runs the staged engine (--managed) twice with a temporary TERMPOCKET_HOME: ready line, /healthz,
-      # /ws auth + machineId, pty.list, a terminal that survives the engine restart, exit on stdin EOF
-      # and SIGTERM. Includes the macOS PTY gate: on macOS a PTY failure is a warning in the job
-      # summary (the Mac build then ships as editor + client only until M5), not a failed build.
-      - name: Engine smoke test (and macOS PTY gate)
+      # /ws auth + machineId, no terminals without the app's services (pty.list [], pty.create E_NOSVC, no
+      # terminal host started), exit on stdin EOF and SIGTERM. The node-pty gate checks the Node fallback
+      # terminal host (bundled node + agent/src/ptyhost.js: spawn, echo, kill on its own test pipe); with
+      # --pty-gate auto a failure there is a warning on macOS (terminals then rely on termpocket-ptyd alone).
+      - name: Engine smoke test (and the node-pty gate)
         if: ${{ !matrix.cross }}
         working-directory: apps/desktop
         timeout-minutes: 10
@@ -297,12 +327,83 @@ jobs:
       - name: Services unit tests
         run: cargo test -p tp-services
 
+      # The terminal host (debug: panic=unwind) and the unit tests of tp-ipc and ptyd.
+      - name: Build termpocket-ptyd
+        run: cargo build -p termpocket-ptyd
+
+      - name: ptyd unit tests
+        run: cargo test -p tp-ipc -p termpocket-ptyd
+
       - name: Conformance (engine /ws -> svc pipe -> tp-services)
         working-directory: agent
         shell: bash
         env:
           TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/tp-svc${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_PTYD_BIN: ${{ github.workspace }}/target/debug/termpocket-ptyd${{ runner.os == 'Windows' && '.exe' || '' }}
         run: npm run test:conformance
+
+      # Windows only (rust-host map §10-1, m5 spec §12): the app starts at logon from a Task Scheduler task,
+      # whose job object would end every terminal when the task ends. tp-svc --launch-probe launches ptyd the
+      # way the app does and writes {"inJob","method","pid"}. Fails when the method is `child` or the ptyd
+      # did not survive /End; only warns when the task does not start (no interactive logon on the runner).
+      - name: Task Scheduler breakaway probe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'tp-launch-probe'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $svc = Join-Path $env:GITHUB_WORKSPACE 'target\debug\tp-svc.exe'
+          $ptyd = Join-Path $env:GITHUB_WORKSPACE 'target\debug\termpocket-ptyd.exe'
+          if (-not (Test-Path $ptyd)) { cargo build -p termpocket-ptyd; if ($LASTEXITCODE -ne 0) { throw 'cargo build -p termpocket-ptyd failed' } }
+          $out = Join-Path $dir 'out.json'
+          $cmd = Join-Path $dir 'probe.cmd'
+          $log = Join-Path $dir 'probe.log'
+          Remove-Item -Force -ErrorAction SilentlyContinue $out, $log
+          Set-Content -Path $cmd -Encoding ascii -Value "@echo off`r`n`"$svc`" --launch-probe `"$ptyd`" `"$out`" > `"$log`" 2>&1"
+          $task = 'TermPocketCIProbe'
+          $failed = $false
+          $probePid = $null
+          $summary = @('### Task Scheduler breakaway probe', '')
+          try {
+            schtasks /Create /TN $task /TR "`"$cmd`"" /SC ONCE /ST 23:59 /F | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "schtasks /Create failed ($LASTEXITCODE)" }
+            schtasks /Run /TN $task | Out-Host
+            $deadline = (Get-Date).AddSeconds(30)
+            while (-not (Test-Path $out) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            Start-Sleep -Milliseconds 500
+            if (-not (Test-Path $out)) {
+              Write-Output '::warning::Task Scheduler breakaway probe: the task did not start within 30 s (no interactive logon on this runner?); not checked here'
+              $summary += 'The task did not start within 30 s: **not checked** on this runner (warning only).'
+              if (Test-Path $log) { Get-Content $log | Out-Host }
+            } else {
+              $r = Get-Content -Raw $out | ConvertFrom-Json
+              $probePid = [int]$r.pid
+              Write-Output "probe: method=$($r.method) inJob=$($r.inJob) pid=$probePid"
+              # A missing pid reads as 0, and Get-Process -Id 0 is the Idle process: never "survives".
+              if ($probePid -le 0) { $probePid = $null; throw "the probe wrote no ptyd pid: $(Get-Content -Raw $out)" }
+              schtasks /End /TN $task | Out-Host
+              Start-Sleep -Seconds 3
+              # Only the ptyd itself counts (a reused pid of another program does not).
+              $p = Get-Process -Id $probePid -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'termpocket-ptyd' }
+              $sameSession = if ($p) { $p.SessionId -eq (Get-Process -Id $PID).SessionId } else { 'n/a' }
+              $summary += "| method | inJob | survives /End | sameSession |"
+              $summary += "|---|---|---|---|"
+              $summary += "| $($r.method) | $($r.inJob) | $([bool]$p) | $sameSession |"
+              if ($r.method -eq 'child') { $failed = $true; Write-Output '::error::Task Scheduler breakaway probe: ptyd was launched as a plain child (method child)' }
+              if (-not $p) { $failed = $true; Write-Output "::error::Task Scheduler breakaway probe: ptyd (pid $probePid) did not survive schtasks /End" }
+            }
+          } catch {
+            $failed = $true
+            Write-Output "::error::Task Scheduler breakaway probe: $($_.Exception.Message)"
+          } finally {
+            if ($probePid) { Get-Process -Id $probePid -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'termpocket-ptyd' } | Stop-Process -Force -ErrorAction SilentlyContinue }
+            schtasks /Delete /TN $task /F 2>$null | Out-Null
+            $global:LASTEXITCODE = 0
+          }
+          if ($env:GITHUB_STEP_SUMMARY) { ($summary + '') | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8 }
+          if ($failed) { exit 1 }
+          exit 0
 
       # bash (-e) on both OSes: in pwsh only the last command's exit code would fail the step.
       - name: Relay syntax check

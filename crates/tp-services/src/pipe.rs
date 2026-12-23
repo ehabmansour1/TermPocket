@@ -2,13 +2,14 @@
 //!
 //! One JSON object per line. The handshake proves on both sides that the peer knows the secret
 //! the host handed to the engine; then the engine forwards calls and the services push events.
+//! The pipe (tp-ipc) is open to the current user and SYSTEM only.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -16,11 +17,12 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::auth::{client_proof, ct_eq, new_nonce, server_proof, valid_nonce};
 use crate::error::{SvcError, SvcResult};
-use crate::ptylinks::{valid_pty_id, PtyLinks};
+use crate::ptysess::Responder;
 use crate::rpc;
 use crate::svccore::{to_line, touch_recent, Caller, Core};
 use crate::util::{is_id_byte, lock, str_of};
-use crate::workspace::valid_ws;
+
+pub(crate) use tp_ipc::pipe::{bind, Listener};
 
 /// The whole handshake must finish within this time.
 const HANDSHAKE: Duration = Duration::from_secs(5);
@@ -30,139 +32,33 @@ const PRE_AUTH_CAP: usize = 4096;
 const LINE_CAP: usize = 24 * 1024 * 1024;
 /// At most this many calls run at once per link.
 const MAX_INFLIGHT: usize = 64;
-/// The features of the `ready` line.
+/// The features of the `ready` line (plus `pty2` while the terminal host is termpocket-ptyd).
 const FEATURES: [&str; 6] = ["fs", "git", "workspace", "state", "buffer", "sync"];
-/// A client id is at most this long.
-const CLIENT_ID_MAX: usize = 32;
-/// A `pty.attention` op lists at most this many terminals.
-const ATTENTION_MAX: usize = 1000;
+/// A client id is at most this long: a phone ("c12") or a VS Code window's pseudo client
+/// `vs:<windowId>` (a UUID; the engine caps window ids at 200 characters), never cut.
+const CLIENT_ID_MAX: usize = 256;
+/// After a failed accept, the next one waits this long.
+const ACCEPT_RETRY: Duration = Duration::from_millis(250);
+/// The engine's pre-M5 `pty.link` / `pty.unlink` / `pty.live` / `pty.attention` ops were
+/// reported once.
+static OLD_PTY_OPS: AtomicBool = AtomicBool::new(false);
 
 /// Per client of a link: (calls in flight, the client closed meanwhile).
 type ClientCalls = HashMap<String, (usize, bool)>;
 
-#[cfg(windows)]
-type PipeServer = tokio::net::windows::named_pipe::NamedPipeServer;
-
-/// The listening pipe: the instance that waits for the next client.
-#[cfg(windows)]
-pub struct Listener {
-    name: String,
-    server: PipeServer,
-}
-
-/// The listening socket.
-#[cfg(unix)]
-pub struct Listener {
-    inner: tokio::net::UnixListener,
-}
-
-/// Creates the first pipe instance (must run inside the runtime, under `rt.enter()`). Fails when
-/// another process holds the name.
-#[cfg(windows)]
-pub fn bind(name: &str) -> Result<Listener, String> {
-    use tokio::net::windows::named_pipe::ServerOptions;
-
-    let mut options = ServerOptions::new();
-    options.first_pipe_instance(true);
-    options.reject_remote_clients(true);
-    let server = match options.create(name) {
-        Ok(server) => server,
-        Err(e) => return Err(format!("the services pipe is in use: {e}")),
-    };
-    Ok(Listener {
-        name: name.to_string(),
-        server,
-    })
-}
-
-/// Binds the socket (0600). A stale socket file is removed; a live one means another host.
-#[cfg(unix)]
-pub fn bind(name: &str) -> Result<Listener, String> {
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::{UnixListener, UnixStream};
-
-    let path = std::path::Path::new(name);
-    if std::fs::symlink_metadata(path).is_ok() {
-        if UnixStream::connect(path).is_ok() {
-            return Err(format!("the services pipe is in use: {name}"));
-        }
-        if let Err(e) = std::fs::remove_file(path) {
-            return Err(format!("could not remove the stale socket {name}: {e}"));
-        }
-    }
-    let listener = match UnixListener::bind(path) {
-        Ok(listener) => listener,
-        Err(e) => return Err(format!("could not listen on {name}: {e}")),
-    };
-    let private = std::fs::Permissions::from_mode(0o600);
-    if let Err(e) = std::fs::set_permissions(path, private) {
-        return Err(format!("could not protect {name}: {e}"));
-    }
-    if let Err(e) = listener.set_nonblocking(true) {
-        return Err(format!("could not listen on {name}: {e}"));
-    }
-    match tokio::net::UnixListener::from_std(listener) {
-        Ok(inner) => Ok(Listener { inner }),
-        Err(e) => Err(format!("could not listen on {name}: {e}")),
-    }
-}
-
-/// Accepts clients until the runtime shuts down. The next instance is created before the
-/// connected one is served, so a client never finds the name missing.
-#[cfg(windows)]
-pub async fn accept_loop(core: Arc<Core>, listener: Listener, secret: Arc<String>) {
-    let Listener { name, mut server } = listener;
-    loop {
-        let connected = server.connect().await;
-        let Some(next) = next_instance(&core, &name).await else {
-            return;
-        };
-        let current = std::mem::replace(&mut server, next);
-        match connected {
-            Ok(()) => {
-                tokio::spawn(serve(Arc::clone(&core), current, Arc::clone(&secret)));
-            }
-            Err(e) => {
-                core.log(&format!("a pipe client could not connect: {e}"));
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    }
-}
-
-/// A new pipe instance; retried every second while the services run.
-#[cfg(windows)]
-async fn next_instance(core: &Core, name: &str) -> Option<PipeServer> {
-    use tokio::net::windows::named_pipe::ServerOptions;
-
-    loop {
-        let mut options = ServerOptions::new();
-        options.reject_remote_clients(true);
-        match options.create(name) {
-            Ok(server) => return Some(server),
-            Err(e) => core.log(&format!("could not create a pipe instance: {e}")),
-        }
-        if core.is_stopping() {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
 /// Accepts clients until the runtime shuts down.
-#[cfg(unix)]
-pub async fn accept_loop(core: Arc<Core>, listener: Listener, secret: Arc<String>) {
+pub async fn accept_loop(core: Arc<Core>, mut listener: Listener, secret: Arc<String>) {
     loop {
-        match listener.inner.accept().await {
-            Ok((stream, _)) => {
+        match listener.accept().await {
+            Ok(stream) => {
                 tokio::spawn(serve(Arc::clone(&core), stream, Arc::clone(&secret)));
             }
             Err(e) => {
-                core.log(&format!("a pipe client could not connect: {e}"));
+                core.log(&e);
                 if core.is_stopping() {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(ACCEPT_RETRY).await;
             }
         }
     }
@@ -186,11 +82,17 @@ where
         return;
     }
     let (tx, rx) = unbounded_channel::<String>();
+    let shown = host_view(&core);
     if let Some(line) = ready_line(&core) {
         let _ = tx.send(line);
     }
     tokio::spawn(write_loop(write_half, rx));
     let link = core.add_link(tx.clone());
+    // A terminal host that changed before the link was registered was announced without it.
+    let changed = host_view(&core) != shown;
+    if let Some(line) = features_line(&core).filter(|_| changed) {
+        let _ = tx.send(line);
+    }
     crate::syncnet::attach(&core, link, tx.clone());
     core.log(&format!("engine link {link} connected"));
     let ctx = LinkCtx {
@@ -204,6 +106,7 @@ where
     if core.remove_link(link) {
         touch_recent(&core);
     }
+    crate::ptysess::on_link_closed(&core, link);
     core.log(&format!("engine link {link} closed"));
 }
 
@@ -297,15 +200,53 @@ where
 }
 
 fn ready_line(core: &Core) -> Option<String> {
-    let pty_ws = lock(&core.ptylinks).snapshot();
     let frame = json!({
         "t": "ready",
         "protocol": 1,
         "version": core.version,
-        "features": FEATURES,
-        "ptyWs": pty_ws,
+        "features": features(core),
+        "pty": pty_info(core),
     });
     to_line(&frame)
+}
+
+/// The features of the `ready` and `features` lines.
+fn features(core: &Core) -> Vec<&'static str> {
+    let mut all = FEATURES.to_vec();
+    if core.host.pty2() {
+        all.push("pty2");
+    }
+    all
+}
+
+/// The terminal host as the engine shows it: `{mode, pid, version, startedAt}`.
+fn pty_info(core: &Core) -> Value {
+    let status = core.host.status();
+    let pid = (status.pid > 0).then_some(status.pid);
+    let started = (status.started_at > 0).then_some(status.started_at);
+    let version = (!status.version.is_empty()).then_some(status.version);
+    json!({"mode": status.mode, "pid": pid, "version": version, "startedAt": started})
+}
+
+/// Tells every engine link that the features or the terminal host changed
+/// (`{"t":"features","features","pty"}`); nothing when the line would repeat the last one.
+pub(crate) fn announce(core: &Core) {
+    let Some(line) = features_line(core) else {
+        return;
+    };
+    if core.host.mark_announced(&line) {
+        core.broadcast_line(&line);
+    }
+}
+
+fn features_line(core: &Core) -> Option<String> {
+    let frame = json!({"t": "features", "features": features(core), "pty": pty_info(core)});
+    to_line(&frame)
+}
+
+/// The features and the terminal host as an engine is told them.
+fn host_view(core: &Core) -> (Vec<&'static str>, Value) {
+    (features(core), pty_info(core))
 }
 
 /// One authenticated link.
@@ -349,7 +290,8 @@ fn on_message(ctx: &LinkCtx, msg: &Value) {
         "call" => on_call(ctx, msg),
         "client.closed" => on_client_closed(ctx, msg),
         "engine" => on_engine(&ctx.core, msg),
-        "pty.link" | "pty.unlink" | "pty.live" | "pty.attention" => on_pty(&ctx.core, msg),
+        "pty.mirror" => on_mirror(&ctx.core, msg),
+        "pty.link" | "pty.unlink" | "pty.live" | "pty.attention" => on_old_pty_op(&ctx.core),
         "net.res" => crate::syncnet::on_response(&ctx.core, msg),
         "sync.net" => crate::syncnet::on_state(&ctx.core, msg),
         "sync.push" => crate::syncstore::on_push(&ctx.core, msg),
@@ -360,6 +302,9 @@ fn on_message(ctx: &LinkCtx, msg: &Value) {
 /// Runs a call on the blocking pool; more than [`MAX_INFLIGHT`] at once → E_BUSY.
 fn on_call(ctx: &LinkCtx, msg: &Value) {
     let id = msg.get("id").cloned().unwrap_or_default();
+    if on_inline_call(ctx, msg, &id) {
+        return;
+    }
     if ctx.inflight.load(Ordering::SeqCst) >= MAX_INFLIGHT {
         let busy = SvcError::new("E_BUSY", "too many requests");
         send(&ctx.tx, &response(&id, Err(busy)));
@@ -386,6 +331,21 @@ fn on_call(ctx: &LinkCtx, msg: &Value) {
         let result = joined.unwrap_or_else(|_| Err(internal_error()));
         send(&tx, &response(&id, result));
     });
+}
+
+/// The `pty.*` calls that run in order on this task (§7.1): no E_BUSY, no room, no wait for the
+/// terminal host. True when `msg` was one of them.
+fn on_inline_call(ctx: &LinkCtx, msg: &Value, id: &Value) -> bool {
+    let m = str_of(msg, "m");
+    if !m.starts_with("pty.") {
+        return false;
+    }
+    let empty = Value::Object(Map::new());
+    let p = msg.get("p").filter(|p| p.is_object()).unwrap_or(&empty);
+    let client = msg.get("client").cloned().unwrap_or_default();
+    let caller = caller_from(&ctx.core, ctx.link, &client);
+    let out = Responder::link(id.clone(), ctx.tx.clone());
+    crate::ptyrpc::inline(&ctx.core, m, p, &caller, out)
 }
 
 /// Counts a call of client `who` as in flight.
@@ -431,6 +391,11 @@ fn internal_error() -> SvcError {
     SvcError::new("E_IO", "internal error")
 }
 
+/// The `res` line of request `id`.
+pub(crate) fn response_line(id: &Value, result: SvcResult) -> Option<String> {
+    to_line(&response(id, result))
+}
+
 fn response(id: &Value, result: SvcResult) -> Value {
     match result {
         Ok(r) => json!({"t": "res", "id": id, "ok": true, "r": r}),
@@ -468,9 +433,10 @@ fn on_client_closed(ctx: &LinkCtx, msg: &Value) {
     if removed {
         touch_recent(&ctx.core);
     }
+    crate::ptysess::on_client_closed(&ctx.core, ctx.link, &id);
 }
 
-/// The engine's client id ("c12"), cut to [`CLIENT_ID_MAX`] characters.
+/// The engine's client id ("c12", "vs:<windowId>"), cut to [`CLIENT_ID_MAX`] characters.
 fn client_id(client: &Value) -> String {
     str_of(client, "id").chars().take(CLIENT_ID_MAX).collect()
 }
@@ -479,78 +445,19 @@ fn on_engine(core: &Core, msg: &Value) {
     core.set_engine(str_of(msg, "hostname"), str_of(msg, "machineId"));
 }
 
-/// `pty.link`, `pty.unlink`, `pty.live` and `pty.attention`, applied in order (they are rare and
-/// small). A change of the links or of the attention set is a presence change for Recent.
-fn on_pty(core: &Arc<Core>, msg: &Value) {
-    let saved = {
-        let mut links = lock(&core.ptylinks);
-        match str_of(msg, "op") {
-            "pty.link" => pty_link(&mut links, msg),
-            "pty.unlink" => links.unlink(str_of(msg, "id")),
-            "pty.live" => pty_live(&mut links, msg),
-            "pty.attention" => Ok(pty_attention(&mut links, msg)),
-            _ => Ok(false),
-        }
-    };
-    let changed = match saved {
-        Ok(changed) => changed,
-        // Only a change is saved: it happened in memory even though the file was not written.
-        Err(line) => {
-            core.log(&line);
-            true
-        }
-    };
-    if changed {
-        touch_recent(core);
-    }
+/// `pty.mirror {id, windowId|null}`: the VS Code window that mirrors a terminal.
+fn on_mirror(core: &Arc<Core>, msg: &Value) {
+    let window = msg.get("windowId").and_then(Value::as_str);
+    let window = window.filter(|w| !w.is_empty());
+    crate::ptysess::mirror(core, str_of(msg, "id"), window);
 }
 
-fn pty_link(links: &mut PtyLinks, msg: &Value) -> Result<bool, String> {
-    let id = str_of(msg, "id");
-    let ws = str_of(msg, "ws");
-    let created_at = msg.get("createdAt").and_then(Value::as_u64);
-    let Some(created_at) = created_at else {
-        return Ok(false);
-    };
-    if !valid_pty_id(id) || !valid_ws(ws) {
-        return Ok(false);
+/// The services keep the terminals' workspaces and attention themselves now: the old engine ops
+/// are ignored (reported once).
+fn on_old_pty_op(core: &Core) {
+    if !OLD_PTY_OPS.swap(true, Ordering::Relaxed) {
+        core.log("debug: ignoring the engine's old pty link ops");
     }
-    links.link(id, ws, created_at)
-}
-
-/// The complete set of terminals that need attention: an array of at most [`ATTENTION_MAX`]
-/// valid pty ids, else the op is ignored. True when the set changed.
-fn pty_attention(links: &mut PtyLinks, msg: &Value) -> bool {
-    let Some(list) = msg.get("ids").and_then(Value::as_array) else {
-        return false;
-    };
-    if list.len() > ATTENTION_MAX {
-        return false;
-    }
-    let mut ids = Vec::with_capacity(list.len());
-    for item in list {
-        match item.as_str() {
-            Some(id) if valid_pty_id(id) => ids.push(id.to_string()),
-            _ => return false,
-        }
-    }
-    links.set_attention(ids)
-}
-
-/// The engine's live terminals; ignored unless `sessions` is an array.
-fn pty_live(links: &mut PtyLinks, msg: &Value) -> Result<bool, String> {
-    let Some(sessions) = msg.get("sessions").and_then(Value::as_array) else {
-        return Ok(false);
-    };
-    let mut live = Vec::with_capacity(sessions.len());
-    for session in sessions {
-        let id = str_of(session, "id");
-        let created_at = session.get("createdAt").and_then(Value::as_u64);
-        if let Some(at) = created_at {
-            live.push((id.to_string(), at));
-        }
-    }
-    links.retain_live(&live)
 }
 
 /// The caller of a forwarded call, from the engine's `client`.
@@ -606,6 +513,7 @@ fn device_name(core: &Core, client: &Value, via: &str, local: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ptyhost::Status;
     use crate::svccore::{test_core, test_pipe_name};
     use tokio::io::{ReadHalf, WriteHalf};
 
@@ -697,7 +605,9 @@ mod tests {
             assert_eq!(ready["protocol"], 1);
             assert_eq!(ready["features"], json!(FEATURES));
             assert_eq!(ready["features"][5], "sync");
-            assert_eq!(ready["ptyWs"], json!({}));
+            assert!(ready.get("ptyWs").is_none());
+            assert_eq!(ready["pty"]["mode"], "none");
+            assert!(ready["pty"]["pid"].is_null());
             let client = json!({"id": "c1", "via": "direct", "local": true});
             let call = json!({"op": "call", "id": 1, "m": "fs.roots", "p": {}, "client": client});
             put(&mut w, &call).await;
@@ -720,8 +630,20 @@ mod tests {
             let call = json!({"op": "call", "id": 2, "m": "no.such", "client": client});
             put(&mut w, &call).await;
             next(&mut r).await.unwrap();
-            assert_eq!(lock(&core.ptylinks).live_count(ws), 1);
+            // The old link ops are ignored: the services link terminals themselves.
+            assert_eq!(lock(&core.ptylinks).live_count(ws), 0);
             assert_eq!(core.engine_host(), "PC-1");
+            // An inline terminal call answers in order, even with no terminal host.
+            let p = json!({"id": "p9", "d": "x"});
+            let call = json!({"op": "call", "id": 3, "m": "pty.input", "p": p, "client": client});
+            put(&mut w, &call).await;
+            let res = next(&mut r).await.unwrap();
+            assert_eq!(res["id"], 3);
+            assert_eq!(res["e"], "no such session: p9");
+            let call = json!({"op": "call", "id": 4, "m": "pty.list", "client": client});
+            put(&mut w, &call).await;
+            let res = next(&mut r).await.unwrap();
+            assert_eq!(res["r"], json!([]));
         });
         cleanup(&name, &base);
     }
@@ -810,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn attention_and_presence_changes_reach_recent() {
+    fn old_pty_ops_are_ignored_and_leaving_a_room_reaches_recent() {
         let (core, base) = test_core("pipe-attention");
         let ws = "0123456789abcdef";
         let (tx, mut rx) = unbounded_channel::<String>();
@@ -824,33 +746,11 @@ mod tests {
         };
         let linked = json!({"op": "pty.link", "id": "p1", "ws": ws, "createdAt": 5});
         on_message(&ctx, &linked);
-        assert_eq!(presence_pushes(&mut rx, true), 1);
         let ids = json!({"op": "pty.attention", "ids": ["p1", "p7"]});
         on_message(&ctx, &ids);
-        assert_eq!(lock(&core.ptylinks).attention_count(ws), 1);
-        assert_eq!(presence_pushes(&mut rx, true), 1);
-        // The same set again, or a malformed one, changes nothing.
-        on_message(&ctx, &ids);
-        let bad = [
-            json!({"op": "pty.attention", "ids": "p1"}),
-            json!({"op": "pty.attention", "ids": ["p1", "bad id"]}),
-            json!({"op": "pty.attention", "ids": ["p1", 3]}),
-            json!({"op": "pty.attention"}),
-        ];
-        for op in &bad {
-            on_message(&ctx, op);
-        }
-        let many: Vec<String> = (0..=ATTENTION_MAX).map(|i| format!("p{i}")).collect();
-        let too_many = json!({"op": "pty.attention", "ids": many});
-        on_message(&ctx, &too_many);
-        assert_eq!(lock(&core.ptylinks).attention_count(ws), 1);
-        std::thread::sleep(Duration::from_millis(1300));
-        assert_eq!(presence_pushes(&mut rx, false), 0);
-        let none = json!({"op": "pty.attention", "ids": []});
-        on_message(&ctx, &none);
+        assert_eq!(lock(&core.ptylinks).live_count(ws), 0);
         assert_eq!(lock(&core.ptylinks).attention_count(ws), 0);
-        assert_eq!(presence_pushes(&mut rx, true), 1);
-        // A client that leaves its room is a presence change too.
+        // A client that leaves its room is a presence change.
         lock(&core.rooms).join(ws, &Caller::test(link, "c1"));
         let closed = json!({"op": "client.closed", "client": {"id": "c1"}});
         on_message(&ctx, &closed);
@@ -859,6 +759,49 @@ mod tests {
         on_message(&ctx, &closed);
         std::thread::sleep(Duration::from_millis(1300));
         assert_eq!(presence_pushes(&mut rx, false), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn status(mode: &'static str, version: &str, pid: u64) -> Status {
+        Status {
+            mode,
+            version: version.to_string(),
+            pid,
+            started_at: 7,
+        }
+    }
+
+    fn features_of(rx: &mut UnboundedReceiver<String>) -> Value {
+        let line: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(line["t"], "features");
+        line
+    }
+
+    #[test]
+    fn the_features_line_follows_the_terminal_host() {
+        let (core, base) = test_core("pipe-features");
+        let (tx, mut rx) = unbounded_channel::<String>();
+        core.add_link(tx);
+        let (host, _lines) = unbounded_channel::<String>();
+        core.host.connect(host.clone(), status("ptyd", "2.0.0", 42));
+        announce(&core);
+        let line = features_of(&mut rx);
+        assert_eq!(line["features"][6], "pty2");
+        let pty = json!({"mode": "ptyd", "pid": 42, "version": "2.0.0", "startedAt": 7});
+        assert_eq!(line["pty"], pty);
+        // Nothing changed: nothing is sent.
+        announce(&core);
+        assert!(rx.try_recv().is_err());
+        let ready: Value = serde_json::from_str(&ready_line(&core).unwrap()).unwrap();
+        assert_eq!(ready["features"][6], "pty2");
+        assert_eq!(ready["pty"], pty);
+        // The Node host (basic mode): no pty2.
+        core.host.connect(host, status("node", "1.0.0", 43));
+        announce(&core);
+        let line = features_of(&mut rx);
+        assert_eq!(line["features"], json!(FEATURES));
+        assert_eq!(line["pty"]["mode"], "node");
+        assert_eq!(line["pty"]["pid"], 43);
         let _ = std::fs::remove_dir_all(&base);
     }
 

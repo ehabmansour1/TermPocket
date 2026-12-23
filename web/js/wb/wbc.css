@@ -492,3 +492,20 @@
 @media (prefers-reduced-motion: reduce) {
   .wbc-scm-sync-line.busy::before { animation: none; }
 }
+
+/* ------------------------------------------------------------------ M5: terminals v2 in the panel */
+
+/* "(ended by restart 09:12)": a terminal that waits for Restart */
+.wbc-term-tab .wbc-term-desc.dormant { color: var(--wbc-warn); }
+/* The panel hides the terminal view's header: its size chip ("Size set by LAPTOP-B · Fit here") and
+   the "Restarted …" note float at the top right of the terminal instead. */
+.wbc-term-pane .term-float:not([hidden]) {
+  display: flex; align-items: center; gap: 8px; position: absolute; top: 4px; right: 18px; z-index: 6;
+  max-width: calc(100% - 40px); padding: 2px 8px; border-radius: 2px;
+  background: rgba(37, 37, 38, 0.92); border: 1px solid var(--wbc-border); color: var(--wbc-fg-dim);
+  font: 12px var(--wbc-font, 'Segoe UI', sans-serif); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.wbc-term-pane .term-float .term-size-chip { margin-left: 0; color: var(--wbc-fg-dim); }
+.wbc-term-pane .term-float .term-size-chip::before { content: none; }
+.wbc-term-pane .term-float .term-size-fit { color: #4daafc; }
+.wbc-term-pane .term-float .term-sub-note { color: #89d185; }

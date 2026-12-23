@@ -1,5 +1,7 @@
-// Core agent tests: HTTP, auth, rate limit, RPC, PTY sessions and the VS Code hub (with a fake
-// extension). System / screen handler sets are fakes — these tests never touch the real desktop.
+// Core agent tests: HTTP, auth, rate limit, RPC, the terminals of an engine without the app (D23) and the
+// VS Code hub (with a fake extension). System / screen handler sets are fakes — these tests never touch the
+// real desktop. Terminals themselves live in the app's terminal host since M5: the facade with a fake
+// services pipe is tested in ptyfacade.test.mjs, the real stack in conformance/70-pty and 73-pty2.
 //
 // Run with: npm test   (node --test test/)
 
@@ -14,12 +16,11 @@ import { WebSocket } from 'ws';
 import { loadConfig, getConfigPath, envValue, applyLegacyEnv, getLegacyConfigDir, migrateLegacyConfigDir } from '../src/config.js';
 import crypto from 'node:crypto';
 import { createAgentServer, createPhoneRegistry, VERSION, tokenMatches, remoteIpOf, rateLimitKey, createHostPolicy, DESKTOP_APP_ORIGINS, parseHostHeader, agentProof, extensionProof } from '../src/server.js';
-import { createPtyManager } from '../src/pty.js';
+import { createPtyFacade, PTY_NEEDS_APP } from '../src/ptyFacade.js';
 import { createVscodeHub } from '../src/vscodeHub.js';
 import { makeConn, parseFrame } from '../src/rpc.js';
 
 const quietLog = { info() {}, warn() {}, error() {}, debug() {} };
-const TEST_SHELL = process.platform === 'win32' ? 'cmd.exe' : 'sh';
 
 // ------------------------------------------------------------------------------------------------
 // Test client: a minimal RPC peer that records everything it receives.
@@ -46,7 +47,7 @@ class Peer {
         const p = this.pending.get(msg.id);
         if (p) {
           this.pending.delete(msg.id);
-          msg.ok ? p.resolve(msg.r) : p.reject(new Error(msg.e));
+          msg.ok ? p.resolve(msg.r) : p.reject(Object.assign(new Error(msg.e), msg.code ? { code: msg.code } : {}));
         }
       } else if (msg.t === 'evt') {
         this.events.push(msg);
@@ -270,10 +271,10 @@ before(async () => {
   fs.writeFileSync(path.join(tmp, 'secret.txt'), 'TOP-SECRET');
 
   config = loadConfig({ env: { ...process.env, TERMPOCKET_HOME: home, TERMPOCKET_PORT: '0', TERMPOCKET_HOST: '127.0.0.1' } });
-  config.defaultShell = TEST_SHELL;
 
   const registry = createPhoneRegistry();
-  pty = createPtyManager({ config, log: quietLog, registry });
+  // No services pipe (a standalone engine): no terminals (D23).
+  pty = createPtyFacade({ svc: null, registry, log: quietLog });
   hub = createVscodeHub({ log: quietLog, registry, pty, version: VERSION, callTimeoutMs: 400 });
   const { system, screen } = makeFakeSets();
   server = createAgentServer({
@@ -293,7 +294,6 @@ after(async () => {
   await server?.close();
   await hub?.dispose();
   await pty?.dispose();
-  await delay(200); // let ConPTY processes exit before removing the temp dir
   try {
     fs.rmSync(tmp, { recursive: true, force: true });
   } catch {
@@ -651,101 +651,34 @@ describe('auth', () => {
 });
 
 // ------------------------------------------------------------------------------------------------
-// PTY sessions
+// Terminals without the app (D23): the engine has no PTY of its own since M5
 // ------------------------------------------------------------------------------------------------
 
-describe('pty', () => {
-  test('create → attach → input → output → resize → rename → kill', async () => {
+describe('pty without the app', () => {
+  test('pty.list is [] and every other pty.* fails with E_NOSVC "terminals need the TermPocket app"', async () => {
     const { phone } = await authedPhone();
-    const { phone: watcher } = await authedPhone(); // not attached: must not get pty.data
-
-    const s = await phone.request('pty.create', { cols: 80, rows: 24, cwd: tmp, title: 'Test shell' });
-    assert.match(s.id, /^p\d+$/);
-    assert.equal(s.title, 'Test shell');
-    assert.equal(s.shell, TEST_SHELL);
-    assert.equal(s.cwd, path.resolve(tmp));
-    assert.equal(s.cols, 80);
-    assert.equal(s.rows, 24);
-    assert.equal(s.exited, false);
-    assert.equal(s.exitCode, null);
-    assert.equal(s.mirror, null);
-    assert.ok(Number.isInteger(s.pid) && s.pid > 0, `pid ${s.pid}`); // ConPTY reports it asynchronously
-    await phone.waitFor('pty.changed', (p) => p.sessions.some((x) => x.id === s.id));
-
-    const list = await phone.request('pty.list');
-    assert.ok(list.some((x) => x.id === s.id));
-
-    const att = await phone.request('pty.attach', { id: s.id });
-    assert.equal(att.session.id, s.id);
-    assert.equal(typeof att.buffer, 'string');
-
-    // `echo h^i` prints "hi" while the echoed command line shows "h^i".
-    await phone.request('pty.input', { id: s.id, d: 'echo h^i\r' });
-    await phone.waitForOutput('pty.data', 'id', s.id, /hi/);
-
-    // Re-attach: scrollback contains the output.
-    const att2 = await phone.request('pty.attach', { id: s.id });
-    assert.match(att2.buffer, /hi/);
-
-    await phone.request('pty.resize', { id: s.id, cols: 100, rows: 40 });
-    await phone.waitFor('pty.changed', (p) => p.sessions.some((x) => x.id === s.id && x.cols === 100 && x.rows === 40));
-
-    await phone.request('pty.rename', { id: s.id, title: 'Renamed' });
-    await watcher.waitFor('pty.changed', (p) => p.sessions.some((x) => x.id === s.id && x.title === 'Renamed'));
-
-    await phone.request('pty.detach', { id: s.id });
-    await phone.request('pty.kill', { id: s.id });
-    const exitEvt = await watcher.waitFor('pty.exit', (p) => p.id === s.id);
-    assert.ok('exitCode' in exitEvt.p);
-    await watcher.waitFor('pty.changed', (p) => !p.sessions.some((x) => x.id === s.id));
-    assert.ok(!watcher.events.some((e) => e.ev === 'pty.data'), 'unattached client got pty.data');
-
-    await assert.rejects(phone.request('pty.input', { id: s.id, d: 'x' }), /no such session/);
-    await phone.close();
-    await watcher.close();
-  });
-
-  test('exited sessions stay listed until killed; bad params are rejected', async () => {
-    const { phone } = await authedPhone();
-    await assert.rejects(phone.request('pty.create', { cwd: path.join(tmp, 'does-not-exist') }), /cwd does not exist/);
+    assert.deepEqual(await phone.request('pty.list'), []);
+    assert.deepEqual(await phone.request('pty.list', { ws: '3f9a0c1d2e4b5a69' }), []);
+    for (const [m, p] of [
+      ['pty.create', { cols: 80, rows: 24 }],
+      ['pty.attach', { id: 'p1' }],
+      ['pty.input', { id: 'p1', d: 'x' }],
+      ['pty.resize', { id: 'p1', cols: 80, rows: 24 }],
+      ['pty.kill', { id: 'p1' }],
+      ['pty.rename', { id: 'p1', title: 'x' }],
+      ['pty.detach', { id: 'p1' }],
+      ['pty.assign', { id: 'p1', ws: null }],
+      ['pty.claimSize', { id: 'p1', cols: 80, rows: 24 }],
+      ['pty.setVisible', { id: 'p1', visible: false }],
+      ['pty.restore', { id: 'p1' }],
+      ['pty.procs', { id: 'p1' }],
+      ['pty.policy', {}],
+    ]) {
+      await assert.rejects(phone.request(m, p), (err) => err.message === PTY_NEEDS_APP && err.code === 'E_NOSVC', m);
+    }
+    // The mirror check comes first: an unknown window is reported as before.
     await assert.rejects(phone.request('pty.create', { vscodeWindowId: 'no-such-window' }), /vscode window not connected/);
-    await assert.rejects(phone.request('pty.attach', { id: 'p999' }), /no such session/);
-
-    const s = await phone.request('pty.create', { cwd: tmp });
-    await phone.request('pty.attach', { id: s.id });
-    await phone.request('pty.input', { id: s.id, d: 'exit 3\r' });
-    const ex = await phone.waitFor('pty.exit', (p) => p.id === s.id);
-    assert.equal(ex.p.exitCode, 3);
-    const after = await phone.request('pty.list');
-    const entry = after.find((x) => x.id === s.id);
-    assert.equal(entry.exited, true);
-    assert.equal(entry.exitCode, 3);
-    await assert.rejects(phone.request('pty.input', { id: s.id, d: 'x' }), /exited/);
-    await phone.request('pty.kill', { id: s.id });
-    assert.ok(!(await phone.request('pty.list')).some((x) => x.id === s.id));
     await phone.close();
-  });
-
-  test('scrollback is trimmed from the front to scrollbackBytes', async () => {
-    const registry = createPhoneRegistry();
-    let onData;
-    const fakeSpawn = () => ({
-      pid: 42,
-      onData: (cb) => (onData = cb),
-      onExit: () => {},
-      write() {},
-      resize() {},
-      kill() {},
-    });
-    const mgr = createPtyManager({ config: { ...config, scrollbackBytes: 1024 }, log: quietLog, registry, spawn: fakeSpawn });
-    const s = await mgr.methods['pty.create']({ cwd: tmp });
-    for (let i = 0; i < 100; i++) onData(`line ${String(i).padStart(3, '0')} ${'x'.repeat(40)}\r\n`);
-    onData('é'.repeat(300)); // multi-byte tail
-    const { buffer } = await mgr.methods['pty.attach']({ id: s.id }, null);
-    assert.ok(Buffer.byteLength(buffer, 'utf8') <= 1024);
-    assert.ok(buffer.endsWith('é'.repeat(300)));
-    assert.ok(!buffer.includes('line 000'));
-    await mgr.dispose();
   });
 });
 
@@ -826,68 +759,15 @@ describe('vscode hub', () => {
     await phone.close();
   });
 
-  test('mirrored terminal created from the phone', async () => {
-    const { phone } = await authedPhone();
+  test('pty.create from the extension without the app: the terminals error, no mirror.open', async () => {
     const { ext } = await fakeExtension('w-mirror');
     ext.requestHandler = async (m) => (m === 'mirror.open' ? { tid: 'vt1' } : null);
-
-    const s = await phone.request('pty.create', { cwd: tmp, vscodeWindowId: 'w-mirror', cols: 90, rows: 25 });
-    assert.deepEqual(s.mirror, { windowId: 'w-mirror' });
-    const open = await ext.waitFor('mirror.open');
-    assert.equal(open.p.session.id, s.id);
-    assert.deepEqual(open.p.session.mirror, { windowId: 'w-mirror' });
-    assert.equal(typeof open.p.buffer, 'string');
-
-    await phone.request('pty.attach', { id: s.id });
-    // Input typed in VS Code reaches the PTY; output goes to both VS Code and the attached phone.
-    ext.notify('mirror.input', { ptyId: s.id, d: 'echo mir^ror\r' });
-    await ext.waitForOutput('mirror.data', 'ptyId', s.id, /mirror/);
-    await phone.waitForOutput('pty.data', 'id', s.id, /mirror/);
-
-    ext.notify('mirror.resize', { ptyId: s.id, cols: 70, rows: 20 });
-    await phone.waitFor('pty.changed', (p) => p.sessions.some((x) => x.id === s.id && x.cols === 70 && x.rows === 20));
-
-    // Mirror events for sessions this window does not own are ignored.
-    ext.notify('mirror.closed', { ptyId: 'p99999' });
-
-    ext.notify('mirror.closed', { ptyId: s.id });
-    await phone.waitFor('pty.exit', (p) => p.id === s.id);
-    await phone.waitFor('pty.changed', (p) => !p.sessions.some((x) => x.id === s.id));
-    assert.ok(!(await phone.request('pty.list')).some((x) => x.id === s.id));
-    assert.ok(!ext.events.some((e) => e.ev === 'mirror.exit' && e.p.ptyId === s.id), 'no mirror.exit after mirror.closed');
-
+    await assert.rejects(ext.request('pty.create', { cwd: tmp, title: 'From VS Code' }), (err) => err.message === PTY_NEEDS_APP);
+    const r = await ext.request('mirror.rebind', { ptyIds: ['p1'] });
+    assert.deepEqual(r, { sessions: [{ ptyId: 'p1', ok: false, gone: true, e: 'no such session' }] });
+    await delay(50);
+    assert.ok(!ext.events.some((e) => e.ev === 'mirror.open'));
     await ext.close();
-    await phone.close();
-  });
-
-  test('mirrored terminal requested by the extension; window disconnect keeps the PTY', async () => {
-    const { phone } = await authedPhone();
-    const { ext } = await fakeExtension('w-ext');
-    ext.requestHandler = async (m) => (m === 'mirror.open' ? { tid: 'vt2' } : null);
-
-    const s = await ext.request('pty.create', { cwd: tmp, title: 'From VS Code', cols: 100, rows: 30 });
-    assert.equal(s.title, 'From VS Code');
-    assert.deepEqual(s.mirror, { windowId: 'w-ext' });
-    const open = await ext.waitFor('mirror.open');
-    assert.equal(open.p.session.id, s.id);
-
-    // Exit from the shell → mirror.exit to the window, pty.exit to phones.
-    const s2 = await ext.request('pty.create', { cwd: tmp });
-    await ext.waitFor('mirror.open', (p) => p.session.id === s2.id);
-    ext.notify('mirror.input', { ptyId: s2.id, d: 'exit 5\r' });
-    const mex = await ext.waitFor('mirror.exit', (p) => p.ptyId === s2.id);
-    assert.equal(mex.p.exitCode, 5);
-    await phone.waitFor('pty.exit', (p) => p.id === s2.id && p.exitCode === 5);
-    await phone.request('pty.kill', { id: s2.id });
-
-    await ext.close();
-    await phone.waitFor('pty.changed', (p) => p.sessions.some((x) => x.id === s.id && x.mirror === null && !x.exited));
-    // Still usable from the phone.
-    await phone.request('pty.attach', { id: s.id });
-    await phone.request('pty.input', { id: s.id, d: 'echo st^ill\r' });
-    await phone.waitForOutput('pty.data', 'id', s.id, /still/);
-    await phone.request('pty.kill', { id: s.id });
-    await phone.close();
   });
 });
 
@@ -915,7 +795,7 @@ function upgradeStatus(url, headers = {}) {
 /** A private server (own rate limiter) so lockout tests cannot affect the shared fixture. */
 async function privateServer(opts = {}) {
   const registry = createPhoneRegistry();
-  const mgr = createPtyManager({ config, log: quietLog, registry });
+  const mgr = createPtyFacade({ svc: null, registry, log: quietLog });
   const h = createVscodeHub({ log: quietLog, registry, pty: mgr, version: VERSION, callTimeoutMs: 400 });
   const srv = createAgentServer({ config, log: quietLog, registry, handlerSets: [mgr, h], webRoot: path.join(tmp, 'web'), authTimeoutMs: 2000, ...opts });
   const { port: p } = await srv.listen(0, '127.0.0.1');

@@ -2,8 +2,10 @@
 //!
 //! The desktop host runs them in-process ([`start`]) and hands the pipe name and secret to the
 //! engine ([`Services::handoff_line`]), which forwards its clients' `fs.*`, `git.*`,
-//! `workspace.*`, `state.*`, `buffer.*` and `sync.*` calls over that pipe. `tp-svc` runs them
-//! alone, for the conformance suite.
+//! `workspace.*`, `state.*`, `buffer.*`, `sync.*` and `pty.*` calls over that pipe. The terminals
+//! run in termpocket-ptyd (or, as a fallback, the engine's Node host); the services find or start
+//! it ([`Services::set_ptyd`]) and serve the engine's `pty.*` calls. `tp-svc` runs them alone,
+//! for the conformance suite.
 
 #![cfg_attr(
     not(test),
@@ -20,7 +22,11 @@ mod gitparse;
 mod params;
 mod pathsafe;
 mod pipe;
+mod ptyhost;
+mod ptylaunch;
 mod ptylinks;
+mod ptyrpc;
+mod ptysess;
 mod rooms;
 mod rpc;
 mod search;
@@ -52,6 +58,7 @@ use crate::pathsafe::{resolve, Access};
 use crate::svccore::{spawn_tick, to_line, Core};
 use crate::util::{lock, str_of};
 
+pub use crate::ptyhost::{EndCfg, PtyStatus, PtydConfig};
 pub use crate::svccore::LogFn;
 pub use crate::synckey::{code_from_stored, generate_stored, kid_from_stored, stored_from_code};
 
@@ -222,6 +229,29 @@ impl Services {
         syncstore::rotate_key(&self.inner.core, stored)
     }
 
+    /// Starts finding (or launching) the terminal host, and keeps it connected (§6.3). Call it
+    /// once, after [`start`]; until then every `pty.*` call fails with E_PTYHOST.
+    pub fn set_ptyd(&self, cfg: PtydConfig) -> Result<(), String> {
+        let rt = lock(&self.inner.rt);
+        let Some(rt) = rt.as_ref() else {
+            return Err("the services are stopped".to_string());
+        };
+        ptyhost::start(&self.inner.core, rt.handle(), cfg)
+    }
+
+    /// What the tray shows: the terminal host and the running and dormant terminals.
+    pub fn pty_status(&self) -> PtyStatus {
+        let core = &self.inner.core;
+        let status = core.host.status();
+        let (live, dormant) = ptysess::counts(core);
+        PtyStatus {
+            mode: status.mode,
+            version: status.version,
+            live,
+            dormant,
+        }
+    }
+
     /// Stops the watchers and the runtime (without blocking on it). Safe to call twice.
     pub fn shutdown(&self) {
         let rt = lock(&self.inner.rt).take();
@@ -237,6 +267,33 @@ impl Services {
         remove_socket(&self.inner.pipe);
         core.log("stopped");
     }
+}
+
+/// Ends every terminal (§6.10): each live termpocket-ptyd and a live Node terminal host get
+/// `shutdown`, then the saved terminals of hosts that are gone are deleted. Needs no running
+/// services. Returns "stopped" or "none".
+pub fn end_all_terminals(cfg: &EndCfg) -> Result<String, String> {
+    ptyhost::end_all(cfg)
+}
+
+/// `tp-svc --launch-probe`: starts `exe` the way the services start termpocket-ptyd (outside
+/// every job, §6.1), with its folders under `scratch` (never the real ones), and returns
+/// `{"inJob","method","pid"}`. The started process keeps running.
+pub fn launch_probe(exe: &Path, scratch: &Path) -> Result<Value, String> {
+    let home = scratch.join("home");
+    let data = scratch.join("data");
+    for dir in [&home, &data] {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            return Err(format!("could not create {}: {e}", util::display(dir)));
+        }
+    }
+    let mut args = vec!["--home".to_string(), util::display(&home)];
+    args.extend(["--data".to_string(), util::display(&data)]);
+    args.extend(["--log-dir".to_string(), util::display(&data.join("logs"))]);
+    let launched = ptylaunch::launch_detached(exe, &args, scratch)?;
+    let (pid, method) = (launched.pid, launched.method);
+    let found = json!({"inJob": launched.in_job, "method": method, "pid": pid});
+    Ok(found)
 }
 
 /// The git the services use and its version (`<path> (git version 2.47.1)`), for host.log.
@@ -300,6 +357,34 @@ mod tests {
     #[test]
     fn services_are_send_and_sync() {
         assert_send_sync::<Services>();
+    }
+
+    #[test]
+    fn terminals_without_a_host() {
+        let (cfg, base) = config("lib-pty");
+        let services = start(cfg).unwrap();
+        let status = services.pty_status();
+        assert_eq!(status.mode, "none");
+        assert_eq!((status.live, status.dormant), (0, 0));
+        // No exe and no fallback: the ensure finds nothing and retries later.
+        let ptyd = PtydConfig {
+            exe: None,
+            version: "2.0.0".to_string(),
+            config_dir: base.join("config"),
+            node_fallback: None,
+            plain_child: true,
+        };
+        services.set_ptyd(ptyd.clone()).unwrap();
+        assert!(services.set_ptyd(ptyd.clone()).is_err());
+        services.shutdown();
+        assert!(services.set_ptyd(ptyd).is_err());
+        let end = EndCfg {
+            config_dir: base.join("config"),
+            data_dir: base.join("data"),
+            log: None,
+        };
+        assert_eq!(end_all_terminals(&end).unwrap(), "none");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

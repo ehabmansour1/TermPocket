@@ -1,7 +1,9 @@
-// File services forwarder (PROTOCOL.md §10.5–10.12): the engine's client of the desktop host's services
-// pipe. The host (TermPocket.exe, crates/tp-services) runs workspaces, files, git, state and unsaved
-// buffers (and Upload/Get); the engine only forwards `workspace.* fs.* git.* state.* buffer.* sync.*` to it,
-// routes the events it sends back (`to:[clientId]` → only those sockets), and adds `ws` to `pty.*`.
+// Services forwarder (PROTOCOL.md §10.5–10.12, §10.17): the engine's client of the desktop host's services
+// pipe. The host (TermPocket.exe, crates/tp-services) runs workspaces, files, git, state and unsaved buffers
+// (and Upload/Get), and since M5 the terminals (`pty.*`, kept in its terminal host termpocket-ptyd); the engine
+// forwards `workspace.* fs.* git.* state.* buffer.* sync.* pty.*` to it and routes the events it sends back
+// (`to:[clientId]` → only those sockets; `vs:<windowId>` pseudo clients → the VS Code mirror plumbing of
+// ptyFacade.js). `pty.list` stays in the engine: ptyFacade.js answers it from its cache.
 //
 // The host hands the pipe name and a per-start secret to the engine as one JSON line on stdin (index.js);
 // they are never in the environment or on disk. Wire format: JSON lines.
@@ -9,15 +11,20 @@
 //   engine → host  {"op":"hello","nonce":cn}
 //   host → engine  {"t":"hello","nonce":sn,"proof":HMAC(secret,"termpocket-svc\n"+cn+"\n"+sn),"protocol":1,"pid"}
 //   engine → host  {"op":"auth","proof":HMAC(secret,"termpocket-svcclient\n"+sn+"\n"+cn)}
-//   host → engine  {"t":"ready","protocol":1,"version","features","ptyWs":{"p3":{"ws","createdAt"}}}
+//   host → engine  {"t":"ready","protocol":1,"version","features"}
 //   engine → host  {"id","op":"call","m","p","client":{id,via,name,device,local,deviceId}}
-//                  {"op":"engine"|"client.closed"|"pty.link"|"pty.unlink"|"pty.live"|"pty.attention",…}
+//                  {"op":"engine"|"client.closed"|"pty.mirror",…}
 //   host → engine  {"t":"res","id","ok","r"|"e","code"?,"data"?} · {"t":"evt","ev","p","to"?:[clientId]}
+//                  {"t":"features","features":[…]}  (the host's features changed, e.g. `pty2`)
+//
+// Ordering (D21): after a `res` line, the lines read after it are handled in a later macrotask (one queue of
+// lines per connection), so the promise continuations of that reply (the server writing it to the phone, the
+// facade sending mirror.open) run before any later event, e.g. `pty.data`, is routed.
 //
 // Upload/Get (M4, feature `sync`, PROTOCOL.md §10.15): the host may send `{"t":"net","id","req"}`, an HTTPS request
 // to the relay's /sync/v1 API that the engine makes for it (syncNet.js: allowlist, credential, queue); the engine
-// answers `{"op":"net.res","id","status","json"|"b64"|"e"}`. When the host advertises `sync` in `ready.features`
-// the engine reports `{"op":"sync.net",state,dev,epoch,limits,push}` after every ready and on every change, and
+// answers `{"op":"net.res","id","status","json"|"b64"|"e"}`. When the host advertises `sync` in its features the
+// engine reports `{"op":"sync.net",state,dev,epoch,limits,push}` after every ready and on every change, and
 // passes the relay's pushes on as `{"op":"sync.push",seq,tags,epoch?}` / `{"op":"sync.push","reset":true,epoch}`.
 //
 // The engine checks the host's proof first (an impostor on the pipe learns nothing); a wrong proof stops
@@ -25,18 +32,21 @@
 
 import crypto from 'node:crypto';
 import net from 'node:net';
-import path from 'node:path';
 import { handshakeProof } from './server.js';
-import { proofEquals } from './ptyhost.js';
 import { DEFAULT_LIMITS } from './syncNet.js';
 
-/** Namespaces forwarded to the services. */
-export const SVC_NS = new Set(['workspace', 'fs', 'git', 'state', 'buffer', 'sync']);
+/** Namespaces forwarded to the services (`pty.list` excepted: ptyFacade.js answers it). */
+export const SVC_NS = new Set(['workspace', 'fs', 'git', 'state', 'buffer', 'sync', 'pty']);
+/** Methods of a forwarded namespace that the engine answers itself. */
+const SVC_LOCAL = new Set(['pty.list']);
 /**
- * Features the auth result adds while the services pipe is connected. `sync` is added on top only while the
- * connected host advertises it in its `ready.features` (an M2/M3 host never does).
+ * Features the auth result adds while the services pipe is connected. `sync` (M4) and `pty2` (M5: the app's
+ * terminal host is termpocket-ptyd) are added on top only while the connected host advertises them, in its
+ * `ready.features` or a later `{"t":"features"}` line (an older host never does).
  */
 export const SVC_FEATURES = ['fs', 'git', 'workspace', 'state', 'buffer'];
+/** Host features passed on to the clients. */
+const SVC_DYNAMIC = ['sync', 'pty2'];
 
 /** Proof the HOST returns for the engine's hello: label "termpocket-svc", engine nonce then host nonce. */
 export const svcProof = (s, cn, sn) => handshakeProof(s, 'termpocket-svc', cn, sn);
@@ -49,7 +59,15 @@ export const SVC_PREAUTH_MAX_LINE = 4096;
 export const SVC_MAX_LINE = 24 * 1024 * 1024;
 /** In-flight forwarded calls per phone socket. */
 export const SVC_MAX_INFLIGHT = 16;
+/**
+ * Keystroke-like terminal calls (D22): never refused by the cap above (typing fast, or a paste split into
+ * chunks, would hit it), only by this separate, larger cap per socket.
+ */
+export const SVC_EXEMPT = new Set(['pty.input', 'pty.resize', 'pty.claimSize', 'pty.setVisible', 'pty.detach']);
+export const SVC_MAX_EXEMPT_INFLIGHT = 256;
 export const SVC_CALL_TIMEOUT_MS = 30_000;
+/** pty.create / pty.restore: the services may first have to (re)start the terminal host. */
+export const SVC_PTY_START_TIMEOUT_MS = 25_000;
 /** git.* calls: the clients wait up to 65 s for stage/unstage/discard, so the engine waits longer. */
 export const SVC_GIT_TIMEOUT_MS = 70_000;
 /** sync.upload / apply / undo / export / import (they move files through the relay). */
@@ -63,6 +81,7 @@ const SYNC_LONG = new Set(['sync.upload', 'sync.apply', 'sync.undo', 'sync.expor
 export function timeoutFor(m) {
   if (typeof m !== 'string') return SVC_CALL_TIMEOUT_MS;
   if (m.startsWith('git.')) return SVC_GIT_TIMEOUT_MS;
+  if (m === 'pty.create' || m === 'pty.restore') return SVC_PTY_START_TIMEOUT_MS;
   if (SYNC_LONG.has(m)) return SVC_SYNC_LONG_TIMEOUT_MS;
   if (m === 'sync.status' || m === 'sync.preview') return SVC_SYNC_STATUS_TIMEOUT_MS;
   return SVC_CALL_TIMEOUT_MS;
@@ -72,6 +91,8 @@ const HANDSHAKE_TIMEOUT_MS = 10_000;
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 10_000;
 const NONCE_RE = /^[A-Za-z0-9_-]{22,128}$/;
+/** Pseudo clients of the engine itself: VS Code windows showing mirrored terminals (ptyFacade.js). */
+const PSEUDO_PREFIX = 'vs:';
 const quiet = { info() {}, warn() {}, error() {}, debug() {} };
 
 /** An Error that rpc.js sends with its code (and data): `{t:'res', ok:false, e, code, data?}`. */
@@ -84,6 +105,14 @@ export function svcError(message, code, data) {
 
 const noSvc = () => svcError('file services are starting; try again in a moment', 'E_NOSVC');
 
+/** Constant-time comparison of two proofs (base64url strings). */
+function proofEquals(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
 /**
  * JSON text with every lone-surrogate escape (`\ud800`, which JSON.stringify emits for a lone UTF-16
  * surrogate in a client's params) replaced by U+FFFD. The host's JSON parser refuses lone surrogates, and
@@ -95,9 +124,6 @@ export function wellFormedJson(text) {
   if (!/\\u[dD]/.test(text)) return text;
   return text.replace(/(\\+)u[dD][89a-fA-F][0-9a-fA-F]{2}/g, (m, bs) => (bs.length % 2 === 1 ? `${bs}ufffd` : m));
 }
-
-/** At most this many ids in one `pty.attention` notification. */
-const MAX_ATTENTION_IDS = 1000;
 
 /**
  * The identity sent with every call (`client` of PROTOCOL.md §10.12); `client` may be absent (tests).
@@ -114,30 +140,51 @@ function clientInfo(client) {
   };
 }
 
-/** Sorted ids of the sessions whose `attention` flag is set (≤ 1000). */
-function attentionIds(sessions) {
-  const ids = [];
-  for (const s of Array.isArray(sessions) ? sessions : []) {
-    if (s && s.attention === true && typeof s.id === 'string') ids.push(s.id);
-  }
-  return ids.sort().slice(0, MAX_ATTENTION_IDS);
+/** The dynamic features a host advertises (its `features` array) that the engine passes on. */
+function dynamicFeatures(list) {
+  const out = new Set();
+  if (Array.isArray(list)) for (const f of list) if (SVC_DYNAMIC.includes(f)) out.add(f);
+  return out;
+}
+
+/** What the host says about its terminal host (an optional `pty` object of `ready` / `features`), or null. */
+function ptyInfoOf(x) {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
+  return {
+    mode: x.mode === 'ptyd' || x.mode === 'node' || x.mode === 'none' ? x.mode : null,
+    pid: Number.isInteger(x.pid) && x.pid > 0 ? x.pid : null,
+    version: typeof x.version === 'string' && x.version ? x.version.slice(0, 64) : null,
+    startedAt: Number.isFinite(x.startedAt) ? x.startedAt : null,
+  };
+}
+
+/** `{timeoutMs, exempt}` from call()'s 4th argument (a number is a timeout, as before M5). */
+function callOptions(m, opts) {
+  if (typeof opts === 'number') return { timeoutMs: opts, exempt: false };
+  const o = opts && typeof opts === 'object' ? opts : {};
+  return {
+    timeoutMs: Number.isFinite(o.timeoutMs) && o.timeoutMs > 0 ? o.timeoutMs : timeoutFor(m),
+    exempt: o.exempt === undefined ? SVC_EXEMPT.has(m) : !!o.exempt,
+  };
 }
 
 /**
  * @param {object} opts
  * @param {object} [opts.log]
- * @param {object} opts.registry   phone registry (events; its `broadcast` is wrapped for `pty.changed`/`pty.exit`)
- * @param {object} [opts.pty]      pty manager (createPtyManager): `pty.*` gains `ws`, `pty.assign` is added
+ * @param {object} opts.registry   phone registry (events go to its clients)
  * @param {string} [opts.hostname] this PC's name (the device name of local clients)
  * @param {string|null} [opts.machineId]
  * @param {string} [opts.version]
  * @param {object|null} [opts.syncNet]  the relay transport for Upload/Get (syncNet.js); null: every `net`
  *                                      request is answered "sync is not available in this engine"
+ * @param {object} [opts.ptyTap]   see setPtyTap()
  */
-export function createSvcForwarder({ log, registry, pty, hostname = '', machineId = null, version = '', syncNet = null } = {}) {
+export function createSvcForwarder({ log, registry, hostname = '', machineId = null, version = '', syncNet = null, ptyTap = null } = {}) {
   const logger = log ?? quiet;
-  /** The connected host advertised `sync` in its ready.features. */
-  let hostSync = false;
+  /** The dynamic features (`sync`, `pty2`) the connected host advertises. */
+  let hostFeatures = new Set();
+  /** The host's terminal host as it describes it (optional), or null. */
+  let hostPty = null;
   /** Bumped on every ready and every close: a `net.res` for an older connection is dropped. */
   let connGen = 0;
   let netSendWarned = false;
@@ -152,22 +199,14 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
   let failuresLogged = 0;
   let onChange = null;
   let nextId = 1;
-  /** id → {resolve, reject, timer, done} of forwarded calls on the current connection */
+  /** {event(ev, p), pseudo(clientId, ev, p), connected(), disconnected()}: the terminals facade. */
+  let tap = ptyTap && typeof ptyTap === 'object' ? ptyTap : null;
+  /** id → {done} of forwarded calls on the current connection */
   const pending = new Map();
-  /** pty session id → {ws, createdAt}: which workspace a terminal belongs to (persisted by the host) */
-  const ptyWs = new Map();
   /** Inflight counter for calls made without a phone client. */
   const internalClient = { id: '', via: 'direct', clientName: 'engine', device: '', local: true };
-  /** The last `pty.attention` set the host was told (joined ids), null = not sent on this connection. */
-  let attentionSent = null;
 
-  /** Tell the host which terminals rang the bell (the complete set) when it changed, or always (`force`). */
-  function sendAttention(sessions, force = false) {
-    const ids = attentionIds(sessions);
-    const key = ids.join('\n');
-    if (!force && key === attentionSent) return;
-    if (send({ op: 'pty.attention', ids })) attentionSent = key;
-  }
+  const hostSync = () => hostFeatures.has('sync');
 
   const changed = () => {
     try {
@@ -176,6 +215,17 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
       logger.warn(`services: change handler failed: ${err.message}`);
     }
   };
+
+  /** Call one of the facade's taps; it must never break the pipe. */
+  function tapCall(name, ...args) {
+    const fn = tap && tap[name];
+    if (typeof fn !== 'function') return;
+    try {
+      fn(...args);
+    } catch (err) {
+      logger.warn(`services: terminal ${name} handler failed: ${err.message}`);
+    }
+  }
 
   /** Write one line to the connected host (dropped while disconnected). */
   function send(obj) {
@@ -214,6 +264,9 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
     let stage = 'hello'; // 'hello' → 'ready' → 'open'
     let chunks = [];
     let size = 0;
+    /** Complete lines not handled yet (D21: they wait behind a `res`). */
+    const queue = [];
+    let drainScheduled = null;
 
     const fail = (why) => {
       if (stage !== 'open') {
@@ -233,17 +286,27 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
     });
     s.on('close', () => {
       clearTimeout(handshakeTimer);
+      if (drainScheduled) {
+        clearImmediate(drainScheduled);
+        drainScheduled = null;
+      }
       if (sock === s) sock = null;
       const wasOpen = stage === 'open';
+      if (wasOpen) {
+        // Replies that arrived before the close still settle their calls (in order, with their events).
+        while (queue.length) handleLine(queue.shift());
+      }
+      queue.length = 0;
       stage = 'closed';
       if (wasOpen) {
         connected = false;
         since = null;
-        attentionSent = null;
-        hostSync = false;
+        hostFeatures = new Set();
+        hostPty = null;
         connGen += 1;
         for (const [, entry] of [...pending]) entry.done(noSvc());
         pending.clear();
+        tapCall('disconnected');
         // dispose() already reported the change (and nothing reconnects after it).
         if (!disposed) {
           logger.warn('services: the services pipe closed; reconnecting');
@@ -269,49 +332,79 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
         }
         if (nl === -1) {
           if (part.length) chunks.push(part);
-          return;
+          break;
         }
         const line = chunks.length ? Buffer.concat([...chunks, part]).toString('utf8') : part.toString('utf8');
         chunks = [];
         size = 0;
         start = nl + 1;
-        if (line.trim()) onLine(line);
+        if (!line.trim()) continue;
+        if (stage === 'open') queue.push(line);
+        else {
+          // The handshake is strictly one line at a time; the cap of the next line depends on it.
+          handleLine(line);
+        }
       }
+      // While a drain is scheduled, only the drain handles lines: a later chunk must not overtake.
+      if (!drainScheduled) drain();
     });
 
-    function onLine(line) {
+    /** Handle queued lines in order; after a `res`, continue in a later macrotask (D21). */
+    function drain() {
+      drainScheduled = null;
+      while (queue.length && !s.destroyed) {
+        const wasRes = handleLine(queue.shift());
+        if (wasRes && queue.length) {
+          drainScheduled = setImmediate(drain);
+          return;
+        }
+      }
+    }
+
+    /** One line from the host; true when it was a `res` (the caller defers what follows). */
+    function handleLine(line) {
       let msg;
       try {
         msg = JSON.parse(line);
       } catch {
         if (stage === 'open') logger.warn('services: invalid JSON from the host; reconnecting');
         fail('invalid JSON');
-        return;
+        return false;
       }
-      if (!msg || typeof msg !== 'object') return fail('not an object');
+      if (!msg || typeof msg !== 'object') {
+        fail('not an object');
+        return false;
+      }
       if (stage === 'hello') {
-        if (msg.t !== 'hello' || typeof msg.nonce !== 'string' || !NONCE_RE.test(msg.nonce)) return fail('bad hello');
+        if (msg.t !== 'hello' || typeof msg.nonce !== 'string' || !NONCE_RE.test(msg.nonce)) {
+          fail('bad hello');
+          return false;
+        }
         if (!proofEquals(svcProof(secret, cn, msg.nonce), msg.proof)) {
           // Whatever owns this pipe does not know the secret the host gave us: not our host.
           stopped = true;
           clearTimeout(handshakeTimer);
           logger.error('services: wrong proof (not retried)');
           s.destroy();
-          return;
+          return false;
         }
         sn = msg.nonce;
         stage = 'ready';
         s.write(`${JSON.stringify({ op: 'auth', proof: svcClientProof(secret, cn, sn) })}\n`);
-        return;
+        return false;
       }
       if (stage === 'ready') {
-        if (msg.t !== 'ready') return fail('refused');
+        if (msg.t !== 'ready') {
+          fail('refused');
+          return false;
+        }
         clearTimeout(handshakeTimer);
         stage = 'open';
         onReady(msg);
-        return;
+        return false;
       }
-      if (stage === 'open') onMessage(msg);
+      if (stage === 'open') return onMessage(msg);
+      return false;
     }
 
     function onReady(msg) {
@@ -321,33 +414,14 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
       failuresLogged = 0;
       connGen += 1;
       netSendWarned = false;
-      hostSync = Array.isArray(msg.features) && msg.features.includes('sync');
-      ptyWs.clear();
-      const links = msg.ptyWs && typeof msg.ptyWs === 'object' && !Array.isArray(msg.ptyWs) ? msg.ptyWs : {};
-      for (const [id, e] of Object.entries(links)) {
-        if (e && typeof e.ws === 'string' && e.ws && Number.isFinite(e.createdAt)) ptyWs.set(id, { ws: e.ws, createdAt: e.createdAt });
-      }
-      logger.info(`services: connected (protocol ${msg.protocol ?? '?'}, ${ptyWs.size} linked terminal(s))`);
+      hostFeatures = dynamicFeatures(msg.features);
+      hostPty = ptyInfoOf(msg.pty);
+      logger.info(`services: connected (protocol ${msg.protocol ?? '?'}${hostFeatures.size ? `, ${[...hostFeatures].join(', ')}` : ''})`);
       send({ op: 'engine', machineId: machineId ?? null, hostname: String(hostname || ''), version: String(version || '') });
       // Upload/Get: what the engine knows about the relay's sync API, after every ready.
-      if (hostSync) sendSyncNet(syncNet ? syncNet.state() : null);
+      if (hostSync()) sendSyncNet(syncNet ? syncNet.state() : null);
       changed();
-      // Once the terminal list is known: which links are still live (terminals that ended while no
-      // engine was connected, or before a reboot, are dropped by the host).
-      Promise.resolve(pty?.ready)
-        .catch(() => {})
-        .then(() => {
-          if (sock !== s || !connected || !pty || typeof pty.list !== 'function') return;
-          const sessions = pty.list();
-          send({ op: 'pty.live', sessions: sessions.filter((x) => !x.exited).map(({ id, createdAt }) => ({ id, createdAt })) });
-          // After every ready: the host keeps the attention set in memory only.
-          sendAttention(sessions, true);
-          const byId = new Map(sessions.map((x) => [x.id, x]));
-          for (const [id, e] of [...ptyWs]) {
-            const x = byId.get(id);
-            if (!x || x.createdAt !== e.createdAt) ptyWs.delete(id);
-          }
-        });
+      tapCall('connected');
     }
   }
 
@@ -391,41 +465,73 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
       );
   }
 
+  /** `{t:"features"}`: the host's features changed (e.g. its terminal host became termpocket-ptyd). */
+  function onFeatures(msg) {
+    const next = dynamicFeatures(msg.features);
+    const hadSync = hostSync();
+    const same = next.size === hostFeatures.size && [...next].every((f) => hostFeatures.has(f));
+    hostFeatures = next;
+    if (msg.pty !== undefined) hostPty = ptyInfoOf(msg.pty);
+    if (same) return;
+    logger.info(`services: features now ${[...SVC_FEATURES, ...next].join(', ')}`);
+    if (!hadSync && hostSync()) sendSyncNet(syncNet ? syncNet.state() : null);
+    changed();
+  }
+
+  /** A message on an open connection; true for a `res`. */
   function onMessage(msg) {
     if (msg.t === 'net') {
       onNet(msg);
-      return;
+      return false;
     }
     if (msg.t === 'res') {
       const entry = pending.get(msg.id);
-      if (!entry) return;
+      if (!entry) return true;
       pending.delete(msg.id);
       if (msg.ok) entry.done(null, msg.r === undefined ? null : msg.r);
       else entry.done(svcError(typeof msg.e === 'string' && msg.e ? msg.e : 'services request failed', msg.code, msg.data));
-      return;
+      return true;
+    }
+    if (msg.t === 'features') {
+      onFeatures(msg);
+      return false;
     }
     if (msg.t === 'evt' && typeof msg.ev === 'string' && msg.ev) {
       const p = msg.p === undefined ? {} : msg.p;
       if (Array.isArray(msg.to)) {
         const to = new Set(msg.to.filter((x) => typeof x === 'string'));
-        if (!to.size) return;
-        const text = JSON.stringify({ t: 'evt', ev: msg.ev, p });
-        for (const c of registry.clients()) if (to.has(c.id)) c.sendText(text);
+        if (!to.size) return false;
+        let text = null;
+        for (const c of registry.clients()) {
+          if (!to.has(c.id)) continue;
+          text ??= JSON.stringify({ t: 'evt', ev: msg.ev, p });
+          c.sendText(text);
+        }
+        for (const id of to) if (id.startsWith(PSEUDO_PREFIX)) tapCall('pseudo', id, msg.ev, p);
       } else {
-        broadcast0(msg.ev, p);
+        // The facade first (its cache answers the next pty.list), then every phone.
+        tapCall('event', msg.ev, p);
+        registry.broadcast(msg.ev, p);
       }
     }
+    return false;
   }
 
   // ---- calls ------------------------------------------------------------------------------------
 
-  /** Forward `m` to the services for `client`; resolves `r`, rejects Error(e) with code/data. */
-  function call(m, p, client, timeoutMs = timeoutFor(m)) {
+  /**
+   * Forward `m` to the services for `client`; resolves `r`, rejects Error(e) with code/data.
+   * `opts`: a timeout in ms, or `{timeoutMs?, exempt?}` (`exempt` defaults to SVC_EXEMPT.has(m)).
+   */
+  function call(m, p, client, opts) {
     if (!connected) return Promise.reject(noSvc());
+    const { timeoutMs, exempt } = callOptions(m, opts);
     const owner = client ?? internalClient;
-    const inflight = owner.svcInflight ?? 0;
-    if (inflight >= SVC_MAX_INFLIGHT) return Promise.reject(svcError('too many requests', 'E_BUSY'));
-    owner.svcInflight = inflight + 1;
+    const key = exempt ? 'svcExemptInflight' : 'svcInflight';
+    const cap = exempt ? SVC_MAX_EXEMPT_INFLIGHT : SVC_MAX_INFLIGHT;
+    const inflight = owner[key] ?? 0;
+    if (inflight >= cap) return Promise.reject(svcError('too many requests', 'E_BUSY'));
+    owner[key] = inflight + 1;
     const id = nextId++;
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -438,7 +544,7 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        owner.svcInflight = Math.max(0, (owner.svcInflight ?? 1) - 1);
+        owner[key] = Math.max(0, (owner[key] ?? 1) - 1);
         if (err) reject(err);
         else resolve(r);
       }
@@ -451,124 +557,41 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
     });
   }
 
-  // ---- pty integration (before createAgentServer copies the methods) ---------------------------
-
-  /** A session as the clients see it: with the workspace it belongs to (`ws`, or null). */
-  function deco(s) {
-    if (!s || typeof s !== 'object') return s;
-    const e = ptyWs.get(s.id);
-    return { ...s, ws: e && e.createdAt === s.createdAt ? e.ws : null };
-  }
-
-  function link(s, ws) {
-    ptyWs.set(s.id, { ws, createdAt: s.createdAt });
-    // The host's links count running terminals (Recent's `terminals.live`; pty.exit unlinks there): an
-    // exited one (moved after it ended, or one that ended before create() returned) stays a local link.
-    if (!s.exited) send({ op: 'pty.link', id: s.id, ws, createdAt: s.createdAt });
-  }
-
-  function unlink(id) {
-    ptyWs.delete(id);
-    send({ op: 'pty.unlink', id });
-  }
-
-  /** `{ws, roots}` of a workspace (E_NOWS when the services do not know it). */
-  async function resolveWs(ws, client) {
-    const r = await call('workspace.resolve', { ws }, client);
-    const root = r && Array.isArray(r.roots) && typeof r.roots[0] === 'string' && r.roots[0] ? r.roots[0] : null;
-    if (!root) throw svcError(`unknown workspace ${ws}: open the folder again`, 'E_NOWS');
-    return root;
-  }
-
-  const broadcast0 = registry.broadcast.bind(registry);
-  registry.broadcast = (ev, p) => {
-    if (ev === 'pty.changed' && p && Array.isArray(p.sessions)) {
-      const ids = new Set(p.sessions.map((x) => x?.id));
-      // A terminal that left the list (killed, pruned) loses its link.
-      for (const id of [...ptyWs.keys()]) if (!ids.has(id)) ptyWs.delete(id);
-      if (connected) sendAttention(p.sessions);
-      return broadcast0(ev, { ...p, sessions: p.sessions.map(deco) });
-    }
-    if (ev === 'pty.exit' && p && typeof p.id === 'string') {
-      // Recent's `terminals.live` counts running terminals; the local link stays until the session
-      // leaves the list, so an exited terminal stays in its folder's panel.
-      send({ op: 'pty.unlink', id: p.id });
-    }
-    return broadcast0(ev, p);
-  };
-
-  const methods = {};
-  if (pty && pty.methods) {
-    const create0 = pty.methods['pty.create'];
-    const list0 = pty.methods['pty.list'];
-    const attach0 = pty.methods['pty.attach'];
-
-    if (typeof create0 === 'function') {
-      pty.methods['pty.create'] = async (p = {}, client) => {
-        const ws = p.ws;
-        if (ws !== undefined && ws !== null && typeof ws !== 'string') throw svcError('missing or invalid parameter: ws', 'E_BADPARAM');
-        if (!ws) {
-          const { ws: _none, ...plain } = p;
-          return deco(await create0(plain, client));
-        }
-        const root = await resolveWs(ws, client);
-        const given = typeof p.cwd === 'string' ? p.cwd.trim() : '';
-        // A relative cwd is the folder's, never the agent's (pty.js would resolve it against its own cwd).
-        const cwd = !given ? root : path.isAbsolute(given) ? given : path.resolve(root, given);
-        const { ws: _ws, ...rest } = p;
-        // create0 would wait for the pid first, and the pty.changed that create() schedules would go out
-        // without `ws`: link right after create() resolves, before that setImmediate broadcast.
-        const s = await pty.create({ ...rest, cwd });
-        link(s, ws);
-        if (s.mirror) pty.openMirror(s);
-        await pty.waitForPid(s);
-        return deco(pty.toJson(s));
-      };
-    }
-    if (typeof list0 === 'function') {
-      pty.methods['pty.list'] = async (p = {}, client) => {
-        const all = (await list0(p, client)).map(deco);
-        return typeof p?.ws === 'string' && p.ws ? all.filter((s) => s.ws === p.ws) : all;
-      };
-    }
-    if (typeof attach0 === 'function') {
-      pty.methods['pty.attach'] = async (p, client) => {
-        const r = await attach0(p, client);
-        return r && typeof r === 'object' && r.session ? { ...r, session: deco(r.session) } : r;
-      };
-    }
-
-    /** pty.assign {id, ws|null}: move a terminal into a workspace ("Move to this Folder"), or out of it. */
-    methods['pty.assign'] = async (p = {}, client) => {
-      await pty.ready;
-      const s = pty.get(String(p.id));
-      if (!s) throw new Error(`unknown terminal: ${p.id}`);
-      const ws = p.ws;
-      if (ws !== null && (typeof ws !== 'string' || !ws)) throw svcError('missing or invalid parameter: ws', 'E_BADPARAM');
-      if (!connected) throw noSvc();
-      if (ws === null) unlink(s.id);
-      else {
-        await resolveWs(ws, client);
-        // It may have been removed while the services answered.
-        if (pty.get(s.id) !== s) throw new Error(`unknown terminal: ${p.id}`);
-        link(s, ws);
-      }
-      pty.emitChanged();
-      return deco(pty.toJson(s));
-    };
-  }
-
   return {
-    methods,
+    /** Nothing is listed: every forwarded method goes through forward() (the terminals facade lists its own). */
+    methods: {},
 
     features() {
       if (!connected) return [];
-      return hostSync ? [...SVC_FEATURES, 'sync'] : [...SVC_FEATURES];
+      return [...SVC_FEATURES, ...SVC_DYNAMIC.filter((f) => hostFeatures.has(f))];
+    },
+
+    /** What the host said about its terminal host (`{mode, pid, version, startedAt}`), or null. */
+    ptyInfo() {
+      return connected && hostPty ? { ...hostPty } : null;
+    },
+
+    call,
+
+    /** Send one notification line (`{op:…}`) to the host; false while disconnected. */
+    send(obj) {
+      if (!obj || typeof obj !== 'object' || typeof obj.op !== 'string' || obj.op === 'call') return false;
+      return send(obj);
+    },
+
+    /**
+     * The terminals facade's taps: `event(ev, p)` for every broadcast event (before the phones get it),
+     * `pseudo(clientId, ev, p)` for events addressed to a `vs:<windowId>` pseudo client, and `connected()` /
+     * `disconnected()` after every ready / close.
+     */
+    setPtyTap(t) {
+      tap = t && typeof t === 'object' ? t : null;
+      if (tap && connected) tapCall('connected');
     },
 
     /** syncNet's state changed (index.js wires syncNet.onState here): tell a host that has `sync`. */
     syncState(s) {
-      if (!connected || !hostSync) return false;
+      if (!connected || !hostSync()) return false;
       return sendSyncNet(s && typeof s === 'object' ? s : syncNet ? syncNet.state() : null);
     },
 
@@ -577,7 +600,7 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
      * onSync passes it: `{seq, tags, epoch?}` or `{reset:true, epoch}`.
      */
     pushSync(msg) {
-      if (!connected || !hostSync || !msg || typeof msg !== 'object') return false;
+      if (!connected || !hostSync() || !msg || typeof msg !== 'object') return false;
       if (msg.reset === true) return send({ op: 'sync.push', reset: true, epoch: msg.epoch });
       const out = { op: 'sync.push', seq: msg.seq, tags: Array.isArray(msg.tags) ? msg.tags : null };
       if (typeof msg.epoch === 'string') out.epoch = msg.epoch;
@@ -586,7 +609,7 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
 
     /** The handler for a forwarded method (`fn(p, client)`), or null. */
     forward(m) {
-      if (typeof m !== 'string') return null;
+      if (typeof m !== 'string' || SVC_LOCAL.has(m)) return null;
       const dot = m.indexOf('.');
       if (dot <= 0 || dot === m.length - 1 || !SVC_NS.has(m.slice(0, dot))) return null;
       return (p, client) => call(m, p, client);
@@ -601,14 +624,14 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
       return true;
     },
 
-    /** fn() runs on every connect / disconnect (index.js broadcasts features.changed). */
+    /** fn() runs on every connect / disconnect / features change (index.js broadcasts features.changed). */
     setOnChange(fn) {
       onChange = typeof fn === 'function' ? fn : null;
     },
 
-    /** A phone socket closed: the host drops it from every workspace room. */
+    /** A phone socket (or a VS Code pseudo client) went away: the host drops its rooms and attachments. */
     onClientClose(client) {
-      if (client && typeof client.id === 'string') send({ op: 'client.closed', client: { id: client.id } });
+      if (client && typeof client.id === 'string' && client.id) send({ op: 'client.closed', client: { id: client.id } });
     },
 
     /** Local monitor (/status). */
@@ -627,7 +650,8 @@ export function createSvcForwarder({ log, registry, pty, hostname = '', machineI
       reconnectTimer = null;
       const wasConnected = connected;
       connected = false;
-      hostSync = false;
+      hostFeatures = new Set();
+      hostPty = null;
       connGen += 1;
       since = null;
       for (const [, entry] of [...pending]) entry.done(noSvc());

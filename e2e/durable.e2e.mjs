@@ -3,19 +3,22 @@
 // §5.2 terminals.snapshot, §5.2.1 attach `snapshot`, §5.3 mirror.rebind). Protocol level only: no browser.
 //
 // Everything runs on this machine, localhost only:
-//   * the real agent on 127.0.0.1:<free port> in a temp TERMPOCKET_HOME with TERMPOCKET_DRYRUN_INPUT=1 and
-//     its OWN PTY host pipe (never the user's real terminals host),
+//   * the app's terminal stack the way the app wires it (M5): tp-svc with termpocket-ptyd and the engine
+//     (--managed) on 127.0.0.1:<free port>, in a temp TERMPOCKET_HOME and data folder, TERMPOCKET_DRYRUN_INPUT=1,
+//     pipes of their own (never the user's real terminal host). Needs TERMPOCKET_TEST_SVC_BIN and
+//     TERMPOCKET_TEST_PTYD_BIN (built binaries; see agent/test/conformance/lib.mjs ManagedAgent);
 //   * ONE isolated VS Code (temp --user-data-dir / --extensions-dir / USERPROFILE, the extension from
 //     ../vscode-extension), its windows kept off-screen and un-activated by the harness.
 //
 // Checks:
-//   1. the agent starts a separate PTY host process (/status ptyHost);
+//   1. the stack runs termpocket-ptyd as a separate process (/status ptyHost.mode "ptyd");
 //   2. an ordinary VS Code terminal WITHOUT shell integration (Command Prompt) that printed output BEFORE
 //      anyone attached: terminals.attach carries a `snapshot` with that output (capturing:false), and
 //      terminals.snapshot works on its own; the clipboard text is the same afterwards;
 //   3. an ordinary PowerShell terminal: output from before the attach is in snapshot / buffer;
-//   4. a mirrored terminal survives an agent restart: same id, same host pid, scrollback kept, input
-//      works, and the VS Code window re-binds it (mirror.rebind) so its terminal shows old + new output.
+//   4. a mirrored terminal survives an engine restart (tp-svc and ptyd keep running): same id, same ptyd pid,
+//      scrollback kept, input works, and the VS Code window re-binds it (mirror.rebind) so its terminal shows
+//      old + new output.
 //
 // The snapshot briefly uses the Windows clipboard (select all → copy → restore the text). When the
 // clipboard holds something other than text (an image, files), steps 2–4's snapshot parts are skipped
@@ -28,9 +31,10 @@ import net from 'node:net';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
-  E2E_DIR, AgentProcess, IsolatedVsCode, PhoneClient, assert, createSandbox, removeSandbox, sleep, waitFor,
+  E2E_DIR, IsolatedVsCode, PhoneClient, assert, createSandbox, removeSandbox, sleep, waitFor,
   writeWorkspace, isAlive,
 } from './lib/harness.mjs';
+import { ManagedAgent } from '../agent/test/conformance/lib.mjs';
 
 const argv = process.argv.slice(2);
 const option = (n, d) => {
@@ -54,7 +58,7 @@ function freePort() {
 
 const PORT = Number(option('--port', 0)) || (await freePort());
 const dirs = createSandbox('termpocket-durable-e2e-');
-const agent = new AgentProcess({ home: dirs.home, port: PORT, logFile: path.join(ARTIFACTS, 'durable-agent.log') });
+const agent = new ManagedAgent({ home: dirs.home, data: path.join(dirs.tmpRoot, 'data'), port: PORT, logFile: path.join(ARTIFACTS, 'durable-agent.log') });
 const code = new IsolatedVsCode(dirs, { port: PORT, logFile: path.join(ARTIFACTS, 'durable-vscode.log') });
 const results = [];
 let client = null;
@@ -106,14 +110,15 @@ async function main() {
   console.log(`TermPocket durable-terminals e2e — port ${PORT}, temp ${dirs.tmpRoot}`);
   writeWorkspace(dirs);
 
-  await step('start agent (temp TERMPOCKET_HOME, own PTY host pipe, dry-run input) → separate PTY host', async () => {
+  await step('start tp-svc + ptyd + engine (temp TERMPOCKET_HOME and data, own pipes, dry-run input) → ptyd', async () => {
     const pid = await agent.start();
-    const s = await waitFor(async () => {
+    await waitFor(async () => {
       const st = await status();
-      return st.ptyHost && st.ptyHost.mode === 'host' && st.ptyHost.running ? st : null;
-    }, { timeout: 30000, what: 'ptyHost running' });
-    assert(s.ptyHost.pid && s.ptyHost.pid !== pid, `host pid ${s.ptyHost.pid} vs agent ${pid}`);
-    return `agent ${pid}, PTY host ${s.ptyHost.pid}`;
+      return st.ptyHost && st.ptyHost.mode === 'ptyd' && st.ptyHost.running ? st : null;
+    }, { timeout: 30000, what: 'ptyHost mode ptyd' });
+    const ptyd = agent.ptydPid();
+    assert(ptyd && ptyd !== pid, `ptyd pid ${ptyd} vs engine ${pid}`);
+    return `engine ${pid}, ptyd ${ptyd}`;
   });
   if (!agent.running) throw new Error('agent did not start');
   client = await PhoneClient.open(PORT, agent.token);
@@ -200,24 +205,26 @@ async function main() {
       await client.request('pty.detach', { id: mir.ptyId });
       return att.buffer.includes(`ONE-${tag}`);
     }, { timeout: 20000, interval: 500, what: 'ONE in the scrollback' });
-    hostPid = (await status()).ptyHost.pid;
-    return `${mir.ptyId} in host ${hostPid}`;
+    hostPid = agent.ptydPid();
+    return `${mir.ptyId} in ptyd ${hostPid}`;
   });
 
   if (ok) {
-    await step('agent restart (PTY host kept): same session id, host pid, scrollback; input works', async () => {
+    await step('engine restart (tp-svc and ptyd kept): same session id, ptyd pid, scrollback; input works', async () => {
       client.close();
-      const stopped = await agent.stop({ keepPtyHost: true });
-      assert(isAlive(hostPid), 'PTY host survived the agent');
+      const stopped = await agent.stop({ keepTerminals: true });
+      assert(isAlive(hostPid), 'ptyd survived the engine');
       await agent.start();
       client = await PhoneClient.open(PORT, agent.token);
-      const st = await waitFor(async () => {
+      await waitFor(async () => {
         const s = await status();
-        return s.ptyHost && s.ptyHost.running ? s : null;
+        return s.ptyHost && s.ptyHost.mode === 'ptyd' && s.ptyHost.running ? s : null;
       }, { timeout: 20000, what: 'ptyHost after restart' });
-      assert(st.ptyHost.pid === hostPid, `same host pid (${st.ptyHost.pid} vs ${hostPid})`);
-      assert(st.ptyHost.adopted >= 1, `adopted ${st.ptyHost.adopted}`);
-      const list = await client.request('pty.list');
+      assert(agent.ptydPid() === hostPid, `same ptyd pid (${agent.ptydPid()} vs ${hostPid})`);
+      const list = await waitFor(async () => {
+        const l = await client.request('pty.list');
+        return l.some((x) => x.id === mir.ptyId) ? l : null;
+      }, { timeout: 15000, what: 'the session in the engine cache' });
       const s = list.find((x) => x.id === mir.ptyId);
       assert(s && !s.exited, `session ${mir.ptyId} listed: ${JSON.stringify(list)}`);
       const att = await client.request('pty.attach', { id: mir.ptyId });
@@ -228,7 +235,7 @@ async function main() {
       await waitFor(() => out.includes(`TWO-${tag}`), { timeout: 15000, what: 'TWO via pty.data' });
       off();
       await client.request('pty.detach', { id: mir.ptyId });
-      return `${stopped}; adopted ${st.ptyHost.adopted}`;
+      return stopped;
     });
 
     await step('the VS Code window re-binds its mirror (mirror.rebind): the terminal shows old + new output', async () => {
@@ -268,11 +275,11 @@ async function teardown() {
       return note;
     });
   }
-  const hostPid = await status().then((s) => s.ptyHost && s.ptyHost.pid).catch(() => null);
+  const hostPid = agent.ptydPid();
   if (client) client.close();
-  await step('stop agent and shut its PTY host down', async () => {
+  await step('stop the engine and tp-svc, shut its ptyd down', async () => {
     const note = await agent.stop();
-    if (hostPid) await waitFor(() => !isAlive(hostPid), { timeout: 10000, what: 'PTY host exit' });
+    if (hostPid) await waitFor(() => !isAlive(hostPid), { timeout: 10000, what: 'ptyd exit' });
     return note;
   });
   agent.close();

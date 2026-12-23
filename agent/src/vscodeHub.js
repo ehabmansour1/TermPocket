@@ -25,7 +25,7 @@ const strArray = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string
  * @param {object} opts
  * @param {object} [opts.log]
  * @param {object} opts.registry       phone registry (broadcast)
- * @param {object} opts.pty            PTY manager (createPtyManager)
+ * @param {object} opts.pty            the terminals facade (createPtyFacade, ptyFacade.js)
  * @param {string} opts.version        agent version (hello result)
  * @param {number} [opts.callTimeoutMs]
  * @param {() => Promise<{formats: string[]}>} [opts.clipboardFormats]  Windows clipboard formats (or set it

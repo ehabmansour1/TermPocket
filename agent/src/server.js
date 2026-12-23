@@ -827,15 +827,16 @@ export function createAgentServer({
       lastError: h ? (h.lastError ? String(h.lastError) : null) : 'windows helper not available',
     };
     const ph = fromSets('ptyHost', null);
+    // Where the terminals live (M5, ptyFacade.js): the app's termpocket-ptyd, its Node fallback, or none.
     const ptyHost = {
-      mode: ph?.mode === 'host' || ph?.mode === 'inprocess' ? ph.mode : null,
+      mode: ph?.mode === 'ptyd' || ph?.mode === 'node' ? ph.mode : 'none',
       running: !!ph?.running,
       pid: Number.isInteger(ph?.pid) ? ph.pid : null,
       sessions: Number(ph?.sessions) || 0,
       live: Number(ph?.live) || 0,
+      dormant: Number(ph?.dormant) || 0,
       startedAt: Number.isFinite(ph?.startedAt) ? ph.startedAt : null,
-      adopted: Number(ph?.adopted) || 0,
-      reconnects: Number(ph?.reconnects) || 0,
+      version: typeof ph?.version === 'string' && ph.version ? ph.version : null,
       lastError: ph?.lastError ? String(ph.lastError) : null,
     };
     const addr = httpServer.address();
