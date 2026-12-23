@@ -1,0 +1,68 @@
+name: Desktop release
+
+# Publishes a pre-release of the TermPocket desktop app from installers that the Desktop workflow
+# already built for the tagged commit, so nothing is uploaded from a developer's machine.
+#
+#   git tag desktop-v0.6.2 <commit> && git push origin desktop-v0.6.2
+#
+# The job waits for the Desktop run of that commit (up to 90 minutes), downloads its installer
+# artifacts (Windows x64 NSIS, macOS arm64 and x64 disk images: any that exist) and creates a
+# GitHub pre-release named after the tag. A pre-release never becomes the repository's "Latest".
+
+on:
+  push:
+    tags: ['desktop-v*']
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      SHA: ${{ github.sha }}
+    steps:
+      - name: Wait for the Desktop build of this commit
+        id: run
+        run: |
+          for i in $(seq 1 180); do
+            id=$(gh run list -R "$REPO" --workflow desktop.yml --commit "$SHA" --limit 1 \
+                   --json databaseId,status --jq '.[0] | select(.status == "completed") | .databaseId')
+            if [ -n "$id" ]; then echo "id=$id" >> "$GITHUB_OUTPUT"; echo "Desktop run $id"; exit 0; fi
+            sleep 30
+          done
+          echo "::error::no completed Desktop run for $SHA"; exit 1
+
+      - name: Download the installers
+        run: |
+          mkdir -p out
+          for a in termpocket-windows-x64 termpocket-macos-arm64 termpocket-macos-x64; do
+            gh run download "${{ steps.run.outputs.id }}" -R "$REPO" -n "$a" -D "dl/$a" \
+              || echo "::warning::$a was not built"
+          done
+          find dl -type f \( -name '*.exe' -o -name '*.dmg' \) -exec cp {} out/ \;
+          ls -la out
+          [ -n "$(ls out)" ] || { echo "::error::no installers"; exit 1; }
+
+      - name: Create the pre-release
+        run: |
+          ver="${TAG#desktop-v}"
+          cat > notes.md <<EOF
+          TermPocket desktop app $ver (preview).
+
+          - **Windows (x64):** \`TermPocket_${ver}_x64-setup.exe\` (unsigned: "More info" → "Run anyway").
+          - **macOS Apple Silicon (M1 and later):** \`TermPocket_${ver}_aarch64.dmg\`
+          - **macOS Intel:** \`TermPocket_${ver}_x64.dmg\`
+
+          The macOS app is ad-hoc signed: the first time, right-click it in Applications → Open → Open.
+          If macOS says it is damaged, run \`xattr -cr /Applications/TermPocket.app\` once.
+
+          Built by the Desktop workflow, run ${{ steps.run.outputs.id }}.
+          EOF
+          gh release create "$TAG" out/* -R "$REPO" --prerelease --title "TermPocket Desktop $ver (preview)" \
+            --notes-file notes.md --verify-tag
