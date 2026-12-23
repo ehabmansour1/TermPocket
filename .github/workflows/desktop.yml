@@ -98,7 +98,11 @@ jobs:
         with:
           key: ${{ matrix.os }}-${{ matrix.arch }}
 
+      # fmt / clippy / test keep going on failure so one CI run reports every problem; the last step
+      # fails the job if any of them failed.
       - name: cargo fmt
+        id: fmt
+        continue-on-error: true
         run: cargo fmt --all --check
 
       # tauri-build / generate_context! check the icons, the frontend (dist/) and the bundle resources
@@ -125,9 +129,13 @@ jobs:
         run: node scripts/smoke-engine.mjs --pty-gate auto
 
       - name: cargo clippy
+        id: clippy
+        continue-on-error: true
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: cargo test
+        id: test
+        continue-on-error: true
         run: cargo test --workspace
 
       # dist/ and resources/ are staged above, so this calls the Tauri CLI directly (`npm run build`
@@ -184,10 +192,17 @@ jobs:
 
       # Keep the Cargo.lock this build resolved (M1 adds dependencies), to commit when it changed.
       - name: Upload Cargo.lock
-        if: runner.os == 'Windows'
+        if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: cargo-lock
           path: Cargo.lock
           if-no-files-found: error
           retention-days: 30
+
+      - name: Fail if cargo fmt, clippy or test failed
+        if: steps.fmt.outcome == 'failure' || steps.clippy.outcome == 'failure' || steps.test.outcome == 'failure'
+        shell: bash
+        run: |
+          echo "fmt=${{ steps.fmt.outcome }} clippy=${{ steps.clippy.outcome }} test=${{ steps.test.outcome }}"
+          exit 1

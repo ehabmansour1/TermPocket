@@ -373,7 +373,10 @@ pub enum Role {
 impl Role {
     /// Whether a move stops processes in this role.
     pub fn stops(self) -> bool {
-        !matches!(self, Role::PtyHost | Role::OtherAgent | Role::InTerminal | Role::Ours)
+        !matches!(
+            self,
+            Role::PtyHost | Role::OtherAgent | Role::InTerminal | Role::Ours
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -870,11 +873,7 @@ pub fn deferred_cleanup_in(cx: &Context<'_>) {
 /// revert that could not restore everything, a task may be disabled by us: the earlier record
 /// has its original state, so a task counts as enabled if either says so. Shortcuts an earlier
 /// run set aside and that are not back yet are carried over, so a rollback restores them too.
-fn new_record(
-    cx: &Context<'_>,
-    report: &LegacyReport,
-    prior: &MigrationRecord,
-) -> MigrationRecord {
+fn new_record(cx: &Context<'_>, report: &LegacyReport, prior: &MigrationRecord) -> MigrationRecord {
     let mut tasks = Vec::new();
     for found in &report.tasks {
         let mut task = TaskRecord::of(found);
@@ -1120,12 +1119,18 @@ fn clean_up(cx: &Context<'_>, record: &mut MigrationRecord) {
     }
     // Someone runs the old install again (e.g. install-autostart.ps1 was run again): leave it.
     if let Some(p) = report.stop.first() {
-        cx.log(&format!("cleanup: later, the old install runs ({})", describe(p)));
+        cx.log(&format!(
+            "cleanup: later, the old install runs ({})",
+            describe(p)
+        ));
         return;
     }
     // A move leaves the old tasks disabled: an enabled one was registered or enabled again.
     if let Some(task) = report.tasks.iter().find(|t| t.enabled) {
-        cx.log(&format!("cleanup: later, \"{}\" is enabled again", task.name));
+        cx.log(&format!(
+            "cleanup: later, \"{}\" is enabled again",
+            task.name
+        ));
         return;
     }
     for task in &record.tasks {
@@ -2925,7 +2930,8 @@ mod tests {
         let root = s.root.display().to_string();
         let entry = format!("node \"{root}\\agent\\src\\index.js\"");
         s.fake.procs.borrow_mut().clear();
-        s.fake.add_proc(PTYHOST_PID, 5160, "node.exe", "node ptyhost.js");
+        s.fake
+            .add_proc(PTYHOST_PID, 5160, "node.exe", "node ptyhost.js");
         s.fake.add_proc(20_000, PTYHOST_PID, "pwsh.exe", "pwsh.exe");
         s.fake.add_proc(20_100, 20_000, "node.exe", &entry);
         *s.fake.port_owners.borrow_mut() = vec![20_100];
