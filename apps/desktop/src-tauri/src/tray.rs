@@ -1,10 +1,11 @@
 //! The tray icon: the host's only UI while no window is open.
 //!
-//! Open TermPocket · Pair a device… · the phone-access status line · the terminals line
-//! ("Terminals: 5 running · 2 to restart") · one item per device waiting for pairing approval
-//! (click: Allow / Deny) · "Last connected: LAPTOP-B via relay" · Start at login · Revert to
-//! previous agent (only after a migration, within its revert window) · Quit (terminals keep
-//! running) · Quit and end all terminals. The menu is rebuilt when what it shows changes.
+//! Open TermPocket · Restart to Update (x.y.z) (once an update is downloaded) · Pair a device… ·
+//! the phone-access status line · the terminals line ("Terminals: 5 running · 2 to restart") · one
+//! item per device waiting for pairing approval (click: Allow / Deny) · "Last connected: LAPTOP-B
+//! via relay" · Start at login · Check for Updates… · Revert to previous agent (only after a
+//! migration, within its revert window) · Quit (terminals keep running) · Quit and end all
+//! terminals. The menu is rebuilt when what it shows changes.
 
 use std::thread;
 
@@ -16,6 +17,7 @@ use termpocket_desktop_core::engine::{self, DeviceSeen, HostStatus, PairRequest}
 use termpocket_desktop_core::machines::now_ms;
 use tp_services::PtyStatus;
 
+use crate::updater::{self, TrayUpdate};
 use crate::{lock, pairing, wins, Host};
 
 const TRAY_ID: &str = "main";
@@ -27,6 +29,8 @@ const OPEN: &str = "Open TermPocket";
 const PAIR: &str = "Pair a device…";
 const GONE: &str = "That pairing request is no longer waiting.";
 const LOGIN: &str = "Start at login";
+const CHECK_UPDATES: &str = "Check for Updates…";
+const RESTART_UPDATE: &str = "Restart to Update";
 const REVERT: &str = "Revert to previous agent";
 const QUIT: &str = "Quit (terminals keep running)";
 const QUIT_ALL: &str = "Quit and end all terminals";
@@ -46,10 +50,12 @@ pub struct Model {
     last: Option<String>,
     autostart: bool,
     revert: bool,
+    /// Restart to Update (x.y.z) / the Check for Updates… item (updater.rs).
+    update: TrayUpdate,
 }
 
 impl Model {
-    fn of(host: &Host, status: &HostStatus) -> Model {
+    fn of(app: &AppHandle, host: &Host, status: &HostStatus) -> Model {
         let requests = status.pair_requests.iter().map(request_item);
         let pty = host.services.as_ref().map(|s| s.pty_status());
         Model {
@@ -60,6 +66,7 @@ impl Model {
             last: status.last_device.as_ref().map(last_line),
             autostart: host.autostart_enabled(),
             revert: status.migration.can_revert(now_ms()),
+            update: updater::tray_state(app),
         }
     }
 }
@@ -121,6 +128,15 @@ fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
         last = Some(MenuItem::with_id(app, "last", text, false, NO_KEY)?);
     }
     let login = CheckMenuItem::with_id(app, "autostart", LOGIN, true, model.autostart, NO_KEY)?;
+    let mut restart = None;
+    if let Some(version) = &model.update.ready {
+        let label = format!("{RESTART_UPDATE} ({version})");
+        restart = Some(MenuItem::with_id(app, "update-install", label, true, NO_KEY)?);
+    }
+    // While a check, download or install runs: its state, greyed out.
+    let check_text = model.update.busy.unwrap_or(CHECK_UPDATES);
+    let can_check = model.update.busy.is_none();
+    let check = MenuItem::with_id(app, "update-check", check_text, can_check, NO_KEY)?;
     let revert = MenuItem::with_id(app, "revert", REVERT, true, NO_KEY)?;
     let quit = MenuItem::with_id(app, "quit", QUIT, true, NO_KEY)?;
     let quit_all = MenuItem::with_id(app, "quit-all", QUIT_ALL, true, NO_KEY)?;
@@ -130,6 +146,10 @@ fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
     let head: [&dyn IsMenuItem<Wry>; 4] = [&open, &pair, &line1, &status];
     let tail: [&dyn IsMenuItem<Wry>; 2] = [&quit, &quit_all];
     let mut items = head.to_vec();
+    if let Some(item) = &restart {
+        // Right below Open TermPocket.
+        items.insert(1, item);
+    }
     if let Some(item) = &terminals {
         items.push(item);
     }
@@ -140,6 +160,7 @@ fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
         items.push(item);
     }
     items.push(&login);
+    items.push(&check);
     items.push(&line2);
     if model.revert {
         items.push(&revert);
@@ -152,7 +173,7 @@ fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
 /// Adds the tray icon.
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let host = app.state::<Host>();
-    let model = Model::of(&host, &host.status());
+    let model = Model::of(app, &host, &host.status());
     let menu = build_menu(app, &model)?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("TermPocket")
@@ -171,7 +192,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
 /// Shows the new status. No lock is held while the menu is built (that may wait for the main
 /// thread).
 pub fn refresh(app: &AppHandle, host: &Host, status: &HostStatus) {
-    let model = Model::of(host, status);
+    let model = Model::of(app, host, status);
     {
         let mut last = lock(&host.tray_model);
         if last.as_ref() == Some(&model) {
@@ -219,6 +240,8 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
         "open" => wins::open_any(app),
         "pair" => pair(app),
         "autostart" => toggle_autostart(app),
+        "update-check" => updater::check_in_background(app, updater::Origin::Tray),
+        "update-install" => updater::install_from_tray(app),
         "revert" => in_background(app, revert),
         "quit" => in_background(app, quit),
         "quit-all" => confirm_quit_all(app),

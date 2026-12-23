@@ -1,7 +1,7 @@
 [package]
 name = "termpocket-desktop"
 description = "TermPocket: terminals, phone access and a VS Code-like editor for your PCs, in one program"
-version = "0.7.0"
+version = "0.7.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -41,6 +41,9 @@ tp-ipc = { path = "../../../crates/tp-ipc" }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"
+# In-app updates (src/updater.rs): latest.json on the rolling `desktop-updates` release, packages
+# signed with the project's minisign key (tauri.conf.json plugins > updater). 2.14 needs tauri 2.12+.
+tauri-plugin-updater = "2.14"
 
 # Pairing tokens live in the OS keychain. keyring 3 falls back to an in-memory mock store when no
 # platform feature is enabled, so each desktop OS must name its native store.

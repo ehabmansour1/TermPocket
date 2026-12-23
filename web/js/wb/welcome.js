@@ -240,6 +240,7 @@ export function installMachineStatus(wb, bridge) {
  *   status() → host_status|null, onStatus(fn) → off,
  *   pairDevice(), migrationRun() → {ok, detail}, migrationDecline(), migrationRevert() → {ok, detail},
  *   autostartGet() → boolean, autostartSet(on),
+ *   updatesAutoGet?() → boolean, updatesAutoSet?(on),   "Check for updates automatically" (desktop app)
  *   machinesList() → Machine[] (machines.json v2), machineSave(input), machineDelete(id),
  *   machineConnect(id, {probe}), openWindow(machineId, ws?) (switches this window), hasFolder?(),
  *   openFolder?(), openThroughVscode?(),
@@ -278,6 +279,7 @@ export function installWelcome(wb, bridge) {
   let migrationBusy = false;
   let migrationNote = null; // {tone, text} after the last migration action
   let autostart = null;     // null = unknown
+  let updatesAuto = null;   // "Check for updates automatically"; null = unknown
   let recent = null;        // RecentEntry[] | null (not loaded)
   let recentError = '';
   let recentSeq = 0;
@@ -462,8 +464,23 @@ export function installWelcome(wb, bridge) {
           onClick: () => run(pairComputer()) })
         : null),
     computerCodeBox(),
-    h('label', { class: 'tpw-check' }, autostartBox, h('span', null, 'Start TermPocket when I sign in (keeps phone access and terminals available)')));
+    h('label', { class: 'tpw-check' }, autostartBox, h('span', null, 'Start TermPocket when I sign in (keeps phone access and terminals available)')),
+    updatesBox());
     return card;
+  }
+
+  /** "Check for updates automatically" (desktop app only: bridge.updatesAutoSet). */
+  function updatesBox() {
+    if (typeof bridge.updatesAutoSet !== 'function') return null;
+    const box = h('input', {
+      type: 'checkbox', checked: updatesAuto !== false, disabled: updatesAuto === null,
+      onChange: async (e) => {
+        const want = !!e.currentTarget.checked;
+        try { await bridge.updatesAutoSet(want); updatesAuto = want; } catch (err) { updatesAuto = !want; wb.notify(`Could not change “Check for updates automatically”: ${errText(err)}`, { severity: 'error' }); }
+        render();
+      },
+    });
+    return h('label', { class: 'tpw-check' }, box, h('span', null, 'Check for updates automatically (TermPocket asks before it restarts to update)'));
   }
 
   /* -------------------------------------------------------------- Pair a computer… (M4 §12.7) */
@@ -1068,6 +1085,9 @@ export function installWelcome(wb, bridge) {
     try { installDeviceNotices({ wb, conn }); } catch (err) { console.warn('[termpocket] device notices', err); }
   }
   Promise.resolve().then(() => bridge.autostartGet()).then((v) => { autostart = !!v; render(); }, () => { autostart = null; render(); });
+  if (typeof bridge.updatesAutoGet === 'function') {
+    Promise.resolve().then(() => bridge.updatesAutoGet()).then((v) => { updatesAuto = v !== false; render(); }, () => { updatesAuto = null; render(); });
+  }
   loadRecentList();
   render();
   sync();

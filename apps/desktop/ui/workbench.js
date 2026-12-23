@@ -59,6 +59,7 @@ import {
 import { addPlace, PLACES_KEY } from './js/wb/pcs.js';
 import { installWindowFrame } from './winframe.js';
 import { installSwitcher } from './switcher.js';
+import { installUpdates } from './updates.js';
 
 const APP_VERSION = '0.2.0';
 const SOURCE_KEY = 'termpocket.desktop.source'; // sessionStorage (per window): 'workspace' | 'vscode'
@@ -1019,6 +1020,9 @@ async function boot() {
     migrationRevert: async () => { try { return await invoke('migration_revert'); } finally { refreshHostStatus(); } },
     autostartGet: () => invoke('autostart_get'),
     autostartSet: (enabled) => invoke('autostart_set', { enabled: !!enabled }),
+    /** "Check for updates automatically" (updater.rs; Welcome › This PC). */
+    updatesAutoGet: () => invoke('update_status').then((s) => !(s && s.auto === false)),
+    updatesAutoSet: (enabled) => invoke('update_auto_set', { enabled: !!enabled }),
     machinesList: () => invoke('machines_list'),
     machineSave: (m) => invoke('machine_save', { machine: m }),
     machineDelete: (id) => invoke('machine_delete', { id }),
@@ -1311,6 +1315,8 @@ async function boot() {
     await prepareQuit(1200);
     await invoke('app_quit', { endTerminals: true });
   }, { category: 'TermPocket' });
+  // In-app updates (updates.js): status bar item, notice, Check for Updates... / Restart to Update.
+  try { installUpdates({ wb, invoke, listen }); } catch (err) { console.warn('[termpocket] updates', err); }
 
   /** Ctrl+K Ctrl+O (VS Code's Open Folder chord). Ctrl+K alone stays with the editor / terminal. */
   function installOpenFolderChord() {

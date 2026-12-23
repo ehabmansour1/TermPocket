@@ -47,9 +47,13 @@ name: Desktop
 # their Mach-O headers. Nothing arm64 can run there, so that job skips the engine smoke test and the
 # Rust tests (the x64 job runs them on the same code). Back to a native runner once they schedule.
 #
-# TODO(updater): sign update bundles with a minisign key from secrets (TAURI_SIGNING_PRIVATE_KEY /
-# TAURI_SIGNING_PRIVATE_KEY_PASSWORD) and publish latest.json with the GitHub release, once
-# tauri-plugin-updater is wired in.
+# Updates (tauri-plugin-updater, apps/desktop/src-tauri/src/updater.rs): when the repository secret
+# TAURI_SIGNING_PRIVATE_KEY is set (with TAURI_SIGNING_PRIVATE_KEY_PASSWORD), `tauri build` also writes
+# the signed updater packages: the NSIS installer's .exe.sig on Windows, TermPocket.app.tar.gz and its
+# .sig on macOS. They go into the installer artifacts; desktop-release.yml publishes them and
+# latest.json. Without the key (forks, pull requests from forks) the build skips them: Tauri fails a
+# build that has createUpdaterArtifacts on but no private key, so the switch is a config override
+# (--config) that this workflow passes only with the key, not a setting in tauri.conf.json.
 
 on:
   push:
@@ -114,6 +118,7 @@ jobs:
             experimental: false
             bundle: |
               target/release/bundle/nsis/*.exe
+              target/release/bundle/nsis/*.exe.sig
           - name: macOS arm64
             os: macos-15-intel
             arch: arm64
@@ -123,6 +128,8 @@ jobs:
             experimental: false
             bundle: |
               target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+              target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz
+              target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
           - name: macOS x64
             os: macos-15-intel
             arch: x64
@@ -130,6 +137,8 @@ jobs:
             experimental: true
             bundle: |
               target/release/bundle/dmg/*.dmg
+              target/release/bundle/macos/*.app.tar.gz
+              target/release/bundle/macos/*.app.tar.gz.sig
     steps:
       - uses: actions/checkout@v4
 
@@ -239,10 +248,32 @@ jobs:
         run: cargo test --workspace
 
       # dist/ and resources/ are staged above, so this calls the Tauri CLI directly (`npm run build`
-      # would stage both again).
+      # would stage both again). With the update signing key (repository secrets) the build also writes
+      # the signed updater packages (createUpdaterArtifacts, turned on by a config override here only:
+      # without the key Tauri would fail the build). Forks and pull requests from forks get no secrets
+      # and build the installers as before.
       - name: Build the app and its installer
         working-directory: apps/desktop
-        run: npm run tauri -- build ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          extra=()
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            cfg="$RUNNER_TEMP/tauri.updater.conf.json"
+            echo '{"bundle":{"createUpdaterArtifacts":true}}' > "$cfg"
+            extra=(--config "$cfg")
+            echo "Update signing key found: building the signed updater packages too"
+          else
+            echo "::notice::No TAURI_SIGNING_PRIVATE_KEY secret (fork or pull request): no updater packages in this build"
+          fi
+          npm run tauri -- build ${{ matrix.target && format('--target {0}', matrix.target) || '' }} "${extra[@]}"
+          if [ ${#extra[@]} -gt 0 ]; then
+            n=$(find ../../target -path '*/release/bundle/*' -type f -name '*.sig' | wc -l)
+            [ "$n" -gt 0 ] || { echo "::error::the build wrote no updater signatures (.sig)"; exit 1; }
+            find ../../target -path '*/release/bundle/*' -type f -name '*.sig' -print
+          fi
 
       # `TermPocket migrate --dry-run` against a fabricated legacy install (old tasks, old folder): it
       # must exit 0, write the report and change nothing.

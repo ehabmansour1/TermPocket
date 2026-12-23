@@ -1,21 +1,62 @@
 name: Desktop release
 
-# Publishes a pre-release of the TermPocket desktop app from installers that the Desktop workflow
-# already built for the tagged commit, so nothing is uploaded from a developer's machine.
+# Publishes a release of the TermPocket desktop app from installers that the Desktop workflow already
+# built for the tagged commit, so nothing is uploaded from a developer's machine, and points the in-app
+# updater at it.
 #
-#   git tag desktop-v0.6.2 <commit> && git push origin desktop-v0.6.2
+#   git tag desktop-v0.8.0-preview <commit> && git push origin desktop-v0.8.0-preview   (pre-release)
+#   git tag desktop-v0.8.0 <commit> && git push origin desktop-v0.8.0                   (full release)
+#
+# or run it by hand (Actions > Desktop release > Run workflow) for an existing tag, choosing
+# pre-release and "Latest" there.
+#
+# A tag that ends in -preview (or "prerelease" ticked) publishes a pre-release, which never becomes
+# the repository's "Latest". Any other desktop-v* tag publishes a full release that becomes "Latest"
+# (the input `latest`, on by default; a tag push uses that default). The file names come from the app
+# version in apps/desktop/src-tauri/tauri.conf.json at the tagged commit (the tag's "-preview" is not
+# part of them).
 #
 # The job waits for the Desktop run of that commit (up to 90 minutes), downloads its installer
-# artifacts (Windows x64 NSIS, macOS arm64 and x64 disk images: any that exist) and creates a
-# GitHub pre-release named after the tag. A pre-release never becomes the repository's "Latest".
+# artifacts (Windows x64 NSIS, macOS arm64 and x64 disk images: any that exist) and creates the
+# release. When that run had the update signing key, the artifacts also hold the signed updater
+# packages: the installer's .exe.sig, and TermPocket.app.tar.gz (+ .sig) per Mac architecture, which
+# are renamed TermPocket_<version>_<arch>.app.tar.gz here. They are uploaded to the release, and
+# latest.json (version, notes, pub_date, and per platform the package's URL on this release and the
+# contents of its .sig) is uploaded to the rolling pre-release `desktop-updates`, created when
+# missing. Installed apps read
+#   https://github.com/<owner>/<repo>/releases/download/desktop-updates/latest.json
+# (tauri.conf.json plugins > updater > endpoints). /releases/latest/ cannot be used: the repository's
+# Latest release may be another product (the VS Code extension). Every desktop release, preview or
+# not, moves the feed to itself.
 
 on:
   push:
     tags: ['desktop-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish (desktop-vX.Y.Z or desktop-vX.Y.Z-preview)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Publish as a pre-release (always for a tag that ends in -preview)'
+        required: false
+        type: boolean
+        default: false
+      latest:
+        description: 'Full release: make it the repository''s Latest release'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
   actions: read
+
+# One release at a time: the feed (desktop-updates/latest.json) must end at the newest one.
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -24,21 +65,57 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      TAG: ${{ github.ref_name }}
-      SHA: ${{ github.sha }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+      FEED_TAG: desktop-updates
     steps:
       # D28: the release is refused when crates/ptyd or crates/tp-ipc changed since the previous
       # desktop-v* tag but PTYD_VERSION did not grow (installed apps would keep the old terminal host).
       # The Desktop run below counts as done even when its own check failed, so it is repeated here.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.TAG }}
           fetch-depth: 0
+
+      - name: The release's kind and version
+        id: kind
+        env:
+          IN_PRERELEASE: ${{ inputs.prerelease }}
+          IN_LATEST: ${{ inputs.latest }}
+        run: |
+          case "$TAG" in
+            desktop-v*) ;;
+            *) echo "::error::$TAG is not a desktop-v* tag"; exit 1 ;;
+          esac
+          sha=$(git rev-parse "$TAG^{commit}")
+          appver=$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)
+          [ -n "$appver" ] && [ "$appver" != null ] || { echo "::error::no version in tauri.conf.json"; exit 1; }
+          prerelease=false
+          case "$TAG" in *-preview) prerelease=true ;; esac
+          [ "$IN_PRERELEASE" = true ] && prerelease=true
+          # Full releases become Latest unless the run said otherwise (a tag push has no inputs: yes).
+          latest=true
+          [ "$IN_LATEST" = false ] && latest=false
+          [ "$prerelease" = true ] && latest=false
+          tagver="${TAG#desktop-v}"
+          case "$tagver" in
+            "$appver"|"$appver"-*) ;;
+            *) echo "::warning::the tag $TAG does not match the app version $appver (tauri.conf.json)" ;;
+          esac
+          {
+            echo "sha=$sha"
+            echo "appver=$appver"
+            echo "prerelease=$prerelease"
+            echo "latest=$latest"
+          } >> "$GITHUB_OUTPUT"
+          echo "$TAG at $sha: app $appver, prerelease=$prerelease, latest=$latest"
 
       - name: PTYD_VERSION raised since the previous release (D28)
         run: node tools/check-ptyd-version.mjs --ci
 
       - name: Wait for the Desktop build of this commit
         id: run
+        env:
+          SHA: ${{ steps.kind.outputs.sha }}
         run: |
           for i in $(seq 1 180); do
             id=$(gh run list -R "$REPO" --workflow desktop.yml --commit "$SHA" --limit 1 \
@@ -48,31 +125,112 @@ jobs:
           done
           echo "::error::no completed Desktop run for $SHA"; exit 1
 
-      - name: Download the installers
+      # out/: what the release gets. The installers as built; the Mac updater packages renamed per
+      # architecture (both are called TermPocket.app.tar.gz).
+      - name: Download the installers and updater packages
+        env:
+          APPVER: ${{ steps.kind.outputs.appver }}
         run: |
           mkdir -p out
           for a in termpocket-windows-x64 termpocket-macos-arm64 termpocket-macos-x64; do
             gh run download "${{ steps.run.outputs.id }}" -R "$REPO" -n "$a" -D "dl/$a" \
               || echo "::warning::$a was not built"
           done
-          find dl -type f \( -name '*.exe' -o -name '*.dmg' \) -exec cp {} out/ \;
+          if [ -d dl/termpocket-windows-x64 ]; then
+            find dl/termpocket-windows-x64 -type f \( -name '*.exe' -o -name '*.exe.sig' \) -exec cp {} out/ \;
+          fi
+          for pair in termpocket-macos-arm64:aarch64 termpocket-macos-x64:x64; do
+            a="${pair%%:*}"; arch="${pair##*:}"
+            [ -d "dl/$a" ] || continue
+            find "dl/$a" -type f -name '*.dmg' -exec cp {} out/ \;
+            tgz=$(find "dl/$a" -type f -name '*.app.tar.gz' | head -n 1)
+            if [ -n "$tgz" ]; then
+              cp "$tgz" "out/TermPocket_${APPVER}_${arch}.app.tar.gz"
+              if [ -f "$tgz.sig" ]; then cp "$tgz.sig" "out/TermPocket_${APPVER}_${arch}.app.tar.gz.sig"; fi
+            fi
+          done
           ls -la out
           [ -n "$(ls out)" ] || { echo "::error::no installers"; exit 1; }
 
-      - name: Create the pre-release
+      - name: Create the release
+        env:
+          RUN_ID: ${{ steps.run.outputs.id }}
+          SHA: ${{ steps.kind.outputs.sha }}
+          APPVER: ${{ steps.kind.outputs.appver }}
+          PRERELEASE: ${{ steps.kind.outputs.prerelease }}
+          LATEST: ${{ steps.kind.outputs.latest }}
         run: |
-          ver="${TAG#desktop-v}"
+          ver="$APPVER"
+          suffix=""
+          [ "$PRERELEASE" = true ] && suffix=" (preview)"
+          title="TermPocket Desktop $ver$suffix"
           cat > notes.md <<EOF
-          TermPocket desktop app $ver (preview).
+          TermPocket desktop app $ver$suffix.
 
           - **Windows (x64):** \`TermPocket_${ver}_x64-setup.exe\` (unsigned: "More info" → "Run anyway").
+            Running it over an older TermPocket updates it in place; your settings and terminals stay.
           - **macOS Apple Silicon (M1 and later):** \`TermPocket_${ver}_aarch64.dmg\`
           - **macOS Intel:** \`TermPocket_${ver}_x64.dmg\`
 
           The macOS app is ad-hoc signed: the first time, right-click it in Applications → Open → Open.
           If macOS says it is damaged, run \`xattr -cr /Applications/TermPocket.app\` once.
 
-          Built by the Desktop workflow, run ${{ steps.run.outputs.id }}.
+          Installed apps update themselves: TermPocket finds this version, downloads it in the background
+          and shows **Restart to Update** (tray menu and the editor window). Your terminals keep running.
+          The \`.sig\` and \`.app.tar.gz\` files are those update packages.
+
+          Built by the Desktop workflow, run ${RUN_ID}.
           EOF
-          gh release create "$TAG" out/* -R "$REPO" --prerelease --title "TermPocket Desktop $ver (preview)" \
-            --notes-file notes.md --verify-tag
+          flags=(--title "$title" --notes-file notes.md --verify-tag)
+          if [ "$PRERELEASE" = true ]; then
+            flags+=(--prerelease --latest=false)
+          else
+            flags+=(--latest="$LATEST")
+          fi
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            echo "The release $TAG exists: uploading the files again"
+            gh release upload "$TAG" out/* -R "$REPO" --clobber
+            edit=(--title "$title" --notes-file notes.md --prerelease="$PRERELEASE")
+            [ "$PRERELEASE" = true ] || edit+=(--latest="$LATEST")
+            gh release edit "$TAG" -R "$REPO" "${edit[@]}"
+          else
+            gh release create "$TAG" out/* -R "$REPO" "${flags[@]}"
+          fi
+
+      # latest.json for the in-app updater, on the rolling pre-release desktop-updates.
+      - name: Publish latest.json (the update feed)
+        env:
+          APPVER: ${{ steps.kind.outputs.appver }}
+          SHA: ${{ steps.kind.outputs.sha }}
+        run: |
+          base="https://github.com/$REPO/releases/download/$TAG"
+          platforms='{}'
+          add() { # <platform> <file in out/>
+            local key="$1" file="$2"
+            if [ ! -f "out/$file" ] || [ ! -f "out/$file.sig" ]; then
+              echo "::warning::no signed update package for $key ($file): installed apps there are not offered $APPVER"
+              return 0
+            fi
+            platforms=$(jq -c --arg k "$key" --arg url "$base/$file" --rawfile sig "out/$file.sig" \
+              '. + {($k): {signature: ($sig | gsub("\\s+"; "")), url: $url}}' <<<"$platforms")
+          }
+          add windows-x86_64 "TermPocket_${APPVER}_x64-setup.exe"
+          add darwin-aarch64 "TermPocket_${APPVER}_aarch64.app.tar.gz"
+          add darwin-x86_64 "TermPocket_${APPVER}_x64.app.tar.gz"
+          if [ "$platforms" = '{}' ]; then
+            echo "::warning::no signed update packages (was TAURI_SIGNING_PRIVATE_KEY set for the Desktop run?): the update feed is left as it is"
+            exit 0
+          fi
+          jq -n --arg version "$APPVER" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg notes "TermPocket $APPVER: https://github.com/$REPO/releases/tag/$TAG" \
+            --argjson platforms "$platforms" \
+            '{version: $version, notes: $notes, pub_date: $date, platforms: $platforms}' > latest.json
+          cat latest.json
+          if ! gh release view "$FEED_TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release create "$FEED_TAG" -R "$REPO" --target "$SHA" --prerelease --latest=false \
+              --title "TermPocket Desktop update feed" \
+              --notes "latest.json for the TermPocket desktop app's in-app updater. Not a release to download: get the installers from the newest desktop-v* release."
+          fi
+          gh release upload "$FEED_TAG" latest.json -R "$REPO" --clobber
+          gh release edit "$FEED_TAG" -R "$REPO" \
+            --notes "latest.json for the TermPocket desktop app's in-app updater, now: $APPVER ($TAG). Not a release to download: get the installers from the newest desktop-v* release."

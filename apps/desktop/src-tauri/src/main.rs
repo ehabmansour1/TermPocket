@@ -12,6 +12,7 @@
 mod commands;
 mod pairing;
 mod tray;
+mod updater;
 mod wins;
 
 use std::collections::HashSet;
@@ -287,6 +288,15 @@ pub fn decline_migration(app: &AppHandle) {
 /// Runs off the main thread (the tray's background action, the `app_quit` command): it waits for
 /// the windows' backups, then for the engine.
 pub fn quit(app: &AppHandle, end_terminals: bool) -> Result<(), String> {
+    prepare_exit(app, end_terminals);
+    app.exit(0);
+    Ok(())
+}
+
+/// Everything Quit does before the process exits: the windows back up their unsaved files, the
+/// engine and the file services stop; the terminal host (and its terminals) keeps running unless
+/// `end_terminals`. Also run before an update installs (updater.rs). Off the main thread.
+pub fn prepare_exit(app: &AppHandle, end_terminals: bool) {
     let host = app.state::<Host>();
     // `app.exit` never fires the windows' close handlers: ask them to back up first, while the
     // engine still carries the backups to the file services.
@@ -304,8 +314,6 @@ pub fn quit(app: &AppHandle, end_terminals: bool) -> Result<(), String> {
     if end_terminals {
         end_all_terminals(&host);
     }
-    app.exit(0);
-    Ok(())
 }
 
 /// "Quit and end all terminals": every terminal host on this PC ends its terminals (tp-services
@@ -487,6 +495,10 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
     let host = app.state::<Host>();
     host.log(&format!("host started ({mode:?})"));
     import_m0_machines(&host);
+    // An update restarted the app with the editor window open: open it again (also after
+    // `--background`, the arguments the old version ran with).
+    let reopen = updater::take_reopen(&host.paths.data_dir);
+    updater::init(app.handle(), host.paths.data_dir.clone());
     tray::create(app.handle())?;
     match mode {
         Mode::Window => wins::open_any(app.handle()),
@@ -495,6 +507,7 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
             let cwd = std::env::current_dir().unwrap_or_default();
             open_folder_window(app.handle(), cwd.join(dir));
         }
+        _ if reopen => wins::open_any(app.handle()),
         _ => {}
     }
     let handle = app.handle().clone();
@@ -661,6 +674,8 @@ fn run_host(mode: Mode) {
         )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        // In-app updates (updater.rs); plugins > updater in tauri.conf.json.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             commands::machines_list,
             commands::machine_save,
@@ -686,6 +701,10 @@ fn run_host(mode: Mode) {
             commands::sync_key_set,
             commands::sync_key_rotate,
             commands::sync_key_forget,
+            commands::update_status,
+            commands::update_check,
+            commands::update_install,
+            commands::update_auto_set,
         ])
         .setup(move |app| setup(app, &mode))
         .build(tauri::generate_context!())

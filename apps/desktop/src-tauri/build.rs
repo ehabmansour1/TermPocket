@@ -26,6 +26,10 @@ const COMMANDS: &[&str] = &[
     "sync_key_set",
     "sync_key_rotate",
     "sync_key_forget",
+    "update_status",
+    "update_check",
+    "update_install",
+    "update_auto_set",
 ];
 
 fn main() {

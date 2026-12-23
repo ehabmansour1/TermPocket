@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "TermPocket",
   "mainBinaryName": "TermPocket",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "identifier": "io.github.ehabmansour1.termpocket",
   "build": {
     "frontendDist": "../dist"
@@ -36,12 +36,24 @@
     },
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "./nsis/hooks.nsh"
       }
     },
     "macOS": {
       "signingIdentity": "-",
       "minimumSystemVersion": "11.0"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY2REUwNEJENjM0QzYzOTkKUldTWlkweGp2UVRlOWdSL2VmcEFZRWhqUXNrL0c4VVlsOGpCTkFkVDdpVTVpdWRXM01WQVZRcy8K",
+      "endpoints": [
+        "https://github.com/ehabmansour1/TermPocket/releases/download/desktop-updates/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }

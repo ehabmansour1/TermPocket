@@ -8,6 +8,19 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 
 ### Added
 
+- **The desktop app updates itself.** It checks 30 s after it starts and every 6 hours (Welcome › This PC
+  › *Check for updates automatically*, on by default), or when you choose **Check for Updates…** in the
+  tray or the palette; a newer version downloads in the background (signed packages only) and is offered
+  as **Restart to Update (x.y.z)** in the tray and a status bar item and notice in the editor window. It
+  never restarts on its own. Restarting quits like *Quit (terminals keep running)*: unsaved editors are
+  backed up, the terminal host keeps every terminal, and the new version adopts them and reopens the
+  window. On Windows the installer runs passively over the installed version; on macOS the app is
+  replaced in place. Releases publish the signed update packages and `latest.json` (rolling
+  `desktop-updates` release); `desktop-vX.Y.Z` tags can now publish full releases.
+- **Installing a newer Windows installer over an older version updates it in place**: the "Uninstall
+  before installing" page is skipped for upgrades (kept for the same version and for downgrades), so
+  the old uninstaller never runs and settings and terminals stay. The installer also never runs the
+  old PowerShell install's uninstaller, which shares the Apps entry.
 - **New Repository…** (Welcome › Start, File menu, the Explorer and Source Control views without a folder,
   the palette, and the phone's folder picker): choose a folder of the PC and a name, then TermPocket creates
   the folder, runs `git init` on `main`, writes a README.md (and a .gitignore template if you like), makes

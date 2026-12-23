@@ -42,6 +42,10 @@
     "allow-sync-key-code",
     "allow-sync-key-set",
     "allow-sync-key-rotate",
-    "allow-sync-key-forget"
+    "allow-sync-key-forget",
+    "allow-update-status",
+    "allow-update-check",
+    "allow-update-install",
+    "allow-update-auto-set"
   ]
 }

@@ -15,6 +15,7 @@ problems see [troubleshooting](troubleshooting.md).
 - [Autostart](#autostart)
 - [Configuration](#configuration)
 - [Bandwidth (screen streaming)](#bandwidth-screen-streaming)
+- [Updating the desktop app](#updating-the-desktop-app)
 - [Upgrading from VS Control](#upgrading-from-vs-control)
 
 ## First start and pairing
@@ -655,6 +656,29 @@ video playing:
 On hotel Wi-Fi or a phone hotspot, switch Remote Desktop to **High** or **Medium**; the latency in the
 toolbar (`… ms`) tells you when the link is the bottleneck. **All displays** sends both monitors in one
 frame at half the height each — less data than one full-HD monitor, but smaller text.
+
+## Updating the desktop app
+
+The TermPocket app for Windows and macOS updates itself, and an update never ends your terminals.
+
+- **It checks by itself** 30 seconds after it starts and then every 6 hours. To check now, choose
+  **Check for Updates…** in the tray (menu bar) menu, or *TermPocket: Check for Updates...* in the
+  command palette (Ctrl+Shift+P / ⇧⌘P). To stop the automatic checks, clear **Check for updates
+  automatically** on the Welcome page (This PC).
+- **A new version downloads in the background.** TermPocket only installs packages signed with the
+  project's key.
+- **You choose when to restart.** When the download is done, the tray menu shows **Restart to Update
+  (x.y.z)** and the editor window shows **Restart to Update** in the status bar (and a notice once).
+  TermPocket never restarts while you work. When you click it, open editors back up their unsaved
+  changes, TermPocket quits as with **Quit (terminals keep running)**, installs the update and starts
+  again with the same terminals; the editor window opens again if it was open.
+  - On Windows the installer shows a progress bar and asks nothing.
+  - On macOS the app is replaced in place. macOS may ask again for keychain and folder access, as
+    after every update of this ad-hoc signed app.
+- **Installing by hand works too.** On Windows, running a newer `TermPocket_<version>_x64-setup.exe`
+  installs over the old version: no "uninstall first" question, settings and terminals stay. (The
+  question still comes for the same version and for an older one.) On macOS, drag the new
+  TermPocket to Applications and choose **Replace**.
 
 ## Upgrading from VS Control
 

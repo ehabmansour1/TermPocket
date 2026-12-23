@@ -4,7 +4,7 @@
 //! status, the editor window (one window, switched in place: `window_open`, `window_switch`,
 //! `window_boot`), the folder dialog, opening a folder of this PC (the file services) and
 //! revealing its files, start at login, the legacy migration, the Upload/Get sync key (OS
-//! keychain; windows of this computer only) and quitting.
+//! keychain; windows of this computer only), quitting and in-app updates.
 
 use std::path::Path;
 use std::time::Duration;
@@ -18,6 +18,7 @@ use termpocket_desktop_core::machines::{
 };
 use termpocket_desktop_core::synckey::{self, KeyStatus};
 
+use crate::updater::{self, UpdateStatus};
 use crate::Host;
 
 type HostState<'a> = State<'a, Host>;
@@ -356,6 +357,37 @@ pub async fn migration_revert(app: AppHandle) -> Result<Outcome, String> {
 pub async fn app_quit(app: AppHandle, end_terminals: bool) -> Result<(), String> {
     let job = move || crate::quit(&app, end_terminals);
     run_blocking(job).await?
+}
+
+// ------------------------------------------------------------------------------------------------
+// In-app updates (updater.rs); changes also arrive as `tp-update` events
+// ------------------------------------------------------------------------------------------------
+
+/// `{state, current, version?, notes?, error?, checkedAt?, manual, auto}`.
+#[tauri::command]
+pub async fn update_status(app: AppHandle) -> Result<UpdateStatus, String> {
+    Ok(updater::status(&app))
+}
+
+/// "Check for Updates…": checks (and downloads a newer version) in the background; returns the
+/// state right after the check started.
+#[tauri::command]
+pub async fn update_check(app: AppHandle) -> Result<UpdateStatus, String> {
+    updater::check_in_background(&app, updater::Origin::Window);
+    Ok(updater::status(&app))
+}
+
+/// "Restart to Update": quits (terminals keep running), installs and starts the new version.
+#[tauri::command]
+pub async fn update_install(app: AppHandle) -> Result<(), String> {
+    updater::install_in_background(&app)
+}
+
+/// "Check for updates automatically".
+#[tauri::command]
+pub async fn update_auto_set(app: AppHandle, enabled: bool) -> Result<UpdateStatus, String> {
+    updater::set_auto(&app, enabled)?;
+    Ok(updater::status(&app))
 }
 
 // ------------------------------------------------------------------------------------------------

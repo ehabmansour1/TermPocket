@@ -20,9 +20,10 @@ terminals are still there, still running.
 - **The engine inside the app.** The TermPocket agent (`agent/`) runs as a hidden child process on
   its own bundled Node.js runtime. It uses the same settings folder, pairing token, port (8765) and
   `relay.json` as before, so phones that are already paired keep working.
-- **Tray / menu bar**: Open TermPocket, Pair a device…, phone access status (relay / Tailscale),
-  Start at login, Revert to previous agent (for 14 days after a move), Quit (terminals keep
-  running) and Quit and end all terminals.
+- **Tray / menu bar**: Open TermPocket, Restart to Update (x.y.z) (once an update is downloaded),
+  Pair a device…, phone access status (relay / Tailscale), Start at login, Check for Updates…,
+  Revert to previous agent (for 14 days after a move), Quit (terminals keep running) and Quit and
+  end all terminals.
 - **Start at login**: a per-user scheduled task on Windows, a LaunchAgent on macOS. At login the
   app starts in the background with no window (`TermPocket --background`).
 - **Moving the old install in** (Windows): detection, a dry run that only writes a report, the move
@@ -36,14 +37,14 @@ terminals are still there, still running.
   Credential Manager, macOS Keychain), never in a file.
 
 Not in M1: opening folders, the editor and Source Control without VS Code (M2), continuing on
-another laptop (M3), Upload / Get (M4), terminals that survive a reboot (M5), auto-update (the
-updater is not signed yet), and code signing.
+another laptop (M3), Upload / Get (M4), terminals that survive a reboot (M5), and code signing.
+Updates arrived later: see [Updates](#updates).
 
 ## Install
 
-Download the installer from the **Artifacts** section of a
-[Desktop workflow](../../.github/workflows/desktop.yml) run (there are no releases of the desktop
-app yet).
+Download the installer from the newest `desktop-v*` release on GitHub, or from the **Artifacts**
+section of a [Desktop workflow](../../.github/workflows/desktop.yml) run. Once installed, TermPocket
+updates itself ([Updates](#updates)).
 
 ### Windows
 
@@ -55,7 +56,10 @@ app yet).
 
 If the old TermPocket install is on the PC, read
 [Moving from the old TermPocket install](#moving-from-the-old-termpocket-install) first. The safe
-first step is `TermPocket migrate --dry-run`, which changes nothing.
+first step is `TermPocket migrate --dry-run`, which changes nothing. The old install shares the
+app's Apps entry ("TermPocket"), but the installer never runs its uninstaller (that would end its
+terminals): it installs into its own folder, `%LOCALAPPDATA%\TermPocket`, and the app moves the old
+install in.
 
 ### macOS
 
@@ -79,6 +83,39 @@ On macOS a fresh install always starts with an empty settings folder; there is n
 Hosting terminals on a Mac depends on the node-pty build for macOS: CI checks it on every build
 (the "PTY gate" in the job summary). If that check fails for a build, that Mac build works as an
 editor and a client of your other PCs only, until terminals move to Rust in M5.
+
+## Updates
+
+TermPocket updates itself; an update never ends a terminal.
+
+- **Checking.** 30 seconds after it starts, and then every 6 hours, TermPocket reads
+  `latest.json` from the `desktop-updates` release of this repository
+  (`https://github.com/ehabmansour1/TermPocket/releases/download/desktop-updates/latest.json`). Turn
+  that off with **Check for updates automatically** (Welcome › This PC). **Check for Updates…** in
+  the tray menu, or *TermPocket: Check for Updates...* in the command palette, checks at once (and
+  says when you already have the latest version).
+- **Downloading.** A newer version downloads in the background (to `<data>/updates/`). Its
+  signature is checked against the public key built into the app (minisign; a package that is not
+  signed with the project's key is refused).
+- **Installing.** Nothing restarts on its own. When the download is done the tray menu shows
+  **Restart to Update (x.y.z)**, and the editor window a **Restart to Update** item in the status bar
+  and a notice (once per version). Click one of them (or *TermPocket: Restart to Update*) when it
+  suits you. TermPocket then quits like **Quit (terminals keep running)**: open editors back up their
+  unsaved changes, the engine stops, and the terminal host (`termpocket-ptyd`) keeps running. The
+  new version starts, adopts the same terminals and reopens the editor window if it was open.
+  - Windows: the installer runs in passive mode (a progress bar, no questions, `/P /UPDATE`) over
+    the installed version; nothing is uninstalled first.
+  - macOS: the new TermPocket.app replaces the old one in place, then the app restarts. As after any
+    update of an ad-hoc signed app, macOS may ask again for keychain and folder access.
+- **Installing a newer installer by hand** is an update too. On Windows, running a newer
+  `TermPocket_<version>_x64-setup.exe` over an installed older version skips the "Already installed /
+  Uninstall before installing" page and installs over it (settings, data and terminals stay; the
+  installer hook is [`src-tauri/nsis/hooks.nsh`](src-tauri/nsis/hooks.nsh)). The page still appears for
+  the same version (repair or uninstall) and for an older one (a downgrade). If TermPocket is running,
+  the installer offers to close it; the terminals keep running. On macOS, dragging the new
+  TermPocket to Applications and choosing **Replace** is the update.
+
+How a release reaches installed apps: [Builds (CI)](#builds-ci).
 
 ## How phones connect
 
@@ -203,7 +240,7 @@ The same `TermPocket` program has a few modes, chosen before any window opens:
 | | Windows | macOS |
 |---|---|---|
 | Settings (`config.json` with the pairing token, `relay.json`, `devices.json`, saved PCs) | `%APPDATA%\TermPocket` (or the folder in `TERMPOCKET_HOME`) | `~/Library/Application Support/TermPocket` |
-| Data: engine runtime copies, logs (`host.log`, `services.log` of the file services), workspaces, move state | `%LOCALAPPDATA%\TermPocketData` (`runtime\`, `logs\`, `workspaces\`, `migration.json`) | `~/Library/Application Support/TermPocket/data` |
+| Data: engine runtime copies, logs (`host.log`, `services.log` of the file services), workspaces, move state, updates (`updates.json`, the downloaded update in `updates/`) | `%LOCALAPPDATA%\TermPocketData` (`runtime\`, `logs\`, `workspaces\`, `migration.json`) | `~/Library/Application Support/TermPocket/data` |
 | The app | `%LOCALAPPDATA%\TermPocket` (installer default) | `/Applications/TermPocket.app` |
 
 The settings folder is the one the old install used, so pairings carry over. The data folder is
@@ -279,9 +316,15 @@ bar, `overlay` on macOS, where the traffic lights sit in that title bar, else `n
 | `autostart_get` / `autostart_set` | none / `{enabled}` | `boolean` / `null` |
 | `migration_run` / `migration_decline` / `migration_revert` | none | `{ok, detail}` / `null` / `{ok, detail}` |
 | `app_quit` | `{endTerminals}` | `null` |
+| `update_status` | none | `{state, current, version?, notes?, error?, checkedAt?, manual, auto}`; `state`: `idle`, `checking`, `downloading`, `ready`, `installing` or `error` |
+| `update_check` | none | the `update_status` payload right after the check started (it goes on in the background) |
+| `update_install` | none | `null` (Restart to Update: an error when no update is downloaded) |
+| `update_auto_set` | `{enabled}` | the `update_status` payload |
 
-Windows also receive a `host-status` event (the `host_status` payload) whenever it changes, and
-`tp-before-quit` right before Quit stops the engine (folder windows back up their unsaved files).
+Windows also receive a `host-status` event (the `host_status` payload) whenever it changes,
+`tp-update` (the `update_status` payload) whenever the updater's state changes, and
+`tp-before-quit` right before Quit, or Restart to Update, stops the engine (folder windows back up
+their unsaved files).
 
 ## Builds (CI)
 
@@ -307,7 +350,22 @@ The smoke test includes the **macOS PTY gate**: it spawns a shell through node-p
 Node, and through the engine's `pty.create`. Its result is in each job's summary. On macOS a failure
 is a warning, not a failed build. The job also keeps the resolved `Cargo.lock` as an artifact.
 
-Update signing (minisign key for the Tauri updater) is not set up yet.
+**Update signing.** With the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (the project's minisign key; its public half is
+`plugins > updater > pubkey` in `tauri.conf.json`), the build step passes a config override
+(`--config` with `{"bundle":{"createUpdaterArtifacts":true}}`) and `tauri build` also writes the
+signed updater packages, which go into the same artifacts: `TermPocket_<version>_x64-setup.exe.sig`
+on Windows, `macos/TermPocket.app.tar.gz` and its `.sig` on macOS (the disk image is then in
+`dmg/`). `createUpdaterArtifacts` is not on in `tauri.conf.json` itself: Tauri fails a build that
+has it on but no private key, and forks and pull requests from forks get no secrets. Local builds
+are unsigned the same way; to sign one, set the two variables and pass the same override.
+
+**Releases.** [`desktop-release.yml`](../../.github/workflows/desktop-release.yml) publishes a
+`desktop-v*` tag from the Desktop run of its commit: `desktop-vX.Y.Z-preview` as a pre-release,
+`desktop-vX.Y.Z` as a full release that becomes the repository's Latest (run it by hand to choose
+pre-release / Latest for an existing tag). It uploads the installers and the update packages (the
+Mac ones renamed `TermPocket_<version>_aarch64.app.tar.gz` / `_x64.app.tar.gz`), then writes
+`latest.json` and uploads it to the rolling pre-release `desktop-updates` (see [Updates](#updates)).
 
 ## Trying an M1 build on your PC
 
