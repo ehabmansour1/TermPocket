@@ -111,6 +111,9 @@ export async function startStandIn({ key = crypto.randomBytes(32).toString('base
     wss.handleUpgrade(req, sock, head, (ws) => {
       if (kind === 'data') {
         const d = { ws, query: u.searchParams, headers: req.headers, at: Date.now() };
+        // From the start: the PC may close it at once (a 4429 for a blocked address), before openPhone's
+        // poll finds it, and a 'close' listener added then would never fire.
+        d.closed = new Promise((resolve) => ws.once('close', (code, reason) => resolve({ code, reason: String(reason) })));
         datas.push(d);
         return;
       }
@@ -175,7 +178,7 @@ function phoneOver(d) {
   const ws = d.ws;
   let nextId = 1;
   const pending = new Map();
-  const closed = new Promise((resolve) => ws.once('close', (code, reason) => resolve({ code, reason: String(reason) })));
+  const closed = d.closed;
   ws.on('message', (data, isBinary) => {
     if (isBinary) return;
     let m;
