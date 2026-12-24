@@ -7,9 +7,11 @@
 // numbers compare. Prints one JSON line per measure ("BENCH {...}") and writes them to $BENCH_OUT if set.
 // Needs the conformance environment (TERMPOCKET_TEST_ENGINE_BIN / _PTYD_BIN, relay/node_modules for the relay).
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { WebSocket } from 'ws';
 
-import { closeAll, delay, IS_WIN, RELAY_AVAILABLE, rpc, startRelay, startStack, waitFor, wsClient } from './lib.mjs';
+import { closeAll, delay, IS_WIN, RELAY_AVAILABLE, startRelay, startStack, waitFor } from './lib.mjs';
 import * as target from './target.mjs';
 
 const SHELL = IS_WIN ? 'cmd.exe' : '/bin/sh';
@@ -31,6 +33,66 @@ function stats(ms) {
   const at = (q) => s[Math.min(s.length - 1, Math.floor(q * s.length))];
   const r = (x) => Math.round(x * 10) / 10;
   return { n: s.length, p50: r(at(0.5)), p90: r(at(0.9)), p99: r(at(0.99)), max: r(s.at(-1)), mean: r(s.reduce((a, b) => a + b, 0) / s.length) };
+}
+
+/** CPU milliseconds per process (Windows: Get-Process; elsewhere ps), keyed "name:pid". */
+function cpuSnapshot() {
+  try {
+    if (IS_WIN) {
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        "Get-Process | ForEach-Object { '{0}:{1}={2}' -f $_.ProcessName, $_.Id, [math]::Round($_.TotalProcessorTime.TotalMilliseconds) }"], { encoding: 'utf8', windowsHide: true });
+      return Object.fromEntries(out.split(/\r?\n/).filter(Boolean).map((l) => { const i = l.lastIndexOf('='); return [l.slice(0, i), Number(l.slice(i + 1))]; }));
+    }
+    const out = execFileSync('ps', ['-A', '-o', 'pid=,time=,comm='], { encoding: 'utf8' });
+    const ms = (t) => t.split(/[:-]/).map(Number).reduce((a, b) => a * 60 + b, 0) * 1000;
+    return Object.fromEntries(out.split('\n').filter(Boolean).map((l) => { const [pid, time, ...c] = l.trim().split(/\s+/); return [`${c.join(' ').split('/').pop()}:${pid}`, ms(time)]; }));
+  } catch (e) {
+    return { error: String(e.message) };
+  }
+}
+
+/** The processes that used at least 50 ms of CPU between two snapshots, busiest first. */
+function cpuDelta(a, b) {
+  const d = Object.entries(b).map(([k, v]) => [k, v - (a[k] ?? 0)]).filter(([, v]) => v >= 50).sort((x, y) => y[1] - x[1]);
+  return Object.fromEntries(d.slice(0, 10).map(([k, v]) => [k.replace(/:(\d+)$/, (m, p) => (Number(p) === process.pid ? ':bench' : m)), v]));
+}
+
+/** A /ws client (optionally without permessage-deflate): call(m, p), and the socket for taps. */
+async function miniClient(url, { deflate = true, headers = {} } = {}) {
+  const ws = new WebSocket(url, { headers, perMessageDeflate: deflate });
+  await new Promise((resolve, reject) => {
+    ws.once('open', resolve);
+    ws.once('error', reject);
+  });
+  ws.on('error', () => {});
+  let next = 1;
+  const pending = new Map();
+  ws.on('message', (data, isBinary) => {
+    if (isBinary) return;
+    let f;
+    try {
+      f = JSON.parse(String(data));
+    } catch {
+      return;
+    }
+    if (f.t === 'res' && pending.has(f.id)) {
+      const p = pending.get(f.id);
+      pending.delete(f.id);
+      if (f.ok) p.resolve(f.r);
+      else p.reject(Object.assign(new Error(f.e?.message || f.e || 'error'), { code: f.e?.code }));
+    }
+  });
+  return {
+    ws,
+    deflate: () => ws.extensions || '',
+    call(m, p = {}) {
+      const id = next++;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        ws.send(JSON.stringify({ t: 'req', id, m, p }));
+      });
+    },
+  };
 }
 
 /** Listens to one terminal's pty.data on a client socket: the text so far, frames, bytes, and waiters. */
@@ -125,25 +187,33 @@ async function measure(label, client, ws) {
   t.st.frames = 0;
   t.st.bytes = 0;
   t.mark();
+  const before = cpuSnapshot();
   const t0 = performance.now();
   const done = t.until((s) => s.includes('end-flood'), 180_000);
   await client.call('pty.input', { id: term.id, d: floodCmd(FLOOD) });
   await client.call('pty.input', { id: term.id, d: endCmd('flood') });
   const t1 = await done;
   const ms = t1 - t0;
-  report(`${label}:flood`, { lines: FLOOD, ms: Math.round(ms), frames: t.st.frames, kb: Math.round(t.st.bytes / 1024), kbPerSec: Math.round(t.st.bytes / 1024 / (ms / 1000)) });
+  const cpu = cpuDelta(before, cpuSnapshot());
+  report(`${label}:flood`, { lines: FLOOD, ms: Math.round(ms), frames: t.st.frames, kb: Math.round(t.st.bytes / 1024), kbPerSec: Math.round(t.st.bytes / 1024 / (ms / 1000)), ext: client.deflate?.() ?? '', cpu });
   await client.call('pty.kill', { id: term.id }).catch(() => {});
 }
 
 try {
   const relay = RELAY_AVAILABLE ? await startRelay() : null;
   const stack = await startStack({ ptyd: true, ...(relay ? { relay: { url: relay.url, key: relay.key } } : {}) });
-  const local = await rpc(stack.port, stack.token, { device: 'Bench local' });
+  const authed = async (url, opts) => {
+    const c = await miniClient(url, opts);
+    await c.call('auth', { token: stack.token, client: 'pwa', device: `Bench ${opts?.deflate === false ? 'plain' : 'deflate'}` });
+    return c;
+  };
+  const local = await authed(`ws://127.0.0.1:${stack.port}/ws`, { deflate: true });
   await measure('local', local, local.ws);
+  const plain = await authed(`ws://127.0.0.1:${stack.port}/ws`, { deflate: false });
+  await measure('local-nodeflate', plain, plain.ws);
   if (relay) {
     await waitFor(async () => (await (await fetch(`${relay.http}/healthz`)).json()).pcOnline === true, 30_000, 'the PC on the relay');
-    const phone = await wsClient(`${relay.url}/ws`, { headers: { 'X-Forwarded-For': '203.0.113.7' } });
-    await phone.call('auth', { token: stack.token, client: 'pwa', device: 'Bench phone' });
+    const phone = await authed(`${relay.url}/ws`, { deflate: true, headers: { 'X-Forwarded-For': '203.0.113.7' } });
     await measure('relay', phone, phone.ws);
   } else {
     report('relay:skipped', { reason: 'relay/node_modules missing' });
