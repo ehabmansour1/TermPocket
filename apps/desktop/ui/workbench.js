@@ -6,7 +6,13 @@
 // unsaved editors (or asks Save All / Don't Save / Cancel), flushes wb.state, retargets the window
 // (window_switch) and reloads. The host asks for a switch with the `tp-switch` event (tray, Dock,
 // a second launch, `TermPocket open <folder>`); the newest request wins. The title bar's place chip
-// and Ctrl+R / ⌘R (switcher.js) list recent places, this computer's folders and every saved PC.
+// and Ctrl+R / ⌘R (switcher.js) list this computer's folders and every saved PC's.
+//
+// Mirror (PROTOCOL §10.7 workspace.focus, feature wsFocus): one folder focus per PC. A deliberate
+// switch to a folder publishes it once the new page opened it; this window follows the focus that
+// another device (the phone's Code tab, the Mac app, the PC app) publishes on the PC it shows —
+// debounced, while this device is idle, without asking or taking the focus, unsaved editors backed
+// up first ("Mirror folder changes from other devices", Welcome › This PC, per device).
 //
 // Boot (blueprint §3, M2 spec §6.1):
 //   1. invoke('window_boot') → {machineId: 'local'|<id>, ws: null|<ws>, device, titleBar, os} (the
@@ -39,7 +45,7 @@
 // Everything OS-level goes through Tauri invoke (window.__TAURI__, withGlobalTauri). Remote strings are
 // rendered with textContent only.
 
-import { Conn } from './js/conn.js';
+import { Conn, originId } from './js/conn.js';
 import { windowsPtyOf } from './js/rtlview.js';
 import { store, OS as UA_OS } from './js/ui.js';
 import { createVsState } from './js/vsstate.js';
@@ -63,8 +69,27 @@ import { installUpdates } from './updates.js';
 
 const APP_VERSION = '0.2.0';
 const SOURCE_KEY = 'termpocket.desktop.source'; // sessionStorage (per window): 'workspace' | 'vscode'
-/** sessionStorage: a switch is reloading the page ({label}: "my-repo on WINDOWS-PC" for the boot text). */
+/**
+ * sessionStorage: a switch is reloading the page ({label, reason}: label "my-repo on WINDOWS-PC" for
+ * the boot text; reason 'user' (a deliberate switch: the folder it opens becomes the PC's folder
+ * focus) or 'follow' (it follows another device's focus: never published)).
+ */
 const SWITCHING_KEY = 'termpocket.desktop.switching';
+/** store key (localStorage termpocket.mirror.follow, per device): follow other devices' folder focus. */
+const MIRROR_KEY = 'mirror.follow';
+/** sessionStorage: {machineId, rev} — the newest folder focus this window applied, published or let pass. */
+const MIRROR_REV_KEY = 'termpocket.desktop.mirrorRev';
+/** A follow waits for newer focus events (the newest wins) … */
+const FOLLOW_DEBOUNCE_MS = 1500;
+/** … and while this device is being used: input in the last 3 s (checked again every second). */
+const FOLLOW_IDLE_MS = 3000;
+const FOLLOW_RETRY_MS = 1000;
+/**
+ * Open while this device is being used: a dialog, quick pick or menu (base.js; the Command Palette
+ * and Quick Open are palette.js .wbc-qi, c-common.js menus .wbc-menu), a pairing (the Add a PC
+ * form, a computer code shown: pcs.js, welcome.js).
+ */
+const FOLLOW_BUSY_SELECTOR = '.wb-dialog, .wb-qi, .wb-menu, .wbc-qi, .wbc-menu, .tpw-add .tpw-form, .tpw-waiting:not([hidden]), .tpw-computer-code .tpw-code-big';
 const READY_WAIT_MS = 4000;
 const FEATURES_WAIT_MS = 10000;
 /** Features the engine advertises while the file services are connected (PROTOCOL §10.6). */
@@ -161,23 +186,33 @@ async function boot() {
     if (earlySwitching || !p || typeof p.machineId !== 'string' || !p.machineId) return;
     earlySwitching = true;
     const ws = typeof p.ws === 'string' && WS_RE.test(p.ws) ? p.ws : null;
-    try { sessionStorage.removeItem(SOURCE_KEY); } catch { /* storage unavailable */ }
+    try {
+      sessionStorage.removeItem(SOURCE_KEY);
+      // The host asks for what the user opened (`TermPocket open <folder>`): a deliberate switch.
+      sessionStorage.setItem(SWITCHING_KEY, JSON.stringify({ label: '', reason: 'user' }));
+    } catch { /* storage unavailable */ }
     invoke('window_switch', { machineId: p.machineId, ws }).then(() => location.reload(), (err) => {
       earlySwitching = false;
+      try { sessionStorage.removeItem(SWITCHING_KEY); } catch { /* storage unavailable */ }
       console.warn('[termpocket] window_switch failed', errText(err));
     });
   }).catch(() => {});
 
   // A switch reloaded this page: "Opening my-repo on WINDOWS-PC…" until the workbench is built.
+  /** The switch that loaded this page ({label, reason}), or null: a cold launch or a plain reload. */
+  let bootSwitch = null;
   try {
     const s = sessionStorage.getItem(SWITCHING_KEY);
     if (s) {
       sessionStorage.removeItem(SWITCHING_KEY);
       const j = JSON.parse(s);
+      if (j && typeof j === 'object') bootSwitch = j;
       const el = rootEl.querySelector('.tpd-boot-text');
       if (el && j && typeof j.label === 'string' && j.label) el.textContent = `Opening ${j.label.slice(0, 200)}…`;
     }
   } catch { /* storage unavailable */ }
+  /** 'user' (a deliberate switch: publish its folder), 'follow' (another device's focus) or null. */
+  const bootReason = bootSwitch && (bootSwitch.reason === 'user' || bootSwitch.reason === 'follow') ? bootSwitch.reason : null;
 
   let BOOT = window.__TP_BOOT__ && typeof window.__TP_BOOT__ === 'object' ? window.__TP_BOOT__ : {};
   // The boot screen gets the OS's fonts at once (window_boot below carries the same os).
@@ -206,6 +241,24 @@ async function boot() {
   try { if (sessionStorage.getItem(SOURCE_KEY) === 'vscode') sourceKind = 'vscode'; } catch { /* storage unavailable */ }
 
   installBrowserKeyGuard();
+  // When this device was last used (keys, pointer, wheel): a follow waits while it is. Capture
+  // phase, so the keys that xterm and Monaco stop count too.
+  let lastInputAt = 0;
+  for (const ev of ['keydown', 'pointerdown', 'wheel']) {
+    window.addEventListener(ev, () => { lastInputAt = Date.now(); }, { capture: true, passive: true });
+  }
+  /** Native folder dialogs open now (they send the page no input events): a follow waits. */
+  let nativeDialogs = 0;
+  /** invoke('pick_folder') (the OS folder dialog); its close counts as input (the folder opens next). */
+  async function pickFolderNative() {
+    nativeDialogs++;
+    try {
+      return await invoke('pick_folder');
+    } finally {
+      nativeDialogs--;
+      lastInputAt = Date.now();
+    }
+  }
   try { installWindowFrame({ root: rootEl, getWindow: currentWindow, titleBar: BOOT.titleBar }); } catch (err) { console.warn('[termpocket] window frame', err); }
 
   let wb = null;          // the workbench, once built (handlers below may run before that)
@@ -790,7 +843,7 @@ async function boot() {
    */
   function createThisComputer() {
     const pickLocalFolder = async () => {
-      const p = await invoke('pick_folder');
+      const p = await pickFolderNative();
       return typeof p === 'string' && p ? p : null;
     };
     if (machine.local) {
@@ -915,7 +968,7 @@ async function boot() {
   /** The folder dialog of the machine this window shows: native on This PC, remote otherwise. */
   async function pickFolder() {
     if (machine.local) {
-      const p = await invoke('pick_folder');
+      const p = await pickFolderNative();
       return typeof p === 'string' && p ? p : null;
     }
     return pickRemoteFolder({ conn, quickPick: (items, o) => wb.quickPick(items, o), notify: (m, o) => wb.notify(m, o) });
@@ -936,7 +989,7 @@ async function boot() {
   }
   /** Open Folder on This Mac / This PC… (from any window): the native dialog, then switch to it. */
   async function openLocalFolder() {
-    const p = await invoke('pick_folder');
+    const p = await pickFolderNative();
     if (typeof p !== 'string' || !p) return;
     const opened = await invoke('folder_open', { path: p });
     if (!opened || typeof opened.ws !== 'string') throw new Error('This computer did not open that folder.');
@@ -992,6 +1045,18 @@ async function boot() {
     return publishRepository({ conn, ui: desktopRepoUi(wb), ws: ws || bootWs, root, openTerminal: openRepoTerminal, openUrl: openGitHubUrl });
   }
 
+  /**
+   * fn(call) against PC `id` → fn's result: this window's own socket, this computer's engine
+   * (app.thisComputer), or one socket to another saved PC that stays open while fn runs (oneCall).
+   * call(m, p, {timeout}?) → Promise (conn.request-like; 15 s by default).
+   */
+  function pcCall(id, fn) {
+    const ms = (o) => (o && Number(o.timeout)) || 15000;
+    if (id === machineId) return Promise.resolve().then(() => fn((m, p, o) => conn.request(m, p || {}, { timeout: ms(o) })));
+    if (id === 'local') return Promise.resolve().then(() => fn((m, p, o) => app.thisComputer.call(m, p || {}, { timeout: ms(o) })));
+    return oneCall(String(id || ''), (call) => fn((m, p, o) => call(m, p || {}, ms(o))));
+  }
+
   /* ------------------------------------------------------------ bridge for welcome.js */
   const bridge = {
     machine,
@@ -1041,6 +1106,14 @@ async function boot() {
     addPc: () => { if (welcomeApi && welcomeApi.addPc) welcomeApi.addPc(); },
     recent: () => loadRecent(conn),
     forget: (ws) => forgetWorkspace(conn, ws),
+    /** fn(call) against a PC ('local', this window's PC or another saved PC): the switcher's folder X. */
+    pcCall,
+    /** "Mirror folder changes from other devices" (Welcome › This PC; per device, default on). */
+    mirrorFollowGet: () => mirrorOn(),
+    mirrorFollowSet: (on) => {
+      store.set(MIRROR_KEY, !!on);
+      if (on) pullFocus(); // the folder the others work in now
+    },
     pickFolder,
     clone: cloneRepo,
     newRepo,
@@ -1092,6 +1165,10 @@ async function boot() {
   const reloadWhenServices = () => {
     if (!missingServices || leaving || !svcReady()) return;
     leaving = true;
+    // A deliberate switch whose folder could not open yet: the next page still publishes it.
+    if (bootReason === 'user') {
+      try { sessionStorage.setItem(SWITCHING_KEY, JSON.stringify({ label: '', reason: 'user' })); } catch { /* storage unavailable */ }
+    }
     location.reload();
   };
   conn.on('features.changed', reloadWhenServices);
@@ -1211,20 +1288,33 @@ async function boot() {
    * Switch this window in place to `id` ('local' or a saved PC) and `ws` (null: that PC's Welcome).
    * Unsaved editors are backed up on the PC first, else Save All / Don't Save / Cancel. Resolves false
    * when cancelled (or it failed); otherwise the page reloads. hint {name, pcName}: the boot text.
+   * A switch is deliberate (the page it loads publishes its folder as the PC's focus) unless
+   * hint.follow: it follows another device (hint.by) and never asks or takes the focus: unsaved
+   * editors that cannot be backed up leave the window as it is and offer [Follow] [Stay]
+   * (hint.confirmed: the user chose Follow there, so Save All / Don't Save / Cancel may ask).
    */
   async function switchTo(id, ws, hint) {
+    const h0 = hint && typeof hint === 'object' ? hint : {};
+    const follow = h0.follow === true;
     const target = { machineId: String(id || ''), ws: typeof ws === 'string' && WS_RE.test(ws) ? ws : null };
     if (!target.machineId) return false;
-    if (target.machineId === machine.id && target.ws === (info ? bootWs : null)) { focusWindow(); return true; }
+    if (target.machineId === machine.id && target.ws === (info ? bootWs : null)) { if (!follow) focusWindow(); return true; }
     if (switching || leaving) return false;
     switching = true;
     try {
-      if (wb && !(await readyToClose(3000))) return false;
-      if (wb) await flushState(1500);
+      if (wb) {
+        const quiet = follow && !h0.confirmed;
+        const ready = quiet ? !dirtyCount() || await backupAll(3000) : await readyToClose(3000);
+        if (!ready) {
+          if (quiet) offerFollow(target, h0);
+          return false;
+        }
+        await flushState(1500);
+      }
       rememberPlace();
       try {
         sessionStorage.removeItem(SOURCE_KEY); // a new place starts on the workspace source
-        sessionStorage.setItem(SWITCHING_KEY, JSON.stringify({ label: switchLabel(target, hint) }));
+        sessionStorage.setItem(SWITCHING_KEY, JSON.stringify({ label: switchLabel(target, hint), reason: follow ? 'follow' : 'user' }));
       } catch { /* storage unavailable */ }
       await invoke('window_switch', { machineId: target.machineId, ws: target.ws });
       leaving = true;
@@ -1256,6 +1346,147 @@ async function boot() {
     switchTo(p.machineId, p.ws);
   }
   onSwitchRequest = requestSwitch;
+
+  /* ------------------------------------------------------------ mirror: one folder focus per PC */
+  // workspace.focus (PROTOCOL §10.7, feature wsFocus): the folder everyone works in on the PC this
+  // window shows. A deliberate switch publishes the folder it opens (below, once workspace.info
+  // worked); another device's focus is followed here: debounced, only while this device is idle and
+  // nothing modal is open, never asking (unsaved editors are backed up first) and never taking the
+  // window's focus. A follow never publishes. Events come over this window's own socket, so they
+  // only ever move it to a folder of the PC it shows. A PC without wsFocus: nothing changes.
+  function mirrorOn() { return store.get(MIRROR_KEY, true) !== false; }
+  const canMirror = () => conn.has('wsFocus');
+  /** The newest focus rev this window applied, published or let pass (kept across reloads). */
+  let mirrorRev = 0;
+  try {
+    const j = JSON.parse(sessionStorage.getItem(MIRROR_REV_KEY) || 'null');
+    if (j && j.machineId === machineId && Number.isFinite(Number(j.rev))) mirrorRev = Number(j.rev);
+  } catch { /* storage unavailable */ }
+  function noteRev(rev) {
+    const n = Number(rev);
+    if (!Number.isFinite(n) || n <= mirrorRev) return;
+    mirrorRev = n;
+    try { sessionStorage.setItem(MIRROR_REV_KEY, JSON.stringify({ machineId, rev: n })); } catch { /* storage unavailable */ }
+  }
+  let pendingFollow = null; // {ws, rev, by}: the newest focus to follow
+  let followTimer = 0;
+  let followNotice = null;  // the [Follow] [Stay] notification of a follow that could not back up
+  const deviceOf = (by) => (by && typeof by.device === 'string' && by.device.trim() ? by.device.trim().slice(0, 64) : 'Another device');
+  /** This device is being used: input in the last 3 s, or a dialog, quick pick, menu or pairing open. */
+  const usedNow = () => Date.now() - lastInputAt < FOLLOW_IDLE_MS || nativeDialogs > 0 || !!document.querySelector(FOLLOW_BUSY_SELECTOR);
+
+  /** A Focus {ws, rev, at, by} (event or workspace.focused): follow it when it is another device's and new. */
+  function takeFocus(f) {
+    if (!f || typeof f !== 'object') return;
+    const rev = Number(f.rev);
+    if (!Number.isFinite(rev) || rev <= mirrorRev || (pendingFollow && rev <= pendingFollow.rev)) return;
+    const ws = f.ws === null ? null : (typeof f.ws === 'string' && WS_RE.test(f.ws) ? f.ws : undefined);
+    if (ws === undefined) return;
+    const by = f.by && typeof f.by === 'object' ? f.by : {};
+    // Our own (this WebView published it, maybe from the page before a reload).
+    if (typeof by.origin === 'string' && by.origin && by.origin === originId()) { noteRev(rev); return; }
+    // Turned off, or a VS Code window shown: let it pass for now (turning it on asks again).
+    if (!mirrorOn() || sourceKind !== 'workspace') return;
+    const shown = info ? bootWs : null;
+    if (ws === shown || (ws === null && !shown)) { noteRev(rev); return; }
+    pendingFollow = { ws, rev, by };
+    if (followNotice) { followNotice.close(); followNotice = null; }
+    clearTimeout(followTimer);
+    followTimer = setTimeout(tryFollow, FOLLOW_DEBOUNCE_MS);
+  }
+
+  async function tryFollow() {
+    followTimer = 0;
+    const f = pendingFollow;
+    if (!f) return;
+    const drop = () => { if (pendingFollow === f) pendingFollow = null; };
+    // Superseded: this window published (or let pass) a newer focus meanwhile.
+    if (leaving || f.rev <= mirrorRev || !mirrorOn() || sourceKind !== 'workspace') { drop(); return; }
+    // Offline: the next 'ready' asks workspace.focused again.
+    if (!conn.online || !canMirror()) { drop(); return; }
+    const later = () => { if (pendingFollow === f && !followTimer) followTimer = setTimeout(tryFollow, FOLLOW_RETRY_MS); };
+    if (switching || usedNow()) { later(); return; }
+    let name = '';
+    try {
+      const list = await loadRecent(conn, 50);
+      if (pendingFollow !== f) return; // a newer focus came meanwhile (it has its own timer)
+      if (f.ws === null) {
+        // The focus was cleared: a folder was removed (switcher X). Leave only when it is this one.
+        if (!info || list.some((e) => e.ws === bootWs)) { noteRev(f.rev); drop(); return; }
+        name = currentPlace().name;
+      } else {
+        const e = list.find((x) => x.ws === f.ws);
+        if (!e || e.missing) { noteRev(f.rev); drop(); return; } // unknown here, or its folder is gone
+        name = String(e.name || '') || folderName(Array.isArray(e.roots) && typeof e.roots[0] === 'string' ? e.roots[0] : '');
+      }
+    } catch (err) {
+      console.warn('[termpocket] mirror: workspace.recent failed:', errText(err));
+      drop();
+      return;
+    }
+    if (leaving || f.rev <= mirrorRev) { drop(); return; }
+    if (switching || usedNow()) { later(); return; }
+    drop();
+    noteRev(f.rev);
+    await switchTo(machineId, f.ws, { name, follow: true, by: f.by });
+  }
+
+  /** A follow that could not back up the unsaved editors: [Follow] (asks Save All…) or [Stay]. */
+  function offerFollow(target, h0) {
+    if (followNotice) followNotice.close();
+    const who = deviceOf(h0.by);
+    const text = target.ws ? `${who} opened ${h0.name || 'another folder'}.` : `${who} removed ${h0.name || 'this folder'}.`;
+    const notice = wb.notify(`${text} Your unsaved changes here could not be backed up on the PC, so this window stays for now.`, {
+      severity: 'info', timeout: 120000,
+      actions: [
+        { label: 'Follow', run: () => { if (followNotice === notice) followNotice = null; switchTo(target.machineId, target.ws, { ...h0, confirmed: true }); } },
+        { label: 'Stay', run: () => { if (followNotice === notice) followNotice = null; } },
+      ],
+    });
+    followNotice = notice;
+  }
+
+  /** After a deliberate switch, the first workspace.focused only counts as seen (the user's choice wins). */
+  let seenOnlyPull = bootReason === 'user';
+  /** workspace.focused: what this window may have missed (a reload, offline, asleep). */
+  function pullFocus() {
+    if (!conn.online || !canMirror()) return Promise.resolve();
+    return conn.request('workspace.focused', {}, { timeout: 10000 }).then((f) => {
+      const seenOnly = seenOnlyPull;
+      seenOnlyPull = false;
+      if (!f || typeof f !== 'object') return;
+      if (seenOnly) noteRev(f.rev);
+      else takeFocus(f);
+    }, (err) => console.warn('[termpocket] mirror: workspace.focused failed:', errText(err)));
+  }
+  // A deliberate switch opened this folder: it becomes the PC's focus, so the other devices follow
+  // (sent again after a lost connection). Cold launches, plain reloads, source switches and follows
+  // never publish.
+  let publishWs = bootReason === 'user' && info && sourceKind === 'workspace' ? bootWs : null;
+  function publishFocus() {
+    if (!publishWs || !conn.online || !canMirror()) return Promise.resolve();
+    return conn.request('workspace.focus', { ws: publishWs, origin: originId() }, { timeout: 10000 }).then((f) => {
+      publishWs = null;
+      if (f && typeof f === 'object') noteRev(f.rev);
+    }, (err) => {
+      if (!(err && err.name === 'ConnError')) publishWs = null; // refused (not the connection): not again
+      console.warn('[termpocket] mirror: workspace.focus failed:', errText(err));
+    });
+  }
+  /** Publish (once), then ask what this window missed. */
+  const syncFocus = () => publishFocus().then(() => pullFocus());
+  conn.on('workspace.focus', (f) => takeFocus(f));
+  // wsFocus comes with the file services (PROTOCOL §10.6): a reconnect (the engine restarted) may
+  // carry it only with a later features.changed, so each auth result resets what was seen.
+  let hadFocusFeature = canMirror();
+  conn.on('ready', () => { hadFocusFeature = canMirror(); syncFocus(); });
+  conn.on('features.changed', () => {
+    const has = canMirror();
+    if (has && !hadFocusFeature) syncFocus();
+    hadFocusFeature = has;
+  });
+  syncFocus();
+
   /** Quit (tray or menu): the host stops the engine right after; back up first (≤ timeoutMs). */
   function prepareQuit(timeoutMs) {
     if (!wb) return Promise.resolve();

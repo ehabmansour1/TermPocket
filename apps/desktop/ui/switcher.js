@@ -1,26 +1,29 @@
 // TermPocket desktop app — the switcher of the one editor window: the place chip in the title bar
 // ("WINDOWS-PC › my-repo", left of ← →) and File › Open Recent... (Ctrl+R, ⌘R on a Mac). Both open
-// one quick pick:
+// one quick pick, the PC this window shows first:
 //
-//   recently opened   this device's last places (localStorage termpocket.places.v1, written by
-//                     workbench.js on every boot of a place), the current one first ("current"),
-//                     with fresh notes: "2 terminals running", "open on PHONE", "needs attention"
 //   This Mac — NAME   this computer's folders (workspace.recent through app.thisComputer, from any
-//                     window), a missing one greyed, "Open Folder on This Mac…"
-//   <PC> · <status>   one section per saved PC (the window's own PC first): its folders (cached at
-//                     once, then probed: pcs.js probePc, at most 2 at a time, not a PC whose pairing
-//                     was rejected, not again within 10 s), "<PC> (no folder)"; an offline PC's rows
-//                     are greyed ("offline since 12:40") and choosing one says how to wake it
+//                     window), the current one marked, a missing one greyed, "Open Folder on This
+//                     Mac…"
+//   <PC> · <status>   one section per saved PC: its folders (cached at once, then probed: pcs.js
+//                     probePc, at most 2 at a time, not a PC whose pairing was rejected, not again
+//                     within 10 s), "<PC> (no folder)"; an offline PC's rows are greyed ("offline
+//                     since 12:40") and choosing one says how to wake it
 //   actions           Add a PC…, Clone Repository…, New Repository…
+//
+// Every folder row of this computer and of a PC that answers has an X (quickPick row button, like VS
+// Code's "Remove from Recently Opened"): it removes the folder from that PC's list and ends its
+// terminals (folders.js endFolder: it asks first only when one of them still runs something). The
+// current folder removed → this window shows its PC without a folder. There is no separate
+// "recently opened" section (workbench.js still keeps termpocket.places.v1 for its boot texts).
 //
 // Choosing a place calls app.switchTo (workbench.js): the window switches in place. Remote strings
 // are rendered as text only (base.js quickPick builds rows with h()).
 
-import { store } from './js/ui.js';
 import { kbLabel } from './js/wb/base.js';
-import { folderName } from './js/wb/folders.js';
-import { cacheGet, offlineText, routeLabel, trimRecent } from './js/routes.js';
-import { probePc, mergePlaces, placeLabel, PLACES_KEY, PLACES_SHOWN } from './js/wb/pcs.js';
+import { folderName, endFolder } from './js/wb/folders.js';
+import { cacheGet, cachePut, offlineText, routeLabel, trimRecent } from './js/routes.js';
+import { probePc, placeLabel } from './js/wb/pcs.js';
 
 const PROBE_PARALLEL = 2;
 const PROBE_GAP_MS = 10000;  // a PC is not probed again within this time
@@ -44,7 +47,8 @@ const probedAt = new Map();
  * installSwitcher({wb, app, bridge, invoke}): the title bar's place chip and the command
  * workbench.action.openRecent. bridge (workbench.js): machine, place(), machineState(),
  * onMachineState(fn), routeKind, deviceName, deviceId, recent?(), machinesList(), machineConnect(),
- * openFolder(), openLocalFolder(), addPc(), clone(), newRepo(), canOpenFolder.
+ * openFolder(), openLocalFolder(), addPc(), clone(), newRepo(), canOpenFolder,
+ * pcCall?(id, fn) → fn(call) against that PC (call(m, p, {timeout}) → Promise; the folder X).
  */
 export function installSwitcher({ wb, app, bridge }) {
   const tip = `Switch Folder or PC (${kbLabel('ctrl+r')})`;
@@ -148,38 +152,34 @@ export function installSwitcher({ wb, app, bridge }) {
       return s.state === 'rejected' ? 'pairing rejected' : offlineSince(savedName(id) || 'PC', s.since);
     };
 
-    function placeItem(p, { current: isCurrent = false, sec = 'p' } = {}) {
+    /** A folder of `id` can be removed from here (the X): this computer's, or of a PC that answers now. */
+    const removable = (id) => typeof bridge.pcCall === 'function'
+      && (id === LOCAL_ID ? !localError && Array.isArray(localRecent) : statusOf(id).state === 'online');
+
+    function placeItem(p, { sec = 'p' } = {}) {
       const pcName = savedName(p.machineId) || p.pcName || 'PC';
       const off = blocked(p.machineId);
+      const isCurrent = p.machineId === current.machineId && (p.ws || null) === (current.ws || null);
       const notes = Array.isArray(p.notes) ? p.notes : [];
       const label = p.ws ? (p.name || folderName(p.path) || 'Folder') : `${pcName} (no folder)`;
       const desc = [p.ws ? pcName : '', isCurrent ? 'current' : '', off ? blockedText(p.machineId) : '', p.missing ? '(missing)' : ''].filter(Boolean).join(' · ');
-      return {
+      const data = { kind: 'place', machineId: p.machineId, ws: p.ws || null, name: p.name || '', path: p.path || '', pcName, current: isCurrent, off, missing: !!p.missing };
+      const item = {
         label,
         description: desc,
         detail: [p.path, ...notes].filter(Boolean).join(' · ') || undefined,
         icon: p.ws ? 'folder' : (p.machineId === LOCAL_ID ? 'device-desktop' : 'remote'),
         disabled: off || !!p.missing,
-        value: valueOf(`${sec}:${p.machineId}/${p.ws || '-'}`,
-          { kind: 'place', machineId: p.machineId, ws: p.ws || null, name: p.name || '', path: p.path || '', pcName, current: isCurrent, off, missing: !!p.missing }),
+        value: valueOf(`${sec}:${p.machineId}/${p.ws || '-'}`, data),
       };
+      if (p.ws && removable(p.machineId)) {
+        item.buttons = [{ icon: 'close', tooltip: 'Remove and end its terminals', run: () => removeFolder(data) }];
+      }
+      return item;
     }
 
-    function build() {
-      picks.clear();
-      const items = [];
-      // 1. recently opened
-      const fresh = new Map();
-      const ids = new Set([LOCAL_ID, ownId, ...(saved || []).map((m) => m.id)]);
-      for (const id of ids) { const r = recentOf(id); if (r) fresh.set(id, r); }
-      const rows = mergePlaces(store.get(PLACES_KEY, []), fresh, current, {
-        max: PLACES_SHOWN, myDeviceId: bridge.deviceId || null, myDevice: bridge.deviceName || '',
-      });
-      if (rows.length) {
-        items.push({ type: 'separator', label: 'recently opened' });
-        for (const r of rows) items.push(placeItem(r, { current: r.current, sec: 'r' }));
-      }
-      // 2. this computer
+    /** This computer's folders, its "(no folder)" row and Open Folder on This Mac / This PC…. */
+    function localSection(items) {
       items.push({ type: 'separator', label: `${app.thisComputerLabel()} — ${thisName}` });
       if (localError) items.push({ label: localError, icon: 'warning', disabled: true, value: valueOf('none', { kind: 'none' }) });
       for (const e of (localRecent || []).slice(0, PC_ROWS_MAX)) {
@@ -187,25 +187,35 @@ export function installSwitcher({ wb, app, bridge }) {
       }
       if (!(current.machineId === LOCAL_ID && !current.ws)) items.push(placeItem({ machineId: LOCAL_ID, ws: null, pcName: thisName }, { sec: 'l' }));
       items.push({ label: `Open Folder on ${app.thisComputerLabel()}…`, icon: 'folder-opened', value: valueOf('localFolder', { kind: 'localFolder' }) });
-      // 3. one section per saved PC, the window's own first
-      const pcs = (saved || []).slice().sort((a, b) => (b.id === ownId ? 1 : 0) - (a.id === ownId ? 1 : 0));
-      for (const m of pcs) {
-        const name = savedName(m.id) || 'PC';
-        const s = statusOf(m.id);
-        let state;
-        if (s.state === 'online') state = routeLabel(s.route) || 'online';
-        else if (s.state === 'offline') state = offlineSince(name, s.since);
-        else if (s.state === 'rejected') state = 'pairing rejected';
-        else if (s.state === 'checking' || s.state === 'connecting') state = 'checking…';
-        else state = '';
-        items.push({ type: 'separator', label: state ? `${name} · ${state}` : name });
-        for (const e of (recentOf(m.id) || []).slice(0, PC_ROWS_MAX)) {
-          items.push(placeItem({ machineId: m.id, ws: e.ws, name: e.name, path: pathOf(e), pcName: name, missing: !!e.missing }));
-        }
-        if (!(current.machineId === m.id && !current.ws)) items.push(placeItem({ machineId: m.id, ws: null, pcName: name }));
-        if (m.id === ownId && !bridge.machine.local) items.push({ label: `Open Folder on ${name}…`, icon: 'folder-opened', value: valueOf('pcFolder', { kind: 'pcFolder' }) });
+    }
+    /** A saved PC: its state, its folders, "(no folder)", Open Folder on it… (the window's own PC). */
+    function pcSection(items, m) {
+      const name = savedName(m.id) || 'PC';
+      const s = statusOf(m.id);
+      let state;
+      if (s.state === 'online') state = routeLabel(s.route) || 'online';
+      else if (s.state === 'offline') state = offlineSince(name, s.since);
+      else if (s.state === 'rejected') state = 'pairing rejected';
+      else if (s.state === 'checking' || s.state === 'connecting') state = 'checking…';
+      else state = '';
+      items.push({ type: 'separator', label: state ? `${name} · ${state}` : name });
+      for (const e of (recentOf(m.id) || []).slice(0, PC_ROWS_MAX)) {
+        items.push(placeItem({ machineId: m.id, ws: e.ws, name: e.name, path: pathOf(e), pcName: name, missing: !!e.missing }));
       }
-      // 4. actions
+      if (!(current.machineId === m.id && !current.ws)) items.push(placeItem({ machineId: m.id, ws: null, pcName: name }));
+      if (m.id === ownId && !bridge.machine.local) items.push({ label: `Open Folder on ${name}…`, icon: 'folder-opened', value: valueOf('pcFolder', { kind: 'pcFolder' }) });
+    }
+
+    function build() {
+      picks.clear();
+      const items = [];
+      // 1. the PC this window shows (this computer, or a saved PC), 2. the others
+      const pcs = (saved || []).slice().sort((a, b) => (b.id === ownId ? 1 : 0) - (a.id === ownId ? 1 : 0));
+      const own = bridge.machine.local ? null : pcs.find((m) => m.id === ownId) || null;
+      if (own) pcSection(items, own);
+      localSection(items);
+      for (const m of pcs) if (m !== own) pcSection(items, m);
+      // 3. actions
       items.push({ type: 'separator', label: '' });
       items.push({ label: 'Add a PC…', icon: 'add', value: valueOf('addPc', { kind: 'addPc' }) });
       items.push({ label: 'Clone Repository…', icon: 'source-control', value: valueOf('clone', { kind: 'clone' }) });
@@ -213,6 +223,34 @@ export function installSwitcher({ wb, app, bridge }) {
       return items;
     }
     const update = () => { if (ctl && !ctl.closed) ctl.setItems(build()); };
+
+    /**
+     * The X of a folder row: remove it from its PC's list and end its terminals (endFolder asks
+     * first only when one of them still runs something) → true: removed (the row goes), false:
+     * cancelled. Throws when the PC refused (quickPick shows the error). This window's own folder
+     * removed → the window shows its PC without a folder.
+     */
+    async function removeFolder(d) {
+      const name = d.name || folderName(d.path) || 'this folder';
+      const removed = await bridge.pcCall(d.machineId, (call) => endFolder({ call, ws: d.ws, name, dialog: (o) => wb.dialog(o) }));
+      if (!removed) return false;
+      dropFolder(d.machineId, d.ws); // the next builds leave it out; quickPick removes the row now
+      if (d.machineId === current.machineId && d.ws === current.ws) {
+        if (ctl) ctl.close();
+        await app.switchTo(d.machineId, null, { pcName: d.pcName });
+      }
+      return true;
+    }
+    /** A removed folder leaves this pick's lists (and the PC's cached list, for the next picks). */
+    function dropFolder(id, ws) {
+      const keep = (list) => (Array.isArray(list) ? list.filter((e) => e && e.ws !== ws) : list);
+      if (id === LOCAL_ID) localRecent = keep(localRecent);
+      if (id === ownId && ownRecent) ownRecent = keep(ownRecent);
+      const st = states.get(id);
+      if (st && Array.isArray(st.recent)) states.set(id, { ...st, recent: keep(st.recent) });
+      const cached = id === LOCAL_ID ? null : cacheGet(id);
+      if (cached && Array.isArray(cached.recent)) cachePut(id, { recent: keep(cached.recent) });
+    }
 
     const picked = wb.quickPick(build(), {
       placeholder: 'Switch to a folder or PC (type to filter)',

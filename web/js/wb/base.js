@@ -593,6 +593,11 @@ export function highlight(text, positions = [], cls = 'wb-hl') {
  * (its label on the right) only while nothing is typed. A disabled item is greyed but can still be
  * chosen (the caller says why it cannot open). onOpen({setItems(items), refresh(), close()}): the
  * caller may replace the items while the pick is open (rows that load later).
+ * Row buttons (VS Code's "Remove from Recently Opened" X): an item may carry
+ * buttons: [{icon: 'close', tooltip, run: async (item) => boolean}], shown at the row's right end
+ * on hover and on the focused row. A click (mouse only) runs run(item): it never chooses the row or
+ * closes the pick; true removes the row (the filter stays, the pick stays open; later setItems keep
+ * it out by value and label), a rejection is shown as an error notification.
  */
 export function quickPick(items, { placeholder = '', value = '', title, onType, matchOnDescription = true, password = false, onOpen } = {}) {
   return new Promise((resolve) => {
@@ -618,6 +623,7 @@ export function quickPick(items, { placeholder = '', value = '', title, onType, 
       const q = typeof items === 'function' ? '' : input.value.trim();
       let rows = (src || []).filter(Boolean).map((it) => {
         if (it.type === 'separator') return q ? null : { it, m: null, dm: null, score: 0 };
+        if (removed.has(rowKey(it))) return null;
         if (!q) return { it, m: null, dm: null, score: 0 };
         const m = fuzzy(q, it.label);
         const dm = !m && matchOnDescription && it.description ? fuzzy(q, it.description) : null;
@@ -632,11 +638,53 @@ export function quickPick(items, { placeholder = '', value = '', title, onType, 
       keepSel = false;
       shown = rows;
       sel = keep ? shown.findIndex((r) => r.it === keep || (keep.value !== undefined && r.it.value === keep.value && r.it.label === keep.label)) : -1;
+      // The focused row was removed by its button: focus the row that took its place.
+      if (sel < 0 && selAt >= 0 && shown.length) sel = firstPickable(Math.min(selAt, shown.length - 1), selAt >= shown.length ? -1 : 1);
+      selAt = -1;
       if (sel < 0) sel = firstPickable(0, 1);
       render();
       if (onType) onType(input.value);
     }
     let keepSel = false;
+    let selAt = -1;
+    /** Rows removed by their button: by value and label (items may be rebuilt), else the item itself. */
+    const removed = new Set();
+    const rowKey = (it) => (typeof it.value === 'string' || typeof it.value === 'number' ? `v\u0000${it.value}\u0000${it.label}` : it);
+    /** Rows whose button is running (a second click waits for the first). */
+    const running = new Set();
+    async function runButton(it, b) {
+      const key = rowKey(it);
+      if (closed || running.has(key)) return;
+      running.add(key);
+      try {
+        const gone = await b.run(it);
+        if (gone !== true || closed) return;
+        removed.add(key);
+        if (Array.isArray(items)) items = items.filter((x) => x !== it);
+        // (setItems may have rebuilt the rows meanwhile: the same row by its key)
+        const at = shown.findIndex((r) => r.it === it || rowKey(r.it) === key);
+        if (at >= 0 && at === sel) selAt = at;
+        keepSel = true;
+        refresh();
+      } catch (err) {
+        notify((err && err.message) || String(err || 'Unknown error'), { severity: 'error' });
+      } finally {
+        running.delete(key);
+      }
+    }
+    /** One row button: mouse only, it never chooses the row (mousedown, as rows are chosen). */
+    function rowButton(it, b) {
+      const tip = typeof b.tooltip === 'string' ? b.tooltip : '';
+      const el = h('button', { type: 'button', class: ['wb-action', 'wb-qi-btn'], tabindex: '-1', title: tip || null, 'aria-label': tip || null },
+        ci(typeof b.icon === 'string' && b.icon ? b.icon : 'close'));
+      el.addEventListener('mousedown', (e) => {
+        e.preventDefault(); // the input keeps the focus
+        e.stopPropagation(); // not the row's mousedown (that would choose it)
+        if (e.button === 0) runButton(it, b);
+      });
+      el.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); });
+      return el;
+    }
     const pickable = (i) => !!shown[i] && shown[i].it.type !== 'separator';
     /** The first pickable row from i on, going by dir (wrapping); 0 when there is none. */
     function firstPickable(i, dir) {
@@ -662,6 +710,7 @@ export function quickPick(items, { placeholder = '', value = '', title, onType, 
           return sep;
         }
         seen = true;
+        const btns = Array.isArray(it.buttons) ? it.buttons.filter((b) => b && typeof b.run === 'function') : [];
         const row = h('div', { class: ['wb-qi-row', i === sel && 'focused', it.detail && 'has-detail', it.disabled && 'disabled'], role: 'option', 'aria-selected': String(i === sel), 'aria-disabled': it.disabled ? 'true' : null },
           h('div', { class: 'wb-qi-row-main' },
             it.icon ? (it.icon instanceof Node ? it.icon : ci(it.icon)) : null,
@@ -669,7 +718,8 @@ export function quickPick(items, { placeholder = '', value = '', title, onType, 
             it.description ? h('span', { class: 'wb-qi-desc' }, highlight(it.description, r.dm ? r.dm.matches : [])) : null,
             h('span', { class: 'wb-qi-right' },
               it.separator && i > 0 && !shown[i - 1].it.separator ? null : null,
-              it.kb ? kbBoxes(it.kb) : null)),
+              it.kb ? kbBoxes(it.kb) : null,
+              btns.length ? h('span', { class: 'wb-qi-btns' }, btns.map((b) => rowButton(it, b))) : null)),
           it.detail ? h('div', { class: 'wb-qi-detail' }, it.detail) : null);
         row.addEventListener('mousemove', () => { if (sel !== i) { sel = i; render(); } });
         row.addEventListener('mousedown', (e) => { e.preventDefault(); done(it); });
