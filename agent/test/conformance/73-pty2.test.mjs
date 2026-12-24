@@ -325,7 +325,18 @@ describe('73 terminals v2 (pty2)', { skip: SKIP_PTYD }, () => {
     const w = await vscodeWindow(stack.port, stack.token, WIN, 'my-project');
     const s = await w.request('pty.create', { shell: SHELL, title: 'From VS Code', cols: 100, rows: 30 });
     await waitFor(async () => (await a.call('pty.list', {})).find((x) => x.id === s.id)?.mirror?.windowId === WIN, 10_000, 'listed as mirrored into the window');
-    await waitFor(() => w.mirrorText(s.id).length > 0, 15_000, 'mirror.data (the prompt)');
+    // The shell's first prompt can come before the window is bound (then no mirror.data carries it): after 3 s
+    // with nothing, a key press makes a new one, which still comes after mirror.open.
+    const t0 = Date.now();
+    let nudged = false;
+    await waitFor(() => {
+      if (w.mirrorText(s.id).length > 0) return true;
+      if (!nudged && Date.now() - t0 > 3000) {
+        nudged = true;
+        w.notify('mirror.input', { ptyId: s.id, d: '\r' });
+      }
+      return false;
+    }, 15_000, 'mirror.data (the prompt)');
     const openAt = w.frames.findIndex((f) => f.t === 'req' && f.m === 'mirror.open' && f.p.session.id === s.id);
     const dataAt = w.frames.findIndex((f) => f.t === 'evt' && f.ev === 'mirror.data' && f.p.ptyId === s.id);
     assert.ok(openAt >= 0 && openAt < dataAt, `mirror.open (${openAt}) before mirror.data (${dataAt})`);

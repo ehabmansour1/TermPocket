@@ -67,6 +67,8 @@ function watch(t) {
   };
 }
 
+/** Splits a word so the shell's output differs from the echoed input: cmd's ^ escape, or '' in sh / bash / zsh. */
+const SPLIT = process.platform === 'win32' ? '^' : "''";
 const spawnArgs = (extra = {}) => ({ shell: TEST_SHELL, args: [], cwd: tmp, cols: 90, rows: 20, title: 'Long job', env: {}, ...extra });
 
 // ------------------------------------------------------------------------------------------------
@@ -99,7 +101,7 @@ describe('pty host', () => {
       const w1 = watch(c1);
       const s = await c1.request('spawn', spawnArgs());
       assert.equal(s.id, 'p1');
-      await c1.request('input', { sid: s.id, d: 'echo bef^ore restart\r' });
+      await c1.request('input', { sid: s.id, d: `echo bef${SPLIT}ore restart\r` });
       await waitFor(() => /before restart/.test(w1.output(s.id)), 15_000, 'output before restart');
       await c1.request('meta', { sid: s.id, title: 'Renamed job', mirrorWindowId: 'w1' });
       await c1.request('resize', { sid: s.id, cols: 100, rows: 28 });
@@ -110,7 +112,7 @@ describe('pty host', () => {
       await waitFor(() => host.status().clients === 0, 5000, 'host notices the client left');
       assert.equal(host.status().sessions, 1, 'the session survived its client');
       // Output produced while no client is connected is kept in the host's scrollback.
-      host.core.handle('input', { sid: s.id, d: 'echo whi^le away\r' });
+      host.core.handle('input', { sid: s.id, d: `echo whi${SPLIT}le away\r` });
       await delay(800);
 
       // ---- client #2 ----
@@ -126,7 +128,7 @@ describe('pty host', () => {
       const buf = await c2.request('buffer', { sid: 'p1' });
       assert.match(buf.buffer, /before restart/, 'scrollback from before the restart');
       assert.match(buf.buffer, /while away/, 'output produced while no client was connected');
-      await c2.request('input', { sid: 'p1', d: 'echo aft^er restart\r' });
+      await c2.request('input', { sid: 'p1', d: `echo aft${SPLIT}er restart\r` });
       await waitFor(() => /after restart/.test(w2.output('p1')), 15_000, 'output after restart');
 
       // New sessions never reuse an id.
@@ -381,7 +383,7 @@ describe('pty host', () => {
       // Windows: created by the WMI service, outside the caller's job object (Stop-ScheduledTask ends the job).
       if (method === 'wmi') assert.ok(lines.some((l) => /via WMI/.test(l)), lines.join('\n'));
       const s = await c1.request('spawn', spawnArgs());
-      await c1.request('input', { sid: s.id, d: 'echo sur^vivor\r' });
+      await c1.request('input', { sid: s.id, d: `echo sur${SPLIT}vivor\r` });
       await delay(1500);
       c1.close();
 
