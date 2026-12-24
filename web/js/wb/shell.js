@@ -938,13 +938,22 @@ export function createWorkbench(rootEl, app, opts = {}) {
  *
  * With a source that has `state` (the workspace source with a folder, PROTOCOL §10.10) the document
  * lives on the PC and is shared by every device that opens the folder: `set` coalesces and sends
- * state.patch at most every 500 ms; remote state.changed events reload the changed keys. Without
- * one it falls back to localStorage 'termpocket.wb.state.<windowKey>.<key>' (shared:false).
+ * state.patch at most every 500 ms (`flush` sends at once); another device's state.changed applies
+ * the values it carries when it has them all and is newer than what is here, else reloads the changed
+ * keys (state.get). A key set here wins until the PC has acknowledged it (pending or in flight); when
+ * another device's change of it landed after this device's patch, that change is taken once the patch
+ * is answered. Without one it falls back to localStorage 'termpocket.wb.state.<windowKey>.<key>'
+ * (shared:false).
  * ==================================================================================== */
 const STATE_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 const STATE_PATCH_MS = 500;
 
-function createStateStore(source, conn) {
+/**
+ * The wb.state document of a source (exported for the unit tests: agent/test/wb-state.test.mjs).
+ * @param source  the resolved source (source.js): `state: {load, patch, onChanged}`, can(CAPS.STATE)
+ * @param conn  {info: {clientId}, online, on(event, fn) → off}
+ */
+export function createStateStore(source, conn) {
   const listeners = new Set();
   const notifyChange = (keys, by) => {
     if (!keys.length) return;
@@ -979,25 +988,40 @@ function createStateStore(source, conn) {
   let disposed = false;
   const pendingSet = new Map(); // key → value not sent yet
   const pendingDel = new Set();
+  const inflight = new Map(); // key → patches carrying it that the PC has not answered yet
+  const keyRev = new Map(); // key → the PC's rev its value here comes from
+  const missed = new Map(); // key in flight → {rev, device, known, has, value}: another device's newest change of it
   let timer = null;
   let chain = Promise.resolve();
   const offs = [];
   const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  /** A change of this device the PC has not acknowledged yet (it wins over what the PC sends). */
+  const local = (k) => pendingSet.has(k) || pendingDel.has(k) || inflight.has(k);
   let loaded = false; // the document arrived from the PC at least once
+
+  /** Take the PC's value of `k` at rev `at` (has false: deleted) → whether it changed here. */
+  function take(k, has, value, at) {
+    const before = JSON.stringify(doc[k]);
+    if (has) doc[k] = value; else delete doc[k];
+    if (at != null) keyRev.set(k, at);
+    return JSON.stringify(doc[k]) !== before;
+  }
 
   async function reload(onlyKeys) {
     let r;
     try { r = await api.load(); } catch (err) { console.warn('[wb] state.get failed', err && err.message); return []; }
+    if (disposed) return [];
     const next = r && r.doc && typeof r.doc === 'object' ? r.doc : {};
-    if (r && Number.isFinite(r.rev)) rev = Math.max(rev, r.rev);
+    const at = r && Number.isFinite(r.rev) ? r.rev : null;
+    if (at != null) rev = Math.max(rev, at);
     loaded = true;
     const keys = onlyKeys || [...new Set([...Object.keys(doc), ...Object.keys(next)])];
     const changed = [];
     for (const k of keys) {
-      if (pendingSet.has(k) || pendingDel.has(k)) continue; // a local change not sent yet wins
-      const before = JSON.stringify(doc[k]);
-      if (k in next) doc[k] = next[k]; else delete doc[k];
-      if (JSON.stringify(doc[k]) !== before) changed.push(k);
+      // A local change not acknowledged yet wins, and so does a newer value already here.
+      if (local(k) || (at != null && (keyRev.get(k) || 0) > at)) continue;
+      if (take(k, hasOwn(next, k), next[k], at)) changed.push(k);
     }
     return changed;
   }
@@ -1005,16 +1029,39 @@ function createStateStore(source, conn) {
   const ready = (async () => {
     try {
       const r = await api.load();
+      const at = r && Number.isFinite(r.rev) ? r.rev : null;
       if (r && r.doc && typeof r.doc === 'object') {
         // Keys set before the document arrived stay as set.
-        for (const [k, v] of Object.entries(r.doc)) if (!pendingSet.has(k) && !pendingDel.has(k)) doc[k] = v;
+        for (const [k, v] of Object.entries(r.doc)) if (!local(k)) take(k, true, v, at);
       }
-      if (r && Number.isFinite(r.rev)) rev = r.rev;
+      if (at != null) rev = Math.max(rev, at);
       loaded = true;
     } catch (err) {
       console.warn('[wb] state.get failed', err && err.message);
     }
   })();
+
+  /**
+   * A patch of `keys` was answered (rev `at`; null: refused). A key's change made by another device
+   * while the patch was in flight wins when the PC took it later (or took nothing of this device).
+   */
+  function settle(keys, at) {
+    const changed = [];
+    const again = [];
+    let device = '';
+    for (const k of keys) {
+      if (local(k)) continue; // set again here: the next patch decides
+      if (at != null) keyRev.set(k, Math.max(keyRev.get(k) || 0, at));
+      const m = missed.get(k);
+      missed.delete(k);
+      if (!m || (at != null && m.rev != null && m.rev <= at)) continue;
+      device = m.device;
+      if (!m.known) again.push(k);
+      else if (take(k, m.has, clone(m.value), m.rev)) changed.push(k);
+    }
+    notifyChange(changed, { device, self: false });
+    if (again.length) reload(again).then((ch) => notifyChange(ch, { device, self: false }));
+  }
 
   function send() {
     clearTimeout(timer);
@@ -1024,14 +1071,27 @@ function createStateStore(source, conn) {
     const del = [...pendingDel];
     pendingSet.clear();
     pendingDel.clear();
+    const keys = [...Object.keys(set), ...del];
+    for (const k of keys) inflight.set(k, (inflight.get(k) || 0) + 1);
+    const landed = () => {
+      for (const k of keys) {
+        const n = (inflight.get(k) || 0) - 1;
+        if (n > 0) inflight.set(k, n); else inflight.delete(k);
+      }
+    };
     chain = chain.then(() => api.patch(set, del)).then((r) => {
-      if (r && Number.isFinite(r.rev)) rev = Math.max(rev, r.rev);
+      landed();
+      const at = r && Number.isFinite(r.rev) ? r.rev : null;
+      if (at != null) rev = Math.max(rev, at);
+      if (!disposed) settle(keys, at);
     }, (err) => {
+      landed();
       // Offline or refused: keep the change for the next attempt unless it was changed meanwhile.
       console.warn('[wb] state.patch failed', err && err.message);
-      if (disposed || (err && err.code === 'E_TOOBIG')) return;
-      for (const [k, v] of Object.entries(set)) if (!pendingSet.has(k) && !pendingDel.has(k)) pendingSet.set(k, v);
-      for (const k of del) if (!pendingSet.has(k) && !pendingDel.has(k)) pendingDel.add(k);
+      if (disposed) return;
+      if (err && err.code === 'E_TOOBIG') { settle(keys, null); return; }
+      for (const [k, v] of Object.entries(set)) if (!local(k)) pendingSet.set(k, v);
+      for (const k of del) if (!local(k)) pendingDel.add(k);
     });
     return chain;
   }
@@ -1044,11 +1104,34 @@ function createStateStore(source, conn) {
     const by = p && p.by && typeof p.by === 'object' ? p.by : {};
     const self = !!(conn.info && conn.info.clientId && by.client === conn.info.clientId);
     const keys = Array.isArray(p && p.keys) ? p.keys.filter((k) => typeof k === 'string') : [];
-    if (p && Number.isFinite(p.rev)) rev = Math.max(rev, p.rev);
-    if (self) { notifyChange(keys, { device: String(by.device || ''), self: true }); return; }
+    const at = p && Number.isFinite(p.rev) ? p.rev : null;
+    if (at != null) rev = Math.max(rev, at);
+    const device = String(by.device || '');
+    if (self) { notifyChange(keys, { device, self: true }); return; }
+    // The values of the change (§10.10: `values` for set keys, `deleted` for deleted ones; none
+    // when they are large): usable when they cover every key.
+    const values = p && p.values && typeof p.values === 'object' && !Array.isArray(p.values) ? p.values : null;
+    const deleted = p && Array.isArray(p.deleted) ? new Set(p.deleted.filter((k) => typeof k === 'string')) : null;
+    const known = !!(values || deleted) && keys.every((k) => (values && hasOwn(values, k)) || (deleted && deleted.has(k)));
+    const valueOf = (k) => (values && hasOwn(values, k) ? { has: true, value: values[k] } : { has: false, value: undefined });
+    // Keys of a patch in flight: remember this change (events come in rev order: the last one is
+    // the newest); settle() takes it if the PC applied it after the patch.
+    for (const k of keys) if (inflight.has(k)) missed.set(k, { rev: at, device, known, ...valueOf(k) });
     await ready;
-    const changed = await reload(keys);
-    notifyChange(changed, { device: String(by.device || ''), self: false });
+    if (disposed) return;
+    const free = keys.filter((k) => !local(k));
+    if (!free.length) return;
+    if (known && at != null) {
+      const changed = [];
+      for (const k of free) {
+        if ((keyRev.get(k) || 0) >= at) continue; // this change (or a newer one) is here already
+        const v = valueOf(k);
+        if (take(k, v.has, clone(v.value), at)) changed.push(k);
+      }
+      notifyChange(changed, { device, self: false });
+      return;
+    }
+    notifyChange(await reload(free), { device, self: false });
   }));
   let connected = false;
   offs.push(conn.on('ready', async () => {

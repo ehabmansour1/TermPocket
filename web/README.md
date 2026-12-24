@@ -41,6 +41,7 @@ js/wb/shell.js        desktop Code tab = VS Code workbench: title bar, activity 
 js/wb/base.js         codicons (Monaco's font), Seti-style file icons, context menu, dialog, notifications, quick pick
 js/wb/explorer.js     EXPLORER: open editors + lazy folder tree, keyboard nav, inline new/rename, delete, decorations
 js/wb/tabs.js         editor tab strip (preview / pinned / dirty / drag) and breadcrumbs
+js/wb/tabsync.js      live tabs of a shared folder (Mirror): 3-way merge of this device's tabs with the folder's state
 js/wb/editor-monaco.js Monaco loader (AMD, lazy), Dark Modern theme, models per file, save with conflict check,
                       VS Code diagnostics as markers, diff vs HEAD, welcome watermark
 js/wb/wb.css          workbench styles (VS Code Dark Modern), loaded with the workbench

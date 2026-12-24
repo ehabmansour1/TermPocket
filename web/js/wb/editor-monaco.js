@@ -17,7 +17,11 @@
 //   (rangeRef of gitgraph.js), both sides via git.show and read-only: "a.js (1a2b3c4^ ↔ 1a2b3c4)".
 // * Per VS Code window an editor group (tabs, MRU, closed stack) — switching windows swaps groups.
 // * With a shared wb.state (a folder opened through the file services) the tabs and the view state
-//   (cursor, scroll) live in the folder's state document, so every device reopens the same tabs.
+//   (cursor, scroll) live in the folder's state document, and the tabs are live (Mirror): another
+//   device's opened / closed / reordered tabs appear here at once (tabsync.js merge; a tab with
+//   unsaved changes here is kept), and with "Follow Active Editor of Other Devices" (per device, on
+//   by default) this window shows the editor another device chose, at the line it was at. Each
+//   device keeps its own layout, cursor and scroll; nothing is asked and the focus stays here.
 // * Hot exit (wb.can('buffers')): unsaved text is backed up with buffer.put (2 s after typing, and at
 //   once when the window loses focus); this client's backups come back silently, another device's
 //   are offered (Restore / Discard) when the file is opened.
@@ -29,6 +33,7 @@ import { ci, fileIcon, notify, dialog, progressBar, pathKey, relativeTo, kbBoxes
 import { createTabStrip, tabContextMenu, createBreadcrumbs } from './tabs.js';
 import { loadSyncLib } from './c-common.js';
 import { parseRangeRef, shortRev } from './gitgraph.js';
+import { STATE_TABS_MAX, tabKey, isLocalRef, parseTabsDoc, tabsSig, sharedDoc, reconcileTabs } from './tabsync.js';
 
 export const THEME = 'termpocket-dark-modern';
 
@@ -342,7 +347,19 @@ const MAX_SAVE_JSON = 15 * 1024 * 1024;
 const BUFFER_MAX_BYTES = 4 * 1024 * 1024; // buffer.put limit per file (services §3.12)
 const BACKUP_DELAY_MS = 2000;
 const VIEWSTATE_MAX = 200;
-const STATE_TABS_MAX = 40;
+// Live tabs of a shared folder (Mirror).
+const SHARED_WRITE_MS = 50; // tab changes are coalesced this long, then sent at once
+const FOLLOW_WAIT_MS = 250; // another device's active editor is followed after this (the newest wins)
+const TYPING_MS = 2000; // … but not while this editor has focus and was typed in this recently
+const BUSY_RETRY_MS = 200; // a tab drag / Ctrl+Tab / Save dialog here: try again this much later
+const SCROLL_INPUT_MS = 1500; // a scroll this soon after input on the editor is the user's
+
+/**
+ * A cursor change made by the user (typing, clicks, undo / redo, commands) — not by code
+ * (setPosition 'api', a view state 'restoreState', a new model 'viewModel', an edit made elsewhere).
+ */
+const userMove = (e) => !!e && !['api', 'restoreState', 'viewModel'].includes(e.source)
+  && !(e.source === 'modelChange' && e.reason !== 5 && e.reason !== 6); // CursorChangeReason Undo / Redo
 
 /** UTF-8 byte length of a string (without building the bytes). */
 function utf8Length(s) {
@@ -426,6 +443,8 @@ export function createEditorService(wb, part) {
   let diffEditor = null;
   let shown = null; // {kind: 'code'|'diff'|'placeholder'|'none', key}
   let followPc = store.get('wb.followPc', false) === true;
+  // A shared folder: follow the active editor other devices choose (per device, on by default).
+  let followDevices = store.get('wb.followDevices', true) !== false;
   let wordWrap = store.get('wb.wordWrap', 'off') === 'on' ? 'on' : 'off';
   let minimap = store.get('wb.minimap', true) !== false;
   let history = [];
@@ -443,6 +462,26 @@ export function createEditorService(wb, part) {
   /** wb.state when it is the folder's shared state document (tabs + view state), else null. */
   const sharedState = () => (wb.state && wb.state.shared === true && typeof wb.state.get === 'function' ? wb.state : null);
   let stateReady = false; // the shared document has been read (never write it before: it would wipe the tabs)
+  // Fixed for the service's life like VSC (wb.state is made before the editor service).
+  const SHARED = !VSC && !!sharedState();
+  /** The Follow toggle of this source: VS Code on the PC, or the other devices of a shared folder. */
+  const following = () => (VSC ? followPc : SHARED && followDevices);
+
+  // Live tabs of a shared folder (Mirror): see "tabs in the folder's state document" below.
+  let lastShared = null; // the folder's `editors` as last applied or written here (parseTabsDoc)
+  let lastSharedSig = '';
+  let localActive = false; // the user chose the active editor on this device since lastShared
+  let sharedTimer = 0; // a write of this device's tabs is coming (SHARED_WRITE_MS)
+  let pendingRemote = null; // {device}: another device's tab change, merged once this device is idle
+  let remoteTimer = 0;
+  let closing = 0; // closeTab waiting for its Save dialog / the save
+  let follow = null; // {key}: another device's active editor, shown after FOLLOW_WAIT_MS
+  let followTimer = 0;
+  let awaitingShow = false; // the active tab (the shown one was closed there) waits for its follow
+  let showLater = false; // a follow while the workbench was hidden: shown when it is visible again
+  let lastInput = 0; // keys / pointer / wheel on the editor
+  let pointerDown = false;
+  let settingView = false; // a model / view state being put into the code editor by code
   const machineName = () => {
     try {
       const n = wb.app && typeof wb.app.machineName === 'function' ? wb.app.machineName() : '';
@@ -459,10 +498,10 @@ export function createEditorService(wb, part) {
     onReorder: (from, to, after) => reorder(from, to, after),
     onContext: (key, x, y) => tabMenu(key, x, y),
   });
-  const followBtn = actionBtn('eye', 'Follow the Active Editor of VS Code on the PC', () => setFollow(!followPc));
+  const followBtn = actionBtn('eye', VSC ? 'Follow the Active Editor of VS Code on the PC' : 'Follow the Active Editor of Other Devices', () => setFollow(!following()));
   const actions = h('div', { class: 'wb-editor-actions' },
     VSC ? actionBtn('link-external', 'Open in VS Code on the PC', () => openOnPc()) : null,
-    VSC ? followBtn : null,
+    VSC || SHARED ? followBtn : null,
     actionBtn('ellipsis', 'More Actions...', (e) => moreMenu(e.currentTarget)));
   const title = h('div', { class: 'wb-editor-title' }, strip.el, actions);
   const crumbs = createBreadcrumbs(wb, { onPick: (p) => open(p, { preview: true }) });
@@ -478,6 +517,14 @@ export function createEditorService(wb, part) {
   const watermark = h('div', { class: 'wb-watermark' });
   part.append(group, watermark);
   host.addEventListener('contextmenu', (e) => { if (e.target === host || e.target === placeholder) e.preventDefault(); });
+  // Input on the editor: a follow waits while someone types here; a scroll after it is the user's.
+  const noteInput = () => { lastInput = Date.now(); };
+  host.addEventListener('keydown', noteInput, true);
+  host.addEventListener('pointerdown', () => { noteInput(); pointerDown = true; }, true);
+  host.addEventListener('wheel', noteInput, { capture: true, passive: true });
+  host.addEventListener('touchstart', noteInput, { capture: true, passive: true });
+  window.addEventListener('pointerup', () => { pointerDown = false; }, true);
+  window.addEventListener('pointercancel', () => { pointerDown = false; }, true);
 
   // Unsaved edits that are backed up on the PC (hot exit) do not block a reload: they come back.
   registerDirtySource(() => [...docs.values()].some((d) => d.dirty && !(buffersOn() && d.model && !d.model.isDisposed() && d.backedUpVersion === d.model.getAlternativeVersionId())));
@@ -496,12 +543,17 @@ export function createEditorService(wb, part) {
     }
     return g;
   }
-  /** Add the tabs of a saved `{tabs:[{path, ref?, preview?}], active}` (wb.editors.<key> shape). */
-  function fillTabs(g, saved) {
+  /**
+   * Add the tabs of a saved `{tabs:[{path, ref?, preview?}], active}` (wb.editors.<key> shape).
+   * shared: the folder's document, whose compares with another device's own text ('disk', Upload/Get)
+   * mean nothing here.
+   */
+  function fillTabs(g, saved, { shared = false } = {}) {
     if (!saved || typeof saved !== 'object' || !Array.isArray(saved.tabs)) return;
     for (const t of saved.tabs.slice(0, STATE_TABS_MAX)) {
       if (!t || typeof t.path !== 'string' || !t.path) continue;
       const ref = typeof t.ref === 'string' && t.ref ? t.ref : null;
+      if (shared && ref && isLocalRef(ref)) continue;
       const key = ref ? diffTabKey(t.path, ref) : fileTabKey(t.path);
       if (g.tabs.some((x) => x.key === key)) continue;
       g.tabs.push({ key, kind: ref ? 'diff' : 'file', path: t.path, ref, preview: !!t.preview });
@@ -516,25 +568,23 @@ export function createEditorService(wb, part) {
     tabs: g.tabs.slice(0, STATE_TABS_MAX).map((t) => ({ path: t.path, ref: t.ref || undefined, preview: t.preview || undefined })),
     active: g.tabs.slice(0, STATE_TABS_MAX).some((t) => t.key === g.activeKey) ? g.activeKey : null,
   });
-  const persistTabs = debounce(() => {
+  // wb.editors.<key> in localStorage: every group but the one of a shared folder (writeShared).
+  const persistLocal = debounce(() => {
     const st = sharedState();
     const cur = wb.windowKey || '';
     for (const g of groups.values()) {
-      if (!g.key) continue;
-      if (st && g.key === cur) {
-        // The folder's state document (every device of this folder reopens the same tabs).
-        if (!stateReady) continue;
-        const doc = tabsDoc(g);
-        if (JSON.stringify(doc) !== JSON.stringify(st.get('editors') || null)) st.set('editors', doc);
-        continue;
-      }
+      if (!g.key || (st && g.key === cur)) continue;
       const { tabs, active } = tabsDoc(g);
       store.set(`wb.editors.${g.key}`, { tabs, active });
     }
   }, 500);
+  function persistTabs() {
+    persistLocal();
+    if (sharedState() && stateReady && !sharedTimer) sharedTimer = setTimeout(writeShared, SHARED_WRITE_MS);
+  }
   const docKey = (path, winKey = wb.windowKey) => `${winKey || ''}|${pathKey(path)}`;
-  const fileTabKey = (path) => `file:${pathKey(path)}`;
-  const diffTabKey = (path, ref) => `diff:${ref}:${pathKey(path)}`;
+  const fileTabKey = (path) => tabKey(path, null);
+  const diffTabKey = (path, ref) => tabKey(path, ref);
 
   /* ---------------------------------------------------------------------- open */
 
@@ -565,17 +615,28 @@ export function createEditorService(wb, part) {
     await activate(key, { focus: opts.focus !== false, line: opts.line, column: opts.column });
   }
 
-  async function activate(key, { focus = false, line, column, fromNav = false } = {}) {
+  /**
+   * remote: another device's choice (a follow): never focused, no Go Back entry, not this device's
+   * choice of active editor, and the tab left keeps its view state here without writing it to the
+   * folder; while the workbench is hidden the tab is shown once it is visible again.
+   */
+  async function activate(key, { focus = false, line, column, fromNav = false, remote = false } = {}) {
     const g = grp();
     const tab = g.tabs.find((t) => t.key === key);
     if (!tab) return;
-    saveViewState();
+    saveViewState({ shared: !remote });
     g.activeKey = key;
     g.mru = [key, ...g.mru.filter((k) => k !== key)];
-    if (!fromNav && !navigating) pushHistory(tab);
+    if (!remote) {
+      localActive = true;
+      awaitingShow = false; // shown just below
+      if (follow) cancelFollow();
+      if (!fromNav && !navigating) pushHistory(tab);
+    }
     renderTabs();
     emitActive();
-    await showTab(tab, { focus, line, column });
+    if (remote && !wb.visible) { showLater = true; renderCrumbs(tab); return; }
+    await showTab(tab, { focus: remote ? false : focus, line, column, remote });
   }
 
   function pushHistory(tab) {
@@ -769,8 +830,11 @@ export function createEditorService(wb, part) {
   /* --------------------------------------------------------------------- showing */
 
   let showSeq = 0;
-  async function showTab(tab, { focus, line, column } = {}) {
+  /** remote: a follow (another device's choice): a file switch shows where that device was in it. */
+  async function showTab(tab, { focus, line, column, remote = false } = {}) {
     const my = ++showSeq;
+    showLater = false;
+    awaitingShow = false;
     renderCrumbs(tab);
     if (tab.kind === 'diff') {
       const range = parseRangeRef(tab.ref);
@@ -791,14 +855,22 @@ export function createEditorService(wb, part) {
     diffHost.hidden = true;
     placeholder.hidden = true;
     if (codeEditor.getModel() !== d.model) {
-      codeEditor.setModel(d.model);
-      if (d.viewState) codeEditor.restoreViewState(d.viewState);
-      else if (!line) restoreSharedViewState(d);
+      settingView = true;
+      try {
+        codeEditor.setModel(d.model);
+        if (remote && !line && sharedViewOf(d)) restoreSharedViewState(d, { follow: true });
+        else if (d.viewState) codeEditor.restoreViewState(d.viewState);
+        else if (!line) restoreSharedViewState(d);
+      } finally { settingView = false; }
     }
     codeEditor.updateOptions({ readOnly: d.readOnly, readOnlyMessage: d.readOnly ? { value: d.readOnlyReason || 'Read-only' } : undefined });
     shown = { kind: 'code', key: tab.key };
     codeEditor.layout();
-    if (line) revealPos(codeEditor, line, column);
+    if (line) {
+      revealPos(codeEditor, line, column);
+      // Opened here at a line (a search result, a problem …): where a following device shows it.
+      if (!remote) { d.viewMoved = true; saveSharedViewState(d); }
+    }
     if (focus) codeEditor.focus();
     renderTabs();
     emitActive();
@@ -1081,13 +1153,34 @@ export function createEditorService(wb, part) {
   }
 
   function wireEditor(ed, isDiff) {
-    ed.onDidChangeCursorSelection(() => { emitActiveSoon(); if (!isDiff) sharedViewStateSoon(); });
+    // The folder's view state follows the user's moves only: never a position set by code (a view
+    // state restored, a follow, an edit from elsewhere), so two devices never write it back and forth.
+    ed.onDidChangeCursorSelection((e) => { emitActiveSoon(); if (!isDiff && userMove(e)) movedByUser(); });
     ed.onDidChangeModelOptions && ed.onDidChangeModelOptions(() => emitActiveSoon());
     ed.onDidFocusEditorWidget && ed.onDidFocusEditorWidget(() => part.classList.add('focused'));
     ed.onDidBlurEditorWidget && ed.onDidBlurEditorWidget(() => part.classList.remove('focused'));
-    if (!isDiff && ed.onDidScrollChange) ed.onDidScrollChange(() => sharedViewStateSoon());
+    if (!isDiff && ed.onDidScrollChange) ed.onDidScrollChange(() => { if (pointerDown || Date.now() - lastInput < SCROLL_INPUT_MS) movedByUser(); });
     // Ctrl+S etc. also reach the workbench dispatcher (capture phase); nothing to add here.
   }
+  /** The document shown in the code editor (not a compare), or null. */
+  function shownCodeDoc() {
+    if (!shown || shown.kind !== 'code' || !codeEditor) return null;
+    const t = grp().tabs.find((x) => x.key === shown.key);
+    const d = t ? docs.get(docKey(t.path)) : null;
+    return d && d.model && codeEditor.getModel() === d.model ? d : null;
+  }
+  function movedByUser() {
+    if (settingView) return;
+    const d = shownCodeDoc();
+    if (!d) return;
+    d.viewMoved = true;
+    sharedViewStateSoon();
+  }
+  const editorHasFocus = () => {
+    try {
+      return !!((codeEditor && codeEditor.hasWidgetFocus()) || (diffEditor && diffEditor.getModifiedEditor().hasWidgetFocus()));
+    } catch { return false; }
+  };
 
   function currentEditor() {
     if (!shown) return null;
@@ -1096,44 +1189,45 @@ export function createEditorService(wb, part) {
     return null;
   }
 
-  function saveViewState() {
-    if (!shown || shown.kind !== 'code' || !codeEditor) return;
-    const g = grp();
-    const t = g.tabs.find((x) => x.key === shown.key);
-    if (!t) return;
-    const d = docs.get(docKey(t.path));
-    if (d && d.model && codeEditor.getModel() === d.model) {
-      d.viewState = codeEditor.saveViewState();
-      saveSharedViewState(d);
-    }
+  /** Keep the view state of the shown file (here; shared: also in the folder when the user moved). */
+  function saveViewState({ shared = true } = {}) {
+    const d = shownCodeDoc();
+    if (!d) return;
+    d.viewState = codeEditor.saveViewState();
+    if (shared) saveSharedViewState(d);
   }
 
   /* ------------------------------------------------- view state in the folder's state */
-  // `viewState`: {<pathKey>: {line, column, scrollTop, at}} (≤ 200 entries, oldest dropped), saved on
-  // tab switch and at most every second while scrolling or typing; applied when a tab is shown and
-  // this window has no view state of its own for it.
+  // `viewState`: {<pathKey>: {line, column, scrollTop, top, at}} (≤ 200 entries, oldest dropped;
+  // scrollTop in pixels, top = the first visible line, which other fonts can use), written after the
+  // user moved in a file: on tab switch and at most every second while scrolling or typing; applied
+  // when a tab is shown and this window has no view state of its own for it, and on a follow.
   let viewStateTimer = 0;
   function sharedViewStateSoon() {
     if (viewStateTimer || !sharedState() || !stateReady) return;
     viewStateTimer = setTimeout(() => {
       viewStateTimer = 0;
-      if (!shown || shown.kind !== 'code' || !codeEditor) return;
-      const t = grp().tabs.find((x) => x.key === shown.key);
-      const d = t ? docs.get(docKey(t.path)) : null;
-      if (d && d.model && codeEditor.getModel() === d.model) saveSharedViewState(d);
+      const d = shownCodeDoc();
+      if (d) saveSharedViewState(d);
     }, 1000);
   }
   function saveSharedViewState(d) {
     const st = sharedState();
-    if (!st || !stateReady || !codeEditor || !d || !d.path) return;
+    if (!st || !stateReady || !codeEditor || !d || !d.path || !d.viewMoved) return;
     const pos = codeEditor.getPosition();
     if (!pos) return;
-    const entry = { line: pos.lineNumber, column: pos.column, scrollTop: Math.round(codeEditor.getScrollTop() || 0), at: Date.now() };
+    d.viewMoved = false;
+    let top;
+    try {
+      const vr = codeEditor.getVisibleRanges();
+      top = vr && vr[0] ? vr[0].startLineNumber : undefined;
+    } catch { top = undefined; }
+    const entry = { line: pos.lineNumber, column: pos.column, scrollTop: Math.round(codeEditor.getScrollTop() || 0), top, at: Date.now() };
     const cur = st.get('viewState');
     const map = cur && typeof cur === 'object' && !Array.isArray(cur) ? { ...cur } : {};
     const k = pathKey(d.path);
     const old = map[k];
-    if (old && old.line === entry.line && old.column === entry.column && old.scrollTop === entry.scrollTop) return;
+    if (old && old.line === entry.line && old.column === entry.column && old.scrollTop === entry.scrollTop && old.top === entry.top) return;
     map[k] = entry;
     const keys = Object.keys(map);
     if (keys.length > VIEWSTATE_MAX) {
@@ -1142,18 +1236,34 @@ export function createEditorService(wb, part) {
     }
     st.set('viewState', map);
   }
-  function restoreSharedViewState(d) {
+  /** The folder's view state entry of a document, or null. */
+  function sharedViewOf(d) {
     const st = sharedState();
-    if (!st || !stateReady || !codeEditor || !d.model) return;
+    if (!st || !stateReady || !d || !d.path) return null;
     const map = st.get('viewState');
     const v = map && typeof map === 'object' ? map[pathKey(d.path)] : null;
-    if (!v || typeof v !== 'object') return;
+    return v && typeof v === 'object' ? v : null;
+  }
+  /**
+   * Put the cursor and scroll position of the folder's view state into the code editor. follow: on
+   * another device's choice, its first visible line (never its pixels: fonts differ) with the cursor
+   * line in view.
+   */
+  function restoreSharedViewState(d, { follow: isFollow = false } = {}) {
+    if (!codeEditor || !d.model) return;
+    const v = sharedViewOf(d);
+    if (!v) return;
     const lineCount = d.model.getLineCount();
     const lineNumber = Math.min(Math.max(1, Number(v.line) | 0), lineCount);
     const column = Math.min(Math.max(1, Number(v.column) | 0), d.model.getLineMaxColumn(lineNumber));
-    codeEditor.setPosition({ lineNumber, column });
-    if (Number.isFinite(Number(v.scrollTop))) codeEditor.setScrollTop(Math.max(0, Number(v.scrollTop)));
-    else codeEditor.revealPositionInCenterIfOutsideViewport({ lineNumber, column });
+    const pos = { lineNumber, column };
+    codeEditor.setPosition(pos);
+    const top = Number(v.top);
+    if (Number.isFinite(top) && top >= 1) {
+      codeEditor.setScrollTop(codeEditor.getTopForLineNumber(Math.min(top | 0, lineCount)));
+      if (isFollow) codeEditor.revealPositionInCenterIfOutsideViewport(pos);
+    } else if (!isFollow && Number.isFinite(Number(v.scrollTop))) codeEditor.setScrollTop(Math.max(0, Number(v.scrollTop)));
+    else codeEditor.revealPositionInCenterIfOutsideViewport(pos);
   }
 
   /* ---------------------------------------------------------------------- tabs */
@@ -1191,7 +1301,10 @@ export function createEditorService(wb, part) {
         active: t.key === g.activeKey, readOnly: true, tooltip,
       };
     } else if (t.kind === 'diff') tooltip = `${t.path} (${t.ref === '~' || t.ref === ':0' ? 'Index' : t.ref}) ↔ ${t.path} (Working Tree)`;
-    else tooltip = t.path + (d && d.dirty ? ' • Modified' : '') + (d && d.diskChanged ? ' • Changed on disk' : '');
+    else {
+      tooltip = t.path + (d && d.dirty ? ' • Modified' : '') + (d && d.diskChanged ? ' • Changed on disk' : '')
+        + (t.held ? ' • Closed on another device (kept here: unsaved changes)' : '');
+    }
     return {
       key: t.key, path: t.path, label, description, icon: fileIcon(t.path), dirty: !!(d && d.dirty), preview: t.preview,
       active: t.key === g.activeKey, readOnly: !!(d && d.readOnly && d.state === 'ready'), tooltip,
@@ -1213,7 +1326,7 @@ export function createEditorService(wb, part) {
       if (codeEditor) codeEditor.setModel(null);
       if (diffEditor) diffEditor.setModel(null);
     }
-    followBtn.classList.toggle('checked', followPc);
+    followBtn.classList.toggle('checked', following());
     persistTabs();
     for (const fn of [...tabsListeners]) { try { fn(); } catch (err) { console.error(err); } }
   }
@@ -1252,20 +1365,25 @@ export function createEditorService(wb, part) {
     const d = t.path ? docs.get(docKey(t.path)) : null;
     const lastRef = !g.tabs.some((x) => x !== t && x.path && pathKey(x.path) === pathKey(t.path));
     if (!force && d && d.dirty && lastRef) {
-      if (g.activeKey !== key) await activate(key);
-      const choice = await dialog({
-        message: `Do you want to save the changes you made to ${basename(t.path)}?`,
-        detail: 'Your changes will be lost if you don\'t save them.',
-        buttons: ['Save', 'Don\'t Save', 'Cancel'], type: 'warning', cancelId: 2,
-      });
-      if (choice === 2) return false;
-      if (choice === 0 && !(await saveDoc(d))) return false;
-      if (choice === 1) dropBuffer(d);
+      closing++; // another device's tab changes wait for the answer (applyRemoteEditors)
+      try {
+        if (g.activeKey !== key) await activate(key);
+        const choice = await dialog({
+          message: `Do you want to save the changes you made to ${basename(t.path)}?`,
+          detail: 'Your changes will be lost if you don\'t save them.',
+          buttons: ['Save', 'Don\'t Save', 'Cancel'], type: 'warning', cancelId: 2,
+        });
+        if (choice === 2) return false;
+        if (choice === 0 && !(await saveDoc(d))) return false;
+        if (choice === 1) dropBuffer(d);
+      } finally { closing--; }
     } else if (force && d && d.dirty && lastRef) {
       dropBuffer(d); // the file was deleted here: its unsaved text goes with it
     }
-    if (g.activeKey === key) saveViewState();
+    // Found again: the tab list may have changed while this waited (never splice(-1, 1)).
     const i = g.tabs.indexOf(t);
+    if (i < 0) return true;
+    if (g.activeKey === key) saveViewState();
     g.tabs.splice(i, 1);
     g.mru = g.mru.filter((k) => k !== key);
     g.closed.push({ path: t.path, ref: t.ref });
@@ -1342,7 +1460,8 @@ export function createEditorService(wb, part) {
       'sep',
       { label: 'Word Wrap', kb: 'alt+z', checked: wordWrap === 'on', onSelect: () => toggleWordWrap() },
       { label: 'Minimap', checked: minimap, onSelect: () => toggleMinimap() },
-      VSC ? { label: 'Follow Active Editor on PC', checked: followPc, onSelect: () => setFollow(!followPc) } : null,
+      VSC ? { label: 'Follow Active Editor on PC', checked: followPc, onSelect: () => setFollow(!followPc) }
+        : SHARED ? { label: 'Follow Active Editor of Other Devices', checked: followDevices, onSelect: () => setFollow(!followDevices) } : null,
       'sep',
       { label: 'Revert File', disabled: !t, onSelect: () => revertActive() },
       { label: 'Reveal in Explorer View', disabled: !t, onSelect: () => { wb.activity.show('explorer'); wb.explorer.reveal(t.path, { focus: true }); } },
@@ -1634,8 +1753,12 @@ export function createEditorService(wb, part) {
   /* ---------------------------------------------------------------------- misc commands */
 
   function setFollow(on) {
-    // Following needs a VS Code window (editor.active / editor.changed): off for other sources.
-    if (!VSC) { followPc = false; return; }
+    // Following VS Code needs a VS Code window (editor.active / editor.changed): off for other sources.
+    if (!VSC) {
+      followPc = false;
+      if (SHARED) setFollowDevices(on);
+      return;
+    }
     followPc = !!on;
     store.set('wb.followPc', followPc);
     followBtn.classList.toggle('checked', followPc);
@@ -1647,6 +1770,16 @@ export function createEditorService(wb, part) {
   function followTo(a) {
     const cur = active();
     if (!cur || pathKey(cur.path) !== pathKey(a.path)) open(a.path, { preview: true, focus: false, line: a.line, column: a.column });
+  }
+  /** A shared folder: follow (or not) the active editor other devices choose; on → catch up now. */
+  function setFollowDevices(on) {
+    followDevices = !!on;
+    store.set('wb.followDevices', followDevices);
+    followBtn.classList.toggle('checked', followDevices);
+    followBtn.title = followDevices ? 'Following the active editor of other devices (click to stop)' : 'Follow the Active Editor of Other Devices';
+    if (!followDevices) { cancelFollow(); return; }
+    const want = stateReady && lastShared ? lastShared.active : null;
+    if (want && want !== grp().activeKey) followSoon(want);
   }
   function toggleWordWrap() {
     wordWrap = wordWrap === 'on' ? 'off' : 'on';
@@ -1679,7 +1812,11 @@ export function createEditorService(wb, part) {
       const g = grp();
       const key = cycle.list[cycle.i];
       cycle = null;
-      if (key) { g.mru = [key, ...g.mru.filter((k) => k !== key)]; const t = g.tabs.find((x) => x.key === key); if (t) pushHistory(t); }
+      if (key) {
+        g.mru = [key, ...g.mru.filter((k) => k !== key)];
+        const t = g.tabs.find((x) => x.key === key);
+        if (t) { pushHistory(t); localActive = true; if (follow) cancelFollow(); persistTabs(); }
+      }
     }
   }, true);
 
@@ -1711,6 +1848,8 @@ export function createEditorService(wb, part) {
   if (VSC) {
     reg('termpocket.toggleFollowPc', 'Toggle Follow Active Editor on PC', () => setFollow(!followPc), { category: 'TermPocket' });
     reg('termpocket.openOnPc', 'Open Active File in VS Code on the PC', () => openOnPc(), { category: 'TermPocket' });
+  } else if (SHARED) {
+    reg('termpocket.toggleFollowDevices', 'Toggle Follow Active Editor of Other Devices', () => setFollow(!followDevices), { category: 'TermPocket' });
   }
   reg('workbench.action.files.copyPathOfActiveFile', 'Copy Path of Active File', async () => { const a = active(); if (a) await copyText(a.path); }, { keybinding: 'shift+alt+c', category: 'File' });
   reg('workbench.files.action.showActiveFileInExplorer', 'Reveal Active File in Explorer View', () => { const a = active(); if (a) { wb.activity.show('explorer'); wb.explorer.reveal(a.path, { focus: true }); } }, { category: 'File' });
@@ -2108,8 +2247,18 @@ export function createEditorService(wb, part) {
 
   /* ------------------------------------------------- tabs in the folder's state document */
   // Read once the shared document is there (wb.state.ready); never written before (it would replace
-  // the folder's tabs with this window's empty list). Remote `editors` changes are ignored while the
-  // window is open (each window keeps its own tabs; the last one closed wins for the next open).
+  // the folder's tabs with this window's empty list). Then live (Mirror): every device of the folder
+  // shows the same tabs.
+  // * Another device's `editors` change is merged into this device's tabs (tabsync.js reconcileTabs,
+  //   against lastShared): tab objects are kept by key, nothing is asked, a tab with unsaved changes
+  //   here is held. It waits while this device is busy with its tabs (a Save dialog of closeTab, a
+  //   Ctrl+Tab cycle, a tab drag); this device's own writes wait for it meanwhile.
+  // * This device's changes are written ~50 ms later (and sent at once) when they differ from
+  //   lastShared; `active` only when the user chose it here, so a device that does not follow never
+  //   pushes its own active editor back.
+  // * Follow: another device's new active editor is shown after FOLLOW_WAIT_MS (the newest wins),
+  //   never focused, never while this editor has focus and was typed in the last 2 s, and while the
+  //   workbench is hidden only once it is visible again.
   async function initSharedState() {
     const st = sharedState();
     if (st) {
@@ -2118,7 +2267,11 @@ export function createEditorService(wb, part) {
       stateReady = true;
       const g = grp();
       const hadShown = !!(shown && shown.key);
-      fillTabs(g, st.get('editors'));
+      const doc = st.get('editors');
+      fillTabs(g, doc, { shared: true });
+      lastShared = parseTabsDoc(doc);
+      lastSharedSig = tabsSig(lastShared);
+      if (typeof st.onChange === 'function') st.onChange(onSharedChange);
       renderTabs();
       const t = g.tabs.find((x) => x.key === g.activeKey);
       if (t && !hadShown) showTab(t, {});
@@ -2126,6 +2279,152 @@ export function createEditorService(wb, part) {
     restoreBuffers();
   }
   Promise.resolve().then(initSharedState).catch((err) => console.warn('[wb] editor state', err));
+
+  function onSharedChange(keys, by) {
+    if (!alive() || !by || by.self || !Array.isArray(keys) || !keys.includes('editors')) return;
+    pendingRemote = { device: String(by.device || '') };
+    clearTimeout(remoteTimer);
+    remoteTimer = setTimeout(applyRemoteEditors, 0);
+  }
+  /** This device is in the middle of something with its tabs: another device's change waits. */
+  const editorBusy = () => closing > 0 || cycle != null || (typeof strip.isDragging === 'function' && strip.isDragging());
+
+  /**
+   * Write this device's tabs into the folder's `editors` when they differ from lastShared. `active`
+   * (the first of these that is among the tabs written): this device's when the user chose it here
+   * since lastShared, the shared one, this device's.
+   */
+  function writeShared() {
+    sharedTimer = 0;
+    const st = sharedState();
+    if (!st || !stateReady || !alive()) return;
+    if (pendingRemote) return; // merged first: applyRemoteEditors renders, and that writes the result
+    const g = groups.get(curWinKey());
+    if (!g) return;
+    const doc = sharedDoc(g.tabs, null);
+    const written = new Set(doc.tabs.map((t) => tabKey(t.path, t.ref || null)));
+    doc.active = [localActive ? g.activeKey : null, lastShared && lastShared.active, g.activeKey].find((k) => k && written.has(k)) || null;
+    localActive = false;
+    const sig = tabsSig(doc);
+    if (sig === lastSharedSig) return;
+    try { st.set('editors', doc); } catch (err) { console.warn('[wb] editors state', err && err.message); return; }
+    lastShared = parseTabsDoc(doc);
+    lastSharedSig = sig;
+    st.flush();
+  }
+  /** A tab change of this device still waiting for its write: now (hidden, the page goes away). */
+  function writeSharedNow() {
+    if (!sharedTimer) return;
+    clearTimeout(sharedTimer);
+    writeShared();
+  }
+  window.addEventListener('pagehide', writeSharedNow);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') writeSharedNow(); });
+
+  /** Merge another device's `editors` into this device's tabs (never asks, never takes the focus). */
+  function applyRemoteEditors() {
+    clearTimeout(remoteTimer);
+    remoteTimer = 0;
+    const st = sharedState();
+    if (!pendingRemote || !st || !stateReady || !alive()) return;
+    if (editorBusy()) { remoteTimer = setTimeout(applyRemoteEditors, BUSY_RETRY_MS); return; }
+    const device = pendingRemote.device || 'another device';
+    pendingRemote = null;
+    const g = grp();
+    const remote = parseTabsDoc(st.get('editors'));
+    const sig = tabsSig(remote);
+    if (sig === lastSharedSig) { persistTabs(); return; } // nothing new; a held-back write of this device goes now
+    const base = lastShared;
+    const res = reconcileTabs({ base, local: g.tabs, remote, dirty: (t) => isTabDirty(t) });
+    const byKey = new Map(g.tabs.map((t) => [t.key, t]));
+    const next = res.tabs.map((e) => {
+      const t = byKey.get(e.key);
+      if (!t) return { key: e.key, kind: e.ref ? 'diff' : 'file', path: e.path, ref: e.ref, preview: e.preview };
+      t.preview = e.preview;
+      if (e.held && !t.held) {
+        notify(`'${basename(t.path)}' was closed on ${device}; kept here because it has unsaved changes.`, { severity: 'info' });
+      }
+      if (e.held) t.held = true; else delete t.held;
+      return t;
+    });
+    const keys = new Set(next.map((t) => t.key));
+    const prevActive = g.activeKey;
+    const prevIndex = g.tabs.findIndex((t) => t.key === prevActive);
+    const gone = g.tabs.filter((t) => !keys.has(t.key));
+    g.tabs.splice(0, g.tabs.length, ...next);
+    g.mru = [...g.mru.filter((k) => keys.has(k)), ...next.map((t) => t.key).filter((k) => !g.mru.includes(k))];
+    for (const t of gone) releaseTab(t); // closed on the other device: not in Reopen Closed Editor
+    lastShared = remote;
+    lastSharedSig = sig;
+
+    const remoteActive = res.active;
+    const activeMoved = !!remoteActive && remoteActive !== (base && base.active);
+    if (!prevActive || !keys.has(prevActive)) {
+      // The shown editor was closed there (or none was shown): the other device's choice when
+      // following, else this device's most recent one.
+      g.activeKey = null;
+      const pick = (following() && remoteActive) || g.mru.find((k) => keys.has(k))
+        || (next[Math.min(Math.max(prevIndex, 0), next.length - 1)] || {}).key || null;
+      if (pick && pick === remoteActive && following()) {
+        // Shown after the follow wait like any follow (Explorer previews there cost one read here).
+        g.activeKey = pick;
+        g.mru = [pick, ...g.mru.filter((k) => k !== pick)];
+        renderTabs();
+        emitActive();
+        renderCrumbs(next.find((t) => t.key === pick) || null);
+        if (wb.visible) showPlaceholder('loading');
+        awaitingShow = true;
+        followSoon(pick);
+      } else if (pick) activate(pick, { remote: true });
+      else { renderTabs(); emitActive(); renderCrumbs(null); }
+      return;
+    }
+    renderTabs();
+    if (!activeMoved || !following()) return;
+    if (remoteActive !== g.activeKey) followSoon(remoteActive);
+    else cancelFollow(); // already there: the newest wins
+  }
+
+  /** Show another device's active editor after FOLLOW_WAIT_MS (the newest wins). */
+  function followSoon(key) {
+    clearTimeout(followTimer);
+    follow = { key };
+    followTimer = setTimeout(runFollow, FOLLOW_WAIT_MS);
+  }
+  /** This device's own choice (or the toggle) is newer than a follow still waiting. */
+  function cancelFollow() {
+    clearTimeout(followTimer);
+    followTimer = 0;
+    follow = null;
+    showAwaited();
+  }
+  function runFollow() {
+    followTimer = 0;
+    const f = follow;
+    if (!f || !alive()) return;
+    const g = grp();
+    if (!following() || !g.tabs.some((t) => t.key === f.key)) { follow = null; showAwaited(); return; }
+    if (g.activeKey === f.key && !awaitingShow && shown && shown.key === f.key) { follow = null; return; }
+    // Never under the hands of someone typing here, nor during a drag / Ctrl+Tab / Save dialog.
+    const since = Date.now() - lastInput;
+    const typing = !awaitingShow && since < TYPING_MS && editorHasFocus();
+    if (typing || editorBusy() || pendingRemote) {
+      followTimer = setTimeout(runFollow, typing ? TYPING_MS - since + 50 : BUSY_RETRY_MS);
+      return;
+    }
+    follow = null;
+    activate(f.key, { remote: true });
+  }
+  /** The active tab a merge chose, waiting for a follow that was dropped: shown now. */
+  function showAwaited() {
+    if (!awaitingShow) return;
+    awaitingShow = false;
+    const g = grp();
+    const t = g.tabs.find((x) => x.key === g.activeKey);
+    if (!t) return;
+    if (wb.visible) showTab(t, { remote: true });
+    else showLater = true;
+  }
 
   /* ---------------------------------------------------------------------- events */
 
@@ -2143,7 +2442,18 @@ export function createEditorService(wb, part) {
   });
   wb.onWorkspaceChange(() => { const g = grp(); renderCrumbs(g.tabs.find((x) => x.key === g.activeKey) || null); renderTabsSoon(); });
   wb.onVisibilityChange((v) => {
-    if (!v) { saveViewState(); backupNow(); return; }
+    if (!v) {
+      saveViewState();
+      backupNow();
+      writeSharedNow();
+      return;
+    }
+    if (showLater) {
+      // Another device's choice made while hidden.
+      const g = grp();
+      const t = g.tabs.find((x) => x.key === g.activeKey);
+      if (t) showTab(t, { remote: true });
+    }
     const d = activeDoc();
     if (d) refreshIfClean(d);
     if (codeEditor) codeEditor.layout();
@@ -2158,7 +2468,7 @@ export function createEditorService(wb, part) {
   });
 
   renderTabs();
-  setFollow(followPc);
+  setFollow(VSC ? followPc : followDevices);
 
   /* ---------------------------------------------------------------------- API */
   return {
@@ -2264,7 +2574,10 @@ export function createEditorService(wb, part) {
     /** The Monaco editor of the active tab (code editor or the modified side of a diff), or null. */
     get editor() { return currentEditor(); },
     get followPc() { return followPc; },
+    /** The Follow toggle (VS Code on the PC, or the other devices of a shared folder). */
     setFollowPc: setFollow,
+    /** A shared folder: this device shows the active editor other devices choose (wb.followDevices). */
+    get followDevices() { return SHARED && followDevices; },
     refreshMarkers: () => refreshAllMarkers(),
   };
 }
