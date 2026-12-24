@@ -119,8 +119,23 @@ async function startRelay({ data, web, env = {}, port, expectExit = false } = {}
 /**
  * One HTTP request on its own connection. `json` → a JSON body; `body` → raw bytes. Every request carries an
  * X-Forwarded-For (the relay trusts it from loopback) so the per-address limits stay apart between tests.
+ * Answered {status, headers, buf, json}. The relay answers a refused upload (507,
+ * 413, …) without reading its body and drops the connection (sync.js "never drain it"), so the client's own
+ * write may fail with ECONNRESET / EPIPE before the answer is read (seen on macOS runners). Such an answer
+ * does not depend on the attempt: a request with a body is then sent again, at most 3 times in all.
  */
-function request(relay, method, p, { auth, json, body, headers = {}, ip = '198.51.100.1' } = {}) {
+async function request(relay, method, p, opts = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await requestOnce(relay, method, p, opts);
+    } catch (err) {
+      const hasBody = opts.body !== undefined || opts.json !== undefined;
+      if (!hasBody || (err.code !== 'ECONNRESET' && err.code !== 'EPIPE') || attempt >= 3) throw err;
+    }
+  }
+}
+
+function requestOnce(relay, method, p, { auth, json, body, headers = {}, ip = '198.51.100.1' } = {}) {
   return new Promise((resolve, reject) => {
     const h = { 'X-Forwarded-For': ip, ...headers };
     if (auth) h.Authorization = auth;
