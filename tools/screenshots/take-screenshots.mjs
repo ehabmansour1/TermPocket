@@ -420,7 +420,7 @@ async function serveDist(context) {
 
 const treeRow = (page, name) => page.locator('.wb-tree-row').filter({
   has: page.locator('.wb-tree-name', { hasText: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) }),
-}).first();
+}).filter({ visible: true }).first();
 const ACTIVE_PANE = '.wbc-term-main .wbc-term-pane:not([hidden])';
 
 /** Boot (or switch) the window to `ws` (null: This PC's Welcome) and wait until the workbench is built. */
@@ -456,8 +456,16 @@ async function showTerminal(page, title, text) {
   }, { sel: ACTIVE_PANE, t: text }, { timeout: 30000 });
 }
 
+/** Shows side bar view `id`. Clicking the item of the view already shown hides the side bar (as in VS Code), so it is
+ *  clicked only when the view is not the one shown. */
+async function showView(page, id) {
+  const item = page.locator(`.wb-act-item[data-view="${id}"]`);
+  await item.waitFor({ timeout: 20000 });
+  if ((await item.getAttribute('aria-selected')) !== 'true') await item.click();
+}
+
 async function openFile(page, dirs, file) {
-  await page.locator('.wb-act-item[data-view="explorer"]').click();
+  await showView(page, 'explorer');
   for (const d of dirs) {
     const row = treeRow(page, d);
     await row.waitFor({ timeout: 30000 });
@@ -511,7 +519,7 @@ async function desktopShots(browser, env) {
   if (want('editor')) await capture(page, 'desktop/editor', 'Explorer with git decorations, the Monaco editor (src/server.ts) and the terminal panel running npm test');
 
   // 2. Source Control: Changes and the Graph (two branches, Incoming / Outgoing Changes), a diff.
-  await page.locator('.wb-act-item[data-view="scm"]').click();
+  await showView(page, 'scm');
   await page.waitForFunction(() => document.querySelectorAll('.wbc-scm .scm-file').length >= 4, null, { timeout: 30000 });
   await page.waitForFunction(() => {
     const g = document.querySelector('.wbc-scm-pane.graph');
