@@ -500,10 +500,7 @@ impl Helper {
 
     /// Spawns the process and its reader, stderr, stdin and wait tasks; the receiver gets the
     /// handshake (the helper's pid, or the startup error).
-    fn spawn_process(
-        self: &Arc<Self>,
-        launch: &Launch,
-    ) -> Result<Spawned, String> {
+    fn spawn_process(self: &Arc<Self>, launch: &Launch) -> Result<Spawned, String> {
         let mut std_cmd = std::process::Command::new(&launch.program);
         std_cmd
             .args(&launch.args)

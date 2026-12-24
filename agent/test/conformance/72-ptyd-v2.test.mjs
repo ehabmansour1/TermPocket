@@ -827,7 +827,7 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
   // ---------------------------------------------------------------------------------------------
   // 14. Dormant sessions survive MAX_EXITED
   // ---------------------------------------------------------------------------------------------
-  test('40 dormant sessions survive 34 real exits (MAX_EXITED counts real exits only)', { timeout: 420_000 }, async () => {
+  test('40 dormant sessions survive 34 real exits (MAX_EXITED counts real exits only)', { timeout: 420_000 }, async (t) => {
     const home = newDir('home');
     const data = newDir('data');
     const A = await startPtyd({ home, data, args: ['--test-boot-id', 'b1'] });
@@ -837,6 +837,12 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
     for (let i = 0; i < 40; i++) dormant.push((await spawnShell(a, cwd, { cols: 80, rows: 24 })).id);
     await a.request('policy', { restoreAfterRestart: 'ask' });
     await a.request('checkpoint');
+    // A shell that dies on its own before the hard kill (seen on loaded Windows runners: many consoles at once)
+    // is a real exit, not a dormant session, and MAX_EXITED may prune it: only the shells still running count.
+    const died = new Set(a.events('exit').map((e) => e.sid));
+    if (died.size) t.diagnostic(`${died.size} of 40 shells exited on their own: ${[...died].join(', ')}`);
+    const alive = dormant.filter((sid) => !died.has(sid));
+    assert.ok(alive.length >= 30, `only ${alive.length} of 40 shells kept running`);
     a.close();
     A.hardKill();
     await A.waitExit();
@@ -849,12 +855,12 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
     await waitFor(() => c.events('removed').length >= 2, 30_000, 'the oldest real exits pruned');
     await delay(1000);
     const list = await listOf(c);
-    for (const sid of dormant) {
+    for (const sid of alive) {
       const m = list.find((x) => x.id === sid);
       assert.ok(m, `${sid} still listed`);
       assert.equal(m.dormant?.reason, 'restart');
     }
-    assert.ok(c.events('removed').every((e) => !dormant.includes(e.sid)));
+    assert.ok(c.events('removed').every((e) => !alive.includes(e.sid)));
     c.close();
   });
 

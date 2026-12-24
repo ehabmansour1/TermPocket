@@ -693,7 +693,7 @@ mod tests {
         assert_eq!(js_string(&json!([1, null, "a"])), "1,,a");
         assert_eq!(js_string(&json!({})), "[object Object]");
         let p = |name: &str, pid: i64| Proc::from_helper(&json!({"name": name, "pid": pid}));
-        let mut list = vec![p("b", 1), p("_x", 2), p("B", 0), p("10", 3), p("a", 4)];
+        let mut list = [p("b", 1), p("_x", 2), p("B", 0), p("10", 3), p("a", 4)];
         list.sort_by(by_name);
         let names: Vec<&str> = list.iter().map(|x| x.name.as_str()).collect();
         assert_eq!(names, ["_x", "10", "a", "B", "b"]);

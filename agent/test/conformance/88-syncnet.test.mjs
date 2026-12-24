@@ -238,8 +238,13 @@ describe('88 the Upload/Get transport against the real relay (recording proxy)',
       seen.push(s.state);
       return s.state === 'ok';
     }, 60_000, 'ok again');
-    assert.ok(!seen.includes('none'), `states after the restart: ${seen.join(', ')}`);
-    if (STACK_KIND === 'door') assert.equal(seen[0], 'ok', 'the door kept its state; Node never overwrote it');
+    // RC1 (spec §2.5) is a door property: the door keeps the sync state and Node never overwrites it. On the svc
+    // stack Node owns sync (M5 behaviour) and reports "none" after its ready until its transport has probed the
+    // relay, so a poll may see it there.
+    if (STACK_KIND === 'door') {
+      assert.ok(!seen.includes('none'), `states after the restart: ${seen.join(', ')}`);
+      assert.equal(seen[0], 'ok', 'the door kept its state; Node never overwrote it');
+    }
     assert.ok(!S.log.includes(relay.key), 'the relay key never reaches stack.log');
   });
 });
