@@ -114,6 +114,13 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 
 ### Fixed
 
+- **Screen (Remote Desktop), battery, monitors, clipboard and the process list work in the desktop app on
+  Windows.** The Windows helper never started there (since 0.8.0): the app's install folder came in the
+  `\\?\C:\…` form, which PowerShell's `Join-Path` refuses, so the phone's Screen tab waited for its first
+  frame forever. The helper now also stops after 10 minutes unused (it holds about 60–100 MB) and starts
+  again on the next request.
+- **Typing in a VS Code terminal mirrored from TermPocket keeps the order of the keys.** Each keystroke was
+  forwarded from its own task, so two fast keys could arrive swapped.
 - **A terminal opened just before the PC lost power (or the terminal host was killed) is no longer lost.**
   The terminal host (2.1.1) now saves a new terminal's record before it reports it started; before, with
   many terminals opened at once on a slow disk, the newest ones could vanish instead of coming back after
