@@ -437,6 +437,16 @@ ${legacyNote}
     republish() {
       publishTags(true);
     },
+    /**
+     * Apply the clock now (the engine's `test.clock` control line under --test, m67-spec §11.6): drop expired
+     * codes and expire the waiting requests whose window has passed. The timers do the same in real time.
+     */
+    tick() {
+      if (disposed) return;
+      prune();
+      const t = now();
+      for (const entry of [...requests.values()]) if (entry.request.expires <= t) entry.finish('expired');
+    },
     renderPage,
     dispose() {
       if (disposed) return;

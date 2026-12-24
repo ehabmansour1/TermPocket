@@ -77,6 +77,16 @@ pub(crate) fn is_demo() -> bool {
     matches!(v.as_deref(), Some("1" | "true" | "yes"))
 }
 
+/// What `auth`, pairing and the sync device name show (M7): this PC's hostname and user, or
+/// `DEV-PC` / `you` in demo mode.
+pub(crate) fn identity() -> (String, String) {
+    if is_demo() {
+        return (DEMO_HOSTNAME.to_string(), DEMO_USER.to_string());
+    }
+    let info = crate::sysinfo::os_info();
+    (info.hostname, info.user)
+}
+
 fn demo_only(op: &str) -> String {
     format!("demo mode: \"{op}\" is not available (input and actions are dry-run)")
 }

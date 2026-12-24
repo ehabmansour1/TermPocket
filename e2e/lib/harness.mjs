@@ -14,7 +14,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
-import { shutdownPtyHost } from '../../agent/test/legacy/ptyhostClient.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const E2E_DIR = path.resolve(HERE, '..');
@@ -219,8 +218,14 @@ export function removeSandbox(dirs) {
 /* ------------------------------------------------------------------------------------------- */
 
 /**
- * The real agent as a child process. `start()` can be called again after `stop()` (same port,
- * same TERMPOCKET_HOME → same token), which is how the reconnect test restarts it.
+ * The real front door, launched through the conformance harness (agent/test/conformance/target.mjs, m67
+ * §11.3): TERMPOCKET_TEST_ENGINE=node (default) runs the services binary (TERMPOCKET_TEST_SVC_BIN, tp-door or
+ * tp-svc) and `node agent/src/index.js --managed --test`, =rust runs TERMPOCKET_TEST_ENGINE_BIN (tp-door
+ * --serve, or the release host's `engine --managed --test`). Terminals need TERMPOCKET_TEST_PTYD_BIN; without it
+ * the stack runs without a terminal host. On the node target without TERMPOCKET_TEST_SVC_BIN, Node runs alone in
+ * managed mode (the phone API and the PWA only). `start()` waits for the managed `ready` line and can be called
+ * again after `stop()` (same port, same TERMPOCKET_HOME → same token), which is how the reconnect test restarts
+ * it. Every process runs with TERMPOCKET_DRYRUN_INPUT=1 and its own folders and pipes.
  */
 export class AgentProcess {
   constructor({ home, port, logFile }) {
@@ -228,94 +233,49 @@ export class AgentProcess {
     this.port = port;
     this.base = `http://127.0.0.1:${port}`;
     this.logFile = logFile;
-    this.proc = null;
-    this.output = '';
-    this.log = logFile ? fs.createWriteStream(logFile, { flags: 'w' }) : null;
-    this.runs = 0;
-    // Its own PTY host pipe (never the user's real host). The host outlives the agent process (durable
-    // terminals, PROTOCOL §4.1); stop() shuts it down too unless {keepPtyHost: true}.
-    this.ptyHostPipe = isWin ? String.raw`\\.\pipe\termpocket-ptyhost-e2e-` + `${process.pid}-${port}-${Date.now().toString(36)}` : path.join(os.tmpdir(), `termpocket-ptyhost-e2e-${process.pid}-${port}.sock`);
+    // The data folder (ptyd, services state) next to the home: <sandbox>/home → <sandbox>/home-data.
+    this.data = path.join(path.dirname(home), `${path.basename(home)}-data`);
+    this.front = null;
+  }
+
+  async #frontDoor() {
+    if (!this.front) {
+      const { ManagedAgent, PTYD_BIN } = await import('../../agent/test/conformance/lib.mjs');
+      this.front = new ManagedAgent({ home: this.home, data: this.data, port: this.port, logFile: this.logFile, ptyd: !!PTYD_BIN, servicesOptional: true });
+    }
+    return this.front;
   }
 
   get token() {
-    return JSON.parse(fs.readFileSync(path.join(this.home, 'config.json'), 'utf8')).token;
+    return JSON.parse(fs.readFileSync(path.join(this.home, 'config.json'), 'utf8').replace(/^\uFEFF/, '')).token;
   }
 
   get running() {
-    return !!this.proc && this.proc.exitCode === null && this.proc.signalCode === null;
+    return !!this.front && this.front.running;
+  }
+
+  /** The front door process's pid (Node on the node target), or null. */
+  get pid() {
+    return this.front?.pid ?? null;
+  }
+
+  /** Everything the stack's processes wrote ("[engine] …", "[tp-door] …" lines). */
+  get output() {
+    return this.front ? this.front.output : '';
   }
 
   async start() {
-    const env = {
-      ...process.env,
-      TERMPOCKET_HOME: this.home,
-      TERMPOCKET_PORT: String(this.port),
-      TERMPOCKET_HOST: '127.0.0.1',
-      TERMPOCKET_DRYRUN_INPUT: '1', // never inject real input / power / kill / clipboard writes
-      TERMPOCKET_PTYHOST_PIPE: this.ptyHostPipe,
-    };
-    for (const k of Object.keys(env)) if (k.startsWith('VSCONTROL_')) delete env[k]; // pre-rename names would still apply
-    delete env.TERMPOCKET_PUBLIC_URL;
-    delete env.TERMPOCKET_PTYHOST;
-    this.runs++;
-    const marker = `\n----- agent run ${this.runs} -----\n`;
-    this.output += marker;
-    this.log?.write(marker);
-    const proc = spawn(process.execPath, [AGENT_ENTRY], { env, cwd: path.join(ROOT, 'agent'), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    this.proc = proc;
-    const onData = (chunk) => {
-      const s = chunk.toString();
-      this.output += s;
-      if (this.output.length > 4_000_000) this.output = this.output.slice(-2_000_000);
-      this.log?.write(s);
-    };
-    proc.stdout.on('data', onData);
-    proc.stderr.on('data', onData);
-    proc.on('exit', (code) => this.log?.write(`\n[e2e] agent exited (${code})\n`));
-    const startLen = this.output.length;
-    await waitFor(
-      async () => {
-        if (proc.exitCode !== null) throw new Error(`agent exited early (${proc.exitCode}):\n${this.output.slice(-2000)}`);
-        const r = await fetch(`${this.base}/healthz`).catch(() => null);
-        return r && r.ok;
-      },
-      { timeout: 30000, what: 'agent /healthz' },
-    );
-    await waitFor(() => /ready \(features/.test(this.output.slice(startLen - marker.length)), { timeout: 15000, what: 'agent ready line' });
-    return proc.pid;
+    const front = await this.#frontDoor();
+    return front.start();
   }
 
   /**
-   * Stop the agent and anything it spawned (helper PowerShell, ConPTY hosts, shells). Its PTY host
-   * (and every terminal in it) is shut down too, unless `keepPtyHost` — then terminals survive like
-   * they do for a real agent restart.
+   * Stop the front door and anything it spawned. Its terminal host (and every terminal in it) is shut down too,
+   * unless `keepPtyHost` — then terminals survive like they do for a real restart of the app's engine.
    */
   async stop({ keepPtyHost = false } = {}) {
-    let hostNote = '';
-    if (!keepPtyHost) {
-      hostNote = await shutdownPtyHost({ pipe: this.ptyHostPipe, configDir: this.home })
-        .then((had) => (had ? '; pty host shut down' : ''))
-        .catch((err) => `; pty host shutdown failed: ${err.message}`);
-    }
-    if (!this.running) return `not running${hostNote}`;
-    const pid = this.proc.pid;
-    const tree = isWin ? descendantsOf(await listProcesses(), pid) : [];
-    this.proc.kill();
-    await waitFor(() => !this.running, { timeout: 10000, what: 'agent exit' }).catch(() => {});
-    let leftovers = [];
-    for (let i = 0; i < 20; i++) {
-      leftovers = tree.filter((p) => isAlive(p.pid));
-      if (!leftovers.length) break;
-      await sleep(250);
-    }
-    if (leftovers.length) {
-      const now = await listProcesses();
-      for (const p of leftovers) {
-        const cur = now.find((x) => x.pid === p.pid);
-        if (cur && cur.name === p.name) taskkill(p.pid); // same pid AND name → still ours
-      }
-    }
-    return `agent ${pid} stopped (${tree.length} child process(es), ${leftovers.length} needed a kill)${hostNote}`;
+    if (!this.front) return 'not running';
+    return this.front.stop({ keepTerminals: keepPtyHost });
   }
 
   /** Parsed "[dryrun] <method> <json>" lines logged since output offset `since`. */
@@ -339,7 +299,7 @@ export class AgentProcess {
   }
 
   close() {
-    this.log?.end();
+    this.front?.close();
   }
 }
 

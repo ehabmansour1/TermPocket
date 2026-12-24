@@ -2,6 +2,9 @@
 // target ⊆ node-only.json, every part-owning file asserted its owner on the door cells, and no test file has a
 // silent `process.platform` early return. Usage: node parity.mjs <dir with conf-<target>-<os>.xml and
 // owners-<target>-<os>.txt> [newTarget=door]
+//   M6 matrix [svc, door]: `node parity.mjs conf-results door`
+//   M7 matrix [node, rust] (WP7): `node parity.mjs conf-results rust` (the rust front door owns every part:
+//   requireOwner writes "door" as the owner, accepted for the new target as well as its own name).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

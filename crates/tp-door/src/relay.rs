@@ -134,7 +134,6 @@ impl SessionCtl {
         }
     }
 
-    #[allow(dead_code)] // M7 (relaybridge)
     pub(crate) fn id(&self) -> &str {
         &self.inner.id
     }

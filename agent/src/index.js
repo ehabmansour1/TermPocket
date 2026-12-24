@@ -54,6 +54,50 @@ if (MANAGED) {
   console.debug = toStderr;
 }
 
+/**
+ * Test knobs (m67-spec §11.6), honoured only with argv `--test` (the conformance suite; never the app): the same
+ * flag names as tp-door's `test-knobs` build, so one suite drives both front doors. Without `--test` nothing below
+ * changes any behaviour. `--test-auth-timeout-ms N`, `--test-rate-limit max,windowMs`, `--test-web-root DIR`,
+ * `--test-vsc-call-timeout-ms N`, `--test-pair-approval-ms N`, and the stdin control line
+ * `{"t":"test.clock","advanceMs":N}` (moves the clock of pairing expiry, the approval window, the
+ * device.connected throttle and device lastSeen forward).
+ */
+const ARGV = process.argv.slice(2);
+const TEST = ARGV.includes('--test');
+function knob(name) {
+  if (!TEST) return undefined;
+  const i = ARGV.indexOf(name);
+  return i >= 0 && i + 1 < ARGV.length ? ARGV[i + 1] : undefined;
+}
+function knobMs(name) {
+  const v = knob(name);
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1 || n > 3_600_000) throw new Error(`${name} must be a whole number of milliseconds (1 to 3600000), not ${JSON.stringify(v)}`);
+  return n;
+}
+const TEST_KNOBS = (() => {
+  if (!TEST) return null;
+  const k = {
+    authTimeoutMs: knobMs('--test-auth-timeout-ms'),
+    vscCallTimeoutMs: knobMs('--test-vsc-call-timeout-ms'),
+    pairApprovalMs: knobMs('--test-pair-approval-ms'),
+    webRoot: knob('--test-web-root'),
+    rateLimit: undefined,
+  };
+  const rl = knob('--test-rate-limit');
+  if (rl !== undefined) {
+    const m = /^(\d{1,6}),(\d{1,9})$/.exec(rl);
+    if (!m || Number(m[1]) < 1 || Number(m[2]) < 1) throw new Error(`--test-rate-limit must be max,windowMs, not ${JSON.stringify(rl)}`);
+    k.rateLimit = { max: Number(m[1]), windowMs: Number(m[2]) };
+  }
+  if (k.webRoot !== undefined) k.webRoot = path.resolve(k.webRoot);
+  return k;
+})();
+/** Added to Date.now() by `test.clock` (only ever non-zero under --test). */
+let testClockOffset = 0;
+const testNow = () => Date.now() + testClockOffset;
+
 /** Managed mode: stdin control lines are buffered up to this many characters (the tail is kept). */
 const STDIN_MAX_BUFFER = 64 * 1024;
 /** Managed mode: how long to wait for the services endpoint on stdin before the relay starts here. */
@@ -423,7 +467,13 @@ async function main() {
     log: log.child('pty'),
     windowName: (windowId) => hub?.windows().find((w) => w.windowId === windowId)?.name ?? '',
   });
-  hub = createVscodeHub({ log: log.child('vscode'), registry, pty, version: VERSION });
+  hub = createVscodeHub({
+    log: log.child('vscode'),
+    registry,
+    pty,
+    version: VERSION,
+    ...(TEST_KNOBS?.vscCallTimeoutMs ? { callTimeoutMs: TEST_KNOBS.vscCallTimeoutMs } : {}),
+  });
   wireClipboard(hub);
 
   // ---- Devices, pairing and the relay (PROTOCOL.md §10.13–10.14) -------------------------------------
@@ -477,7 +527,11 @@ async function main() {
     config.publicUrl = userPublicUrl || relayOrigin() || tailscaleUrl || undefined;
   }
 
-  const devices = createDeviceStore({ file: config.configDir ? path.join(config.configDir, 'devices.json') : null, log: log.child('devices') });
+  const devices = createDeviceStore({
+    file: config.configDir ? path.join(config.configDir, 'devices.json') : null,
+    log: log.child('devices'),
+    ...(TEST ? { now: testNow } : {}),
+  });
   const pairing = createPairing({
     devices,
     log: log.child('pairing'),
@@ -494,6 +548,8 @@ async function main() {
       relayClient?.setPairTags(tags);
     },
     onSecret: (secret) => logRing.addSecret(secret),
+    ...(TEST ? { now: testNow } : {}),
+    ...(TEST_KNOBS?.pairApprovalMs ? { approvalMs: TEST_KNOBS.pairApprovalMs } : {}),
   });
 
   function startRelay(cfg) {
@@ -638,7 +694,12 @@ async function main() {
     // syncnet.* (managed mode): this engine's syncNet, or forwarded to the door while it runs the relay.
     syncNet: MANAGED ? () => syncNet : null,
     syncNetForward: MANAGED ? syncNetForward : null,
-    onDeviceConnected: (d) => emit({ t: 'device.connected', id: d.id, name: d.name, ...(d.kind ? { kind: d.kind } : {}), via: d.via, at: Date.now() }),
+    onDeviceConnected: (d) => emit({ t: 'device.connected', id: d.id, name: d.name, ...(d.kind ? { kind: d.kind } : {}), via: d.via, at: TEST ? testNow() : Date.now() }),
+    // Test knobs (--test only; m67-spec §11.6).
+    ...(TEST ? { now: testNow } : {}),
+    ...(TEST_KNOBS?.authTimeoutMs ? { authTimeoutMs: TEST_KNOBS.authTimeoutMs } : {}),
+    ...(TEST_KNOBS?.rateLimit ? { rateLimit: TEST_KNOBS.rateLimit } : {}),
+    ...(TEST_KNOBS?.webRoot ? { webRoot: TEST_KNOBS.webRoot } : {}),
   });
   svc?.setOnChange(() => registry.broadcast('features.changed', { features: server.features() }));
 
@@ -689,6 +750,15 @@ async function main() {
     }
     if (m && m.t === 'pair.decide') {
       if (typeof m.req === 'string' && /^r_[A-Za-z0-9_-]{8,40}$/.test(m.req) && typeof m.allow === 'boolean') pairing.decide(m.req, m.allow, 'host');
+      return;
+    }
+    // --test only: move the injectable clock forward, then expire what that ends (codes, waiting requests).
+    if (m && m.t === 'test.clock') {
+      if (!TEST) return;
+      if (!Number.isSafeInteger(m.advanceMs) || m.advanceMs < 0 || m.advanceMs > 366 * 24 * 3_600_000) return;
+      testClockOffset += m.advanceMs;
+      log.info(`test.clock: +${m.advanceMs} ms`);
+      pairing.tick();
       return;
     }
     if (!m || m.t !== 'svc' || !svc) return;

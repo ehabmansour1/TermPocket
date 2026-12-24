@@ -1,0 +1,277 @@
+{
+  "source": "agent/src/devices.js:19-211 (DEVICE_ID_RE, DEVICE_TOKEN_RE, KINDS, VIAS, MAX_DEVICES, CORRUPT_WARNING, cleanDevice, hashToken, load, snapshot); agent/test/devices.test.mjs:48-206",
+  "cases": {
+    "constants": [
+      {
+        "maxDevices": 64,
+        "kinds": [
+          "computer",
+          "phone",
+          "browser"
+        ],
+        "vias": [
+          "local",
+          "direct",
+          "tailscale",
+          "relay"
+        ],
+        "corruptWarning": "devices.json was damaged: paired devices were reset and legacy pairing is on",
+        "fileKeys": [
+          "version",
+          "legacy",
+          "devices"
+        ],
+        "legacyKeys": [
+          "enabled",
+          "lastSeen"
+        ],
+        "deviceKeys": [
+          "id",
+          "name",
+          "kind",
+          "scope",
+          "tokenHash",
+          "createdAt",
+          "lastSeen",
+          "via",
+          "relayKeyShared"
+        ],
+        "note": "relayKeyShared is written only when true; tokenHash = base64url(sha256(UTF-8 token)); a token is <id>.<base64url of 32 random bytes>"
+      }
+    ],
+    "names": [
+      {
+        "in": "Pixel 9",
+        "out": "Pixel 9"
+      },
+      {
+        "in": "  New\u0000 name  ",
+        "out": "New name"
+      },
+      {
+        "in": "",
+        "out": ""
+      },
+      {
+        "in": "   ",
+        "out": ""
+      },
+      {
+        "in": "\u0007bell",
+        "out": "bell",
+        "why": "C0, DEL and C1 removed"
+      },
+      {
+        "in": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "out": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "why": "at most 64 characters"
+      },
+      {
+        "in": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "out": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "why": "never half an emoji"
+      },
+      {
+        "in": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀",
+        "out": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "why": "the pair would be cut: dropped"
+      },
+      {
+        "in": "tab\there",
+        "out": "tabhere"
+      },
+      {
+        "in": "DESKTOP-PC",
+        "out": "DESKTOP-PC"
+      },
+      {
+        "in": 42,
+        "out": "",
+        "why": "not a string"
+      },
+      {
+        "in": null,
+        "out": "",
+        "why": "not a string"
+      }
+    ],
+    "tokens": [
+      {
+        "token": "d_0123456789ABCDEFGHJKMNPQRS.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "valid": true,
+        "why": "a device token"
+      },
+      {
+        "token": "d_0123456789ABCDEFGHJKMNPQRS.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "valid": false,
+        "why": "secret too short"
+      },
+      {
+        "token": "d_0123456789ABCDEFGHJKMNPQRS.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAx",
+        "valid": false,
+        "why": "too long"
+      },
+      {
+        "token": "d_0123456789ABCDEFGHJKMNPQRU.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "valid": false,
+        "why": "U is not Crockford"
+      },
+      {
+        "token": "d_0123456789abcdefghjkmnpqrs.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "valid": false,
+        "why": "lower case id"
+      },
+      {
+        "token": "D_0123456789ABCDEFGHJKMNPQRS.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "valid": false,
+        "why": "capital D"
+      },
+      {
+        "token": "d_0123456789ABCDEFGHJKMNPQRS.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+",
+        "valid": false,
+        "why": "not base64url"
+      },
+      {
+        "token": "d_0123456789ABCDEFGHJKMNPQRS.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA ",
+        "valid": false,
+        "why": "trailing space"
+      },
+      {
+        "token": "",
+        "valid": false
+      },
+      {
+        "token": "token",
+        "valid": false
+      }
+    ],
+    "ids": [
+      {
+        "id": "d_0123456789ABCDEFGHJKMNPQRS",
+        "valid": true
+      },
+      {
+        "id": "d_00000000000000000000000000",
+        "valid": true
+      },
+      {
+        "id": "d_short",
+        "valid": false
+      },
+      {
+        "id": "d_0123456789ABCDEFGHJKMNPQRSX",
+        "valid": false
+      },
+      {
+        "id": "d_0123456789IBCDEFGHJKMNPQRS",
+        "valid": false
+      },
+      {
+        "id": "local",
+        "valid": false
+      },
+      {
+        "id": "legacy",
+        "valid": false
+      }
+    ],
+    "hashes": [
+      {
+        "token": "d_0123456789ABCDEFGHJKMNPQRS.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "tokenHash": "w-Hj1MROiLBhicfyZZA4neHvTh9rWQqoMB_Rv-t_5SM"
+      },
+      {
+        "token": "x",
+        "tokenHash": "LXEWQrcmsEQBYnyp-6wy9chTD7GQPMTbAiWHF5IaSIE"
+      },
+      {
+        "token": "d_00000000000000000000000000.___________________________________________",
+        "tokenHash": "sFXF4v9gaXL0lFjjZqhjoH-olVetDe3VCeiNTvbEt0s"
+      }
+    ],
+    "files": [
+      {
+        "why": "missing: legacy on, no devices, nothing written",
+        "file": null,
+        "legacy": {
+          "enabled": true,
+          "lastSeen": null
+        },
+        "ids": [],
+        "warning": false,
+        "corrupt": false
+      },
+      {
+        "why": "damaged JSON: moved to devices.json.corrupt, legacy on, the warning",
+        "file": "{\"version\":1,\"devices\":[",
+        "legacy": {
+          "enabled": true,
+          "lastSeen": null
+        },
+        "ids": [],
+        "warning": true,
+        "corrupt": true
+      },
+      {
+        "why": "version 2: damaged",
+        "file": "{\"version\":2,\"legacy\":{\"enabled\":false},\"devices\":[]}",
+        "legacy": {
+          "enabled": true,
+          "lastSeen": null
+        },
+        "ids": [],
+        "warning": true,
+        "corrupt": true
+      },
+      {
+        "why": "devices not an array: damaged",
+        "file": "{\"version\":1,\"devices\":{}}",
+        "legacy": {
+          "enabled": true,
+          "lastSeen": null
+        },
+        "ids": [],
+        "warning": true,
+        "corrupt": true
+      },
+      {
+        "why": "a BOM loads; entries with a bad id or hash, and duplicates, are dropped",
+        "file": "﻿{\"version\":1,\"legacy\":{\"enabled\":false,\"lastSeen\":5},\"devices\":[{\"id\":\"d_AAAAAAAAAAAAAAAAAAAAAAAAAA\",\"name\":\"Good\",\"kind\":\"computer\",\"scope\":\"full\",\"tokenHash\":\"LXEWQrcmsEQBYnyp-6wy9chTD7GQPMTbAiWHF5IaSIE\",\"createdAt\":1,\"lastSeen\":null,\"via\":\"relay\"},{\"id\":\"d_short\",\"name\":\"Good\",\"kind\":\"computer\",\"scope\":\"full\",\"tokenHash\":\"LXEWQrcmsEQBYnyp-6wy9chTD7GQPMTbAiWHF5IaSIE\",\"createdAt\":1,\"lastSeen\":null,\"via\":\"relay\"},{\"id\":\"d_BBBBBBBBBBBBBBBBBBBBBBBBBB\",\"name\":\"Good\",\"kind\":\"computer\",\"scope\":\"full\",\"tokenHash\":\"nope\",\"createdAt\":1,\"lastSeen\":null,\"via\":\"relay\"},{\"id\":\"d_AAAAAAAAAAAAAAAAAAAAAAAAAA\",\"name\":\"Duplicate\",\"kind\":\"computer\",\"scope\":\"full\",\"tokenHash\":\"LXEWQrcmsEQBYnyp-6wy9chTD7GQPMTbAiWHF5IaSIE\",\"createdAt\":1,\"lastSeen\":null,\"via\":\"relay\"}]}",
+        "legacy": {
+          "enabled": false,
+          "lastSeen": 5
+        },
+        "ids": [
+          "d_AAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ],
+        "warning": false,
+        "corrupt": false
+      },
+      {
+        "why": "unknown kind / via and a bad name are normalised",
+        "file": "{\"version\":1,\"legacy\":{},\"devices\":[{\"id\":\"d_AAAAAAAAAAAAAAAAAAAAAAAAAA\",\"name\":\"\\u0000\",\"kind\":\"toaster\",\"scope\":\"full\",\"tokenHash\":\"LXEWQrcmsEQBYnyp-6wy9chTD7GQPMTbAiWHF5IaSIE\",\"createdAt\":\"x\",\"lastSeen\":7,\"via\":\"carrier-pigeon\"}]}",
+        "legacy": {
+          "enabled": true,
+          "lastSeen": null
+        },
+        "ids": [
+          "d_AAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ],
+        "devices": [
+          {
+            "id": "d_AAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "name": "Unnamed device",
+            "kind": "browser",
+            "scope": "full",
+            "createdAt": 0,
+            "lastSeen": 7,
+            "via": null,
+            "relayKeyShared": false
+          }
+        ],
+        "warning": false,
+        "corrupt": false
+      }
+    ]
+  }
+}

@@ -309,9 +309,12 @@ describe('82 the relay client against the real relay 1.2', { skip, timeout: 420_
     const B = await startStack({ machineId: F_B, relay: { url: relay.url, key: relay.key, mayDefault: false }, nodeFallback: fb, syncKeyFile: writeSyncKeyFile(path.join(base, 'b.key'), stored) });
     for (const s of [A, B]) {
       await s.nextLine(relayLine('connected'), 'relay connected');
-      assert.equal(expectedOwner(s, 'relay'), 'engine');
-      requireOwner(s, 'relay', 'engine', { file: '82-relay-client.test.mjs' });
-      assert.ok(!s.lines.some((l) => l.t === 'relay' && l.src === 'svc'), 'the door emits no relay line');
+      // M6 stacks: Node keeps the relay. The rust front door (M7) has no Node: config.json's nodeFallback is
+      // ignored and the one process owns the relay; the Upload → Get round trip below must work either way.
+      const owner = s.single ? 'door' : 'engine';
+      assert.equal(expectedOwner(s, 'relay'), owner);
+      requireOwner(s, 'relay', owner, { file: '82-relay-client.test.mjs' });
+      if (!s.single) assert.ok(!s.lines.some((l) => l.t === 'relay' && l.src === 'svc'), 'the door emits no relay line');
     }
     const la = await rpc(A.port, A.token, { device: 'DESKTOP-A' });
     const lb = await rpc(B.port, B.token, { device: 'LAPTOP-B' });

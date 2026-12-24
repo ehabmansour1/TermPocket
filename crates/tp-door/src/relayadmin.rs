@@ -3,11 +3,13 @@
 //! restart, make-default).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
+use crate::devices::Devices;
 use crate::door::{Caller, DoorError, Reply};
 use crate::log::Log;
 use crate::relaycfg::{self, RelayCfg};
@@ -34,6 +36,13 @@ pub(crate) trait RelayHost: Send + Sync {
     fn http(&self) -> Result<reqwest::Client, String>;
     /// The `relay`-scoped logger.
     fn log(&self) -> Log;
+    /// M7: the device store (the door keeps devices.json); `None` in M6, where Node keeps it and
+    /// records the share itself.
+    fn devices(&self) -> Option<Arc<Devices>> {
+        None
+    }
+    /// M7: `devices.changed` to this PC's windows (a share changes `relayKeyShared`).
+    fn devices_changed(&self) {}
 }
 
 fn coded(code: &'static str, message: impl Into<String>) -> DoorError {
@@ -83,7 +92,13 @@ pub(crate) async fn call(host: &dyn RelayHost, m: &str, p: &Value, c: &Caller) -
 
 fn share(host: &dyn RelayHost, c: &Caller) -> Reply {
     let device = !c.local;
-    if device && !(device_id_ok(&c.device_id) && c.kind == "computer") {
+    let store = host.devices();
+    // M7: the kind stored when the device paired (devices.json), as relayAdmin.js reads it.
+    let kind = match &store {
+        Some(store) => store.kind_of(&c.device_id).unwrap_or_default(),
+        None => c.kind.clone(),
+    };
+    if device && !(device_id_ok(&c.device_id) && kind == "computer") {
         // Phones, browsers and master-token sockets never get the key.
         return Err(forbidden());
     }
@@ -92,10 +107,15 @@ fn share(host: &dyn RelayHost, c: &Caller) -> Reply {
     };
     let log = host.log();
     if device {
-        let name = if c.device.is_empty() {
-            c.device_id.as_str()
-        } else {
-            c.device.as_str()
+        let stored = store.as_ref().and_then(|s| s.name_of(&c.device_id));
+        if let Some(store) = &store {
+            store.mark_relay_shared(&c.device_id);
+            host.devices_changed();
+        }
+        let name = match &stored {
+            Some(n) => n.as_str(),
+            None if c.device.is_empty() => c.device_id.as_str(),
+            None => c.device.as_str(),
         };
         log.info(&format!("relay key shared with {name}"));
     } else {
@@ -378,6 +398,83 @@ mod tests {
             assert!(lines.iter().all(|l| !l.contains(&"k".repeat(40))));
             assert!(device_id_ok("d_0123456789ABCDEFGHJKMNPQRS"));
             assert!(!device_id_ok("d_0123456789ABCDEFGHIJKLMNOP"));
+        });
+    }
+
+    /// M7: the door keeps devices.json, so the stored kind decides and the share is recorded.
+    struct StoreHost {
+        host: Host,
+        store: Arc<Devices>,
+        changed: Mutex<u32>,
+    }
+
+    impl RelayHost for StoreHost {
+        fn config_dir(&self) -> Option<PathBuf> {
+            self.host.config_dir()
+        }
+        fn current(&self) -> Option<RelayCfg> {
+            self.host.current()
+        }
+        fn restart(&self, cfg: Option<RelayCfg>) -> Option<FirstState> {
+            self.host.restart(cfg)
+        }
+        fn make_default(&self) -> bool {
+            true
+        }
+        fn http(&self) -> Result<reqwest::Client, String> {
+            self.host.http()
+        }
+        fn log(&self) -> Log {
+            self.host.log()
+        }
+        fn devices(&self) -> Option<Arc<Devices>> {
+            Some(Arc::clone(&self.store))
+        }
+        fn devices_changed(&self) {
+            *self.changed.lock().unwrap() += 1;
+        }
+    }
+
+    #[test]
+    fn a_share_with_the_store_uses_the_stored_kind() {
+        rt().block_on(async {
+            let host = Host::new(None);
+            let log = host.log.clone();
+            let clock = crate::config::Clock::default();
+            let store = Devices::new(None, log, clock);
+            let (pc, _) = store.mint("Office PC", "computer", "relay").unwrap();
+            let (phone, _) = store.mint("Pixel", "phone", "relay").unwrap();
+            *host.current.lock().unwrap() = Some(RelayCfg {
+                url: "wss://pc.example.com".to_string(),
+                key: "k".repeat(40),
+                may_default: true,
+                app: false,
+                file: PathBuf::from("relay.json"),
+            });
+            let host = StoreHost {
+                host,
+                store: Arc::clone(&store),
+                changed: Mutex::new(0),
+            };
+            let caller = |id: &Value, kind: &str| Caller {
+                device_id: id.as_str().unwrap().to_string(),
+                kind: kind.to_string(),
+                ..Caller::default()
+            };
+            // A phone that declares itself a computer is still a phone.
+            let (p, liar) = (json!({}), caller(&phone["id"], "computer"));
+            let r = call(&host, "relay.share", &p, &liar).await.unwrap();
+            assert_eq!(code(&r).0, Some("E_FORBIDDEN"));
+            let modest = caller(&pc["id"], "phone");
+            let r = call(&host, "relay.share", &p, &modest).await.unwrap();
+            assert!(r.is_ok());
+            let listed = store.list();
+            let row = listed.iter().find(|d| d["id"] == pc["id"]).unwrap();
+            assert_eq!(row["relayKeyShared"], true);
+            assert_eq!(*host.changed.lock().unwrap(), 1);
+            let lines = host.host.lines.lock().unwrap().clone();
+            let shared = "relay key shared with Office PC";
+            assert!(lines.iter().any(|l| l.ends_with(shared)));
         });
     }
 

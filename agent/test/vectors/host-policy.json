@@ -1,0 +1,685 @@
+{
+  "source": "agent/src/server.js:113-326 (remoteIpOf, rateLimitKey, isDirectLoopbackNoProxy, phoneVia, parseHostHeader, createHostPolicy); agent/test/core.test.mjs:815-923",
+  "cases": {
+    "context": [
+      {
+        "hostname": "MyPC",
+        "config": {
+          "publicUrl": "https://pc.example.org",
+          "allowedHosts": [
+            "lan-box.home:8765",
+            "https://other.example.net"
+          ]
+        },
+        "relayUrl": "wss://relay.example.com",
+        "note": "every hosts / loopbackHosts / origins case runs against this policy: hostname() = \"MyPC\", config.json publicUrl and allowedHosts as given, relay.json url = relayUrl"
+      }
+    ],
+    "hosts": [
+      {
+        "host": "127.0.0.1:8765",
+        "allowed": true
+      },
+      {
+        "host": "localhost:8765",
+        "allowed": true
+      },
+      {
+        "host": "LOCALHOST",
+        "allowed": true
+      },
+      {
+        "host": "[::1]:8765",
+        "allowed": true
+      },
+      {
+        "host": "[::1]",
+        "allowed": true
+      },
+      {
+        "host": "100.101.102.103:8765",
+        "allowed": true
+      },
+      {
+        "host": "pc.tail1234.ts.net",
+        "allowed": true
+      },
+      {
+        "host": "PC.Tail1234.TS.NET:443",
+        "allowed": true
+      },
+      {
+        "host": "mypc:8765",
+        "allowed": true
+      },
+      {
+        "host": "mypc.local",
+        "allowed": true
+      },
+      {
+        "host": "foo.localhost",
+        "allowed": true
+      },
+      {
+        "host": "pc.example.org",
+        "allowed": true
+      },
+      {
+        "host": "lan-box.home",
+        "allowed": true
+      },
+      {
+        "host": "other.example.net",
+        "allowed": true
+      },
+      {
+        "host": "relay.example.com",
+        "allowed": true
+      },
+      {
+        "host": "localhost.:8765",
+        "allowed": true
+      },
+      {
+        "host": null,
+        "allowed": false
+      },
+      {
+        "host": "",
+        "allowed": false
+      },
+      {
+        "host": "rebind.evil.example:8765",
+        "allowed": false
+      },
+      {
+        "host": "evil.com@127.0.0.1",
+        "allowed": false
+      },
+      {
+        "host": "127.0.0.1.evil.com",
+        "allowed": false
+      },
+      {
+        "host": "mypc.evil.com",
+        "allowed": false
+      },
+      {
+        "host": "ts.net.evil.com",
+        "allowed": false
+      },
+      {
+        "host": "a b",
+        "allowed": false
+      },
+      {
+        "host": "example.org",
+        "allowed": false
+      },
+      {
+        "host": "localhost:123456",
+        "allowed": false
+      },
+      {
+        "host": "[::1",
+        "allowed": false
+      },
+      {
+        "host": "evil.com/127.0.0.1",
+        "allowed": false
+      }
+    ],
+    "loopbackHosts": [
+      {
+        "host": "127.0.0.1:8765",
+        "loopback": true
+      },
+      {
+        "host": "localhost",
+        "loopback": true
+      },
+      {
+        "host": "[::1]:80",
+        "loopback": true
+      },
+      {
+        "host": "LOCALHOST.",
+        "loopback": true
+      },
+      {
+        "host": "100.64.0.1:8765",
+        "loopback": false
+      },
+      {
+        "host": "pc.tail1.ts.net",
+        "loopback": false
+      },
+      {
+        "host": "mypc",
+        "loopback": false
+      },
+      {
+        "host": "127.0.0.2",
+        "loopback": false
+      }
+    ],
+    "parseHost": [
+      {
+        "in": "[::1]:80",
+        "out": {
+          "hostname": "::1",
+          "port": "80",
+          "host": "[::1]:80"
+        }
+      },
+      {
+        "in": "LocalHost.:8765",
+        "out": {
+          "hostname": "localhost",
+          "port": "8765",
+          "host": "localhost:8765"
+        }
+      },
+      {
+        "in": "127.0.0.1",
+        "out": {
+          "hostname": "127.0.0.1",
+          "port": "",
+          "host": "127.0.0.1"
+        }
+      },
+      {
+        "in": "PC.example.ORG:443",
+        "out": {
+          "hostname": "pc.example.org",
+          "port": "443",
+          "host": "pc.example.org:443"
+        }
+      },
+      {
+        "in": "[::FFFF:127.0.0.1]:1",
+        "out": {
+          "hostname": "::ffff:127.0.0.1",
+          "port": "1",
+          "host": "[::ffff:127.0.0.1]:1"
+        }
+      },
+      {
+        "in": "a b",
+        "out": null
+      },
+      {
+        "in": "evil.com@127.0.0.1",
+        "out": null
+      },
+      {
+        "in": "x:",
+        "out": null
+      },
+      {
+        "in": ":80",
+        "out": null
+      },
+      {
+        "in": "host:123456",
+        "out": null
+      }
+    ],
+    "origins": [
+      {
+        "origin": null,
+        "host": "localhost:1",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "no Origin = a non-browser client"
+      },
+      {
+        "origin": "http://127.0.0.1:8765",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true
+      },
+      {
+        "origin": "https://pc.tail1.ts.net",
+        "host": "pc.tail1.ts.net",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true
+      },
+      {
+        "origin": "https://pc.tail1.ts.net",
+        "host": "127.0.0.1:8765",
+        "headers": {
+          "x-forwarded-host": "pc.tail1.ts.net"
+        },
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "same-origin through a local proxy"
+      },
+      {
+        "origin": "https://pc.tail1.ts.net",
+        "host": "127.0.0.1:8765",
+        "headers": {
+          "x-forwarded-host": "pc.tail1.ts.net"
+        },
+        "peer": "100.1.2.3",
+        "path": "/ws",
+        "ok": false,
+        "why": "X-Forwarded-Host only from loopback"
+      },
+      {
+        "origin": "https://pc.example.org",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "configured publicUrl"
+      },
+      {
+        "origin": "https://evil.example",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false
+      },
+      {
+        "origin": "https://evil.tail9.ts.net",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "other tailnets / funnel pages are cross-site"
+      },
+      {
+        "origin": "http://127.0.0.1:9999",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "other local port"
+      },
+      {
+        "origin": "null",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false
+      },
+      {
+        "origin": "file://",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false
+      },
+      {
+        "origin": "https://relay.example.com",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "the relay host is a configured name"
+      },
+      {
+        "origin": "tauri://localhost",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "the desktop app (this PC)"
+      },
+      {
+        "origin": "tauri://localhost",
+        "host": "pc.tail1.ts.net",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "the desktop app (Tailscale)"
+      },
+      {
+        "origin": "tauri://localhost",
+        "host": "relay.example.com",
+        "headers": {
+          "x-forwarded-for": "203.0.113.9",
+          "x-termpocket-via": "relay"
+        },
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "the desktop app via the relay"
+      },
+      {
+        "origin": "tauri://localhost",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/vscode",
+        "ok": false,
+        "why": "the desktop app must not open /vscode"
+      },
+      {
+        "origin": "tauri://localhost",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "",
+        "ok": false,
+        "why": "needs the /ws path"
+      },
+      {
+        "origin": "http://tauri.localhost",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "the desktop app (this PC)"
+      },
+      {
+        "origin": "http://tauri.localhost",
+        "host": "pc.tail1.ts.net",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "the desktop app (Tailscale)"
+      },
+      {
+        "origin": "http://tauri.localhost",
+        "host": "relay.example.com",
+        "headers": {
+          "x-forwarded-for": "203.0.113.9",
+          "x-termpocket-via": "relay"
+        },
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "the desktop app via the relay"
+      },
+      {
+        "origin": "http://tauri.localhost",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/vscode",
+        "ok": false,
+        "why": "the desktop app must not open /vscode"
+      },
+      {
+        "origin": "http://tauri.localhost",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "",
+        "ok": false,
+        "why": "needs the /ws path"
+      },
+      {
+        "origin": "https://tauri.localhost",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "the desktop app (this PC)"
+      },
+      {
+        "origin": "https://tauri.localhost",
+        "host": "pc.tail1.ts.net",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "the desktop app (Tailscale)"
+      },
+      {
+        "origin": "https://tauri.localhost",
+        "host": "relay.example.com",
+        "headers": {
+          "x-forwarded-for": "203.0.113.9",
+          "x-termpocket-via": "relay"
+        },
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": true,
+        "why": "the desktop app via the relay"
+      },
+      {
+        "origin": "https://tauri.localhost",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/vscode",
+        "ok": false,
+        "why": "the desktop app must not open /vscode"
+      },
+      {
+        "origin": "https://tauri.localhost",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "",
+        "ok": false,
+        "why": "needs the /ws path"
+      },
+      {
+        "origin": "tauri://evil",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "a near miss of the desktop app origins"
+      },
+      {
+        "origin": "tauri://localhost.evil.com",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "a near miss of the desktop app origins"
+      },
+      {
+        "origin": "tauri://localhost:1234",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "a near miss of the desktop app origins"
+      },
+      {
+        "origin": "http://tauri.localhost.evil.com",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "a near miss of the desktop app origins"
+      },
+      {
+        "origin": "http://tauri.localhost:1234",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "a near miss of the desktop app origins"
+      },
+      {
+        "origin": "https://tauri.localhost:8443",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "a near miss of the desktop app origins"
+      },
+      {
+        "origin": "http://evil.tauri.localhost",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "a near miss of the desktop app origins"
+      },
+      {
+        "origin": "HTTP://TAURI.LOCALHOST",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "a near miss of the desktop app origins"
+      },
+      {
+        "origin": "http://tauri.localhost/",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "a near miss of the desktop app origins"
+      },
+      {
+        "origin": "tauri://localhost/",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "a near miss of the desktop app origins"
+      },
+      {
+        "origin": "ws://tauri.localhost",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "a near miss of the desktop app origins"
+      },
+      {
+        "origin": "http://localhost",
+        "host": "127.0.0.1:8765",
+        "peer": "127.0.0.1",
+        "path": "/ws",
+        "ok": false,
+        "why": "a near miss of the desktop app origins"
+      }
+    ],
+    "peers": [
+      {
+        "peer": "127.0.0.1",
+        "headers": {},
+        "kind": "phone",
+        "rateLimitKey": "127.0.0.1",
+        "remoteIp": "127.0.0.1",
+        "directLoopbackNoProxy": true,
+        "via": "direct"
+      },
+      {
+        "peer": "127.0.0.1",
+        "headers": {},
+        "kind": "vscode",
+        "rateLimitKey": "local:vscode",
+        "remoteIp": "127.0.0.1",
+        "directLoopbackNoProxy": true,
+        "via": "direct"
+      },
+      {
+        "peer": "::ffff:127.0.0.1",
+        "headers": {
+          "x-forwarded-for": "127.0.0.1"
+        },
+        "kind": "phone",
+        "rateLimitKey": "fwd:127.0.0.1",
+        "remoteIp": "127.0.0.1",
+        "directLoopbackNoProxy": false,
+        "via": "direct"
+      },
+      {
+        "peer": "127.0.0.1",
+        "headers": {
+          "x-forwarded-for": ""
+        },
+        "kind": "vscode",
+        "rateLimitKey": "fwd:127.0.0.1",
+        "remoteIp": "127.0.0.1",
+        "directLoopbackNoProxy": false,
+        "via": "direct"
+      },
+      {
+        "peer": "127.0.0.1",
+        "headers": {
+          "x-forwarded-for": "6.6.6.6, 100.64.1.2"
+        },
+        "kind": "phone",
+        "rateLimitKey": "fwd:100.64.1.2",
+        "remoteIp": "100.64.1.2",
+        "directLoopbackNoProxy": false,
+        "via": "direct"
+      },
+      {
+        "peer": "100.64.1.9",
+        "headers": {
+          "x-forwarded-for": "1.1.1.1"
+        },
+        "kind": "phone",
+        "rateLimitKey": "100.64.1.9",
+        "remoteIp": "100.64.1.9",
+        "directLoopbackNoProxy": false,
+        "via": "direct"
+      },
+      {
+        "peer": "::1",
+        "headers": {
+          "tailscale-user-login": "someone@example.com"
+        },
+        "kind": "phone",
+        "rateLimitKey": "fwd:::1",
+        "remoteIp": "::1",
+        "directLoopbackNoProxy": false,
+        "via": "tailscale"
+      },
+      {
+        "peer": "127.0.0.1",
+        "headers": {
+          "x-forwarded-for": "203.0.113.9",
+          "x-termpocket-via": "relay"
+        },
+        "kind": "phone",
+        "rateLimitKey": "fwd:203.0.113.9",
+        "remoteIp": "203.0.113.9",
+        "directLoopbackNoProxy": false,
+        "via": "relay"
+      },
+      {
+        "peer": "192.168.1.20",
+        "headers": {},
+        "kind": "vscode",
+        "rateLimitKey": "192.168.1.20",
+        "remoteIp": "192.168.1.20",
+        "directLoopbackNoProxy": false,
+        "via": "direct"
+      },
+      {
+        "peer": "127.0.0.1",
+        "headers": {
+          "x-real-ip": "1.2.3.4"
+        },
+        "kind": "phone",
+        "rateLimitKey": "127.0.0.1",
+        "remoteIp": "127.0.0.1",
+        "directLoopbackNoProxy": false,
+        "via": "direct"
+      },
+      {
+        "peer": "127.0.0.1",
+        "headers": {
+          "host": "pc.tail1.ts.net"
+        },
+        "kind": "phone",
+        "rateLimitKey": "127.0.0.1",
+        "remoteIp": "127.0.0.1",
+        "directLoopbackNoProxy": true,
+        "via": "tailscale"
+      },
+      {
+        "peer": "127.0.0.1",
+        "headers": {
+          "x-termpocket-via": "relay"
+        },
+        "kind": "vscode",
+        "rateLimitKey": "local:vscode",
+        "remoteIp": "127.0.0.1",
+        "directLoopbackNoProxy": false,
+        "via": "relay"
+      }
+    ]
+  }
+}

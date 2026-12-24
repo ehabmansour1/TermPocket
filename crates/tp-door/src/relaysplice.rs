@@ -90,8 +90,8 @@ fn size(m: &Message) -> usize {
     }
 }
 
-/// The close code the other leg gets (relayClient.js:410-418).
-fn peer_code(code: u16) -> u16 {
+/// The close code the other leg gets (relayClient.js:410-418; the M7 relay bridge too).
+pub(crate) fn peer_code(code: u16) -> u16 {
     if code == 1000 || (3000..=4999).contains(&code) {
         code
     } else {

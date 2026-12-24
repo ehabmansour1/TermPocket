@@ -1,0 +1,190 @@
+{
+  "source": "agent/src/config.js:35-289 (DEFAULTS, loadConfig, MACHINE_ID_OK, writeJsonAtomic); agent/test/core.test.mjs:308-398, managed.test.mjs:190-226",
+  "cases": {
+    "note": [
+      {
+        "text": "Each load case: a config folder (TERMPOCKET_HOME) holding `file` as config.json (null = no file), loaded with `env` added. `error`: the load fails with a message containing it and the file is left byte-identical. Otherwise `runtime` = values of the loaded config (null = absent), `rewritten` = whether config.json was written, `storedKeys` = the top-level key order of the file afterwards, `stored` = values in the file afterwards, `token` / `machineId` = \"kept\" (the file's value) or \"generated\" (a new 43-char base64url token / a 26-char ULID-shaped id). A written file is JSON.stringify(obj, null, 2) + \"\\n\" (2-space indent, LF) and keeps nested key order."
+      }
+    ],
+    "defaults": [
+      {
+        "port": 8765,
+        "host": "127.0.0.1",
+        "defaultShell": "powershell.exe",
+        "scrollbackBytes": 262144,
+        "screen": { "fps": 2, "quality": 50, "maxWidth": 1280 },
+        "orderedKeys": ["port", "host", "token", "machineId", "defaultShell", "scrollbackBytes", "screen"],
+        "tokenRe": "^[A-Za-z0-9_-]{43}$",
+        "machineIdKeepRe": "^[0-9A-Za-z_-]{8,64}$",
+        "machineIdNewRe": "^[0-9A-HJKMNP-TV-Z]{26}$"
+      }
+    ],
+    "load": [
+      {
+        "why": "no file: created with every default, a token and a machineId; env overrides are not persisted",
+        "file": null,
+        "env": { "TERMPOCKET_PORT": "0", "TERMPOCKET_HOST": "127.0.0.1" },
+        "runtime": { "port": 0, "host": "127.0.0.1", "publicUrl": null, "defaultShell": "powershell.exe", "scrollbackBytes": 262144, "screen": { "fps": 2, "quality": 50, "maxWidth": 1280 } },
+        "rewritten": true,
+        "storedKeys": ["port", "host", "token", "machineId", "defaultShell", "scrollbackBytes", "screen"],
+        "stored": { "port": 8765, "host": "127.0.0.1", "defaultShell": "powershell.exe", "scrollbackBytes": 262144, "screen": { "fps": 2, "quality": 50, "maxWidth": 1280 } },
+        "token": "generated",
+        "machineId": "generated"
+      },
+      {
+        "why": "a BOM is tolerated; missing keys are filled in, the token is kept, publicUrl loses its trailing slash at runtime only",
+        "file": "\ufeff{\"token\":\"abcdefghijklmnopqrstuvwxyz012345\",\"port\":9999,\"publicUrl\":\"https://pc.example.ts.net/\"}",
+        "env": {},
+        "runtime": { "port": 9999, "host": "127.0.0.1", "publicUrl": "https://pc.example.ts.net", "defaultShell": "powershell.exe" },
+        "rewritten": true,
+        "storedKeys": ["port", "host", "token", "machineId", "defaultShell", "scrollbackBytes", "screen", "publicUrl"],
+        "stored": { "port": 9999, "token": "abcdefghijklmnopqrstuvwxyz012345", "publicUrl": "https://pc.example.ts.net/" },
+        "token": "kept",
+        "machineId": "generated"
+      },
+      {
+        "why": "TERMPOCKET_PUBLIC_URL wins over the file at runtime",
+        "file": "{\"token\":\"abcdefghijklmnopqrstuvwxyz012345\",\"machineId\":\"01CONFORMANCE000000000000A\",\"publicUrl\":\"https://pc.example.ts.net/\"}",
+        "env": { "TERMPOCKET_PUBLIC_URL": "https://other.ts.net" },
+        "runtime": { "publicUrl": "https://other.ts.net" },
+        "rewritten": true,
+        "stored": { "publicUrl": "https://pc.example.ts.net/", "machineId": "01CONFORMANCE000000000000A" },
+        "token": "kept",
+        "machineId": "kept"
+      },
+      {
+        "why": "the pre-rename VSCONTROL_* names still work; TERMPOCKET_* wins when both are set",
+        "file": null,
+        "env": { "VSCONTROL_PORT": "4321", "VSCONTROL_PUBLIC_URL": "https://old.example.com/" },
+        "runtime": { "port": 4321, "publicUrl": "https://old.example.com" },
+        "rewritten": true,
+        "stored": { "port": 8765 },
+        "token": "generated",
+        "machineId": "generated"
+      },
+      {
+        "why": "TERMPOCKET_PORT wins over VSCONTROL_PORT",
+        "file": null,
+        "env": { "VSCONTROL_PORT": "4321", "TERMPOCKET_PORT": "5432" },
+        "runtime": { "port": 5432 },
+        "rewritten": true,
+        "token": "generated",
+        "machineId": "generated"
+      },
+      {
+        "why": "invalid JSON is never overwritten",
+        "file": "{ not json",
+        "env": {},
+        "error": "is not valid JSON"
+      },
+      {
+        "why": "a JSON value that is not an object",
+        "file": "[1,2]",
+        "env": {},
+        "error": "must contain a JSON object"
+      },
+      {
+        "why": "a JSON null",
+        "file": "null",
+        "env": {},
+        "error": "must contain a JSON object"
+      },
+      {
+        "why": "a token shorter than 16 characters is replaced",
+        "file": "{\"token\":\"short\",\"machineId\":\"my-desk-pc\"}",
+        "env": {},
+        "rewritten": true,
+        "token": "generated",
+        "machineId": "kept",
+        "stored": { "machineId": "my-desk-pc" }
+      },
+      {
+        "why": "a token that is not a string is replaced",
+        "file": "{\"token\":12345678901234567890,\"machineId\":\"my-desk-pc\"}",
+        "env": {},
+        "rewritten": true,
+        "token": "generated",
+        "machineId": "kept"
+      },
+      {
+        "why": "a hand-set machineId of 8-64 [0-9A-Za-z_-] is kept",
+        "file": "{\"token\":\"tttttttttttttttttttttttttttttttttttttttttt\",\"machineId\":\"my-desk-pc\"}",
+        "env": {},
+        "rewritten": true,
+        "token": "kept",
+        "machineId": "kept"
+      },
+      {
+        "why": "a machineId with other characters is replaced",
+        "file": "{\"token\":\"tttttttttttttttttttttttttttttttttttttttttt\",\"machineId\":\"a b/c\"}",
+        "env": {},
+        "rewritten": true,
+        "token": "kept",
+        "machineId": "generated"
+      },
+      {
+        "why": "a machineId shorter than 8 characters is replaced",
+        "file": "{\"token\":\"tttttttttttttttttttttttttttttttttttttttttt\",\"machineId\":\"short\"}",
+        "env": {},
+        "rewritten": true,
+        "token": "kept",
+        "machineId": "generated"
+      },
+      {
+        "why": "unknown keys are kept after the ordered ones, in file order, with their nested order",
+        "file": "{\"x-handover\":{\"b\":1,\"a\":2},\"token\":\"tttttttttttttttttttttttttttttttttttttttttt\",\"custom\":1,\"machineId\":\"01CONFORMANCE000000000000A\",\"port\":1234}",
+        "env": {},
+        "rewritten": true,
+        "storedKeys": ["port", "host", "token", "machineId", "defaultShell", "scrollbackBytes", "screen", "x-handover", "custom"],
+        "stored": { "port": 1234, "custom": 1, "x-handover": { "b": 1, "a": 2 } },
+        "nestedKeys": { "x-handover": ["b", "a"] },
+        "token": "kept",
+        "machineId": "kept"
+      },
+      {
+        "why": "a complete file is not rewritten (byte-identical)",
+        "file": "{\n    \"port\": 8765,\n    \"host\": \"127.0.0.1\",\n    \"token\": \"tttttttttttttttttttttttttttttttttttttttttt\",\n    \"machineId\": \"01CONFORMANCE000000000000A\",\n    \"defaultShell\": \"cmd.exe\",\n    \"scrollbackBytes\": 262144,\n    \"screen\": { \"fps\": 2, \"quality\": 50, \"maxWidth\": 1280 },\n    \"extra\": [1, 2]\n}\n",
+        "env": {},
+        "runtime": { "port": 8765, "defaultShell": "cmd.exe" },
+        "rewritten": false,
+        "token": "kept",
+        "machineId": "kept"
+      },
+      {
+        "why": "a partial screen object is completed (its own keys first)",
+        "file": "{\"port\":8765,\"host\":\"127.0.0.1\",\"token\":\"tttttttttttttttttttttttttttttttttttttttttt\",\"machineId\":\"01CONFORMANCE000000000000A\",\"defaultShell\":\"cmd.exe\",\"scrollbackBytes\":262144,\"screen\":{\"quality\":80}}",
+        "env": {},
+        "runtime": { "screen": { "quality": 80, "fps": 2, "maxWidth": 1280 } },
+        "rewritten": true,
+        "stored": { "screen": { "quality": 80, "fps": 2, "maxWidth": 1280 } },
+        "nestedKeys": { "screen": ["quality", "fps", "maxWidth"] },
+        "token": "kept",
+        "machineId": "kept"
+      },
+      {
+        "why": "a screen that is not an object is replaced by the defaults",
+        "file": "{\"port\":8765,\"host\":\"127.0.0.1\",\"token\":\"tttttttttttttttttttttttttttttttttttttttttt\",\"machineId\":\"01CONFORMANCE000000000000A\",\"defaultShell\":\"cmd.exe\",\"scrollbackBytes\":262144,\"screen\":7}",
+        "env": {},
+        "runtime": { "screen": { "fps": 2, "quality": 50, "maxWidth": 1280 } },
+        "rewritten": true,
+        "token": "kept",
+        "machineId": "kept"
+      },
+      {
+        "why": "runtime-only fixes: scrollbackBytes below 1024, an empty defaultShell, a blank publicUrl and host (kept in the file)",
+        "file": "{\"port\":8765,\"host\":\"\",\"token\":\"tttttttttttttttttttttttttttttttttttttttttt\",\"machineId\":\"01CONFORMANCE000000000000A\",\"defaultShell\":\"\",\"scrollbackBytes\":10,\"screen\":{\"fps\":2,\"quality\":50,\"maxWidth\":1280},\"publicUrl\":\"   \"}",
+        "env": {},
+        "runtime": { "host": "127.0.0.1", "scrollbackBytes": 262144, "defaultShell": "powershell.exe", "publicUrl": null },
+        "rewritten": false,
+        "token": "kept",
+        "machineId": "kept"
+      },
+      {
+        "why": "an invalid port in the file",
+        "file": "{\"port\":\"abc\",\"host\":\"127.0.0.1\",\"token\":\"tttttttttttttttttttttttttttttttttttttttttt\",\"machineId\":\"01CONFORMANCE000000000000A\",\"defaultShell\":\"cmd.exe\",\"scrollbackBytes\":262144,\"screen\":{\"fps\":2,\"quality\":50,\"maxWidth\":1280}}",
+        "env": {},
+        "error": "invalid port"
+      }
+    ]
+  }
+}

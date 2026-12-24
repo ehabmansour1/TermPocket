@@ -84,6 +84,8 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
   lines are in the app's `engine.log`. `"nodeFallback": ["helper"]` in `config.json` keeps the old Node
   helper, for diagnosis. `proc.kill` now also refuses the terminal host (termpocket-ptyd). The app no
   longer ships node-pty or the Node terminal host: terminals always run in termpocket-ptyd.
+- **The front door also exists in Rust** (M7, `tp-door --serve`: HTTP, WebSocket, auth, devices, pairing,
+  monitor, the VS Code hub); the app does not use it yet and still runs the Node engine.
 
 ### Fixed
 

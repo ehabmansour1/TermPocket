@@ -14,6 +14,11 @@
 //   options: --port <n> (default 18765)  --keep-temp (leave the temp dirs)  --trace (log every frame)
 //            --shadow-code (always start VS Code from a hard-linked shadow, see prepareCodeExe())
 //
+// The agent is the app's front door, launched through agent/test/conformance/target.mjs (m67 §11.3) with the
+// conformance environment: TERMPOCKET_TEST_ENGINE=node|rust, TERMPOCKET_TEST_SVC_BIN (node: tp-door or tp-svc),
+// TERMPOCKET_TEST_ENGINE_BIN / _ENGINE_ARGS (rust), TERMPOCKET_TEST_PTYD_BIN (terminals). The run waits for the
+// managed `ready` line. Steps that need the windows helper (screen, input, clipboard) are skipped on macOS (D14).
+//
 // Artefacts (small only): e2e/artifacts/{agent.log, vscode-main.log, results.json, pwa-*.jpg, …}.
 
 import { spawn, execFile, execFileSync } from 'node:child_process';
@@ -24,7 +29,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
-import { shutdownPtyHost } from '../agent/test/legacy/ptyhostClient.js';
 import { parkWindowsOffscreen } from './lib/harness.mjs';
 
 // ------------------------------------------------------------------------------------------------
@@ -33,7 +37,6 @@ import { parkWindowsOffscreen } from './lib/harness.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
-const AGENT_ENTRY = path.join(ROOT, 'agent', 'src', 'index.js');
 const EXTENSION_DIR = path.join(ROOT, 'vscode-extension');
 const ARTIFACTS = path.join(HERE, 'artifacts');
 
@@ -457,59 +460,31 @@ function writeWorkspace() {
 // Agent process
 // ------------------------------------------------------------------------------------------------
 
-let agent = null;
-let agentLog = null;
-let agentOutput = '';
+// The front door is launched through the conformance harness (agent/test/conformance/target.mjs, m67 §11.3):
+// TERMPOCKET_TEST_ENGINE=node (default): the services binary (TERMPOCKET_TEST_SVC_BIN, tp-door or tp-svc) +
+// `node agent/src/index.js --managed --test`; =rust: TERMPOCKET_TEST_ENGINE_BIN (+ TERMPOCKET_TEST_ENGINE_ARGS).
+// TERMPOCKET_TEST_PTYD_BIN is the terminal host. start() waits for the managed `ready` line. Every process
+// runs with TERMPOCKET_DRYRUN_INPUT=1 in this run's temp folders, on its own pipes.
 
-const PTYHOST_PIPE = isWin ? `\\\\.\\pipe\\termpocket-ptyhost-e2e-int-${process.pid}-${Date.now().toString(36)}` : path.join(os.tmpdir(), `termpocket-ptyhost-e2e-int-${process.pid}.sock`);
+let agent = null;
+/** Everything the front door's processes wrote so far ("[engine] …", "[tp-door] …"). */
+const agentOutput = () => (agent ? agent.output : '');
 
 async function startAgent() {
-  agentLog = fs.createWriteStream(path.join(ARTIFACTS, 'agent.log'));
-  const env = {
-    ...process.env,
-    TERMPOCKET_HOME: HOME_DIR,
-    TERMPOCKET_PORT: String(PORT),
-    TERMPOCKET_HOST: '127.0.0.1',
-    TERMPOCKET_DRYRUN_INPUT: '1', // never inject real input / power actions
-    TERMPOCKET_PTYHOST_PIPE: PTYHOST_PIPE, // its own durable PTY host (never the user's), shut down in stopAgent()
-  };
-  for (const k of Object.keys(env)) if (k.startsWith('VSCONTROL_')) delete env[k]; // pre-rename names would still apply
-  delete env.TERMPOCKET_PUBLIC_URL;
-  delete env.TERMPOCKET_PTYHOST;
-  agent = spawn(process.execPath, [AGENT_ENTRY], { env, cwd: path.join(ROOT, 'agent'), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-  const onData = (chunk) => {
-    const s = chunk.toString();
-    agentOutput += s;
-    if (agentOutput.length > 2_000_000) agentOutput = agentOutput.slice(-1_000_000);
-    agentLog.write(s);
-  };
-  agent.stdout.on('data', onData);
-  agent.stderr.on('data', onData);
-  agent.on('exit', (code) => agentLog.write(`\n[e2e] agent exited (${code})\n`));
-
-  await waitFor(
-    async () => {
-      if (agent.exitCode !== null) throw new Error(`agent exited early (${agent.exitCode}):\n${agentOutput.slice(-2000)}`);
-      const r = await fetch(`${BASE}/healthz`).catch(() => null);
-      return r && r.ok;
-    },
-    { timeout: 30000, interval: 200, what: 'agent /healthz' },
-  );
-  await waitFor(() => /ready \(features/.test(agentOutput), { timeout: 15000, what: 'agent ready line' });
+  const { ManagedAgent } = await import('../agent/test/conformance/lib.mjs');
+  agent = new ManagedAgent({ home: HOME_DIR, data: path.join(tmpRoot, 'data'), port: PORT, logFile: path.join(ARTIFACTS, 'agent.log') });
+  await agent.start();
+  return agent.ready;
 }
 
 async function stopAgent() {
-  // The durable PTY host outlives the agent (PROTOCOL §4.1): end it and its shells first.
-  const hostNote = await shutdownPtyHost({ pipe: PTYHOST_PIPE, configDir: HOME_DIR })
-    .then((had) => (had ? '; pty host shut down' : ''))
-    .catch((err) => `; pty host shutdown failed: ${err.message}`);
-  if (!agent || agent.exitCode !== null) return `not running${hostNote}`;
+  if (!agent) return 'not started';
   const pid = agent.pid;
-  // Remember the agent's process tree (helper PowerShell, ConPTY hosts, shells) before stopping it.
-  const tree = isWin ? descendantsOf(await listProcesses(), pid) : [];
-  agent.kill(); // Windows: TerminateProcess (no catchable signal exists for a background node)
-  await waitFor(() => agent.exitCode !== null || agent.signalCode !== null, { timeout: 10000, what: 'agent exit' }).catch(() => {});
-  // The helper exits on stdin EOF and ConPTY shells exit when their host closes; give them a moment.
+  // Remember the front door's process tree (helper PowerShell, shells) before stopping it.
+  const tree = isWin && pid ? descendantsOf(await listProcesses(), pid) : [];
+  const note = await agent.stop();
+  agent.close();
+  // The helper exits on stdin EOF and shells exit when their host closes; give them a moment.
   let leftovers = [];
   for (let i = 0; i < 20; i++) {
     leftovers = tree.filter((p) => isAlive(p.pid));
@@ -524,7 +499,7 @@ async function stopAgent() {
       if (cur && cur.name === p.name) taskkill(p.pid);
     }
   }
-  return `agent ${pid} stopped; ${tree.length} child process(es) tracked, ${leftovers.length} needed a kill${hostNote}`;
+  return `${note}; ${tree.length} child process(es) tracked, ${leftovers.length} needed a kill`;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -582,10 +557,13 @@ async function phoneTests(token) {
     assert(/application\/manifest\+json/.test(m.headers.get('content-type')), 'manifest content-type');
     await m.arrayBuffer();
   });
-  await step('GET /pair from loopback (200) and with X-Forwarded-For (404)', async () => {
+  await step('GET /pair from loopback (200, a pairing code, never the token) and with X-Forwarded-For (404)', async () => {
     const a = await fetch(`${BASE}/pair`);
     const body = await a.text();
-    assert(a.status === 200 && body.includes(token), `direct /pair ${a.status}`);
+    assert(a.status === 200 && /text\/html/.test(a.headers.get('content-type') || ''), `direct /pair ${a.status}`);
+    assert(!body.includes(token), 'the master token is on the /pair page (the app pairs with codes)');
+    assert(/[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}/.test(body), '/pair shows no pairing code');
+    assert(a.headers.get('cache-control') === 'no-store', `/pair Cache-Control ${a.headers.get('cache-control')}`);
     const b = await fetch(`${BASE}/pair`, { headers: { 'X-Forwarded-For': '100.100.1.2' } });
     await b.arrayBuffer();
     assert(b.status === 404, `forwarded /pair ${b.status}`);
@@ -695,7 +673,8 @@ async function phoneTests(token) {
       assert(k in r, `missing ${k}`);
     }
     assert(r.cpuLoad >= 0 && r.cpuLoad <= 100, `cpuLoad ${r.cpuLoad}`);
-    assert(Array.isArray(r.ips) && Array.isArray(r.monitors) && r.monitors.length >= 1, 'ips/monitors');
+    // The monitors come from the windows helper; macOS has none (D14) and reports [].
+    assert(Array.isArray(r.ips) && Array.isArray(r.monitors) && (!isWin || r.monitors.length >= 1), 'ips/monitors');
     assert(r.battery === null || (typeof r.battery.percent === 'number' && typeof r.battery.charging === 'boolean'), 'battery shape');
     return `${r.os} ${r.release}, ${r.cpuCount} CPUs, load ${r.cpuLoad}%, ${r.monitors.length} monitor(s)`;
   });
@@ -711,6 +690,7 @@ async function phoneTests(token) {
     return `${all.length} processes, default limit 150 honoured`;
   });
   await step('clip.get returns {text}', async () => {
+    if (!isWin) throw new SkipError('Windows only (the clipboard is read by the windows helper, D14)');
     const r = await phone.request('clip.get');
     assert(r && typeof r.text === 'string', JSON.stringify(r));
     return `${r.text.length} chars (content not logged)`;
@@ -727,7 +707,7 @@ async function phoneTests(token) {
       assert(r === true, `proc.kill → ${r}`);
       await sleep(700);
       assert(child.exitCode === null && isAlive(child.pid), 'child was killed → dry-run NOT active');
-      await waitFor(() => /\[dryrun\] proc\.kill/.test(agentOutput), { timeout: 3000, what: '[dryrun] proc.kill log' });
+      await waitFor(() => /\[dryrun\] proc\.kill/.test(agentOutput()), { timeout: 3000, what: '[dryrun] proc.kill log' });
       dryRun = true;
     } finally {
       child.kill();
@@ -737,6 +717,7 @@ async function phoneTests(token) {
   console.log('\n== Screen & input (§4.4)');
   let monitors = [];
   await step('screen.monitors', async () => {
+    if (!isWin) throw new SkipError('Windows only (screen capture is the windows helper, D14)');
     monitors = await phone.request('screen.monitors');
     assert(Array.isArray(monitors) && monitors.length >= 1, 'no monitors');
     monitors.forEach((m, i) => {
@@ -746,6 +727,7 @@ async function phoneTests(token) {
     return monitors.map((m) => `${m.index}:${m.width}x${m.height}@${m.x},${m.y}`).join(' ');
   });
   await step('screen.start → ≥2 valid binary frames with acks → screen.stop', async () => {
+    if (!isWin) throw new SkipError('Windows only (screen capture is the windows helper, D14)');
     phone.frames.length = 0;
     const r = await phone.request('screen.start', { monitor: 0, fps: 4, quality: 40, maxWidth: 640 });
     assert(r.monitor && r.monitor.index === 0 && r.fps === 4 && r.quality === 40 && r.maxWidth === 640, JSON.stringify(r));
@@ -775,6 +757,7 @@ async function phoneTests(token) {
     return `${seen.length} frames ${seen[0].width}x${seen[0].height}, avg ${Math.round(bytes / seen.length / 1024)} KB, ${unacked} in flight when not acking`;
   });
   await step('screen.snapshot', async () => {
+    if (!isWin) throw new SkipError('Windows only (screen capture is the windows helper, D14)');
     const r = await phone.request('screen.snapshot', { monitor: 0, quality: 50, maxWidth: 800 });
     assert(r.mime === 'image/jpeg' && typeof r.data === 'string', 'shape');
     const jpeg = Buffer.from(r.data, 'base64');
@@ -785,6 +768,7 @@ async function phoneTests(token) {
   });
   await step('input.mouse / input.key / input.text / power(cancel) in dry-run', async () => {
     if (!dryRun) throw new SkipError('dry-run not proven; refusing to send input');
+    if (!isWin) throw new SkipError('Windows only (input and power go through the windows helper, D14)');
     const last = monitors.length - 1;
     const calls = [
       ['input.mouse', { monitor: last, x: 0.5, y: 0.5, action: 'move' }],
@@ -803,7 +787,7 @@ async function phoneTests(token) {
     assert(bad, 'invalid action accepted');
     await sleep(200);
     for (const m of ['input.mouse', 'input.key', 'input.text', 'power']) {
-      assert(new RegExp(`\\[dryrun\\] ${m.replace('.', '\\.')}`).test(agentOutput), `no [dryrun] log for ${m}`);
+      assert(new RegExp(`\\[dryrun\\] ${m.replace('.', '\\.')}`).test(agentOutput()), `no [dryrun] log for ${m}`);
     }
     const mon = monitors[last];
     const cx = Math.round(mon.x + 0.5 * (mon.width - 1));
@@ -813,14 +797,15 @@ async function phoneTests(token) {
   console.log('\n== PTY sessions (§4.1)');
   await step('pty create / attach / input / output / resize / rename / kill', async () => {
     const changed = phone.waitEvent('pty.changed', (p) => p.sessions.some((s) => s.title === 'e2e-pwsh'));
-    const s = await phone.request('pty.create', { shell: 'powershell.exe', cols: 100, rows: 30, title: 'e2e-pwsh', cwd: WORKSPACE });
-    assert(/^p\d+$/.test(s.id) && s.cols === 100 && s.rows === 30 && s.exited === false && s.mirror === null && s.pid > 0, JSON.stringify(s));
+    const s = await phone.request('pty.create', { shell: isWin ? 'powershell.exe' : '/bin/sh', cols: 100, rows: 30, title: 'e2e-pwsh', cwd: WORKSPACE });
+    assert(typeof s.id === 'string' && s.id && s.cols === 100 && s.rows === 30 && s.exited === false && s.mirror === null && s.pid > 0, JSON.stringify(s));
     assert(samePath(s.cwd, WORKSPACE), `cwd ${s.cwd}`);
     await changed;
     const at = await phone.request('pty.attach', { id: s.id });
     assert(at.session.id === s.id && typeof at.buffer === 'string', 'attach shape');
     const out = phone.waitPtyOutput(s.id, 'e2e-42', 30000);
-    await phone.request('pty.input', { id: s.id, d: 'Write-Output ("e2e-" + (6*7))\r' });
+    // The output differs from the echoed command line in both shells.
+    await phone.request('pty.input', { id: s.id, d: isWin ? 'Write-Output ("e2e-" + (6*7))\r' : 'echo "e2e-$((6*7))"\r' });
     await out;
     const rz = phone.waitEvent('pty.changed', (p) => p.sessions.some((x) => x.id === s.id && x.cols === 90 && x.rows === 25));
     assert((await phone.request('pty.resize', { id: s.id, cols: 90, rows: 25 })) === true, 'resize');
@@ -841,7 +826,7 @@ async function phoneTests(token) {
     return `${s.id} pid ${s.pid}`;
   });
   await step('pty natural exit keeps the session listed (exitCode 3) until pty.kill', async () => {
-    const s = await phone.request('pty.create', { shell: 'cmd.exe', title: 'e2e-cmd' });
+    const s = await phone.request('pty.create', { shell: isWin ? 'cmd.exe' : '/bin/sh', title: 'e2e-cmd' });
     await phone.request('pty.attach', { id: s.id });
     const exit = phone.waitEvent('pty.exit', (p) => p.id === s.id, 15000);
     await phone.request('pty.input', { id: s.id, d: 'exit 3\r' });
@@ -1569,13 +1554,14 @@ async function main() {
   console.log(`TermPocket e2e — temp ${tmpRoot}, port ${PORT}${WITH_VSCODE ? '' : ' (agent only)'}`);
   let phone = null;
   try {
-    await step('start agent (temp TERMPOCKET_HOME, dry-run input)', async () => {
-      await startAgent();
+    await step('start agent (temp TERMPOCKET_HOME, dry-run input; waits for the managed ready line)', async () => {
+      const ready = await startAgent();
       const cfg = JSON.parse(fs.readFileSync(path.join(HOME_DIR, 'config.json'), 'utf8'));
       assert(typeof cfg.token === 'string' && cfg.token.length >= 43, 'token');
-      return `pid ${agent.pid}, config created with port ${cfg.port} (env override ${PORT})`;
+      assert(ready && ready.port === PORT && typeof ready.version === 'string' && ready.machineId === cfg.machineId, `ready line ${JSON.stringify(ready)}`);
+      return `pid ${agent.pid} (${agent.single ? 'rust' : 'node'} target), ready ${ready.version} on port ${ready.port}`;
     });
-    if (!agent || agent.exitCode !== null) throw new Error('agent did not start');
+    if (!agent || !agent.running) throw new Error('agent did not start');
     const token = JSON.parse(fs.readFileSync(path.join(HOME_DIR, 'config.json'), 'utf8')).token;
     phone = await phoneTests(token);
     if (WITH_VSCODE && isWin) await vscodeTests(phone, token);
@@ -1600,7 +1586,6 @@ async function main() {
     }
     try { decoy.server?.close(); } catch { /* ignore */ }
     await step('stop agent and its child processes', stopAgent);
-    agentLog?.end();
     if (!KEEP_TEMP) {
       await sleep(500);
       try {

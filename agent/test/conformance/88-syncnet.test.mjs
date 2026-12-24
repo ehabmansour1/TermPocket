@@ -241,7 +241,9 @@ describe('88 the Upload/Get transport against the real relay (recording proxy)',
     // RC1 (spec §2.5) is a door property: the door keeps the sync state and Node never overwrites it. On the svc
     // stack Node owns sync (M5 behaviour) and reports "none" after its ready until its transport has probed the
     // relay, so a poll may see it there.
-    if (STACK_KIND === 'door') {
+    // The rust target (M7) is one process: killEngine restarts tp-services too, so there is no surviving state to
+    // keep; it must still come back to "ok" from disk (above).
+    if (STACK_KIND === 'door' && !S.single) {
       assert.ok(!seen.includes('none'), `states after the restart: ${seen.join(', ')}`);
       assert.equal(seen[0], 'ok', 'the door kept its state; Node never overwrote it');
     }

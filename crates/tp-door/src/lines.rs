@@ -1,6 +1,9 @@
 //! The door's JSON lines (m67 D10, §3 rule 2, §4.4, §4.7): managed `relay` lines, the
 //! `{"t":"door"}` snapshot, `{"t":"log"}` entries for Node, `res` frames, `fatal`.
 
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+
 use serde_json::{json, Map, Value};
 
 use crate::door::Reply;
@@ -9,6 +12,25 @@ use crate::door::Reply;
 pub(crate) fn code_ok(code: &str) -> bool {
     code.strip_prefix("E_")
         .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+}
+
+/// A wire code (`^E_[A-Z_]+$`) as `&'static str` for a `DoorError`; at most 256 distinct codes
+/// are kept (the codes peers use are a small set), later ones read as no code.
+pub(crate) fn intern_code(code: &str) -> Option<&'static str> {
+    static CODES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    if !code_ok(code) {
+        return None;
+    }
+    let mut set = crate::util::lock(CODES.get_or_init(Mutex::default));
+    if let Some(c) = set.get(code) {
+        return Some(*c);
+    }
+    if set.len() >= 256 {
+        return None;
+    }
+    let leaked: &'static str = Box::leak(code.to_string().into_boxed_str());
+    set.insert(leaked);
+    Some(leaked)
 }
 
 /// `{"t":"relay", state, detail?, url, version?, multi?, isDefault?, app?}` (index.js:442-451):
@@ -136,9 +158,60 @@ pub(crate) fn res_frame(id: &Value, reply: Reply) -> Value {
 }
 
 /// `{"t":"fatal","message"}`.
-#[allow(dead_code)] // M7 (managed.rs)
 pub(crate) fn fatal_line(message: &str) -> Value {
     json!({"t": "fatal", "message": message})
+}
+
+/// `{"t":"fatal","message","code"?,"port"?}` (M7: only before `ready`).
+pub(crate) fn fatal_with(message: &str, code: Option<&str>, port: Option<u16>) -> Value {
+    let mut line = fatal_line(message);
+    if let Some(code) = code {
+        line["code"] = Value::from(code);
+    }
+    if let Some(port) = port {
+        line["port"] = Value::from(port);
+    }
+    line
+}
+
+/// `{"t":"ready","machineId","version","port","host"}` (M7, after listen: the bound port).
+pub(crate) fn ready_line(machine_id: &str, version: &str, port: u16, host: &str) -> Value {
+    json!({"t": "ready", "machineId": machine_id, "version": version, "port": port, "host": host})
+}
+
+/// `{"t":"pair","url":"<loopback origin>/pair"}`.
+pub(crate) fn pair_line(loopback: &str) -> Value {
+    json!({"t": "pair", "url": format!("{loopback}/pair")})
+}
+
+/// `{"t":"tailscale","state":"on","url"}` or `{"t":"tailscale","state":"off"}`.
+pub(crate) fn tailscale_line(url: Option<&str>) -> Value {
+    match url {
+        Some(url) => json!({"t": "tailscale", "state": "on", "url": url}),
+        None => json!({"t": "tailscale", "state": "off"}),
+    }
+}
+
+/// `{"t":"devices.warning","detail"}` (devices.json was reset).
+pub(crate) fn devices_warning_line(detail: &str) -> Value {
+    json!({"t": "devices.warning", "detail": detail})
+}
+
+/// `{"t":"device.connected",id,name,kind?,via,at}` (sent with the local `device.connected` event;
+/// `at` from the door's clock).
+#[allow(dead_code)] // sent by the front door's client registry (clients.rs, WP5)
+pub(crate) fn device_connected_line(
+    id: &str,
+    name: &str,
+    kind: Option<&str>,
+    via: &str,
+    at: u64,
+) -> Value {
+    let mut line = json!({"t": "device.connected", "id": id, "name": name, "via": via, "at": at});
+    if let Some(kind) = kind.filter(|k| !k.is_empty()) {
+        line["kind"] = Value::from(kind);
+    }
+    line
 }
 
 /// Compact JSON plus `"\n"`.
@@ -205,5 +278,31 @@ mod tests {
         let door = door_line(None);
         assert_eq!(door["relay"], Value::Null);
         assert_eq!(door["screen"]["streams"], 0);
+    }
+
+    #[test]
+    fn managed_lines_follow_index_js() {
+        let ready = ready_line("m1", "1.2.3", 4567, "0.0.0.0");
+        let want = concat!(
+            r#"{"host":"0.0.0.0","machineId":"m1","port":4567,"#,
+            r#""t":"ready","version":"1.2.3"}"#
+        );
+        assert_eq!(ready.to_string(), want);
+        let pair = pair_line("http://[::1]:9");
+        assert_eq!(pair, json!({"t": "pair", "url": "http://[::1]:9/pair"}));
+        assert_eq!(tailscale_line(None), json!({"t": "tailscale", "state": "off"}));
+        let on = tailscale_line(Some("https://pc.example.com"));
+        assert_eq!(on["url"], "https://pc.example.com");
+        assert_eq!(devices_warning_line("x")["detail"], "x");
+        let fatal = fatal_with("port 1 on h is already in use", Some("EADDRINUSE"), Some(1));
+        let want = json!({"t": "fatal", "message": "port 1 on h is already in use",
+            "code": "EADDRINUSE", "port": 1});
+        assert_eq!(fatal, want);
+        assert_eq!(fatal_with("m", None, None), fatal_line("m"));
+        let seen = device_connected_line("d_1", "Pixel", Some("phone"), "relay", 5);
+        let want = json!({"t": "device.connected", "id": "d_1", "name": "Pixel",
+            "kind": "phone", "via": "relay", "at": 5});
+        assert_eq!(seen, want);
+        assert!(device_connected_line("legacy", "x", None, "direct", 5).get("kind").is_none());
     }
 }

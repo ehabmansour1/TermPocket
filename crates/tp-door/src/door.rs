@@ -1,7 +1,8 @@
 //! The door (m67 §2.3, §2.6, §4.4, §5): its runtime, the API the host calls, task supervision,
 //! and the M6 orchestration of the parts it runs on behalf of the Node engine that delegated
 //! them over the door pipe (doorpipe.rs): `relay` (relay client, sync transport, relay admin)
-//! and `helper` (the windows helper and the system, screen and input methods, M6b).
+//! and `helper` (the windows helper and the system, screen and input methods, M6b). Serve mode
+//! (M7, the door is the front door) is managed.rs; this file starts it and routes the API to it.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -23,6 +24,7 @@ use crate::input::{self, Client, Input};
 use crate::jsonfile::{self, OValue};
 use crate::lines;
 use crate::log::Log;
+use crate::managed::{self, Serve, ServeSetup};
 use crate::relay::{RelayClient, RelayEnv, RelayOpen, RelaySink, Timings};
 use crate::relayadmin::{self, FirstState, RelayHost};
 use crate::relaycfg::{self, RelayCfg};
@@ -82,6 +84,18 @@ pub struct Knobs {
     pub fake_helper: bool,
     /// `--test-helper-start-delay-ms N`: the fake helper (implied) answers its handshake this late.
     pub helper_start_delay_ms: Option<u64>,
+    /// Serve: `--test-auth-timeout-ms N`.
+    pub auth_timeout_ms: Option<u64>,
+    /// Serve: `--test-rate-limit max,windowMs`.
+    pub rate_limit: Option<(u32, u64)>,
+    /// Serve: `--test-web-root DIR` (replaces `web_root`).
+    pub web_root: Option<PathBuf>,
+    /// Serve: `--test-vsc-call-timeout-ms N`.
+    pub vsc_call_timeout_ms: Option<u64>,
+    /// Serve: `--test-pair-approval-ms N`.
+    pub pair_approval_ms: Option<u64>,
+    /// Serve: `--test-echo` (the `/__echo` endpoint, Autobahn).
+    pub test_echo: bool,
 }
 
 /// A door method's error: `{e, code?, data?}` on the wire (`code` only when `^E_[A-Z_]+$`).
@@ -321,12 +335,12 @@ impl HelperPart {
 }
 
 #[cfg(feature = "test-knobs")]
-fn fake_helper(launch: crate::helper::Launch, log: &Log) -> Arc<Helper> {
+pub(crate) fn fake_helper(launch: crate::helper::Launch, log: &Log) -> Arc<Helper> {
     Helper::with_launch(launch, log.clone())
 }
 
 #[cfg(not(feature = "test-knobs"))]
-fn fake_helper(_launch: crate::helper::Launch, log: &Log) -> Arc<Helper> {
+pub(crate) fn fake_helper(_launch: crate::helper::Launch, log: &Log) -> Arc<Helper> {
     Helper::new(None, None, log.clone())
 }
 
@@ -1091,14 +1105,30 @@ impl RelayHost for Core {
 
 /// `--test-sync-retry-ms` (test-knobs builds only).
 #[cfg(feature = "test-knobs")]
-fn apply_sync_retry(sync: &SyncNet, ms: Option<u64>) {
+pub(crate) fn apply_sync_retry(sync: &SyncNet, ms: Option<u64>) {
     if let Some(ms) = ms {
         sync.set_retry_ms(ms);
     }
 }
 
 #[cfg(not(feature = "test-knobs"))]
-fn apply_sync_retry(_sync: &SyncNet, _ms: Option<u64>) {}
+pub(crate) fn apply_sync_retry(_sync: &SyncNet, _ms: Option<u64>) {}
+
+/// The front door's knobs: only under `--test` in a test-knobs build (`test.clock` included).
+#[cfg(feature = "test-knobs")]
+fn serve_knobs(k: &Knobs) -> crate::config::ServeKnobs {
+    if !k.test {
+        return crate::config::ServeKnobs::default();
+    }
+    crate::config::ServeKnobs {
+        test: true,
+        auth_timeout_ms: k.auth_timeout_ms,
+        rate_limit: k.rate_limit,
+        vsc_call_timeout_ms: k.vsc_call_timeout_ms,
+        pair_approval_ms: k.pair_approval_ms,
+        test_echo: k.test_echo,
+    }
+}
 
 /// The door link's reader: `t:"net"` requests of tp-services.
 async fn door_link_loop(core: Arc<Core>, mut link: tp_services::LocalLink) {
@@ -1115,9 +1145,14 @@ pub struct Door {
 
 struct DoorInner {
     rt: Mutex<Option<Runtime>>,
-    core: Arc<Core>,
-    pipe: String,
+    kind: DoorKind,
     stopped: AtomicBool,
+}
+
+/// Proxy (M6): the parts behind the door pipe. Serve (M7): the front door.
+enum DoorKind {
+    Proxy { core: Arc<Core>, pipe: String },
+    Serve(Arc<Serve>),
 }
 
 impl Drop for DoorInner {
@@ -1144,10 +1179,20 @@ pub fn start(cfg: DoorConfig) -> Result<Door, String> {
     let fake = fake_launch(&knobs);
     #[cfg(not(feature = "test-knobs"))]
     let fake = None;
+    #[cfg(feature = "test-knobs")]
+    let (front_knobs, test_web_root) = (
+        serve_knobs(&knobs),
+        knobs.web_root.clone().filter(|_| knobs.test),
+    );
+    #[cfg(not(feature = "test-knobs"))]
+    let (front_knobs, test_web_root) = (crate::config::ServeKnobs::default(), None);
     let DoorConfig {
         config_dir,
+        data_dir,
+        version,
         services,
         mode,
+        web_root,
         helper_dir,
         demo_dir,
         on_line,
@@ -1155,19 +1200,11 @@ pub fn start(cfg: DoorConfig) -> Result<Door, String> {
         host_pid,
         ..
     } = cfg;
-    let pipe = match mode {
-        DoorMode::Proxy { pipe } => {
-            pipe.unwrap_or_else(|| tp_services::default_pipe_name(&config_dir))
-        }
-        DoorMode::Serve => return Err("the door cannot be the front door yet (M7)".to_string()),
-    };
     let log = Log::new(log);
     let tls_cfg = tls::client_config(extra_root.as_deref());
     if let Err(e) = &tls_cfg {
         log.scope("door").error(e);
     }
-    let secret = tp_ipc::auth::new_secret()?;
-    log.add_secret(&secret);
     let timings = match retry_ms {
         Some(ms) => Timings::default().with_retry_ms(ms),
         None => Timings::default(),
@@ -1177,6 +1214,41 @@ pub fn start(cfg: DoorConfig) -> Result<Door, String> {
         .thread_name("tp-door")
         .enable_all()
         .build();
+    let pipe = match mode {
+        DoorMode::Proxy { pipe } => {
+            pipe.unwrap_or_else(|| tp_services::default_pipe_name(&config_dir))
+        }
+        DoorMode::Serve => {
+            let rt = match built {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let message = format!("could not start the door runtime: {e}");
+                    on_line(&lines::fatal_line(&message).to_string());
+                    return Err(message);
+                }
+            };
+            let setup = ServeSetup {
+                config_dir,
+                data_dir,
+                version,
+                services,
+                web_root: test_web_root.or(web_root),
+                helper_dir,
+                demo_dir,
+                on_line,
+                log,
+                host_pid,
+                knobs: front_knobs,
+                tls: tls_cfg,
+                timings,
+                sync_retry_ms,
+                fake,
+            };
+            return start_serve(rt, setup);
+        }
+    };
+    let secret = tp_ipc::auth::new_secret()?;
+    log.add_secret(&secret);
     let rt = built.map_err(|e| format!("could not start the door runtime: {e}"))?;
     let bound = {
         let _entered = rt.enter();
@@ -1262,13 +1334,32 @@ pub fn start(cfg: DoorConfig) -> Result<Door, String> {
     log.scope("door").info(&format!("listening on {pipe}"));
     let inner = DoorInner {
         rt: Mutex::new(Some(rt)),
-        core,
-        pipe,
+        kind: DoorKind::Proxy { core, pipe },
         stopped: AtomicBool::new(false),
     };
     Ok(Door {
         inner: Arc::new(inner),
     })
+}
+
+/// Serve (M7): the front door on the door runtime. A failure has sent its `fatal` line.
+fn start_serve(rt: Runtime, setup: ServeSetup) -> Result<Door, String> {
+    match managed::start(setup, &rt) {
+        Ok(serve) => {
+            let inner = DoorInner {
+                rt: Mutex::new(Some(rt)),
+                kind: DoorKind::Serve(serve),
+                stopped: AtomicBool::new(false),
+            };
+            Ok(Door {
+                inner: Arc::new(inner),
+            })
+        }
+        Err(e) => {
+            rt.shutdown_background();
+            Err(e)
+        }
+    }
 }
 
 fn stop_inner(inner: &DoorInner) {
@@ -1279,19 +1370,38 @@ fn stop_inner(inner: &DoorInner) {
     let Some(rt) = rt else {
         return;
     };
-    let core = Arc::clone(&inner.core);
     let (tx, rx) = std::sync::mpsc::channel::<()>();
-    rt.spawn(async move {
-        core.shutdown().await;
-        let _ = tx.send(());
-    });
-    // The relay client's stop and the helper part's (releases 2 s, helper 2 s) are bounded.
+    match &inner.kind {
+        DoorKind::Proxy { core, .. } => {
+            let core = Arc::clone(core);
+            rt.spawn(async move {
+                core.shutdown().await;
+                let _ = tx.send(());
+            });
+        }
+        DoorKind::Serve(serve) => {
+            let serve = Arc::clone(serve);
+            rt.spawn(async move {
+                serve.shutdown().await;
+                let _ = tx.send(());
+            });
+        }
+    }
+    // The relay client's stop and the helper part's (releases 2 s, helper 2 s) are bounded;
+    // Serve: sockets 1001 + 500 ms first (§6.16), the whole sequence within 5 s.
     let _ = rx.recv_timeout(Duration::from_secs(5));
-    inner.core.log.set_tap(None);
-    rt.shutdown_background();
-    #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(&inner.pipe);
+    match &inner.kind {
+        DoorKind::Proxy { core, pipe } => {
+            core.log.set_tap(None);
+            rt.shutdown_background();
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(pipe);
+            }
+            #[cfg(not(unix))]
+            let _ = pipe;
+        }
+        DoorKind::Serve(_) => rt.shutdown_background(),
     }
 }
 
@@ -1301,27 +1411,40 @@ impl Door {
         if self.inner.stopped.load(Ordering::SeqCst) {
             return Err("the door is stopped".to_string());
         }
-        let frame = json!({"t": "svc", "pipe": self.inner.pipe, "secret": self.inner.core.secret});
+        let DoorKind::Proxy { core, pipe } = &self.inner.kind else {
+            return Err("the front door has no door pipe".to_string());
+        };
+        let frame = json!({"t": "svc", "pipe": pipe, "secret": core.secret});
         Ok(tp_ipc::frame::to_line(&frame))
     }
 
-    /// A stdin control line (`pair.decide`, `test.clock`): answered from M7 on.
+    /// A stdin control line: Serve answers `pair.decide` (and `test.clock` under `--test`);
+    /// Proxy ignores them (Node reads its own stdin).
     pub fn control(&self, line: &str) {
         let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
             return;
         };
-        if let Some(t) = v.get("t").and_then(Value::as_str) {
-            let log = self.inner.core.log.scope("door");
-            log.debug(&format!("control line {t} ignored (Proxy mode)"));
+        match &self.inner.kind {
+            DoorKind::Serve(serve) => serve.control(&v),
+            DoorKind::Proxy { core, .. } => {
+                if let Some(t) = v.get("t").and_then(Value::as_str) {
+                    let log = core.log.scope("door");
+                    log.debug(&format!("control line {t} ignored (Proxy mode)"));
+                }
+            }
         }
     }
 
-    /// Proxy: ready once started. M7: bound (+ relay connected if relay.json).
-    pub fn wait_ready(&self, _timeout: Duration) -> Result<(), String> {
+    /// Proxy: ready once started. Serve: the listener is bound (`ready` went out), or its
+    /// failure (the `fatal` line went out).
+    pub fn wait_ready(&self, timeout: Duration) -> Result<(), String> {
         if self.inner.stopped.load(Ordering::SeqCst) {
             return Err("the door is stopped".to_string());
         }
-        Ok(())
+        match &self.inner.kind {
+            DoorKind::Serve(serve) => serve.wait_ready(timeout),
+            DoorKind::Proxy { .. } => Ok(()),
+        }
     }
 
     /// Stops the relay client and the sync transport, closes the pipe; idempotent. Terminals
@@ -1332,7 +1455,10 @@ impl Door {
 
     /// `/status.relay`: the relay client's status, or null.
     pub fn relay_snapshot(&self) -> Value {
-        self.inner.core.relay_status().unwrap_or(Value::Null)
+        match &self.inner.kind {
+            DoorKind::Proxy { core, .. } => core.relay_status().unwrap_or(Value::Null),
+            DoorKind::Serve(serve) => serve.relay_snapshot(),
+        }
     }
 }
 

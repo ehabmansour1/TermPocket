@@ -14,7 +14,7 @@ import path from 'node:path';
 import { WebSocket } from 'ws';
 
 import { agentProof, extensionProof } from '../../src/server.js';
-import { closeAll, delay, IS_WIN, rpc, SKIP_PTYD, startStack, waitFor } from './lib.mjs';
+import { closeAll, delay, IS_WIN, requireCap, rpc, SKIP_PTYD, startStack, waitFor } from './lib.mjs';
 
 const SHELL = IS_WIN ? 'cmd.exe' : '/bin/sh';
 /** A command whose output differs from its echo (the echoed command line never matches the output). */
@@ -246,7 +246,9 @@ describe('73 terminals v2 (pty2)', { skip: SKIP_PTYD }, () => {
     assert.deepEqual(order, tags);
   });
 
-  test('pty.list answers from the engine cache (< 100 ms) while tp-svc is down', { timeout: 120_000 }, async () => {
+  test('pty.list answers from the engine cache (< 100 ms) while tp-svc is down', { timeout: 120_000 }, async (t) => {
+    // Architecture: the rust front door has no separate services process to take down (node-only.json).
+    if (requireCap(t, 'separateSvcProcess', '73-pty2.test.mjs::pty.list answers from the engine cache (< 100 ms) while tp-svc is down')) return;
     await stack.killSvc();
     const t0 = Date.now();
     const list = await a.call('pty.list', {});

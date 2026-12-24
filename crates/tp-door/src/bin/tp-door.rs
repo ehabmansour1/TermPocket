@@ -5,6 +5,11 @@
 //! `{"t":"fatal","message"}` and exits 1. With the `test-knobs` feature, `tp-door
 //! --as-fake-helper [--test-helper-start-delay-ms <n>]` is the scripted windows helper the door
 //! starts for `--fake-helper`.
+//!
+//! `--serve` (M7, the conformance suite's `rust` target): tp-services, ptyd and the door as the
+//! front door in this one process. stdout carries the managed lines only (`ready`, `pair`, …;
+//! a failed start has sent `fatal` itself), stdin the control lines (`pair.decide`,
+//! `test.clock`); exit 0 on stdin EOF or SIGINT/SIGTERM/SIGHUP (unix), 1 after `fatal`.
 
 #![cfg_attr(
     not(test),
@@ -16,6 +21,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::json;
 use tp_door::opts::{self, Opts};
@@ -26,6 +32,8 @@ use tp_services::{Config, PtydConfig};
 const ANY_PTYD: &str = "0.0.0";
 /// A control line longer than this is dropped (index.js keeps a 64 KiB tail).
 const MAX_CONTROL: usize = 64 * 1024;
+/// Serve: how long the listener may take to bind before the start counts as failed.
+const READY_WAIT: Duration = Duration::from_secs(60);
 
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -36,6 +44,9 @@ fn main() -> ExitCode {
         let _ = writeln!(std::io::stderr(), "{}", opts::USAGE);
         return ExitCode::from(2);
     };
+    // Before any thread starts: every later thread inherits the blocked signals (unix).
+    #[cfg(unix)]
+    let signals = if o.serve { signals::block() } else { None };
     let mut out = std::io::stdout();
     let log: LogFn = Arc::new(|line: &str| {
         let _ = writeln!(std::io::stderr(), "{line}");
@@ -74,11 +85,23 @@ fn main() -> ExitCode {
     });
     let door = match tp_door::start(door_config(&o, services.clone(), on_line, log)) {
         Ok(door) => door,
+        Err(_) if o.serve => {
+            // The door sent its own `fatal` line.
+            services.shutdown();
+            return ExitCode::from(1);
+        }
         Err(message) => {
             services.shutdown();
             return fatal(&mut out, &message);
         }
     };
+    if o.serve {
+        #[cfg(unix)]
+        if let Some(set) = signals {
+            signals::watch(set, door.clone(), services.clone());
+        }
+        return serve(&door, &services);
+    }
     match door.handoff_line() {
         Ok(line) => {
             let mut stdout = out.lock();
@@ -97,6 +120,19 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Serve: wait for the listener (`ready` or `fatal`), then control lines until stdin closes.
+fn serve(door: &tp_door::Door, services: &tp_services::Services) -> ExitCode {
+    if door.wait_ready(READY_WAIT).is_err() {
+        door.stop();
+        services.shutdown();
+        return ExitCode::from(1);
+    }
+    read_control(door);
+    door.stop();
+    services.shutdown();
+    ExitCode::SUCCESS
+}
+
 fn door_config(
     o: &Opts,
     services: tp_services::Services,
@@ -109,10 +145,14 @@ fn door_config(
         data_dir: o.data_dir.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         services,
-        mode: DoorMode::Proxy {
-            pipe: o.pipe.clone(),
+        mode: if o.serve {
+            DoorMode::Serve
+        } else {
+            DoorMode::Proxy {
+                pipe: o.pipe.clone(),
+            }
         },
-        web_root: None,
+        web_root: o.web_root.clone(),
         helper_dir: o.helper_dir.clone(),
         demo_dir: o.demo_dir.clone(),
         on_line,
@@ -126,6 +166,12 @@ fn door_config(
             sync_retry_ms: o.sync_retry_ms,
             fake_helper: o.fake_helper,
             helper_start_delay_ms: o.helper_start_delay_ms,
+            auth_timeout_ms: o.auth_timeout_ms,
+            rate_limit: o.rate_limit,
+            web_root: o.test_web_root.clone(),
+            vsc_call_timeout_ms: o.vsc_call_timeout_ms,
+            pair_approval_ms: o.pair_approval_ms,
+            test_echo: o.test_echo,
         },
     }
 }
@@ -157,7 +203,13 @@ fn fake_helper_mode(_raw: &[OsString]) -> Option<ExitCode> {
 fn warn_knobs(o: &Opts) {
     let knobs = o.extra_root.is_some() || o.relay_retry_ms.is_some() || o.sync_retry_ms.is_some();
     let helper = o.fake_helper || o.helper_start_delay_ms.is_some();
-    if o.test || knobs || helper {
+    let front = o.auth_timeout_ms.is_some()
+        || o.rate_limit.is_some()
+        || o.test_web_root.is_some()
+        || o.vsc_call_timeout_ms.is_some()
+        || o.pair_approval_ms.is_some()
+        || o.test_echo;
+    if o.test || knobs || helper || front {
         let _ = writeln!(
             std::io::stderr(),
             "tp-door: test knobs need a build with the test-knobs feature; ignored"
@@ -196,6 +248,44 @@ fn fatal(out: &mut std::io::Stdout, message: &str) -> ExitCode {
     let _ = writeln!(out, "{fatal}");
     let _ = out.flush();
     ExitCode::from(1)
+}
+
+/// SIGINT, SIGTERM and SIGHUP end a Serve door cleanly (exit 0): they are blocked in every
+/// thread and taken by one waiting thread (`sigwait`), which stops the door and exits.
+#[cfg(unix)]
+mod signals {
+    /// Blocks the three signals in this thread (and so in every thread it starts later).
+    pub(crate) fn block() -> Option<libc::sigset_t> {
+        // SAFETY: `set` is a plain C value that sigemptyset initialises before any other use;
+        // pthread_sigmask only reads it (the old mask is not wanted: null).
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigaddset(&mut set, libc::SIGHUP);
+            let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) == 0;
+            blocked.then_some(set)
+        }
+    }
+
+    /// The waiting thread: the first of the signals stops the door and exits 0.
+    pub(crate) fn watch(set: libc::sigset_t, door: tp_door::Door, services: tp_services::Services) {
+        let spawned = std::thread::Builder::new()
+            .name("signals".to_string())
+            .spawn(move || {
+                let mut sig: libc::c_int = 0;
+                // SAFETY: `set` was initialised by block(); `sig` is a valid out pointer.
+                let waited = unsafe { libc::sigwait(&set, &mut sig) };
+                if waited != 0 {
+                    return;
+                }
+                door.stop();
+                services.shutdown();
+                std::process::exit(0);
+            });
+        drop(spawned);
+    }
 }
 
 /// `TERMPOCKET_PTYD_SPAWN=child`: terminal hosts are plain child processes.

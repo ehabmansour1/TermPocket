@@ -4,7 +4,8 @@
 // and its lastSeen, the relay registration for that machine id, sync.json reused (no second registration),
 // relay.json's flags, and an unknown config.json key kept byte for byte (nested order). Needs both binaries:
 // TERMPOCKET_TEST_HANDOVER_SVC_BIN (tp-svc) and TERMPOCKET_TEST_HANDOVER_DOOR_BIN (tp-door). M7 (WP7) adds
-// node → rust → node. Never the user's relay, install or keychain.
+// node → rust → node: the M6 front door (Node + tp-door) → the rust front door (TERMPOCKET_TEST_ENGINE_BIN) → back,
+// with the same checks. Never the user's relay, install or keychain.
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,21 +15,25 @@ import path from 'node:path';
 
 import {
   closeAll,
+  ENGINE_BIN,
   HANDOVER_BINS,
   REAL_TMP,
   RELAY_AVAILABLE,
   requireOwner,
   rpc,
   SKIP,
+  skipOrFail,
   skipUnlessRequired,
   startRelay,
   startStack,
+  SVC_BIN,
   syncStoredForm,
   waitFor,
   wsClient,
   writeSyncKeyFile,
 } from './lib.mjs';
 import { startRecordingProxy } from './standin.mjs';
+import { stackKindOf } from './target.mjs';
 
 const H_ID = '01HANDOVERPC00000000000001';
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -40,7 +45,13 @@ const skip =
     (!HANDOVER_BINS.svc || !HANDOVER_BINS.door) && 'set TERMPOCKET_TEST_HANDOVER_SVC_BIN (tp-svc) and TERMPOCKET_TEST_HANDOVER_DOOR_BIN (tp-door)',
   );
 
-describe('95 handover: tp-svc stack → door stack → tp-svc stack on one home (M6)', { skip, timeout: 420_000 }, () => {
+/**
+ * One handover run on a fresh home and relay. `steps`: [{test, label, opts (startStack options for this stack),
+ * owner ("door" | "engine": who must own the relay), check(kept) (optional)}]; the first step writes relay.json and
+ * the unknown config key. `skipReason`: a per-test skip (each test still reports its id).
+ */
+function handover(title, skip, steps, skipReason = null) {
+describe(title, { skip, timeout: 420_000 }, () => {
   let base;
   let home;
   let relay;
@@ -54,6 +65,7 @@ describe('95 handover: tp-svc stack → door stack → tp-svc stack on one home 
   const registrations = () => px.requests.filter((r) => r.method === 'POST' && r.path === '/sync/v1/devices' && r.headers.authorization === `Bearer ${relay.key}`).length;
 
   before(async () => {
+    if (skipReason) return;
     base = fs.mkdtempSync(path.join(REAL_TMP, 'tp-conf95-'));
     home = path.join(base, 'home');
     fs.mkdirSync(home, { recursive: true });
@@ -76,10 +88,10 @@ describe('95 handover: tp-svc stack → door stack → tp-svc stack on one home 
     if (base) fs.rmSync(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
   });
 
-  /** Start a stack of `kind` on the shared home and check everything that must survive. */
-  async function step(kind, first) {
+  /** Start a stack (`opts`) on the shared home and check everything that must survive. */
+  async function step({ label: kind, opts, owner }, first) {
     const S = await startStack({
-      svcBin: HANDOVER_BINS[kind],
+      ...opts,
       home,
       machineId: H_ID,
       ...(first ? { relay: { url: px.url, key: relay.key, mayDefault: false }, config: { 'x-handover': { b: 1, a: 2 } } } : {}),
@@ -87,7 +99,7 @@ describe('95 handover: tp-svc stack → door stack → tp-svc stack on one home 
     });
     try {
       await S.nextLine((l) => l.t === 'relay' && l.state === 'connected', `${kind}: relay connected`, 45_000);
-      requireOwner(S, 'relay', kind === 'door' ? 'door' : 'engine', { file: '95-handover.test.mjs' });
+      requireOwner(S, 'relay', owner, { file: '95-handover.test.mjs' });
       const local = await rpc(S.port, S.token, { device: 'DESKTOP-H' });
       await waitFor(async () => (await local.call('syncnet.status', {}, 70_000)).state === 'ok', 45_000, `${kind}: syncnet ok`);
       assert.equal(registrations(), 1, `${kind}: sync.json reused (one registration in all)`);
@@ -124,16 +136,60 @@ describe('95 handover: tp-svc stack → door stack → tp-svc stack on one home 
     Object.assign(kept, now);
   }
 
-  test('1 tp-svc stack (Node owns the relay and the sync credential)', { timeout: 120_000 }, async () => {
-    await step('svc', true);
-    assert.equal(JSON.parse(kept.relay).default, false);
-  });
-
-  test('2 door stack on the same home: same identity, relay, credential and device', { timeout: 120_000 }, async () => {
-    await step('door', false);
-  });
-
-  test('3 back to the tp-svc stack: Node reads what the door wrote', { timeout: 120_000 }, async () => {
-    await step('svc', false);
+  steps.forEach((st, i) => {
+    test(st.test, { timeout: 120_000 }, async (t) => {
+      if (skipReason) {
+        // The M7 matrix (TERMPOCKET_TEST_ENGINE set in every cell) must run it: under REQUIRE=1 a missing
+        // binary fails there. The M6 matrix never sets it and skips with the same reason in every cell.
+        if (process.env.TERMPOCKET_TEST_ENGINE) skipOrFail(t, skipReason);
+        else t.skip(skipReason);
+        return;
+      }
+      await step(st, i === 0);
+      st.check?.(kept);
+    });
   });
 });
+}
+
+// M6 scope (WP2): the M5 stack (tp-svc: Node owns the relay and the Upload/Get transport) → the door stack →
+// back.
+handover('95 handover: tp-svc stack → door stack → tp-svc stack on one home (M6)', skip, [
+  {
+    test: '1 tp-svc stack (Node owns the relay and the sync credential)',
+    label: 'svc',
+    opts: { svcBin: HANDOVER_BINS.svc, engine: 'node' },
+    owner: 'engine',
+    check: (kept) => assert.equal(JSON.parse(kept.relay).default, false),
+  },
+  { test: '2 door stack on the same home: same identity, relay, credential and device', label: 'door', opts: { svcBin: HANDOVER_BINS.door, engine: 'node' }, owner: 'door' },
+  { test: '3 back to the tp-svc stack: Node reads what the door wrote', label: 'svc', opts: { svcBin: HANDOVER_BINS.svc, engine: 'node' }, owner: 'engine' },
+]);
+
+// M7 scope (WP7, §7 "Proof"): the shipping M6 front door (Node behind tp-door) → the rust front door (tp-door
+// --serve, one process, TERMPOCKET_TEST_ENGINE_BIN) → back to M6, on one home and one relay. It needs the rust
+// binary in EVERY cell (the M7 matrix sets TERMPOCKET_TEST_ENGINE_BIN in the node cells too); without it (the M6
+// matrix) each test skips with the same reason in every cell, so the ids stay the same everywhere.
+const M6_DOOR = HANDOVER_BINS.door || (stackKindOf(SVC_BIN) === 'door' ? SVC_BIN : '');
+const M7_SKIP_REASON =
+  !ENGINE_BIN
+    ? 'the M7 handover needs the rust front door (TERMPOCKET_TEST_ENGINE_BIN)'
+    : !M6_DOOR
+      ? 'the M7 handover needs tp-door for the M6 stack (TERMPOCKET_TEST_HANDOVER_DOOR_BIN, or TERMPOCKET_TEST_SVC_BIN = tp-door)'
+      : null;
+handover(
+  '95 handover: M6 front door (Node + tp-door) → rust front door → M6 on one home (M7)',
+  SKIP || skipUnlessRequired(!RELAY_AVAILABLE && 'relay/node_modules is missing (npm ci in relay/)'),
+  [
+    {
+      test: 'M7 1 the M6 front door (Node behind tp-door; the door owns the relay)',
+      label: 'm6',
+      opts: { svcBin: M6_DOOR, engine: 'node' },
+      owner: 'door',
+      check: (kept) => assert.equal(JSON.parse(kept.relay).default, false),
+    },
+    { test: 'M7 2 the rust front door on the same home: same identity, relay, credential and device', label: 'rust', opts: { engine: 'rust', engineBin: ENGINE_BIN }, owner: 'door' },
+    { test: 'M7 3 back to the M6 front door: Node and tp-door read what the rust front door wrote', label: 'm6', opts: { svcBin: M6_DOOR, engine: 'node' }, owner: 'door' },
+  ],
+  M7_SKIP_REASON,
+);

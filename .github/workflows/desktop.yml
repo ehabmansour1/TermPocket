@@ -22,13 +22,17 @@ name: Desktop
 # must be built with release-ptyd, which keeps panic=unwind). `tauri build` builds only the desktop
 # package, and the ptyd steps use --profile release-ptyd.
 #
-# The `conformance` job (desktop app M6, m67-spec §12.1; Windows x64 and macOS x64 x {svc, door},
-# independent of `build`) builds the file services alone (crates/tp-services, debug `tp-svc`), the door
-# (crates/tp-door, debug `tp-door` with its test knobs) and the terminal host (debug termpocket-ptyd),
-# runs their unit tests and the Node conformance suite (agent/test/conformance, target.mjs: engine /ws ->
-# services pipe -> tp-svc on the `svc` cells, or -> tp-door, which also runs the relay client and the
-# Upload/Get transport, on the `door` cells; TERMPOCKET_TEST_REQUIRE=1, so nothing may skip itself);
-# `conformance-parity` then checks that every test ran in every cell. On Windows the Task Scheduler breakaway
+# The `conformance` job (m67-spec §12.1; Windows x64 and macOS x64 x {node, rust}, independent of `build`)
+# builds the file services alone (crates/tp-services, debug `tp-svc`), the door (crates/tp-door, debug
+# `tp-door` with its test knobs) and the terminal host (debug termpocket-ptyd), runs their unit tests and
+# the Node conformance suite (agent/test/conformance, target.mjs). `node` = what the app ships today (M6):
+# the Node engine is the front door and reaches tp-door (Proxy mode: relay client, Upload/Get transport,
+# windows helper) over the services pipe. `rust` = the M7 front door, `tp-door --serve`: HTTP, WebSocket,
+# auth, devices, pairing, monitor, the VS Code hub, tp-services and ptyd in one process, no Node. The app
+# itself still runs Node until the host switch (m67 WP7 phase B). TERMPOCKET_TEST_REQUIRE=1, so nothing may
+# skip itself; `conformance-parity` then checks that every test ran in every cell and that the rust cells
+# skipped only what node-only.json allows. `wscodec` runs the Autobahn fuzzing client against the rust
+# front door's WebSocket codec (`/__echo`, a test-knobs endpoint) on Linux. On Windows the Task Scheduler breakaway
 # probe (does a ptyd launched from a scheduled task, as the app's logon task does, leave the task's job
 # object and survive /End; it reports the launch method), plus the agent unit tests,
 # the PWA static check and the extension tests on this branch. It also installs the relay's
@@ -49,7 +53,7 @@ name: Desktop
 #
 # agent-lock (m67-spec §9.1): nobody regenerates agent/package-lock.json locally. Each conformance cell runs
 # `npm install --package-lock-only` in agent/ before `npm ci` (a warning when it changed anything), and the
-# Windows svc cell uploads the result as the `agent-lock` artifact, to commit as is.
+# Windows node cell uploads the result as the `agent-lock` artifact, to commit as is.
 #
 # cargo fmt is a gate and nobody on this project has a local Rust toolchain: when it fails, the Windows
 # job also uploads the diff `cargo fmt --all` would apply (artifact cargo-fmt-diff), to apply as is.
@@ -84,7 +88,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: 'Conformance cells to run: svc | door | all'
+        description: 'Conformance cells to run: node | rust | all'
         required: false
         default: all
       files:
@@ -397,14 +401,18 @@ jobs:
           echo "fmt=${{ steps.fmt.outcome }} clippy=${{ steps.clippy.outcome }} test=${{ steps.test.outcome }}"
           exit 1
 
-  # The file services (crates/tp-services) and the door (crates/tp-door) without Tauri (m67-spec §12.1):
-  # debug builds of tp-svc, tp-door (with its test knobs) and termpocket-ptyd, their unit tests, then the
-  # Node conformance suite against the services binary of the cell: `svc` = tp-svc (Node runs the relay
-  # client and the Upload/Get transport, as M5), `door` = tp-door in its Proxy mode (it runs them, Node
-  # delegates). Both binaries are built in every cell: 95-handover moves one home from one to the other and
-  # back. TERMPOCKET_TEST_REQUIRE=1: a missing binary, relay/node_modules or git, or any self-skip FAILS (only
-  # node-only.json may excuse a test, and not on these targets). The `svc` cells also run the agent unit
-  # tests, the PWA static check and the extension tests, which ci.yml runs only on main and pull requests.
+  # The file services (crates/tp-services) and the door (crates/tp-door) without Tauri (m67-spec §12.1, M7
+  # train): debug builds of tp-svc, tp-door (with its test knobs) and termpocket-ptyd, their unit tests, then
+  # the Node conformance suite on the front door of the cell (agent/test/conformance/target.mjs):
+  #   node = the Node engine (`agent/src/index.js --managed --test`) with tp-door (Proxy mode) as its services
+  #          binary: what the app ships today (M6);
+  #   rust = `tp-door --serve --test`: the Rust front door, tp-services and ptyd in one process, no Node.
+  # TERMPOCKET_TEST_ENGINE_BIN is set in every cell (95-handover's M7 steps move one home node -> rust -> node),
+  # and tp-svc is built in every cell (95-handover's M6 steps, the Task Scheduler probe).
+  # TERMPOCKET_TEST_REQUIRE=1: a missing binary, relay/node_modules or git, or any self-skip FAILS (only
+  # node-only.json may excuse a test, and only on the rust cells: `conformance-parity`). The end-to-end run
+  # (e2e/integration.mjs) uses the same front door. The `node` cells also run the agent unit tests, the PWA
+  # static check and the extension tests, which ci.yml runs only on main and pull requests.
   # Independent of `build`; not experimental.
   conformance:
     name: Conformance (${{ matrix.target }}, ${{ matrix.os }})
@@ -414,7 +422,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-15-intel]   # arm64 runners do not schedule here; arm64 is cross-built only
-        target: [svc, door]                    # M6; M7: [node, rust]; after the deletion PR: [rust]
+        target: [node, rust]                   # M6: [svc, door]; M7: [node, rust]; after the deletion PR: [rust]
     env:
       TERMPOCKET_TEST_REQUIRE: '1'
     steps:
@@ -431,7 +439,7 @@ jobs:
             vscode-extension/package-lock.json
 
       # agent-lock (m67-spec §9.1): the lock npm resolves from agent/package.json. A change is a warning here
-      # (the cell goes on with the resolved lock); the Windows svc cell uploads it below to commit as is.
+      # (the cell goes on with the resolved lock); the Windows node cell uploads it below to commit as is.
       - name: Agent lock (npm install --package-lock-only)
         id: agentlock
         working-directory: agent
@@ -448,7 +456,7 @@ jobs:
           fi
 
       - name: Upload agent-lock
-        if: steps.agentlock.outputs.changed == 'true' && runner.os == 'Windows' && matrix.target == 'svc'
+        if: steps.agentlock.outputs.changed == 'true' && runner.os == 'Windows' && matrix.target == 'node'
         uses: actions/upload-artifact@v4
         with:
           name: agent-lock
@@ -488,9 +496,11 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == matrix.target }}
         working-directory: agent
         shell: bash
+        # node: Node + tp-door (Proxy) as services; rust: tp-door --serve (ENGINE_ARGS default ["--serve"]).
         env:
-          TERMPOCKET_TEST_ENGINE: node
-          TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/${{ matrix.target == 'svc' && 'tp-svc' || 'tp-door' }}${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_ENGINE: ${{ matrix.target }}
+          TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_ENGINE_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
           TERMPOCKET_TEST_PTYD_BIN: ${{ github.workspace }}/target/debug/termpocket-ptyd${{ runner.os == 'Windows' && '.exe' || '' }}
           TERMPOCKET_TEST_HANDOVER_SVC_BIN: ${{ github.workspace }}/target/debug/tp-svc${{ runner.os == 'Windows' && '.exe' || '' }}
           TERMPOCKET_TEST_HANDOVER_DOOR_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
@@ -503,20 +513,24 @@ jobs:
             --test-reporter=junit --test-reporter-destination=../conf-${{ matrix.target }}-${{ runner.os }}.xml \
             $FILES
 
-      # The phone-side end-to-end run without VS Code or the headless browser (same runner, temp home).
-      # Windows only: integration.mjs opens powershell.exe / cmd.exe terminals and starts the standalone
-      # agent, not the stack of the cell (WP7 moves it onto target.mjs and makes it run on macOS too).
+      # The phone-side end-to-end run without VS Code or the headless browser (same runner, temp home), on the
+      # cell's front door: e2e/lib/harness.mjs launches it through agent/test/conformance/target.mjs with the
+      # same environment as the gate (terminals through the cell's ptyd). The windows-helper steps (screen,
+      # input, clipboard) are skipped on macOS (D14). A gate on both OSes.
       - name: npm ci - e2e
-        if: runner.os == 'Windows'
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == matrix.target }}
         working-directory: e2e
         run: npm ci --no-audit --no-fund
 
       - name: End-to-end integration (no VS Code, no browser)
-        if: runner.os == 'Windows'
-        # Informational until WP7: the standalone agent has no terminal host since M5 (its pty.* tests fail
-        # with "terminals need the TermPocket app"); WP7 runs it on the cell's stack and makes it gate.
-        continue-on-error: true
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == matrix.target }}
         timeout-minutes: 10
+        shell: bash
+        env:
+          TERMPOCKET_TEST_ENGINE: ${{ matrix.target }}
+          TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_ENGINE_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_PTYD_BIN: ${{ github.workspace }}/target/debug/termpocket-ptyd${{ runner.os == 'Windows' && '.exe' || '' }}
         run: node e2e/integration.mjs --no-vscode --no-browser
 
       - name: Upload the conformance results
@@ -535,7 +549,7 @@ jobs:
       # way the app does and writes {"inJob","method","pid"}. Fails when the method is `child` or the ptyd
       # did not survive /End; only warns when the task does not start (no interactive logon on the runner).
       - name: Task Scheduler breakaway probe
-        if: runner.os == 'Windows' && matrix.target == 'svc'
+        if: runner.os == 'Windows' && matrix.target == 'node'
         shell: pwsh
         timeout-minutes: 10
         run: |
@@ -595,7 +609,7 @@ jobs:
 
       # bash (-e) on both OSes: in pwsh only the last command's exit code would fail the step.
       - name: Relay syntax check
-        if: matrix.target == 'svc'
+        if: matrix.target == 'node'
         shell: bash
         run: |
           node --check relay/server.js
@@ -604,28 +618,28 @@ jobs:
       # ci.yml only runs these on main / pull requests; the desktop branch needs them too. From M6a they gate
       # on macOS as well (m67-spec §12.1, gap G7): a test that cannot pass there is fixed or skipped by name.
       - name: Agent unit tests
-        if: matrix.target == 'svc'
+        if: matrix.target == 'node'
         working-directory: agent
         timeout-minutes: 20
         run: npm test
 
       - name: PWA static check
-        if: runner.os == 'Windows' && matrix.target == 'svc'
+        if: runner.os == 'Windows' && matrix.target == 'node'
         run: node web/tools/check-refs.mjs --strict
 
       - name: npm ci - extension
-        if: runner.os == 'Windows' && matrix.target == 'svc'
+        if: runner.os == 'Windows' && matrix.target == 'node'
         working-directory: vscode-extension
         run: npm ci --no-audit --no-fund
 
       - name: Extension tests
-        if: runner.os == 'Windows' && matrix.target == 'svc'
+        if: runner.os == 'Windows' && matrix.target == 'node'
         working-directory: vscode-extension
         run: |
           npm test
           npm run check
 
-  # Every conformance test id ran in every cell, nothing failed, the door cells skipped only what
+  # Every conformance test id ran in every cell, nothing failed, the rust cells skipped only what
   # node-only.json allows, every part-owning file asserted its owner there, and no conformance file has a
   # silent process.platform early return (agent/test/conformance/parity.mjs).
   conformance-parity:
@@ -648,4 +662,99 @@ jobs:
           path: conf-results
 
       - name: Parity
-        run: node agent/test/conformance/parity.mjs conf-results door
+        run: node agent/test/conformance/parity.mjs conf-results rust
+
+  # The front door's WebSocket codec (crates/tp-door/src/wscodec.rs, wsdeflate.rs; m67-spec §12.3) against the
+  # Autobahn fuzzing client: `tp-door --serve --test --test-echo` (test knobs) on 127.0.0.1:9001 with a temp
+  # home, `/__echo` sends every message back with /ws's permessage-deflate; the client runs every case but
+  # 9.* (performance) from crates/tp-door/autobahn/fuzzingclient.json, 12.*/13.* (compression) included. Any
+  # FAILED result fails the job. index.json is always uploaded, the HTML report (several MB) only on failure.
+  # Everything runs on the runner (docker --network host).
+  wscodec:
+    name: WebSocket codec (Autobahn)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wscodec
+
+      - name: Build tp-door (test knobs)
+        run: cargo build -p tp-door --bin tp-door --features test-knobs
+
+      - name: Autobahn fuzzing client against /__echo
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/tp-autobahn"
+          mkdir -p "$work/home" "$work/data" "$work/reports"
+          # stdin stays open (the door exits 0 on stdin EOF) until this step stops it.
+          mkfifo "$work/ctl"
+          sleep 7200 > "$work/ctl" &
+          keep=$!
+          TERMPOCKET_HOME="$work/home" TERMPOCKET_PORT=9001 TERMPOCKET_HOST=127.0.0.1 \
+            target/debug/tp-door --serve --test --test-echo --home "$work/home" --data "$work/data" \
+            --web-root "$GITHUB_WORKSPACE/web" < "$work/ctl" > "$work/door.out" 2> "$work/door.log" &
+          door=$!
+          stop() { kill "$keep" 2>/dev/null || true; wait "$door" 2>/dev/null || true; }
+          trap stop EXIT
+          for _ in $(seq 1 120); do
+            if grep -q '"t":"ready"' "$work/door.out"; then break; fi
+            if ! kill -0 "$door" 2>/dev/null; then break; fi
+            sleep 0.5
+          done
+          if ! grep -q '"t":"ready"' "$work/door.out"; then
+            echo "::error::tp-door --serve did not send its ready line"
+            cat "$work/door.out" "$work/door.log" || true
+            exit 1
+          fi
+          cat "$work/door.out"
+          docker run --rm --network host -w / \
+            -v "$GITHUB_WORKSPACE/crates/tp-door/autobahn:/config:ro" -v "$work/reports:/reports" \
+            crossbario/autobahn-testsuite wstest -m fuzzingclient -s /config/fuzzingclient.json
+          node - "$work/reports/servers/index.json" <<'JS'
+          const fs = require('fs');
+          const file = process.argv[2];
+          if (!fs.existsSync(file)) { console.log('::error::no Autobahn index.json'); process.exit(1); }
+          const index = JSON.parse(fs.readFileSync(file, 'utf8'));
+          const counts = {};
+          const failed = [];
+          let cases = 0;
+          for (const [agent, results] of Object.entries(index)) {
+            for (const [id, r] of Object.entries(results)) {
+              cases++;
+              for (const b of [r.behavior, r.behaviorClose]) counts[b] = (counts[b] || 0) + 1;
+              if (r.behavior === 'FAILED' || r.behaviorClose === 'FAILED') failed.push(`${agent} ${id} (${r.behavior}/${r.behaviorClose})`);
+            }
+          }
+          console.log(`autobahn: ${cases} cases, results ${JSON.stringify(counts)}`);
+          if (counts.UNIMPLEMENTED) console.log(`::warning::autobahn: ${counts.UNIMPLEMENTED} UNIMPLEMENTED results (permessage-deflate not negotiated?)`);
+          for (const f of failed) console.log(`::error::autobahn FAILED: ${f}`);
+          if (!cases) { console.log('::error::autobahn ran no case'); process.exit(1); }
+          process.exit(failed.length ? 1 : 0);
+          JS
+
+      - name: Upload the Autobahn index
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: autobahn-index
+          path: ${{ runner.temp }}/tp-autobahn/reports/servers/index.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload the Autobahn report and the door log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: autobahn-report
+          path: |
+            ${{ runner.temp }}/tp-autobahn/reports/servers/
+            ${{ runner.temp }}/tp-autobahn/door.out
+            ${{ runner.temp }}/tp-autobahn/door.log
+          if-no-files-found: warn
+          retention-days: 7

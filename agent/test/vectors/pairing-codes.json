@@ -1,0 +1,151 @@
+{
+  "source": "agent/src/pairing.js:21-53 (CODE_ALPHABET, normalizeCode, formatCode, pairTag); web/js/pairing-client.js:45-56; agent/test/pairing.test.mjs:714-723, pairing-client.test.mjs:25-63",
+  "cases": {
+    "alphabet": [
+      {
+        "alphabet": "0123456789ABCDEFGHJKMNPQRSTVWXYZ",
+        "length": 10,
+        "shown": "XXXXX-XXXXX"
+      }
+    ],
+    "normalize": [
+      {
+        "in": "7KQ2M-X9PDA",
+        "out": "7KQ2MX9PDA",
+        "why": "canonical with the dash"
+      },
+      {
+        "in": " 7kq2m x9pda ",
+        "out": "7KQ2MX9PDA",
+        "why": "lower case, spaces"
+      },
+      {
+        "in": " 7kq2m-x9pda ",
+        "out": "7KQ2MX9PDA"
+      },
+      {
+        "in": "7KQ2M--X9PDA",
+        "out": "7KQ2MX9PDA",
+        "why": "two dashes"
+      },
+      {
+        "in": "oOiIlL0123",
+        "out": "0011110123",
+        "why": "O→0, I and L→1"
+      },
+      {
+        "in": "oil00 ILo11",
+        "out": "0110011011"
+      },
+      {
+        "in": "7KQ2M\tX9PDA\n",
+        "out": "7KQ2MX9PDA",
+        "why": "tab and newline are white space"
+      },
+      {
+        "in": "7KQ2M-X9PD",
+        "out": null,
+        "why": "too short"
+      },
+      {
+        "in": "7KQ2M-X9PDAB",
+        "out": null,
+        "why": "too long"
+      },
+      {
+        "in": "7KQ2M-X9PDU",
+        "out": null,
+        "why": "U is not in the alphabet"
+      },
+      {
+        "in": "7KQ2M.X9PDA",
+        "out": null,
+        "why": "a dot is not a separator"
+      },
+      {
+        "in": "",
+        "out": null
+      },
+      {
+        "in": "----------",
+        "out": null,
+        "why": "only dashes"
+      },
+      {
+        "in": "0000000000",
+        "out": "0000000000"
+      },
+      {
+        "in": "ZZZZZ-ZZZZZ",
+        "out": "ZZZZZZZZZZ"
+      },
+      {
+        "in": "7KQ2M                                                       X9PDA",
+        "out": null,
+        "why": "exactly 65 characters: the agent and the door read at most 64",
+        "agentOnly": true
+      },
+      {
+        "in": "7KQ2M                                                      X9PDA",
+        "out": "7KQ2MX9PDA",
+        "why": "64 characters"
+      },
+      {
+        "in": null,
+        "out": null,
+        "why": "not a string"
+      },
+      {
+        "in": 42,
+        "out": null,
+        "why": "not a string"
+      },
+      {
+        "in": {},
+        "out": null,
+        "why": "not a string"
+      },
+      {
+        "in": [],
+        "out": null,
+        "why": "not a string"
+      }
+    ],
+    "format": [
+      {
+        "in": "7KQ2MX9PDA",
+        "out": "7KQ2M-X9PDA"
+      },
+      {
+        "in": "0000000000",
+        "out": "00000-00000"
+      },
+      {
+        "in": "ZZZZZZZZZZ",
+        "out": "ZZZZZ-ZZZZZ"
+      }
+    ],
+    "tags": [
+      {
+        "code": "7KQ2MX9PDA",
+        "tag": "2804c5641121aed3380679d824a5eb4c"
+      },
+      {
+        "code": "0000000000",
+        "tag": "de9f67068d47068e579f4dc088152f56"
+      },
+      {
+        "code": "ZZZZZZZZZZ",
+        "tag": "6d8b7f063fead6f270736cce48bc122d"
+      },
+      {
+        "code": "0123456789",
+        "tag": "1a464ff04f0970b4ae0ead891031bc71"
+      },
+      {
+        "code": "ABCDEFGHJK",
+        "tag": "ed8c64b7f58b5f46366ed8141cee3c7b"
+      }
+    ]
+  }
+}

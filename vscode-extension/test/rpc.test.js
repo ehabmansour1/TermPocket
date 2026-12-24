@@ -920,14 +920,18 @@ test('impostor on the agent port: no token leak, no requests served, proofs matc
     await new Promise((r) => wss.close(r));
   }
 
-  // The extension's proof functions must match the agent's (same formula on both sides).
-  const agentServer = path.join(__dirname, '..', '..', 'agent', 'src', 'server.js');
-  if (fs.existsSync(agentServer)) {
-    const mod = await import(require('url').pathToFileURL(agentServer).href);
-    assert.equal(agentProof(TOKEN, 'cn', 'sn'), mod.agentProof(TOKEN, 'cn', 'sn'));
-    assert.equal(extensionProof(TOKEN, 'cn', 'sn'), mod.extensionProof(TOKEN, 'cn', 'sn'));
-    assert.notEqual(agentProof(TOKEN, 'cn', 'sn'), extensionProof(TOKEN, 'cn', 'sn'));
+  // The extension's proof functions must match the agent's (same formula on both sides): the shared
+  // vectors in agent/test/vectors/vscode-handshake.json, which the Node agent and the Rust front door read too.
+  const vectorsFile = path.join(__dirname, '..', '..', 'agent', 'test', 'vectors', 'vscode-handshake.json');
+  if (fs.existsSync(vectorsFile)) {
+    const { proofs } = JSON.parse(fs.readFileSync(vectorsFile, 'utf8')).cases;
+    assert.ok(proofs.some((c) => c.token === TOKEN && c.clientNonce === 'cn' && c.serverNonce === 'sn'), 'the vectors cover this test token');
+    for (const c of proofs) {
+      assert.equal(agentProof(c.token, c.clientNonce, c.serverNonce), c.agentProof, `agentProof ${c.clientNonce}`);
+      assert.equal(extensionProof(c.token, c.clientNonce, c.serverNonce), c.extensionProof, `extensionProof ${c.clientNonce}`);
+    }
   }
+  assert.notEqual(agentProof(TOKEN, 'cn', 'sn'), extensionProof(TOKEN, 'cn', 'sn'));
 });
 
 test('remote (non-file) files larger than the read cap are not pulled into the extension host', async () => {

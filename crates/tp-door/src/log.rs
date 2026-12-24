@@ -133,7 +133,6 @@ impl Log {
     }
 
     /// The ring, oldest first.
-    #[cfg_attr(not(test), allow(dead_code))] // M7 (/status); M6 sends the entries to Node instead
     pub(crate) fn ring(&self) -> Vec<Value> {
         lock(&self.shared.ring).iter().cloned().collect()
     }
@@ -402,6 +401,14 @@ fn stamp() -> String {
     match os::local_time(now_ms()) {
         Some((y, mo, d, h, mi, s)) => format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}"),
         None => "0000-00-00 00:00:00".to_string(),
+    }
+}
+
+/// A time as local `HH:MM` (the pairing page's "valid until"; pairing.js `hhmm`).
+pub(crate) fn local_hhmm(ms: u64) -> String {
+    match os::local_time(ms) {
+        Some((_, _, _, h, mi, _)) => format!("{h:02}:{mi:02}"),
+        None => "--:--".to_string(),
     }
 }
 

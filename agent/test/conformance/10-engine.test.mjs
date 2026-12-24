@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { closeAll, rejectsWith, rpc, SKIP, startStack, SVC_FEATURES } from './lib.mjs';
+import { closeAll, rejectsWith, requireCap, rpc, SKIP, startStack, SVC_FEATURES } from './lib.mjs';
 
 describe('10 engine forwarding', { skip: SKIP }, () => {
   let stack;
@@ -45,7 +45,9 @@ describe('10 engine forwarding', { skip: SKIP }, () => {
     assert.equal(r.content, 'alpha\n');
   });
 
-  test('tp-svc goes away: features.changed without fs, then E_NOSVC', async () => {
+  test('tp-svc goes away: features.changed without fs, then E_NOSVC', async (t) => {
+    // Architecture: no separate services process on the rust target (node-only.json).
+    if (requireCap(t, 'separateSvcProcess', '10-engine.test.mjs::tp-svc goes away: features.changed without fs, then E_NOSVC')) return;
     const watcher = await rpc(stack.port, stack.token, { device: 'Conformance B' });
     await stack.killSvc();
     const ev = await watcher.waitEvent('features.changed', (p) => Array.isArray(p.features) && !p.features.includes('fs'), 15_000);

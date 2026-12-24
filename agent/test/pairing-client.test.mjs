@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { WebSocketServer } from 'ws';
 
 import {
@@ -37,6 +38,20 @@ test('pairing-client: normalizeCode', () => {
   assert.equal(formatCode('7kq2mx9pda'), '7KQ2M-X9PDA');
   assert.equal(formatCode('nope'), 'nope');
   assert.equal(CODE_ALPHABET.length, 32);
+});
+
+test('pairing-client: the shared code vectors (agent/test/vectors/pairing-codes.json)', async () => {
+  const V = JSON.parse(fs.readFileSync(new URL('./vectors/pairing-codes.json', import.meta.url), 'utf8')).cases;
+  assert.equal(V.alphabet[0].alphabet, CODE_ALPHABET);
+  for (const c of V.normalize) {
+    if (c.agentOnly) continue; // the 64-character input cap is the agent's (a typed field never gets there)
+    assert.equal(normalizeCode(c.in), c.out, `normalizeCode(${JSON.stringify(c.in)}) ${c.why ?? ''}`);
+  }
+  for (const c of V.format) assert.equal(formatCode(c.in), c.out);
+  for (const c of V.tags) {
+    assert.equal(await pairTag(c.code), c.tag, `pairTag(${c.code})`);
+    assert.equal(await pairTag(c.code, { subtle: null }), c.tag, `pairTag(${c.code}) without crypto.subtle`);
+  }
 });
 
 test('pairing-client: sha256HexJs equals Node\'s sha256', () => {

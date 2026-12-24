@@ -982,6 +982,16 @@ How the desktop app runs the agent. The app starts it with `cwd` = the `agent/` 
   `{"t":"pair.decide","req":"r_…","allow":true|false}` (the user's answer to a `pair.request`; an unknown or
   already decided `req` is ignored). The engine redacts tokens, codes, `#pair=` links and the relay key from
   every stderr line (the app copies stderr into its log).
+* **Tests only (`--test` in argv, never passed by the app):** the conformance suite's knobs
+  `--test-auth-timeout-ms N`, `--test-rate-limit max,windowMs`, `--test-web-root DIR`,
+  `--test-vsc-call-timeout-ms N`, `--test-pair-approval-ms N` (each N a whole number from 1 to 3600000; a bad
+  value fails the start), and the stdin line `{"t":"test.clock","advanceMs":N}`, which moves the clock of
+  pairing-code and request expiry, the approval window, the `device.connected` throttle and device `lastSeen`.
+  Without `--test` they are ignored like any unknown argument or line.
+* **The Rust front door (M7, not used by the app yet):** `tp-door --serve` (`crates/tp-door`) serves the same
+  HTTP routes, sockets and managed lines as this section, with the same stdin lines (`--test`, the knobs above
+  and `test.clock` only in a build with the `test-knobs` feature). The app keeps running the Node engine until
+  it switches to it.
 * **Exit:** on stdin EOF (the app closed the pipe or died), on SIGTERM/SIGINT, and when stdout breaks. Exit
   code 0 after a clean shutdown.
 * **Terminals survive the exit:** since M5 they live in termpocket-ptyd (§10.18), which the app's services

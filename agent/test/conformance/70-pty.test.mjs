@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { closeAll, IS_WIN, rpc, samePath, SKIP_PTYD, startStack, waitFor } from './lib.mjs';
+import { closeAll, IS_WIN, requireCap, rpc, samePath, SKIP_PTYD, startStack, waitFor } from './lib.mjs';
 
 const SHELL = IS_WIN ? 'cmd.exe' : '/bin/sh';
 /** A command whose output differs from its echo (so the echoed command line never matches). */
@@ -84,7 +84,10 @@ describe('70 terminals of a workspace', { skip: SKIP_PTYD }, () => {
     await a.call('pty.kill', { id: s.id });
   });
 
-  test('after an engine restart (same tp-svc) the terminal and its link survive', { timeout: 120_000 }, async () => {
+  test('after an engine restart (same tp-svc) the terminal and its link survive', { timeout: 120_000 }, async (t) => {
+    // Architecture: no separate services process on the rust target (node-only.json); the target-neutral twin
+    // "front door restart → ptyd terminals and links survive" below covers it there.
+    if (requireCap(t, 'separateSvcProcess', '70-pty.test.mjs::after an engine restart (same tp-svc) the terminal and its link survive')) return;
     await a.call('pty.attach', { id: first.id });
     await a.call('pty.input', { id: first.id, d: echoCmd('be', 'fore-engine') });
     await waitFor(async () => (await buffer(a, first.id)).includes('before-engine'), 15_000, 'output before the restart');
@@ -96,6 +99,30 @@ describe('70 terminals of a workspace', { skip: SKIP_PTYD }, () => {
     assert.equal(s.uid, first.uid);
     assert.equal(s.exited, false);
     assert.match(await buffer(c, first.id), /before-engine/);
+    a = c;
+  });
+
+  // The target-neutral twin of the engine-restart case (m67 §11.4, WP7): the whole front door restarts (node:
+  // tp-svc/tp-door and Node; rust: the one process); ptyd keeps the terminal, the link comes back from disk.
+  test('front door restart → ptyd terminals and links survive', { timeout: 180_000 }, async () => {
+    const pidsBefore = stack.ptydInfos().map((x) => x.info.pid);
+    assert.equal(pidsBefore.length, 1, 'one ptyd for this stack');
+    await a.call('pty.attach', { id: first.id });
+    await a.call('pty.input', { id: first.id, d: echoCmd('be', 'fore-door') });
+    await waitFor(async () => (await buffer(a, first.id)).includes('before-door'), 15_000, 'output before the restart');
+    await stack.restartFrontDoor();
+    const c = await rpc(stack.port, stack.token, { device: 'Conformance F' });
+    assert.ok(c.info.features.includes('pty2'), 'the restarted front door reached ptyd (startStack waited for pty2)');
+    assert.deepEqual(stack.ptydInfos().map((x) => x.info.pid), pidsBefore, 'the same ptyd process');
+    const s = await waitFor(async () => (await c.call('pty.list', { ws })).find((x) => x.id === first.id), 30_000, 'the terminal under its folder');
+    assert.equal(s.ws, ws, 'the link survived');
+    assert.equal(s.createdAt, first.createdAt);
+    assert.equal(s.uid, first.uid);
+    assert.equal(s.exited, false);
+    await c.call('pty.attach', { id: first.id });
+    assert.match(await buffer(c, first.id), /before-door/);
+    await c.call('pty.input', { id: first.id, d: echoCmd('af', 'ter-door') });
+    await waitFor(() => c.eventsOf('pty.data', (p) => p.id === first.id).map((e) => e.p.d).join('').includes('after-door'), 15_000, 'input after the restart');
     a = c;
   });
 

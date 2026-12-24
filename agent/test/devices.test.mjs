@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createDeviceStore, DEVICE_ID_RE, DEVICE_TOKEN_RE, MAX_DEVICES, CORRUPT_WARNING, hashToken } from '../src/devices.js';
+import { createDeviceStore, DEVICE_ID_RE, DEVICE_TOKEN_RE, MAX_DEVICES, CORRUPT_WARNING, hashToken, cleanDevice, KINDS, VIAS } from '../src/devices.js';
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} };
 let tmp;
@@ -201,6 +201,36 @@ describe('device store', () => {
     assert.throws(() => store.mint({ name: 'One too many', kind: 'phone' }), (e) => e.code === 'E_BUSY');
     store.remove(store.list()[0].id);
     assert.ok(store.mint({ name: 'Room again', kind: 'phone' }).token);
+  });
+
+  test('device vectors (test/vectors/devices.json): names, token / id shapes, hashes, files', () => {
+    const V = JSON.parse(fs.readFileSync(new URL('./vectors/devices.json', import.meta.url), 'utf8')).cases;
+    const [k] = V.constants;
+    assert.equal(k.maxDevices, MAX_DEVICES);
+    assert.equal(k.corruptWarning, CORRUPT_WARNING);
+    assert.deepEqual(k.kinds, [...KINDS]);
+    assert.deepEqual(k.vias, [...VIAS]);
+    for (const c of V.names) assert.equal(cleanDevice(c.in), c.out, `cleanDevice(${JSON.stringify(c.in)}) ${c.why ?? ''}`);
+    for (const c of V.tokens) assert.equal(DEVICE_TOKEN_RE.test(c.token), c.valid, `token ${c.token} ${c.why ?? ''}`);
+    for (const c of V.ids) assert.equal(DEVICE_ID_RE.test(c.id), c.valid, `id ${c.id}`);
+    for (const c of V.hashes) assert.equal(hashToken(c.token), c.tokenHash);
+    for (const c of V.files) {
+      const file = newFile();
+      if (c.file !== null) fs.writeFileSync(file, c.file);
+      const store = open({ file });
+      assert.deepEqual(store.legacy(), c.legacy, `${c.why}: legacy`);
+      assert.deepEqual(store.list().map((d) => d.id), c.ids, `${c.why}: devices`);
+      if (c.devices) assert.deepEqual(store.list(), c.devices, `${c.why}: entries`);
+      assert.equal(!!store.warning(), c.warning, `${c.why}: warning`);
+      assert.equal(fs.existsSync(`${file}.corrupt`), c.corrupt, `${c.why}: .corrupt`);
+      if (c.file === null) assert.equal(fs.existsSync(file), false, `${c.why}: nothing written`);
+      // The first write uses the documented key order.
+      store.setLegacy(!store.legacyEnabled());
+      const data = readJson(file);
+      assert.deepEqual(Object.keys(data), k.fileKeys);
+      assert.deepEqual(Object.keys(data.legacy), k.legacyKeys);
+      for (const d of data.devices) assert.deepEqual(Object.keys(d), k.deviceKeys.filter((key) => key !== 'relayKeyShared' || d.relayKeyShared === true));
+    }
   });
 
   test('a failed write: mint is rolled back with E_IO; other changes stay in memory', () => {

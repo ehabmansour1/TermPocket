@@ -1,0 +1,118 @@
+{
+  "source": "agent/src/server.js:329-357 (tokenMatches, handshakeProof, agentProof, extensionProof, NONCE_RE), :1037-1088 (hello.challenge / hello); vscode-extension/src/connection.js:21-40",
+  "cases": {
+    "proofs": [
+      {
+        "token": "test-token-0123456789abcdef",
+        "clientNonce": "cn",
+        "serverNonce": "sn",
+        "agentProof": "Iwa7X_d6AnYMIEv0U3F1FmOUzhJrugDM-j7M6oAyWMQ",
+        "extensionProof": "TOKQcsZeIpT8RnZ5ZPUWiLSat_4hKI1gIX5dVxHm1_o"
+      },
+      {
+        "token": "test-token-0123456789abcdef",
+        "clientNonce": "Q2xpZW50Tm9uY2VDbGllbnROb25jZUNsaWVudE5vbmNl",
+        "serverNonce": "U2VydmVyTm9uY2VTZXJ2ZXJOb25jZVNlcnZlck5vbmNl",
+        "agentProof": "jAZAlcGPESYx15NEGlOOA8q1-TNs7M7_z0lV1rIVmQg",
+        "extensionProof": "QvCaXc21RwNhCF_VH5z7z7MZbYf1qXxV0dDa5m6oLmY"
+      },
+      {
+        "token": "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE",
+        "clientNonce": "aaaaaaaaaaaaaaaaaaaaaa",
+        "serverNonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "agentProof": "ZxZue49QUMAJlXFClRrYjWyGpsqbiRM4a9MfWLxggDc",
+        "extensionProof": "9MpOgosXWWptA3BUTyU2LxfDcjtKM9ewncdeDy0Qn5M"
+      },
+      {
+        "token": "tökén with ünïcode",
+        "clientNonce": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "serverNonce": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+        "agentProof": "9jj1ONIvFIuxsYHOw-mx_Et-2bxxyV6BRAqdbOg6Ja4",
+        "extensionProof": "GDkTere_180xwULewdwTJTl3JlHCDbv0yo_s3Ue1-VE"
+      }
+    ],
+    "nonces": [
+      {
+        "nonce": "short",
+        "valid": false
+      },
+      {
+        "nonce": "aaaaaaaaaaaaaaaaaaaaa",
+        "valid": false
+      },
+      {
+        "nonce": "aaaaaaaaaaaaaaaaaaaaaa",
+        "valid": true
+      },
+      {
+        "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "valid": true
+      },
+      {
+        "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "valid": false
+      },
+      {
+        "nonce": "aaaaaaaaaaaaaaaaaaaaa+",
+        "valid": false
+      },
+      {
+        "nonce": "aaaaaaaaaaaaaaaaaaaaa=",
+        "valid": false
+      },
+      {
+        "nonce": "A-_0000000000000000000",
+        "valid": true
+      },
+      {
+        "nonce": "aaaaaaaaaaaaaaaaaaaaaa ",
+        "valid": false
+      },
+      {
+        "nonce": null,
+        "valid": false
+      },
+      {
+        "nonce": 42,
+        "valid": false
+      }
+    ],
+    "tokens": [
+      {
+        "expected": "abc",
+        "given": "abc",
+        "match": true
+      },
+      {
+        "expected": "abc",
+        "given": "abd",
+        "match": false
+      },
+      {
+        "expected": "abc",
+        "given": "abcd",
+        "match": false
+      },
+      {
+        "expected": "abc",
+        "given": null,
+        "match": false
+      },
+      {
+        "expected": "",
+        "given": "",
+        "match": false
+      },
+      {
+        "expected": "tökén",
+        "given": "tökén",
+        "match": true
+      }
+    ],
+    "note": [
+      {
+        "text": "proof = base64url(HMAC-SHA256(key = UTF-8 token, message = label + \"\\n\" + a + \"\\n\" + b)); agentProof: label \"termpocket-agent\", a = client nonce, b = server nonce; extensionProof: label \"termpocket-ext\", a = server nonce, b = client nonce"
+      }
+    ]
+  }
+}

@@ -55,7 +55,7 @@ const UNREACHABLE_RETRY_MAX_MS: u64 = 300_000;
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
 
 /// The `/ws` methods answered here (server.js:1503-1549).
-const METHODS: [&str; 7] = [
+pub(crate) const METHODS: [&str; 7] = [
     "syncnet.status",
     "syncnet.ensure",
     "syncnet.enroll",
@@ -364,7 +364,12 @@ struct Inner {
     ensure_runs: AtomicU64,
     probe_gate: tokio::sync::Mutex<()>,
     probe_runs: AtomicU64,
+    /// M7: a paired device's stored kind (the door keeps devices.json); M6: the caller's.
+    kind_of: Mutex<Option<KindFn>>,
 }
+
+/// A paired device's stored kind (M7: the device store).
+pub(crate) type KindFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// The door's Upload/Get transport. Dropping it stops it: queued requests answer
 /// `engine shutting down`, requests in flight are cancelled, nothing is reported any more.
@@ -420,6 +425,7 @@ impl SyncNet {
             ensure_runs: AtomicU64::new(0),
             probe_gate: tokio::sync::Mutex::new(()),
             probe_runs: AtomicU64::new(0),
+            kind_of: Mutex::new(None),
         });
         inner.load();
         inner.report(true);
@@ -482,12 +488,28 @@ impl SyncNet {
         Some(dispatch(&self.inner, m, &p, c).await)
     }
 
+    /// M7: `syncnet.enroll` from a paired device checks the kind stored in devices.json (the
+    /// door's store), not the one its socket declared.
+    #[allow(dead_code)] // set by the Serve orchestration (managed.rs)
+    pub(crate) fn set_kind_source(&self, f: Option<KindFn>) {
+        *lock(&self.inner.kind_of) = f;
+    }
+
     /// `--test-sync-retry-ms N`: the first background re-check while unreachable.
     #[cfg(feature = "test-knobs")]
     pub(crate) fn set_retry_ms(&self, ms: u64) {
         let mut st = lock(&self.inner.st);
         st.retry_ms = ms.max(1);
         st.retry_delay_ms = st.retry_ms;
+    }
+}
+
+/// The kind of a calling device: the store's (M7), else what the caller declared (M6).
+fn device_kind(inner: &Inner, c: &Caller) -> String {
+    let source = lock(&inner.kind_of).clone();
+    match source {
+        Some(f) => f(&c.device_id).unwrap_or_default(),
+        None => c.kind.clone(),
     }
 }
 
@@ -522,7 +544,7 @@ async fn dispatch(inner: &Arc<Inner>, m: &str, p: &Value, c: &Caller) -> Reply {
         "syncnet.enroll" => {
             let device = if c.local {
                 None
-            } else if req::device_id_ok(&c.device_id) && c.kind == "computer" {
+            } else if req::device_id_ok(&c.device_id) && device_kind(inner, c) == "computer" {
                 Some(c.device_id.clone())
             } else {
                 return Err(coded(

@@ -15,12 +15,15 @@ import { WebSocket } from 'ws';
 
 import { loadConfig, getConfigPath, envValue, applyLegacyEnv, getLegacyConfigDir, migrateLegacyConfigDir } from '../src/config.js';
 import crypto from 'node:crypto';
-import { createAgentServer, createPhoneRegistry, VERSION, tokenMatches, remoteIpOf, rateLimitKey, createHostPolicy, DESKTOP_APP_ORIGINS, parseHostHeader, agentProof, extensionProof } from '../src/server.js';
+import { createAgentServer, createPhoneRegistry, VERSION, tokenMatches, remoteIpOf, rateLimitKey, createHostPolicy, DESKTOP_APP_ORIGINS, parseHostHeader, agentProof, extensionProof, isDirectLoopbackNoProxy, phoneVia } from '../src/server.js';
 import { createPtyFacade, PTY_NEEDS_APP } from '../src/ptyFacade.js';
 import { createVscodeHub } from '../src/vscodeHub.js';
 import { makeConn, parseFrame } from '../src/rpc.js';
 
 const quietLog = { info() {}, warn() {}, error() {}, debug() {} };
+
+/** Shared vectors with the Rust front door (m67-spec §11.2): agent/test/vectors/<name>.json → its `cases`. */
+const vectors = (name) => JSON.parse(fs.readFileSync(new URL(`./vectors/${name}.json`, import.meta.url), 'utf8')).cases;
 
 // ------------------------------------------------------------------------------------------------
 // Test client: a minimal RPC peer that records everything it receives.
@@ -385,6 +388,45 @@ describe('config', () => {
     assert.equal(migrateLegacyConfigDir({ APPDATA: appData }), null);
     // Never with an explicit home.
     assert.equal(migrateLegacyConfigDir({ APPDATA: appData, TERMPOCKET_HOME: path.join(tmp, 'other') }), null);
+  });
+
+  test('config vectors (test/vectors/config.json)', () => {
+    const V = vectors('config');
+    const [d] = V.defaults;
+    const tokenRe = new RegExp(d.tokenRe);
+    const newIdRe = new RegExp(d.machineIdNewRe);
+    let n = 0;
+    for (const c of V.load) {
+      const home = path.join(tmp, `vec-config-${++n}`);
+      fs.mkdirSync(home, { recursive: true });
+      const file = path.join(home, 'config.json');
+      if (c.file !== null) fs.writeFileSync(file, c.file);
+      const env = { TERMPOCKET_HOME: home, ...c.env };
+      if (c.error) {
+        assert.throws(() => loadConfig({ env, migrate: false }), (err) => err.message.includes(c.error), c.why);
+        assert.equal(fs.readFileSync(file, 'utf8'), c.file, `${c.why}: the file is untouched`);
+        continue;
+      }
+      const cfg = loadConfig({ env, migrate: false });
+      const text = fs.readFileSync(file, 'utf8');
+      assert.equal(text !== c.file, c.rewritten, `${c.why}: rewritten`);
+      const stored = JSON.parse(text.replace(/^\ufeff/, ''));
+      if (c.rewritten) assert.equal(text, `${JSON.stringify(stored, null, 2)}\n`, `${c.why}: 2-space JSON + LF`);
+      for (const [k, v] of Object.entries(c.runtime ?? {})) assert.deepEqual(cfg[k] ?? null, v, `${c.why}: runtime ${k}`);
+      if (c.storedKeys) assert.deepEqual(Object.keys(stored), c.storedKeys, `${c.why}: key order`);
+      for (const [k, v] of Object.entries(c.stored ?? {})) assert.deepEqual(stored[k], v, `${c.why}: stored ${k}`);
+      for (const [k, keys] of Object.entries(c.nestedKeys ?? {})) assert.deepEqual(Object.keys(stored[k]), keys, `${c.why}: nested order of ${k}`);
+      const original = c.file === null ? {} : JSON.parse(c.file.replace(/^\ufeff/, ''));
+      if (c.token === 'kept') assert.equal(cfg.token, original.token, `${c.why}: token kept`);
+      else {
+        assert.match(cfg.token, tokenRe, `${c.why}: a new token`);
+        assert.notEqual(cfg.token, original.token);
+      }
+      if (c.machineId === 'kept') assert.equal(cfg.machineId, original.machineId, `${c.why}: machineId kept`);
+      else assert.match(cfg.machineId, newIdRe, `${c.why}: a new machineId`);
+      assert.equal(stored.token, cfg.token);
+      assert.equal(stored.machineId, cfg.machineId);
+    }
   });
 
   test('without an old folder a fresh config is created (no migration)', () => {
@@ -812,6 +854,31 @@ async function privateServer(opts = {}) {
 }
 
 describe('security', () => {
+  test('host policy vectors (test/vectors/host-policy.json): hosts, loopback hosts, Host parsing, origins, peers', () => {
+    const V = vectors('host-policy');
+    const [ctx] = V.context;
+    const dir = path.join(tmp, 'vec-host-policy');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'relay.json'), JSON.stringify({ url: ctx.relayUrl, key: 'x' }));
+    const pol = createHostPolicy({ config: { ...ctx.config, configDir: dir }, hostname: ctx.hostname });
+    for (const c of V.hosts) assert.equal(!!pol.checkHost({ headers: c.host === null ? {} : { host: c.host }, socket: {} }), c.allowed, `Host ${c.host}`);
+    for (const c of V.loopbackHosts) assert.equal(pol.isLoopbackHost({ headers: { host: c.host }, socket: {} }), c.loopback, `loopback Host ${c.host}`);
+    for (const c of V.parseHost) assert.deepEqual(parseHostHeader(c.in), c.out, `parse ${c.in}`);
+    for (const c of V.origins) {
+      const headers = { host: c.host, ...(c.origin === null ? {} : { origin: c.origin }), ...(c.headers ?? {}) };
+      assert.equal(pol.checkOrigin({ headers, socket: { remoteAddress: c.peer } }, c.path), c.ok, `Origin ${c.origin} on ${c.path} (${c.why ?? ''})`);
+    }
+    for (const c of V.peers) {
+      const req = { socket: { remoteAddress: c.peer }, headers: c.headers };
+      assert.equal(rateLimitKey(req, c.kind), c.rateLimitKey, `rate-limit key ${JSON.stringify(c)}`);
+      assert.equal(remoteIpOf(req), c.remoteIp);
+      assert.equal(isDirectLoopbackNoProxy(req), c.directLoopbackNoProxy);
+      assert.equal(phoneVia(req), c.via);
+    }
+    // Every Tauri origin is in the vectors, both ways.
+    for (const o of DESKTOP_APP_ORIGINS) assert.ok(V.origins.some((c) => c.origin === o && c.path === '/ws' && c.ok === true), o);
+  });
+
   test('host policy: IP literals, loopback, *.ts.net, own name and configured names only', () => {
     const cfg = { publicUrl: 'https://pc.example.org', allowedHosts: ['lan-box.home:8765', 'https://other.example.net'], configDir: tmp };
     fs.writeFileSync(path.join(tmp, 'relay.json'), JSON.stringify({ url: 'wss://relay.example.com', key: 'x' }));
@@ -996,5 +1063,26 @@ describe('security', () => {
     const legacy = await Peer.open(vscodeUrl);
     assert.deepEqual(await legacy.request('hello', { token: config.token, windowId: 'w-legacy' }), { version: VERSION });
     await legacy.close();
+  });
+
+  test('/vscode handshake vectors (test/vectors/vscode-handshake.json): proofs, nonces, token comparison', async () => {
+    const V = vectors('vscode-handshake');
+    for (const c of V.proofs) {
+      assert.equal(agentProof(c.token, c.clientNonce, c.serverNonce), c.agentProof);
+      assert.equal(extensionProof(c.token, c.clientNonce, c.serverNonce), c.extensionProof);
+    }
+    for (const c of V.tokens) assert.equal(tokenMatches(c.expected, c.given ?? undefined), c.match, JSON.stringify(c));
+    // Nonces on the wire: a valid one gets a challenge answer, an invalid one 4401 "hello.challenge: nonce required".
+    for (const c of V.nonces) {
+      const p = await Peer.open(vscodeUrl);
+      if (c.valid) {
+        const ch = await p.request('hello.challenge', { nonce: c.nonce });
+        assert.equal(ch.proof, agentProof(config.token, c.nonce, ch.nonce), `nonce ${c.nonce}`);
+        await p.close();
+      } else {
+        await assert.rejects(p.request('hello.challenge', { nonce: c.nonce }), /hello\.challenge: nonce required/, `nonce ${JSON.stringify(c.nonce)}`);
+        assert.equal((await p.closed).code, 4401);
+      }
+    }
   });
 });

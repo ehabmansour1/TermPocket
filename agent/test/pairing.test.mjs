@@ -15,7 +15,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 import { createAgentServer, createPhoneRegistry, VERSION, LEGACY_OFF, agentProof, extensionProof } from '../src/server.js';
 import { createDeviceStore, DEVICE_ID_RE, DEVICE_TOKEN_RE } from '../src/devices.js';
-import { createPairing, normalizeCode, formatCode, pairTag, E_DENIED_TIMEOUT, E_PAIR_USED } from '../src/pairing.js';
+import { createPairing, normalizeCode, formatCode, pairTag, CODE_ALPHABET, E_DENIED_TIMEOUT, E_PAIR_USED } from '../src/pairing.js';
 import { createRelayAdmin } from '../src/relayAdmin.js';
 import { createPtyFacade } from '../src/ptyFacade.js';
 import { createVscodeHub } from '../src/vscodeHub.js';
@@ -720,6 +720,14 @@ describe('pairing codes (pairing.js)', () => {
     assert.equal(normalizeCode(42), null);
     assert.equal(formatCode('7KQ2MX9PDA'), '7KQ2M-X9PDA');
     assert.equal(pairTag('7KQ2MX9PDA'), crypto.createHash('sha256').update('termpocket-pair\n7KQ2MX9PDA').digest('hex').slice(0, 32));
+  });
+
+  test('pairing code vectors (test/vectors/pairing-codes.json)', () => {
+    const V = JSON.parse(fs.readFileSync(new URL('./vectors/pairing-codes.json', import.meta.url), 'utf8')).cases;
+    assert.equal(V.alphabet[0].alphabet, CODE_ALPHABET);
+    for (const c of V.normalize) assert.equal(normalizeCode(c.in), c.out, `normalizeCode(${JSON.stringify(c.in)}) ${c.why ?? ''}`);
+    for (const c of V.format) assert.equal(formatCode(c.in), c.out);
+    for (const c of V.tags) assert.equal(pairTag(c.code), c.tag, `pairTag(${c.code})`);
   });
 
   test('the relay gets the tags of the live unused codes (≤3), and loses a code when it expires', async () => {
