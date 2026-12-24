@@ -29,6 +29,10 @@
 // Each (re)connect, and each features.changed that lists `workspace` (the file services came back
 // while /ws stayed up), calls workspace.info again: that rejoins the folder's room on the PC.
 //
+// With the option `switcher` (the Code tab's Mirror, spec C): the title bar shows the switcher
+// (CAPS.WINDOWS) with the folder's name (or 'No Folder'), and switchWindow() opens switcher.pick()
+// (the PC's folders, Open Folder… and the VS Code windows). A rejected pick is shown as an error.
+//
 // No DOM access (the agent's unit tests import this file in Node).
 
 import { CAPS, unsupported } from './source.js';
@@ -105,14 +109,19 @@ function workspaceOf(info) {
 }
 
 /**
- * createWorkspaceSource({name?, views?, info?, device?, onOpenFolder?}) → source factory (source.js).
+ * createWorkspaceSource({name?, views?, info?, device?, onOpenFolder?, switcher?}) → source factory (source.js).
  *   name          the machine's display name (string or () => string; command center)
  *   views         side views shown while there is no folder (welcome.js / folders.js noFolderViews)
  *   info          the open folder's WorkspaceInfo, or null for a window without a folder
  *   device        this device's display name (a label; exposed as source.device)
  *   onOpenFolder  what "Open Folder" does (exposed as source.openFolder)
+ *   switcher      {pick() → Promise, label?() → string, count?() → number}: the title bar's switcher
+ *                 (Switch Folder or Window). label: the button's text (default: the folder's name, or
+ *                 'No Folder'); count: the number shown beside it when above 1 (default 0: none).
+ *                 Without it there is no switcher (CAPS.WINDOWS is not advertised).
  */
-export function createWorkspaceSource({ name, views, info = null, device = '', onOpenFolder } = {}) {
+export function createWorkspaceSource({ name, views, info = null, device = '', onOpenFolder, switcher } = {}) {
+  const sw = switcher && typeof switcher === 'object' && typeof switcher.pick === 'function' ? switcher : null;
   return (host) => {
     const { conn } = host;
     const machineName = () => {
@@ -301,6 +310,19 @@ export function createWorkspaceSource({ name, views, info = null, device = '', o
     const caps = hasFolder
       ? [CAPS.PTY, CAPS.TERMINALS, CAPS.FS, CAPS.GIT, CAPS.DIAGNOSTICS, CAPS.STATE, CAPS.BUFFERS]
       : [CAPS.PTY, CAPS.TERMINALS];
+    if (sw) caps.push(CAPS.WINDOWS);
+
+    /** The switcher's label and count (its own functions, when given; a failing one falls back). */
+    const swLabel = () => {
+      let l = '';
+      try { l = typeof sw.label === 'function' ? sw.label() : ''; } catch { l = ''; }
+      return (typeof l === 'string' && l) || (hasFolder ? workspace.name || ws : 'No Folder');
+    };
+    const swCount = () => {
+      let n = 0;
+      try { n = typeof sw.count === 'function' ? Number(sw.count()) : 0; } catch { n = 0; }
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    };
 
     const source = {
       kind: 'workspace',
@@ -319,7 +341,9 @@ export function createWorkspaceSource({ name, views, info = null, device = '', o
       title() {
         const machine = machineName();
         const center = hasFolder ? `${workspace.name || ws} — ${machine}` : machine;
-        return { windows: false, center: conn.online ? center : `${center} (offline)` };
+        const shown = conn.online ? center : `${center} (offline)`;
+        if (!sw) return { windows: false, center: shown };
+        return { windows: true, hasWindow: hasFolder, windowLabel: swLabel(), windowCount: swCount(), center: shown };
       },
       start() { host.renderTitle(); if (hasFolder) refreshNames(); },
       onShow() { host.renderTitle(); },
@@ -332,6 +356,12 @@ export function createWorkspaceSource({ name, views, info = null, device = '', o
     // Source Control or Search). With a folder: every module (shell default).
     if (!hasFolder) source.modules = ['palette', 'statusbar', 'wbterminal'];
     if (state) source.state = state;
+    if (sw) {
+      // The title bar's switcher: its errors are shown, never thrown into the click handler.
+      source.switchWindow = () => Promise.resolve().then(() => sw.pick()).catch((err) => {
+        try { host.notify(`Could not switch: ${err && err.message ? err.message : String(err)}`, { severity: 'error' }); } catch { /* no host UI */ }
+      });
+    }
     return source;
   };
 }

@@ -106,7 +106,7 @@ export function createWorkbench(rootEl, app, opts = {}) {
   setOverlayRoot(overlay);
 
   // Title bar
-  const winBtn = h('button', { type: 'button', class: 'wb-tb-window', title: 'Switch VS Code Window', onClick: () => { if (source.switchWindow) source.switchWindow(); } });
+  const winBtn = h('button', { type: 'button', class: 'wb-tb-window', title: 'Switch Folder or Window', onClick: () => { if (source.switchWindow) source.switchWindow(); } });
   const menubar = h('div', { class: 'wb-menubar', role: 'menubar' });
   const ccLabel = h('span', { class: 'wb-cc-label' });
   const commandCenter = h('button', { type: 'button', class: 'wb-cc', title: 'Search files by name (append : to go to line or @ to go to symbol)', onClick: () => quickOpen('') },

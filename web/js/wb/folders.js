@@ -1,9 +1,12 @@
 // Folders of a PC for the clients that open them without VS Code (PROTOCOL §10.7 / §10.8): the
-// remote folder picker (fs.roots + fs.list {dirsOnly}), Recent, Clone, and the side views the PWA's
-// workbench shows while no folder is open. Used by backend.js, welcome.js (desktop) and code.js (PWA).
+// remote folder picker (fs.roots + fs.list {dirsOnly}), Recent, Clone, removing a folder with its
+// terminals (endFolder: the switchers' X), and the side views the PWA's workbench shows while no
+// folder is open. Used by backend.js, welcome.js and switcher.js (desktop) and code.js (PWA).
 //
 // No DOM access at import time (the agent's unit tests import backend.js, and with it this file, in
 // Node). Remote strings (folder names, paths) are only ever set as textContent.
+
+import { sessionLabel } from '../termseq.js';
 
 const errText = (err) => (err && err.message) || (typeof err === 'string' ? err : String(err || 'Unknown error'));
 
@@ -56,6 +59,67 @@ export async function loadRecent(conn, max = 20) {
 /** workspace.forget {ws}: removes a folder from Recent (its tabs and backups stay). */
 export function forgetWorkspace(conn, ws) {
   return conn.request('workspace.forget', { ws: String(ws) }, { timeout: 15000 });
+}
+
+/** A pty.kill error of a session that is already gone (it ended, or another device removed it). */
+function goneError(err) {
+  const code = err && typeof err.code === 'string' ? err.code : '';
+  if (code === 'E_NOSESSION' || code === 'E_NOTFOUND' || code === 'E_NOENT') return true;
+  return /no such session|not found|unknown session|already exited/i.test(errText(err));
+}
+
+/** `"a", "b" and "c"` (at most 3 names, then "and N more"). */
+function nameList(names) {
+  const q = names.slice(0, 3).map((n) => `"${n}"`);
+  if (names.length > 3) q.push(`${names.length - 3} more`);
+  return q.length > 1 ? `${q.slice(0, -1).join(', ')} and ${q[q.length - 1]}` : q[0] || '';
+}
+
+/**
+ * Remove a folder from its PC's list and end its terminals; asks first only when one is busy
+ * (spec P3: the X of a folder row in the switchers of the PWA and the desktop app).
+ *   call(m, p, opts?) → Promise   RPC to the PC that owns ws (conn.request-like)
+ *   ws                            the folder's id
+ *   name                          its name (the question)
+ *   dialog({message, detail, buttons}) → Promise<index>   base.js dialog (the last button is Cancel)
+ * Steps: pty.list {ws} (the folder's sessions that have not exited); one of them busy → the
+ * question ['End Terminals and Remove', 'Cancel']; pty.kill {id} for each (a session that is gone
+ * already is ignored; another error stops here and is thrown); workspace.forget {ws}.
+ * → true when removed, false when the user cancelled. Throws when an RPC fails (workspace.forget,
+ * pty.list, a kill). The caller shows "no folder" when it was the window's current folder.
+ */
+export async function endFolder({ call, ws, name, dialog } = {}) {
+  if (typeof call !== 'function') throw new Error('endFolder: call is required');
+  const id = typeof ws === 'string' ? ws.trim() : '';
+  if (!id) throw new Error('endFolder: ws is required');
+  const label = String(name || '').trim() || 'this folder';
+  const list = await call('pty.list', { ws: id }, { timeout: 15000 });
+  const sessions = (Array.isArray(list) ? list : [])
+    .filter((s) => s && typeof s === 'object' && s.ws === id && !s.exited && s.id != null);
+  const busy = sessions.filter((s) => s.busy === true);
+  if (busy.length) {
+    const n = sessions.length;
+    const names = busy.map((s) => sessionLabel(s));
+    const detail = busy.length === 1
+      ? `A program is still running in ${nameList(names)}. It will be stopped.`
+      : `Programs are still running in ${nameList(names)}. They will be stopped.`;
+    if (typeof dialog !== 'function') return false; // cannot ask: nothing is ended
+    const choice = await dialog({
+      message: `End ${n} terminal${n === 1 ? '' : 's'} of "${label}"?`,
+      detail,
+      buttons: ['End Terminals and Remove', 'Cancel'],
+    });
+    if (choice !== 0) return false;
+  }
+  for (const s of sessions) {
+    try {
+      await call('pty.kill', { id: String(s.id) }, { timeout: 15000 });
+    } catch (err) {
+      if (!goneError(err)) throw err;
+    }
+  }
+  await call('workspace.forget', { ws: id }, { timeout: 15000 });
+  return true;
 }
 
 /* ------------------------------------------------------------------ remote folder picker */
