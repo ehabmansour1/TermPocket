@@ -1,0 +1,137 @@
+name: Screenshots
+
+# Fresh README screenshots of the desktop workbench and the phone app, taken on the runner with headless
+# Google Chrome (playwright-core, no browser download) from the real web UI served by the real engine:
+# tp-svc + termpocket-ptyd (debug builds) and the engine (agent/src/index.js --managed) in demo mode
+# (TERMPOCKET_DEMO=1, host "DEV-PC") on a random port, sample repositories under a neutral folder
+# (C:\dev on Windows, /opt/dev on Linux). See tools/screenshots/take-screenshots.mjs.
+#
+# Run it from the Actions tab ("Run workflow"). The images (each < 250 KB, PNG or JPEG) are the artifact
+# "screenshots": desktop/ and phone/, to copy into docs/images/. Nothing is committed. The engine and
+# tp-svc logs and screenshots-results.json are the artifact "screenshots-logs".
+#
+# windows-latest is the default: the app ships for Windows and macOS, and tp-svc / termpocket-ptyd are
+# tested there (desktop.yml "services" job); ubuntu-latest works only as far as their Linux fallbacks do.
+# desktop-release.yml (or any workflow) can also call this one (workflow_call).
+
+on:
+  # Also when the screenshot script or this workflow changes on the desktop branch ("Run workflow"
+  # needs the workflow on the default branch, which does not have it yet).
+  push:
+    branches: [desktop]
+    paths: ['tools/screenshots/**', '.github/workflows/screenshots.yml']
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner'
+        type: choice
+        options: [windows-latest, ubuntu-latest]
+        default: windows-latest
+      only:
+        description: 'Only these shots (comma-separated, e.g. welcome,editor,phone-pairing; empty = all)'
+        required: false
+        default: ''
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        default: windows-latest
+      only:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  screenshots:
+    name: README screenshots (${{ inputs.runner || 'windows-latest' }})
+    runs-on: ${{ inputs.runner || 'windows-latest' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            agent/package-lock.json
+            e2e/package-lock.json
+
+      - name: npm ci - agent (postinstall vendors xterm.js and Monaco into web/vendor)
+        working-directory: agent
+        run: npm ci --no-audit --no-fund
+
+      - name: npm ci - e2e (playwright-core never downloads a browser)
+        working-directory: e2e
+        run: npm ci --no-audit --no-fund
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: screenshots-${{ runner.os }}
+
+      # Debug builds, as the services conformance job uses (no Tauri, no LTO; ptyd keeps panic=unwind).
+      - name: Build tp-svc and termpocket-ptyd (debug)
+        shell: bash
+        run: |
+          cargo build -p tp-services --bin tp-svc
+          cargo build -p termpocket-ptyd
+
+      - name: Linux - Arabic-capable fonts and the demo folder
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends fonts-noto-core fonts-dejavu-core
+          sudo mkdir -p /opt/dev
+          sudo chown "$(id -u):$(id -g)" /opt/dev
+
+      - name: Google Chrome
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ls "/c/Program Files/Google/Chrome/Application/chrome.exe"
+          else
+            google-chrome --version
+          fi
+
+      - name: Stage the workbench (apps/desktop/dist)
+        run: node apps/desktop/scripts/stage-web.mjs
+
+      - name: Take the screenshots
+        shell: bash
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
+          args=(--svc "target/debug/tp-svc$exe" --ptyd "target/debug/termpocket-ptyd$exe" --out docs/images --logs "$RUNNER_TEMP/screenshot-logs")
+          [ -n "$ONLY" ] && args+=(--only "$ONLY")
+          node tools/screenshots/take-screenshots.mjs "${args[@]}"
+
+      - name: Upload the screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: |
+            docs/images/desktop/
+            docs/images/phone/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-logs
+          path: ${{ runner.temp }}/screenshot-logs
+          if-no-files-found: ignore
+          retention-days: 7
