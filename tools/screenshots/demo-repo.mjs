@@ -235,12 +235,13 @@ export function buildDemoRepos({ parent, gitEnv, sessionSource, tmpDir = os.tmpd
   const g = (args, who, when) => gitIn(ws, gitEnv, args, { who, when });
 
   // 1. The sample project: one commit plus work in progress (demo-workspace.mjs). Its first commit
-  //    gets a recent date and our author; the work in progress waits in a stash meanwhile.
+  //    gets a recent date and our author (--amend --only: a plain --amend would also commit the
+  //    staged routes.ts); the work in progress waits in a stash meanwhile.
   writeDemoWorkspace(ws);
   g(['config', 'user.name', AUTHORS.you[0]], 'you', at(0));
   g(['config', 'user.email', AUTHORS.you[1]], 'you', at(0));
   const first = new Date(at(6 * DAY)).toISOString();
-  g(['commit', '-q', '--amend', '--no-edit', `--author=${AUTHORS.maya[0]} <${AUTHORS.maya[1]}>`, `--date=${first}`], 'maya', at(6 * DAY));
+  g(['commit', '-q', '--amend', '--only', '--no-edit', `--author=${AUTHORS.maya[0]} <${AUTHORS.maya[1]}>`, `--date=${first}`], 'maya', at(6 * DAY));
   g(['stash', 'push', '-q', '--include-untracked', '-m', 'rate limiter (work in progress)'], 'you', at(0));
 
   const commit = (files, message, who, when) => {
