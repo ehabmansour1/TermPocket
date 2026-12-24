@@ -21,6 +21,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -961,11 +962,15 @@ impl PtyFacade {
     }
 
     /// Forwards `m` as the mirror's window in the background (errors are only logged).
+    /// Input and size calls go out now, in the order the window sent them (bus.call sends on its
+    /// first poll, as gate::run does): spawned first, a window's keystrokes could reach the
+    /// terminal out of order. Only the wait for the reply runs on its own task. `pty.kill` stays
+    /// wholly on a task (its reply removes the session from the cache).
     fn forward_later(&self, m: &'static str, p: Value, id: &str, learn: bool) {
         let me = self.me.clone();
         let caller = self.mirror_caller(id);
         let id = id.to_string();
-        self.spawn(async move {
+        let mut fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
             let Some(me) = me.upgrade() else {
                 return;
             };
@@ -979,6 +984,14 @@ impl PtyFacade {
                 }
             }
         });
+        if m == "pty.kill" {
+            self.spawn(fut);
+            return;
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        if fut.as_mut().poll(&mut cx).is_pending() {
+            self.spawn(fut);
+        }
     }
 
     /// `mirror.input`: `pty.input` as the window.
@@ -1540,6 +1553,40 @@ mod tests {
                 "{text}"
             );
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// A window's keystrokes (mirror.input) reach tp-services in the order it typed them: each used
+    /// to be spawned on its own task first, so a multi-thread runtime could reorder them.
+    #[test]
+    fn window_input_keeps_its_order() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+            let bus = Arc::new(FakeBus {
+                up: AtomicBool::new(true),
+                calls: Arc::clone(&calls),
+                sent: Arc::new(Mutex::new(Vec::new())),
+            });
+            let f = PtyFacade::new(Some(bus), quiet(), None);
+            f.on_svc_connected();
+            let typed: Vec<String> = (0..300).map(|i| format!("k{i}")).collect();
+            for d in &typed {
+                assert!(f.input("t0", Some(&json!(d))).is_ok());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let got: Vec<String> = calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _, _)| m == "pty.input")
+                .map(|(_, p, _)| p["d"].as_str().unwrap_or_default().to_string())
+                .collect();
+            assert_eq!(got, typed);
         });
     }
 }
