@@ -5,10 +5,23 @@
 // features):
 //   * desktop layout: the workbench runs on the workspace source (backend.js) for the folder kept in
 //     localStorage['termpocket.code.ws.<machineId>'], with Open Folder (remote picker) and Recent;
-//     localStorage['termpocket.code.source'] = 'vscode' keeps the VS Code window source instead;
+//     localStorage['termpocket.code.mode.<machineId>'] = 'vscode' keeps the VS Code window source
+//     instead ('mirror', the default: the folders). The title bar's switcher lists the PC's folders
+//     (each with an X: remove it and end its terminals, folders.js endFolder), Open Folder… and the
+//     VS Code windows;
 //   * phone layout (this classic view): the window picker also lists the PC's folders; a folder is
-//     the pseudo window 'ws:<ws>', which conn.vsc routes to the native fs.* methods (conn.js). Only
-//     Files and search are shown for it, and files open in the phone editor (safe save, baseHash).
+//     the pseudo window 'ws:<ws>', which conn.vsc routes to the native fs.* methods (conn.js). Files,
+//     search and its open editors (Tabs, from the folder's shared state) are shown for it, and files
+//     open in the phone editor (safe save, baseHash).
+//
+// Mirror (the PC advertises `wsFocus`, PROTOCOL §10.7): the PC keeps one focus, "the folder everyone
+// works in". In mirror mode both views show it (workspace.focused on every connect, features.changed
+// and show; the workspace.focus event, debounced), and a folder the user chooses here is published
+// with workspace.focus {ws, origin} so the PC app and the Mac app follow. Events this client caused
+// (by.origin = originId(), or a rev not newer than the last one applied or produced) are ignored. A
+// follow waits while the workbench is in use (input in the last 3 s, a dialog or quick pick open),
+// backs up unsaved editors first (hot exit) and asks [Switch] [Stay] only when that fails; a hidden
+// Code tab switches when it is shown again; the phone never switches under an open editor.
 
 import {
   h, btn, iconBtn, toast, toastError, actionSheet, sheet, promptDialog, confirmDialog, setChildren,
@@ -17,10 +30,12 @@ import {
 } from './ui.js';
 import { icon } from './icons.js';
 import { openEditor } from './editor.js';
-import { isWsWindow } from './conn.js';
+import { isWsWindow, originId } from './conn.js';
 import { deviceName } from './device.js';
 import { createWorkspaceSource } from './wb/backend.js';
-import { pickRemoteFolder, openWorkspace, loadRecent, noFolderViews, cloneRepository, folderName } from './wb/folders.js';
+import {
+  pickRemoteFolder, openWorkspace, loadRecent, noFolderViews, cloneRepository, folderName, endFolder,
+} from './wb/folders.js';
 import {
   newRepository, publishRepository, addGitHubToken, removeGitHubToken, desktopRepoUi, remoteParentPicker,
   startTerminal, isGitHubUrl, repoSupported,
@@ -30,8 +45,18 @@ import { createDeck } from './deck.js';
 import { isDesktop, onLayoutChange } from './layout.js';
 
 const PANEL_VIEWS = ['tabs', 'problems', 'commands'];
-const SOURCE_PREF = 'termpocket.code.source'; // 'vscode' → the workbench keeps the VS Code window source
-const WS_PREF = 'termpocket.code.ws.';        // + machineId → the folder the workbench shows
+// Older builds: 'vscode' → the VS Code window source. Still written for them; read only while this
+// PC has no mode of its own (MODE_PREF), i.e. by a PC without `wsFocus` before any choice here.
+const SOURCE_PREF = 'termpocket.code.source';
+const WS_PREF = 'termpocket.code.ws.';        // + machineId → the folder the workbench shows (the last mirrored one)
+const MODE_PREF = 'termpocket.code.mode.';    // + machineId → 'mirror' (default) | 'vscode'
+const WS_RE = /^[0-9a-f]{16}$/;
+const FOLLOW_DEBOUNCE_MS = 1000; // workspace.focus events: the newest of a burst wins
+const FOLLOW_IDLE_MS = 3000;     // a follow waits until the workbench had no input for this long
+const FEATURES_GRACE_MS = 2500;  // after a connect, the PC's file services announce themselves this soon
+const FEATURES_WAIT_MS = 8000;   // … and the first connect is waited for at most this long
+const FOLDER_SUBS = ['files', 'tabs']; // a folder on the phone: Files and its open editors
+const PICK_FOLDERS_MAX = 30;     // folder rows in the workbench's switcher
 
 /** Raw localStorage (these keys are plain strings, shared with other builds of the app). */
 function lsGet(key) { try { return localStorage.getItem(key); } catch { return null; } }
@@ -66,7 +91,46 @@ export function createCodeTab(panel, app) {
   };
   /** … and has Git through them (New Repository, Publish to GitHub). */
   const hasGit = () => hasFolders() && conn.info.features.includes('git');
-  const wsPrefKey = () => `${WS_PREF}${(conn.info && conn.info.machineId) || ''}`;
+  const machineId = () => (conn.info && typeof conn.info.machineId === 'string' && conn.info.machineId) || '';
+  const wsPrefKey = () => `${WS_PREF}${machineId()}`;
+  /** … and keeps the machine's focus (the mirror, PROTOCOL §10.7). */
+  const hasFocus = () => hasFolders() && conn.has('wsFocus');
+  /**
+   * This device's choice for the PC: 'mirror' (the folders, the default) or 'vscode' (a VS Code
+   * window); null before the first auth (the machine is not known yet). A PC without a choice made
+   * here keeps the one of older builds (SOURCE_PREF) until the migration (migrateMode) sets one.
+   */
+  function codeMode() {
+    const id = machineId();
+    if (!id) return null;
+    const m = lsGet(`${MODE_PREF}${id}`);
+    if (m === 'mirror' || m === 'vscode') return m;
+    return lsGet(SOURCE_PREF) === 'vscode' ? 'vscode' : 'mirror';
+  }
+  function setMode(m) {
+    const id = machineId();
+    if (id) lsSet(`${MODE_PREF}${id}`, m === 'vscode' ? 'vscode' : 'mirror');
+  }
+  /** The Code tab shows the PC's focus (and publishes this device's folder choices). */
+  const mirrorOn = () => hasFocus() && codeMode() === 'mirror';
+  const validWs = (ws) => (typeof ws === 'string' && WS_RE.test(ws) ? ws : null);
+  let readyAt = conn.online ? Date.now() : 0; // the last connect (features of the file services follow it)
+  // The mirror (the PC's focus): the newest rev applied or produced here, its folder and device.
+  let focusRev = 0;
+  let focusWs = null;
+  let focusBy = '';
+  let focusLoad = null;      // workspace.focused in flight
+  let focusFetched = false;  // … answered once
+  let focusEvent = null;     // the newest workspace.focus event of a burst (debounced)
+  let focusEventTimer = 0;
+  // A follow waiting for its view: {ws} (null ws: {removed} was removed), or undefined.
+  let wbFollow;
+  let wbFollowTimer = 0;
+  let followAsk = null;       // the follow being asked about (backup, then [Switch] [Stay]): {w, target, close}
+  let classicFollow;
+  let classicFollowTimer = 0;
+  let migrationNote = false;  // the one-time notice of migrateMode, not shown yet
+  let phoneEditor = null;     // the phone editor opened last (a follow waits until it is closed)
   let recentFolders = null; // workspace.recent, for the classic view's picker
   let windowId = null;
   let sub = store.get('codeSub', 'files');
@@ -164,17 +228,61 @@ export function createCodeTab(panel, app) {
 
   let wbKind = null; // the source the workbench was built with: 'workspace' | 'vscode'
   let wbWs = null;   // its folder (workspace source), or null
-  const wantWorkspaceSource = () => hasFolders() && lsGet(SOURCE_PREF) !== 'vscode';
+  let wbPrefMoved = false; // the stored folder changed while the workbench was being built
+  const wantWorkspaceSource = () => hasFolders() && codeMode() !== 'vscode';
+
+  // Input in the workbench (capture phase: keys typed into a terminal count too): a follow waits.
+  let wbInputAt = 0;
+  for (const type of ['keydown', 'pointerdown', 'wheel']) {
+    wbHost.addEventListener(type, () => { wbInputAt = Date.now(); }, { capture: true, passive: true });
+  }
+  /** The user is working in the workbench: typed or clicked lately, or a dialog / quick pick is open. */
+  const wbBusy = () => Date.now() - wbInputAt < FOLLOW_IDLE_MS || !!wbHost.querySelector('.wb-dialog, .wb-qi');
+
+  /**
+   * Resolves once the PC's features are known: it can open folders, or the file services did not
+   * announce themselves within FEATURES_GRACE_MS of the connect (a PC without them), or there was
+   * no connection for FEATURES_WAIT_MS. Then the VS Code source is never built for a moment first.
+   */
+  function featuresKnown() {
+    const started = Date.now();
+    const known = () => hasFolders()
+      || (!!conn.info && readyAt > 0 && Date.now() - readyAt >= FEATURES_GRACE_MS)
+      || Date.now() - started >= FEATURES_WAIT_MS;
+    if (known()) return Promise.resolve();
+    return new Promise((resolve) => {
+      let off = () => {};
+      const timer = setInterval(() => { if (known()) finish(); }, 200);
+      function finish() { clearInterval(timer); off(); resolve(); }
+      off = conn.on('features.changed', () => { if (known()) finish(); });
+    });
+  }
+
+  /** A VS Code window's key, as the VS Code source keeps it (store 'wb.windowKey', source-vscode.js). */
+  const vscodeWindowKey = (w) => String((w && ((w.folders && w.folders[0]) || w.name || w.windowId)) || '').toLowerCase();
 
   /**
    * The workbench's source: the workspace source (with the stored folder, or without one) when the
-   * PC can open folders and the user did not choose VS Code; else the VS Code window source.
+   * PC can open folders and the user did not choose VS Code; else the VS Code window source. Both
+   * get the switcher of the title bar (chooseWbPlace): folders, Open Folder… and VS Code windows.
    */
-  async function wbSource() {
-    if (!wantWorkspaceSource()) return { kind: 'vscode', ws: null, opts: {} };
+  async function wbSource(vscodeMod) {
+    if (!wantWorkspaceSource()) {
+      const source = (host) => {
+        const s = vscodeMod.createVscodeSource(host);
+        // A PC without folders keeps the source's own switcher: the window changes in place (no
+        // rebuild, and no 'vscode' choice written for the other PCs of this device).
+        const own = s.switchWindow;
+        s.switchWindow = () => Promise.resolve()
+          .then(() => (hasFolders() || typeof own !== 'function' ? chooseWbPlace() : own()))
+          .catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
+        return s;
+      };
+      return { kind: 'vscode', ws: null, opts: { source } };
+    }
     const key = wsPrefKey();
     let ws = lsGet(key);
-    if (ws && !/^[0-9a-f]{16}$/.test(ws)) { lsSet(key, null); ws = null; } // not a folder id
+    if (ws && !WS_RE.test(ws)) { lsSet(key, null); ws = null; } // not a folder id
     let info = null;
     if (ws) {
       try {
@@ -182,7 +290,10 @@ export function createCodeTab(panel, app) {
         if (!info || typeof info !== 'object' || (info.ws || info.id) !== ws) info = null;
       } catch (err) {
         // Forgotten on the PC (or refused): drop the choice, else every reconnect would rebuild.
-        if (err && (err.code === 'E_NOWS' || err.code === 'E_BADPARAM')) lsSet(key, null);
+        if (err && (err.code === 'E_NOWS' || err.code === 'E_BADPARAM')) {
+          lsSet(key, null);
+          if (focusWs === ws) focusWs = null;
+        }
         console.warn('[termpocket] workspace.info failed', err && err.message);
         info = null;
       }
@@ -192,10 +303,11 @@ export function createCodeTab(panel, app) {
       info,
       device: app.deviceName,
       onOpenFolder: () => app.openFolder(),
+      switcher: { pick: () => chooseWbPlace() },
       views: info ? [] : noFolderViews({
         openFolder: () => app.openFolder(),
         recent: () => loadRecent(conn),
-        openRecent: (id) => switchWbFolder(id),
+        openRecent: (id) => chooseWbFolder(id),
         clone: () => app.clone(),
         newRepo: () => app.newRepo(),
         useVscode: () => useVscodeSource(),
@@ -227,11 +339,7 @@ export function createCodeTab(panel, app) {
       reg('termpocket.openThroughVscode', 'Open through a VS Code Window...', () => useVscodeSource(), { category: 'File' });
       if (wbWs) reg('workbench.action.closeFolder', 'Close Folder', () => switchWbFolder(null), { category: 'File' });
     } else {
-      reg('termpocket.useWorkspaceSource', 'Back to This PC (Folders and Terminals)', async () => {
-        if (!(await mayLeaveWb())) return;
-        lsSet(SOURCE_PREF, null);
-        await rebuildWb();
-      }, { category: 'File' });
+      reg('termpocket.useWorkspaceSource', 'Back to This PC (Folders and Terminals)', () => backToMirror(), { category: 'File' });
     }
   }
 
@@ -282,20 +390,205 @@ export function createCodeTab(panel, app) {
     if (visible && wbActive()) showWb();
   }
 
-  /** Show folder `ws` (null: no folder) in the workbench. */
-  async function switchWbFolder(ws) {
-    if (!(await mayLeaveWb())) return;
-    const prev = wbWs;
-    lsSet(wsPrefKey(), ws || null);
-    await rebuildWb();
-    // Stop the previous folder's events for this device (the room membership of this socket).
-    if (prev && prev !== ws && conn.online) conn.request('workspace.close', { ws: prev }).catch(() => {});
+  /**
+   * Stop folder `ws`'s events for this device (the room membership of this socket), unless the
+   * other view of the Code tab still shows it.
+   */
+  function leaveRoom(ws) {
+    if (!ws || !conn.online) return;
+    if (wb && wbKind === 'workspace' && wbWs === ws) return;
+    if (windowId === `ws:${ws}`) return;
+    conn.request('workspace.close', { ws }).catch(() => {});
   }
 
+  /**
+   * Show folder `ws` (null: no folder) in the workbench, on this device only (Close Folder, a folder
+   * that was removed). → false when the user kept unsaved changes instead.
+   */
+  async function switchWbFolder(ws) {
+    if (!(await mayLeaveWb())) return false;
+    const prev = wbKind === 'workspace' ? wbWs : null;
+    lsSet(wsPrefKey(), ws || null);
+    wbFollow = undefined;
+    await rebuildWb();
+    if (prev && prev !== ws) leaveRoom(prev);
+    return true;
+  }
+
+  /**
+   * A folder the user chose in the workbench (the switcher, Open Folder, Recent, New Repository):
+   * shown here (the mirror again, after a VS Code window) and published as the PC's focus, so the
+   * PC app and the Mac app follow. → false when the user kept unsaved changes instead.
+   */
+  async function chooseWbFolder(ws) {
+    const id = validWs(ws);
+    if (!id) return false;
+    const same = !!wb && wbKind === 'workspace' && wbWs === id;
+    if (!same && !(await mayLeaveWb())) return false;
+    setMode('mirror');
+    lsSet(SOURCE_PREF, null);
+    publishFocus(id);
+    classicFollow = { ws: id }; // the classic view (phone layout) of this device shows it too
+    runClassicFollow();
+    if (same) return true;
+    const prev = wbKind === 'workspace' ? wbWs : null;
+    lsSet(wsPrefKey(), id);
+    wbFollow = undefined;
+    await rebuildWb();
+    if (prev && prev !== id) leaveRoom(prev);
+    return true;
+  }
+
+  /**
+   * This device chose VS Code: mode vscode (the mirror stays off here until a folder is chosen), the
+   * workbench is rebuilt on the VS Code source and the classic view leaves its folder.
+   */
+  async function switchToVscode() {
+    const prev = wbKind === 'workspace' ? wbWs : null;
+    if (hasFolders()) setMode('vscode');
+    lsSet(SOURCE_PREF, 'vscode');
+    wbFollow = undefined;
+    classicFollow = undefined;
+    await rebuildWb();
+    if (isWsWindow(windowId)) autoPickWindow(vs.windows);
+    if (prev) leaveRoom(prev);
+  }
+
+  /** The VS Code window source (Open through a VS Code Window…, "Keep VS Code windows"). */
   async function useVscodeSource() {
     if (!(await mayLeaveWb())) return;
-    lsSet(SOURCE_PREF, 'vscode');
+    await switchToVscode();
+  }
+
+  /** A VS Code window chosen in the switcher. */
+  async function chooseWbWindow(id) {
+    const win = vs.get(id);
+    if (!win) return;
+    if (wb && wbKind === 'vscode' && wb.windowId === id) return;
+    if (!(await mayLeaveWb())) return;
+    store.set('wb.windowKey', vscodeWindowKey(win)); // the VS Code source opens on it
+    await switchToVscode();
+  }
+
+  /** Back to This PC: the mirror again, on the PC's focus when there is one. */
+  async function backToMirror() {
+    if (!(await mayLeaveWb())) return;
+    setMode('mirror');
+    lsSet(SOURCE_PREF, null);
+    if (hasFocus()) {
+      await withTimeout(refreshFocus(), 5000).catch(() => null);
+      if (focusWs) {
+        lsSet(wsPrefKey(), focusWs);
+        classicFollow = { ws: focusWs }; // the classic view (phone layout) of this device too
+        runClassicFollow();
+      }
+    }
+    wbFollow = undefined;
     await rebuildWb();
+  }
+
+  /**
+   * The title bar's switcher (Switch Folder or Window): the PC's folders (the current one marked, a
+   * missing one disabled; each with an X that removes it and ends its terminals), Open Folder…, and
+   * the VS Code windows. A folder brings the mirror back, a VS Code window turns it off here.
+   */
+  async function chooseWbPlace() {
+    const w = wb;
+    if (!w) return;
+    const folders = hasFolders();
+    const wins = vs.windows;
+    if (!folders && !wins.length) {
+      w.notify('No VS Code window is connected. Open VS Code with the TermPocket extension on the PC.', { severity: 'info' });
+      vs.refresh();
+      return;
+    }
+    const pc = app.machineName();
+    const curWs = wbKind === 'workspace' ? wbWs : null;
+    const curWin = wbKind === 'vscode' ? w.windowId : null;
+    let list = folders ? recentFolders : [];
+    let listError = '';
+    let removedCurrent = false;
+    let ctl = null;
+    const picks = new Map(); // item value (a string: the pick keeps its focused row across updates) → what it opens
+    const valueOf = (key, v) => { picks.set(key, v); return key; };
+    const gone = new Set(); // folders removed with their X while the pick is open
+
+    const removeFolder = async (ws, name) => {
+      const removed = await endFolder({ call: (m, p, o) => conn.request(m, p, o), ws, name, dialog: (o) => w.dialog(o) });
+      if (!removed) return false;
+      gone.add(ws); // also when an older answer of workspace.recent comes in after this
+      list = (list || []).filter((e) => e.ws !== ws);
+      recentFolders = null;
+      if (lsGet(wsPrefKey()) === ws) lsSet(wsPrefKey(), null);
+      if (store.get('codeWindow', '') === `ws:${ws}`) store.set('codeWindow', '');
+      if (windowId === `ws:${ws}`) selectWindow(null, { auto: true }); // the classic view behind the workbench
+      if (ws === curWs) removedCurrent = true; // shown: no folder once the pick is closed
+      return true;
+    };
+    const folderItem = (e) => {
+      const root = (Array.isArray(e.roots) && e.roots[0]) || '';
+      const name = String(e.name || folderName(root) || e.ws);
+      const current = e.ws === curWs;
+      return {
+        label: name,
+        description: [current ? 'current' : '', e.missing ? '(missing)' : ''].filter(Boolean).join(' · '),
+        detail: root || undefined,
+        icon: current ? 'check' : 'folder',
+        disabled: !!e.missing,
+        value: valueOf(`f:${e.ws}`, { kind: 'folder', ws: e.ws, name, path: root, missing: !!e.missing }),
+        buttons: [{ icon: 'close', tooltip: 'Remove and end its terminals', run: () => removeFolder(e.ws, name) }],
+      };
+    };
+    const build = () => {
+      picks.clear();
+      const items = [];
+      if (folders) {
+        items.push({ type: 'separator', label: `Folders on ${pc}` });
+        if (list === null) {
+          items.push({
+            label: listError || (conn.online ? 'Loading the folders of the PC…' : 'Offline: the folders of the PC cannot be listed'),
+            icon: listError ? 'warning' : 'loading', disabled: true, value: valueOf('none', { kind: 'none' }),
+          });
+        } else {
+          for (const e of list.filter((x) => !gone.has(x.ws)).slice(0, PICK_FOLDERS_MAX)) items.push(folderItem(e));
+        }
+        items.push({ label: 'Open Folder…', icon: 'folder-opened', value: valueOf('open', { kind: 'open' }) });
+      }
+      if (wins.length) {
+        items.push({ type: 'separator', label: 'VS Code windows' });
+        for (const win of wins) {
+          items.push({
+            label: vs.label(win),
+            description: win.windowId === curWin ? 'current window' : (win.focused ? 'focused on the PC' : ''),
+            detail: (win.folders || []).join('  ·  ') || `VS Code ${win.vscodeVersion || ''}`,
+            icon: win.windowId === curWin ? 'check' : 'window',
+            value: valueOf(`w:${win.windowId}`, { kind: 'window', windowId: win.windowId }),
+          });
+        }
+      }
+      return items;
+    };
+    let listSettled = false;
+    const picked = w.quickPick(build(), {
+      placeholder: folders ? 'Switch to a folder of the PC or a VS Code window (type to filter)' : 'Select a VS Code window to switch to',
+      matchOnDescription: true,
+      onOpen: (c) => { ctl = c; if (listSettled) c.setItems(build()); },
+    });
+    if (folders && conn.online) {
+      withTimeout(loadRecent(conn, 50), 8000).then((l) => { list = l; recentFolders = l; }, (err) => {
+        if (list === null) listError = `Could not list the folders of the PC: ${err && err.message ? err.message : String(err)}`;
+      }).finally(() => { listSettled = true; if (ctl && !ctl.closed) ctl.setItems(build()); });
+    }
+
+    const it = await picked;
+    const v = it && typeof it.value === 'string' ? picks.get(it.value) || null : null;
+    // Another folder or a VS Code window also replaces a removed current folder.
+    if (v && v.kind === 'folder' && !v.missing) { await chooseWbFolder(v.ws); return; }
+    if (v && v.kind === 'window') { await chooseWbWindow(v.windowId); return; }
+    if (v && v.kind === 'open') await app.openFolder();
+    // The folder shown was removed (its X) and nothing else was opened: no folder.
+    if (removedCurrent && wb && wbKind === 'workspace' && wbWs === curWs) await switchWbFolder(null);
+    if (v && v.kind === 'folder' && v.missing) wbNotify(`${v.path || v.name || 'That folder'} no longer exists on ${pc}.`, 'warning');
   }
 
   /** Open Folder (workbench): the remote folder picker, then workspace.open. */
@@ -310,9 +603,8 @@ export function createCodeTab(panel, app) {
     if (!path) return;
     const info = await openWorkspace(conn, path);
     if (!info || typeof info.ws !== 'string') throw new Error('The PC did not open that folder.');
-    if (wbKind === 'workspace' && wbWs === info.ws) return; // already shown
-    lsSet(SOURCE_PREF, null);
-    await switchWbFolder(info.ws);
+    recentFolders = null;
+    await chooseWbFolder(info.ws); // already shown: only published
   }
 
   /** Clone Repository (workbench): URL, parent folder of the PC, then git clone in a terminal. */
@@ -350,7 +642,7 @@ export function createCodeTab(panel, app) {
       conn,
       ui: desktopRepoUi(w),
       pickParent: remoteParentPicker({ conn, quickPick: (items, o) => w.quickPick(items, o), notify: (m, o) => w.notify(m, o) }),
-      open: async ({ ws }) => { lsSet(SOURCE_PREF, null); await switchWbFolder(ws); },
+      open: async ({ ws }) => { recentFolders = null; await chooseWbFolder(ws); },
       openTerminal: (cmd, o) => wbTerminal(w, cmd, o),
       openUrl: openGitHubUrl,
     });
@@ -367,20 +659,29 @@ export function createCodeTab(panel, app) {
     });
   }
 
+  /** Unsaved editors of workbench `w` (0 when it cannot tell). */
+  function dirtyCount(w) {
+    try { return w && w.editors && typeof w.editors.dirtyCount === 'function' ? w.editors.dirtyCount() : 0; } catch { return 0; }
+  }
+
   /**
-   * The PC's features or the stored folder changed: rebuild the workbench when folders became
-   * available, or its folder is not the stored one (a failed workspace.info is retried on the next
-   * connect). Losing the file services keeps the workbench as it is: they usually come back (a
-   * restart of the service), and its calls fail with E_NOSVC meanwhile.
+   * The PC's features, this device's mode or the stored folder changed: rebuild the workbench when
+   * folders became available, the mode asks for the other source, or its folder is not the stored
+   * one (a failed workspace.info is retried on the next connect). Losing the file services keeps the
+   * workbench as it is: they usually come back (a restart of the service), and its calls fail with
+   * E_NOSVC meanwhile. A hidden workbench is checked when it is shown again.
+   * → true when a rebuild started (it shows the new workbench itself).
    */
   function recheckWb() {
-    if (!wb || !wantWorkspaceSource()) return;
-    const ws = lsGet(wsPrefKey()) || null;
-    if (wbKind === 'workspace' && ws === wbWs) return;
-    let dirty = 0;
-    try { dirty = wb.editors && typeof wb.editors.dirtyCount === 'function' ? wb.editors.dirtyCount() : 0; } catch { dirty = 0; }
-    if (dirty) return; // never drop unsaved edits behind the user's back; checked again on the next change
+    if (!wb || !visible) return false;
+    if (wantWorkspaceSource()) {
+      if (wbKind === 'workspace' && validWs(lsGet(wsPrefKey())) === wbWs) return false;
+    } else if (wbKind === 'vscode' || codeMode() !== 'vscode') {
+      return false; // only this device's choice leaves the folders
+    }
+    if (dirtyCount(wb)) return false; // never drop unsaved edits behind the user's back; checked again on the next change
     rebuildWb();
+    return true;
   }
 
   function ensureWb() {
@@ -388,22 +689,37 @@ export function createCodeTab(panel, app) {
     if (!wbLoading) {
       const loading = (async () => {
         if (!(await monacoInstalled())) throw new Error('web/vendor/monaco is missing (run npm install in agent/)');
-        const mod = await import('./wb/shell.js');
-        const src = await wbSource();
+        const [mod, vscodeMod] = await Promise.all([import('./wb/shell.js'), import('./wb/source-vscode.js')]);
+        if (!hasFolders()) {
+          // The PC's file services may still announce themselves: never the VS Code source first.
+          if (!wbHost.firstChild) setChildren(wbHost, spinner('Connecting to the PC…'));
+          await featuresKnown();
+        }
+        migrateMode();
+        // The mirror: the PC's focus first, so the first build already shows its folder.
+        if (mirrorOn() && !focusFetched) await withTimeout(refreshFocus(), 4000).catch(() => null);
+        if (wbLoading !== loading) return wb; // replaced meanwhile (rebuildWb)
+        wbPrefMoved = false;
+        const src = await wbSource(vscodeMod);
         if (wbLoading !== loading) return wb; // replaced meanwhile (rebuildWb)
         wb = mod.createWorkbench(wbHost, app, src.opts);
         wbKind = src.kind;
         wbWs = src.ws;
         registerFolderCommands(wb);
-        // The file services were announced while this was loading (ready / features.changed found
-        // no workbench to rebuild then): switch to the workspace source now.
-        if (wbKind === 'vscode' && wantWorkspaceSource()) setTimeout(() => recheckWb(), 0);
+        // The file services were announced (ready / features.changed found no workbench to rebuild
+        // then), or the mirror moved the stored folder, while this was loading: check again now.
+        if ((wbKind === 'vscode' && wantWorkspaceSource()) || wbPrefMoved) {
+          wbPrefMoved = false;
+          setTimeout(() => recheckWb(), 0);
+        }
+        setTimeout(() => showMigrationNote(), 0);
         return wb;
       })().catch((err) => {
         console.warn('[termpocket] desktop workbench unavailable, using the classic Code view:', err && err.message);
         if (wbLoading !== loading) return null; // a rebuild replaced this attempt
         wbUnavailable = true;
         wbLoading = null;
+        if (!wb) wbHost.replaceChildren();
         applyWbMode();
         if (isDesktop()) ensureDeck();
         renderContent();
@@ -417,6 +733,236 @@ export function createCodeTab(panel, app) {
   function showWb() {
     ensureWb().then((w) => { if (w && visible && wbActive()) w.show(); });
   }
+
+  /* ------------------------------------------------------------ mirror (PROTOCOL §10.7 focus) */
+
+  /** workspace.focused, applied like an event (concurrent callers share it). → the Focus or null. */
+  function refreshFocus() {
+    if (!hasFocus() || !conn.online) return Promise.resolve(null);
+    if (!focusLoad) {
+      focusLoad = conn.request('workspace.focused', {}, { timeout: 15000 }).then((f) => {
+        focusFetched = true;
+        applyFocus(f);
+        return f && typeof f === 'object' ? f : null;
+      }, (err) => {
+        console.warn('[termpocket] workspace.focused failed', err && err.message);
+        return null;
+      }).finally(() => { focusLoad = null; });
+    }
+    return focusLoad;
+  }
+
+  /**
+   * A Focus of the PC (workspace.focused, or the workspace.focus event): followed when it is newer
+   * than the last one applied or produced here. null (no focus yet) keeps the stored folder; a
+   * focus whose ws became null (that folder was removed) closes it where it is shown.
+   */
+  function applyFocus(f) {
+    if (!f || typeof f !== 'object') return;
+    const rev = Number(f.rev) || 0;
+    if (rev <= focusRev) return;
+    const prev = focusWs;
+    focusRev = rev;
+    focusWs = validWs(f.ws);
+    focusBy = f.by && typeof f.by.device === 'string' ? f.by.device : '';
+    if (!mirrorOn()) return;
+    if (focusWs) followAll({ ws: focusWs });
+    else if (prev) followAll({ ws: null, removed: prev });
+  }
+
+  /** workspace.focus: this client's own (by.origin, or not newer) is ignored; the newest of a burst wins. */
+  function onFocusEvent(p) {
+    if (!p || typeof p !== 'object') return;
+    const rev = Number(p.rev) || 0;
+    if (rev <= focusRev) return;
+    if (p.by && typeof p.by.origin === 'string' && p.by.origin === originId()) {
+      focusRev = rev;
+      focusWs = validWs(p.ws);
+      return;
+    }
+    if (!focusEvent || rev > (Number(focusEvent.rev) || 0)) focusEvent = p;
+    clearTimeout(focusEventTimer);
+    focusEventTimer = setTimeout(() => {
+      const f = focusEvent;
+      focusEvent = null;
+      applyFocus(f);
+    }, FOLLOW_DEBOUNCE_MS);
+  }
+
+  /** This device chose folder `ws`: it becomes the PC's focus (the PC app and the Mac app follow). */
+  function publishFocus(ws) {
+    clearTimeout(focusEventTimer); // a follow still waiting is older than this choice
+    focusEvent = null;
+    wbFollow = undefined;
+    classicFollow = undefined;
+    endFollowAsk();
+    if (!hasFocus() || !conn.online || !validWs(ws)) return;
+    conn.request('workspace.focus', { ws, origin: originId() }, { timeout: 15000 }).then((f) => {
+      const rev = f && typeof f === 'object' ? Number(f.rev) || 0 : 0;
+      if (rev > 0 && rev >= focusRev) { focusRev = rev; focusWs = validWs(f.ws); }
+    }, (err) => console.warn('[termpocket] workspace.focus failed', err && err.message));
+  }
+
+  /** The mirror moved to `t.ws` (null: `t.removed` was removed): both views follow, each when it may. */
+  function followAll(t) {
+    wbFollow = t;
+    classicFollow = t;
+    runWbFollow();
+    runClassicFollow();
+  }
+
+  /**
+   * Apply the mirror's pending folder (wbFollow) to the workbench when this device allows it: not
+   * while it is hidden (on show), offline (on ready), in use (retried) or asking [Switch] [Stay].
+   * → true when a rebuild started now (it shows the new workbench itself).
+   */
+  function runWbFollow() {
+    clearTimeout(wbFollowTimer);
+    const t = wbFollow;
+    if (t === undefined) return false;
+    if (!mirrorOn()) { wbFollow = undefined; return false; }
+    if (!wb || wbKind !== 'workspace') {
+      // Not built yet (or being built), or on the VS Code source for a moment (the mode changed and
+      // its rebuild comes): the next build of the folders takes the stored folder.
+      if (t.ws || lsGet(wsPrefKey()) === t.removed) {
+        lsSet(wsPrefKey(), t.ws);
+        if (!wb && wbLoading) wbPrefMoved = true;
+      }
+      wbFollow = undefined;
+      return false;
+    }
+    if (t.ws ? t.ws === wbWs : t.removed !== wbWs) {
+      if (t.ws) lsSet(wsPrefKey(), t.ws);
+      wbFollow = undefined;
+      endFollowAsk(); // nothing to ask any more
+      return false;
+    }
+    if (followAsk) {
+      // Still asked about this folder (its backup, then [Switch] [Stay]): the answer decides.
+      if (followAsk.w === wb && followAsk.target.ws === t.ws && followAsk.target.removed === t.removed) return false;
+      endFollowAsk(); // another folder since, or another workbench: asked again
+    }
+    if (!visible || !wbActive() || !conn.online) return false;
+    if (wbBusy()) { wbFollowTimer = setTimeout(runWbFollow, 1000); return false; }
+    if (dirtyCount(wb)) { followDirty(); return false; }
+    switchFollow(t.ws);
+    return true;
+  }
+
+  /** The workbench goes to the mirror's folder (null: no folder); WS_PREF keeps it as the last mirrored. */
+  function switchFollow(ws) {
+    wbFollow = undefined;
+    const prev = wbKind === 'workspace' ? wbWs : null;
+    lsSet(wsPrefKey(), ws || null);
+    rebuildWb().then(() => { if (prev && prev !== ws) leaveRoom(prev); });
+  }
+
+  /** A follow with unsaved editors: backed up on the PC (hot exit) and switched, else [Switch] [Stay]. */
+  async function followDirty() {
+    const w = wb;
+    const target = wbFollow;
+    const ask = { w, target, close: () => {} };
+    followAsk = ask;
+    let ok = false;
+    try { ok = w.can('buffers') && (await w.editors.backupAll({ timeoutMs: 2500 })) === true; } catch { ok = false; }
+    if (followAsk !== ask) return; // another folder (or a choice here) since: that one decides
+    if (w !== wb || wbFollow === undefined) { followAsk = null; return; }
+    if (ok) {
+      followAsk = null;
+      // Backed up. The user may have started working again meanwhile: then it waits until idle.
+      if (wbBusy()) wbFollowTimer = setTimeout(runWbFollow, 1000);
+      else switchFollow(wbFollow.ws);
+      return;
+    }
+    const name = target.ws ? await folderLabel(target.ws) : '';
+    if (followAsk !== ask) return;
+    if (w !== wb || wbFollow === undefined) { followAsk = null; return; } // chosen here meanwhile
+    let timer = 0;
+    let note = null;
+    const answer = (go) => {
+      if (followAsk !== ask) return; // superseded (another question, or none any more)
+      followAsk = null;
+      clearTimeout(timer);
+      const t = wbFollow;
+      wbFollow = undefined;
+      if (go && t !== undefined && w === wb) switchFollow(t.ws);
+    };
+    const who = focusBy || 'Another device';
+    const lost = 'Your unsaved changes here could not be backed up on the PC: switching loses them.';
+    note = w.notify(target.ws ? `${who} opened ${name}. ${lost}` : `${who} removed this folder. ${lost}`, {
+      severity: 'warning', timeout: 60000,
+      actions: [{ label: 'Switch', run: () => answer(true) }, { label: 'Stay', run: () => answer(false) }],
+    });
+    ask.close = () => { clearTimeout(timer); try { if (note) note.close(); } catch { /* gone */ } };
+    // Dismissed without an answer: stay (a later folder change asks again).
+    timer = setTimeout(() => { try { note.close(); } catch { /* gone */ } answer(false); }, 61000);
+  }
+
+  /** The question about a follow is over (superseded, or nothing to ask any more): its notice goes. */
+  function endFollowAsk() {
+    const a = followAsk;
+    followAsk = null;
+    if (a) a.close();
+  }
+
+  /** The name of folder `ws` for a notice (workspace.recent). */
+  async function folderLabel(ws) {
+    const find = (list) => (Array.isArray(list) ? list : []).find((e) => e.ws === ws);
+    let e = find(recentFolders);
+    if (!e && conn.online) {
+      try { recentFolders = await withTimeout(loadRecent(conn, 50), 5000); e = find(recentFolders); } catch { /* only a label */ }
+    }
+    return e ? String(e.name || folderName(e.roots && e.roots[0]) || 'a folder') : 'another folder';
+  }
+
+  /**
+   * The classic view follows the mirror, also behind the workbench (then it holds the same folder's
+   * room, and a layout change shows the right folder); never under an open phone editor.
+   */
+  function runClassicFollow() {
+    clearTimeout(classicFollowTimer);
+    const t = classicFollow;
+    if (t === undefined) return;
+    if (!mirrorOn()) { classicFollow = undefined; return; }
+    if (phoneEditor && !phoneEditor.closed) { classicFollowTimer = setTimeout(runClassicFollow, 2000); return; }
+    classicFollow = undefined;
+    if (t.ws) {
+      if (windowId !== `ws:${t.ws}`) selectWindow(`ws:${t.ws}`, { auto: true });
+    } else if (t.removed && windowId === `ws:${t.removed}`) {
+      if (store.get('codeWindow', '') === windowId) store.set('codeWindow', '');
+      selectWindow(null, { auto: true });
+      autoPickWindow(vs.windows);
+    }
+  }
+
+  /**
+   * Once per PC with `wsFocus`: the mode is set. A VS Code choice of an older build (SOURCE_PREF, or a
+   * VS Code window in 'codeWindow') becomes the mirror, with one notice that offers to keep the VS
+   * Code windows. SOURCE_PREF itself stays for the older builds.
+   */
+  function migrateMode() {
+    const id = machineId();
+    if (!id || !hasFocus() || lsGet(`${MODE_PREF}${id}`)) return;
+    const cw = store.get('codeWindow', '');
+    const hadVscode = lsGet(SOURCE_PREF) === 'vscode' || (typeof cw === 'string' && !!cw && !isWsWindow(cw));
+    setMode('mirror');
+    if (hadVscode) { migrationNote = true; showMigrationNote(); }
+  }
+
+  function showMigrationNote() {
+    if (!migrationNote || !visible || (wbActive() && !wb)) return; // the workbench shows it once it is there
+    migrationNote = false;
+    const text = `The Code tab now mirrors TermPocket on ${app.machineName()}. VS Code windows are in the switcher.`;
+    const label = 'Keep VS Code windows';
+    if (wbActive()) wb.notify(text, { severity: 'info', timeout: 30000, actions: [{ label, run: () => keepVscodeWindows() }] });
+    else toast(text, { timeout: 12000, action: { label, onClick: () => keepVscodeWindows() } });
+  }
+
+  /** "Keep VS Code windows": the VS Code windows again on this device (mode vscode). */
+  function keepVscodeWindows() {
+    useVscodeSource().catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
+  }
+
   panel.style.setProperty('--side-w', `${clamp(Number(store.get('codeSideW', 340)) || 340, 240, 640)}px`);
   panel.style.setProperty('--panel-h', `${clamp(Number(store.get('codePanelH', 260)) || 260, 120, 900)}px`);
   resizer(handle, {
@@ -462,9 +1008,14 @@ export function createCodeTab(panel, app) {
 
   onLayoutChange((desk) => {
     applyWbMode();
-    if (wbActive()) { if (visible) showWb(); return; }
+    if (wbActive()) {
+      if (visible && !runWbFollow() && !recheckWb()) showWb();
+      return;
+    }
     if (wb) wb.hide();
     if (desk) ensureDeck();
+    applyWindowKind();
+    runClassicFollow(); // a follow that came while the workbench was on screen
     renderContent();
     if (visible) loadSub();
   });
@@ -495,26 +1046,48 @@ export function createCodeTab(panel, app) {
     }
   });
 
+  /** The PC's focus again (missed events), then a window for a classic view that has none. */
+  function refreshMirror() {
+    if (!hasFocus()) return;
+    refreshFocus().finally(() => { if (!windowId && hasFolders()) autoPickWindow(vs.windows); });
+  }
+
   conn.on('ready', () => {
+    readyAt = Date.now();
     recentFolders = null;
+    migrateMode();
     if (windowId) { wsInfo = null; loadWorkspace(); if (visible) loadSub(true); }
-    else autoPickWindow(vs.windows); // a stored folder can be picked once the features are known
+    else if (!mirrorOn()) autoPickWindow(vs.windows); // a stored folder can be picked once the features are known
     renderTop();
     renderContent();
-    recheckWb();
+    if (!runWbFollow()) recheckWb(); // a follow that waited for the connection
+    refreshMirror();
   });
   // The PC's file services connect after the engine (and may go away): folders appear / disappear.
   conn.on('features.changed', () => {
     recentFolders = null;
-    if (!windowId) autoPickWindow(vs.windows);
+    migrateMode();
+    if (!windowId) { if (!mirrorOn()) autoPickWindow(vs.windows); }
     else if (isWsWindow(windowId) && hasFolders()) { wsInfo = null; loadWorkspace(); if (visible) loadSub(true); }
     renderTop();
     renderContent();
     recheckWb();
+    refreshMirror();
   });
   conn.on('workspace.changed', (p) => { if (p && !p.ws && p.reason === 'recent') recentFolders = null; });
+  conn.on('workspace.focus', (p) => onFocusEvent(p));
+  // A folder's open editors (its shared state, PROTOCOL §10.10) on the phone's Tabs view.
+  conn.on('state.changed', (p) => {
+    if (!p || !isWsWindow(windowId) || p.ws !== windowId.slice(3)) return;
+    const keys = Array.isArray(p.keys) ? p.keys : [];
+    if (keys.includes('editors')) reloadWsTabsSoon();
+    else if (keys.includes('viewState') && visible && where('tabs')) reloadWsLinesSoon();
+  });
 
   const reloadProblemsSoon = debounce(() => loadProblems(), 600);
+  const reloadWsTabs = () => { if (visible && where('tabs')) loadTabs(); else tabs = null; };
+  const reloadWsTabsSoon = debounce(reloadWsTabs, 300);
+  const reloadWsLinesSoon = debounce(reloadWsTabs, 1500); // the active line moves while typing on the PC
 
   autoPickWindow(vs.windows);
 
@@ -522,16 +1095,27 @@ export function createCodeTab(panel, app) {
 
   function autoPickWindow(wins) {
     const pref = store.get('codeWindow', '');
-    // A folder chosen before ('ws:<ws>'): kept while the PC can open folders.
-    if (isWsWindow(pref) && hasFolders()) { selectWindow(pref, { auto: true }); return; }
+    // The mirror: the PC's focus.
+    if (mirrorOn() && focusWs) { selectWindow(`ws:${focusWs}`, { auto: true }); return; }
+    // A folder chosen before ('ws:<ws>'): kept while the PC can open folders (not after choosing VS Code).
+    if (isWsWindow(pref) && hasFolders() && codeMode() !== 'vscode') { selectWindow(pref, { auto: true }); return; }
     if (!wins.length) { selectWindow(null, { auto: true }); return; }
     const w = wins.find((x) => vs.label(x) === pref) || wins.find((x) => x.focused) || wins[0];
     selectWindow(w.windowId, { auto: true });
   }
 
-  /** The window (or folder, 'ws:<ws>') shown; `auto`: not the user's choice (keeps a stored folder). */
+  /**
+   * The window (or folder, 'ws:<ws>') shown; `auto`: not the user's choice (keeps a stored folder).
+   * The user's folder is this device's mirror and the PC's focus; the user's VS Code window turns
+   * the mirror off here. The folder left is closed for this socket (its room).
+   */
   function selectWindow(id, { auto = false } = {}) {
-    if (id === windowId && id) { renderTop(); return; }
+    if (id === windowId && id) {
+      if (!auto && isWsWindow(id)) chooseClassicFolder(id.slice(3)); // chosen again: published
+      renderTop();
+      return;
+    }
+    const prev = windowId;
     windowId = id;
     wsInfo = null; cwd = null; listing = null; filesState = 'idle'; filesErr = ''; filesSeq++;
     searchQ = ''; searchResults = null;
@@ -540,6 +1124,11 @@ export function createCodeTab(panel, app) {
     cmdState = 'idle'; cmdErr = ''; cmdSeq++;
     if (id && isWsWindow(id)) store.set('codeWindow', id);
     else if (id && !(auto && isWsWindow(store.get('codeWindow', '')))) store.set('codeWindow', vs.label(id));
+    if (!auto && id && hasFolders()) {
+      if (isWsWindow(id)) chooseClassicFolder(id.slice(3));
+      else { setMode('vscode'); classicFollow = undefined; }
+    }
+    if (isWsWindow(prev)) leaveRoom(prev.slice(3));
     applyWindowKind();
     renderTop();
     renderBadges();
@@ -551,6 +1140,15 @@ export function createCodeTab(panel, app) {
     }
   }
 
+  /** A folder the user chose in the classic view: this device's mirror (both views) and the PC's focus. */
+  function chooseClassicFolder(ws) {
+    if (!validWs(ws)) return;
+    setMode('mirror');
+    lsSet(SOURCE_PREF, null);
+    publishFocus(ws);
+    lsSet(wsPrefKey(), ws); // the workbench (desktop layout of this device) shows it too
+  }
+
   async function chooseWindow() {
     const wins = vs.windows;
     const folders = hasFolders() && conn.online;
@@ -560,17 +1158,7 @@ export function createCodeTab(panel, app) {
       try { recent = await withTimeout(loadRecent(conn), 6000); recentFolders = recent; } catch { /* the last list */ }
     }
     const sections = [];
-    if (wins.length || !folders) {
-      sections.push({
-        title: 'VS Code windows',
-        actions: wins.map((w) => ({
-          label: vs.label(w) + (w.windowId === windowId ? '  ✓' : ''),
-          sub: (w.folders || []).join(' · ') || `VS Code ${w.vscodeVersion || ''}`,
-          iconName: 'window',
-          onSelect: () => selectWindow(w.windowId),
-        })),
-      });
-    }
+    // The PC's folders first (the mirror), then the VS Code windows.
     if (folders) {
       sections.push({
         title: 'Folders',
@@ -589,6 +1177,17 @@ export function createCodeTab(panel, app) {
             ? { label: 'New Repository…', sub: 'A new folder with Git, also on GitHub', iconName: 'plus', onSelect: () => newRepoClassic() }
             : null,
         ],
+      });
+    }
+    if (wins.length || !folders) {
+      sections.push({
+        title: 'VS Code windows',
+        actions: wins.map((w) => ({
+          label: vs.label(w) + (w.windowId === windowId ? '  ✓' : ''),
+          sub: (w.folders || []).join(' · ') || `VS Code ${w.vscodeVersion || ''}`,
+          iconName: 'window',
+          onSelect: () => selectWindow(w.windowId),
+        })),
       });
     }
     sectionSheet({ title: folders ? 'Open in the Code tab' : 'VS Code windows', sections });
@@ -687,13 +1286,18 @@ export function createCodeTab(panel, app) {
     } catch (err) { toastError(err, 'Could not open the folder'); }
   }
 
-  /** Folders ('ws:' windows) show Files and search only: no tabs, problems or commands of VS Code. */
+  /**
+   * Folders ('ws:' windows) show Files and search, and on the phone their open editors (Tabs, from
+   * the folder's shared state): no problems or commands of VS Code.
+   */
   function applyWindowKind() {
     const folder = isWsWindow(windowId);
     // style.display: these elements have a display of their own, which beats the hidden attribute.
-    // The Files / Tabs / Problems / Cmds switch is hidden: Files is the only view of a folder.
-    seg.el.style.display = folder ? 'none' : '';
-    if (folder && sub !== 'files') { sub = 'files'; seg.set('files'); }
+    // Phone: the switch keeps Files and Tabs; desktop (classic): Files is the only view of a folder.
+    seg.el.style.display = folder && isDesktop() ? 'none' : '';
+    const segBtns = seg.el.querySelectorAll('.seg-btn'); // files, tabs, problems, commands
+    for (const i of [2, 3]) if (segBtns[i]) segBtns[i].style.display = folder ? 'none' : '';
+    if (folder && !FOLDER_SUBS.includes(sub)) { sub = 'files'; seg.set('files'); }
     codePanel.style.display = folder ? 'none' : '';
     vHandle.style.display = folder ? 'none' : '';
     saveAllBtn.style.display = folder ? 'none' : '';
@@ -756,6 +1360,7 @@ export function createCodeTab(panel, app) {
       // A folder the PC no longer knows (removed from Recent and forgotten): back to the picker.
       if (wid === windowId && isWsWindow(wid) && err && err.code === 'E_NOWS') {
         store.set('codeWindow', '');
+        if (focusWs === wid.slice(3)) focusWs = null; // not picked again by the mirror
         toast('That folder is not open on the PC any more. Open it again.', { type: 'warn' });
         selectWindow(null);
         autoPickWindow(vs.windows);
@@ -854,15 +1459,18 @@ export function createCodeTab(panel, app) {
 
   /* -------------------------------------------------------------- render */
 
+  /** A folder's sub-view: Files, or on the phone its open editors (Tabs). */
+  function folderSub() { return !isDesktop() && FOLDER_SUBS.includes(sub) ? sub : 'files'; }
+
   /** Sub-views currently on screen: phone → the selected one; desktop → Files + the panel's one. */
   function shownViews() {
-    if (isWsWindow(windowId)) return ['files']; // a folder: Files and search only
+    if (isWsWindow(windowId)) return [folderSub()]; // a folder: Files and search (+ Tabs on the phone)
     return isDesktop() ? ['files', panelSub] : [sub];
   }
 
   /** The container a sub-view renders into, or null when it isn't on screen. */
   function where(name) {
-    if (isWsWindow(windowId)) return name === 'files' ? content : null;
+    if (isWsWindow(windowId)) return name === folderSub() ? content : null;
     if (isDesktop()) return name === 'files' ? content : name === panelSub ? panelContent : null;
     return name === sub ? content : null;
   }
@@ -1057,7 +1665,7 @@ export function createCodeTab(panel, app) {
 
   function openFile(path, line, column) {
     if (!windowId) return;
-    if (!isDesktop()) { openEditor(editorCtx, { windowId, path, line, column }); return; }
+    if (!isDesktop()) { phoneEditor = openEditor(editorCtx, { windowId, path, line, column }); return; }
     const deck = ensureDeck();
     const key = fileKey(path);
     const existing = deck.get(key);
@@ -1150,9 +1758,14 @@ export function createCodeTab(panel, app) {
           h('span', { class: 'mono active-pos' }, `${active.line || 1}:${active.column || 1}`)),
         active.selectionText ? h('span', { class: 'active-sel mono' }, String(active.selectionText).slice(0, 200)) : null));
     }
+    const folder = isWsWindow(windowId); // the folder's tabs in TermPocket (its shared state), not VS Code's
     if (!tabs) nodes.push(tabsErr ? emptyState({ iconName: 'alert', title: 'Couldn’t load tabs', text: tabsErr, tone: 'err', action: btn('Retry', { small: true, onClick: loadTabs }) }) : spinner('Loading tabs…'));
-    else if (!tabs.length) nodes.push(emptyState({ iconName: 'layers', title: 'No open editors', text: 'Files you open in VS Code show up here.' }));
-    else {
+    else if (!tabs.length) {
+      nodes.push(emptyState({
+        iconName: 'layers', title: 'No open editors',
+        text: folder ? `Files open in TermPocket on ${app.machineName()} show up here.` : 'Files you open in VS Code show up here.',
+      }));
+    } else {
       const groups = new Map();
       for (const t of tabs) {
         const g = t.group ?? 0;
@@ -1164,7 +1777,8 @@ export function createCodeTab(panel, app) {
         nodes.push(h('div', { class: 'list file-list' }, list.map((t) => h('div', { class: 'file-row-wrap' },
           h('button', {
             type: 'button', class: ['file-row', t.isActive && 'is-active'], disabled: !t.path,
-            onClick: () => t.path && openFile(t.path),
+            // A folder's tab opens where the PC's editor is (its line from the shared view state).
+            onClick: () => t.path && openFile(t.path, t.line, t.column),
           },
           h('span', { class: 'file-ico' }, icon(t.path ? 'fileCode' : 'layers', { size: 18 })),
           h('span', { class: 'file-name' }, t.label || basename(t.path || '')),
@@ -1179,18 +1793,21 @@ export function createCodeTab(panel, app) {
   }
 
   function tabMenu(t) {
+    // A folder opened in TermPocket has no VS Code behind it: the PC-only actions are left out.
+    const vscode = !isWsWindow(windowId);
     actionSheet({
       title: t.label,
       subtitle: t.path,
       actions: [
-        { label: isDesktop() ? 'Open in editor' : 'Open in phone editor', iconName: 'edit', onSelect: () => openFile(t.path) },
-        { label: 'Show on PC', iconName: 'external', onSelect: () => openOnPc(t.path) },
-        t.isDirty && { label: 'Save on PC', iconName: 'save', onSelect: async () => {
+        { label: isDesktop() ? 'Open in editor' : 'Open in phone editor', iconName: 'edit', onSelect: () => openFile(t.path, t.line, t.column) },
+        vscode && { label: 'Show on PC', iconName: 'external', onSelect: () => openOnPc(t.path) },
+        vscode && t.isDirty && { label: 'Save on PC', iconName: 'save', onSelect: async () => {
           try { await conn.vsc(windowId, 'editor.save', { path: t.path }); toast('Saved', { type: 'ok' }); } catch (err) { toastError(err, 'Save failed'); }
         } },
-        { label: 'Close tab on PC', iconName: 'x', danger: true, onSelect: async () => {
+        vscode && { label: 'Close tab on PC', iconName: 'x', danger: true, onSelect: async () => {
           try { await conn.vsc(windowId, 'editor.close', { path: t.path }); loadTabs(); } catch (err) { toastError(err, 'Close failed'); }
         } },
+        !vscode && { label: 'Copy path', iconName: 'copy', onSelect: async () => toast((await copyText(t.path)) ? 'Path copied' : 'Copy failed') },
       ],
     });
   }
@@ -1337,10 +1954,19 @@ export function createCodeTab(panel, app) {
     onShow() {
       visible = true;
       applyWbMode();
-      if (wbActive()) { showWb(); return; }
+      if (wbActive()) {
+        // A follow or a change that came while hidden: rebuilt now (the new workbench is shown then).
+        if (!runWbFollow() && !recheckWb()) showWb();
+        showMigrationNote();
+        refreshMirror();
+        return;
+      }
+      runClassicFollow();
       if (!windowId && (vs.windows.length || hasFolders())) autoPickWindow(vs.windows);
       renderContent();
       loadSub();
+      showMigrationNote();
+      refreshMirror();
     },
     onHide() { visible = false; if (wb) wb.hide(); },
   };

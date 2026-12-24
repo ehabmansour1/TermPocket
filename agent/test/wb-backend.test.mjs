@@ -556,3 +556,67 @@ test('folders: cloneRepository types git clone -- <url> into a new terminal', as
   assert.equal(r, null);
   assert.equal(conn2.calls.length, 0);
 });
+
+/* ---------------------------------------------------------------------- the switcher (Mirror, spec C) */
+
+test('wb-backend: with a switcher the title bar shows it (CAPS.WINDOWS), labelled with the folder', async () => {
+  let picks = 0;
+  const { source } = folderSource({}, { switcher: { pick: async () => { picks++; } } });
+  assert.equal(source.can(CAPS.WINDOWS), true);
+  assert.equal(source.can(CAPS.VSCODE), false, 'still the workspace source');
+  assert.deepEqual(source.title(), {
+    windows: true, hasWindow: true, windowLabel: 'proj', windowCount: 0, center: 'proj — DESKTOP-PC',
+  });
+  assert.equal(typeof source.switchWindow, 'function');
+  await source.switchWindow();
+  assert.equal(picks, 1, 'switchWindow opens the pick');
+});
+
+test('wb-backend: a switcher without a folder says No Folder; its own label and count win', () => {
+  const conn = fakeConn({});
+  const plain = resolveSource(createWorkspaceSource({ name: 'PC', switcher: { pick: () => null } }), fakeHost(conn));
+  assert.equal(plain.can(CAPS.WINDOWS), true);
+  assert.deepEqual(plain.title(), { windows: true, hasWindow: false, windowLabel: 'No Folder', windowCount: 0, center: 'PC' });
+  const custom = resolveSource(createWorkspaceSource({
+    name: 'PC', info: INFO, switcher: { pick: () => null, label: () => 'proj (2 PCs)', count: () => 3 },
+  }), fakeHost(conn));
+  const t = custom.title();
+  assert.equal(t.windowLabel, 'proj (2 PCs)');
+  assert.equal(t.windowCount, 3);
+  // A label or count that throws or is not usable falls back.
+  const broken = resolveSource(createWorkspaceSource({
+    name: 'PC', info: INFO, switcher: { pick: () => null, label: () => { throw new Error('x'); }, count: () => -2 },
+  }), fakeHost(conn));
+  assert.equal(broken.title().windowLabel, 'proj');
+  assert.equal(broken.title().windowCount, 0);
+  conn.online = false;
+  assert.equal(plain.title().center, 'PC (offline)');
+});
+
+test('wb-backend: a failing switcher pick is shown as an error, never thrown', async () => {
+  const conn = fakeConn({});
+  const host = fakeHost(conn);
+  const notes = [];
+  host.notify = (msg, o) => { notes.push({ msg, severity: o && o.severity }); };
+  const source = resolveSource(createWorkspaceSource({
+    name: 'PC', info: INFO, switcher: { pick: async () => { throw new Error('the PC is gone'); } },
+  }), host);
+  await source.switchWindow();
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].severity, 'error');
+  assert.match(notes[0].msg, /the PC is gone/);
+  // A pick that throws synchronously too.
+  const sync = resolveSource(createWorkspaceSource({ name: 'PC', switcher: { pick: () => { throw new Error('boom'); } } }), host);
+  await sync.switchWindow();
+  assert.equal(notes.length, 2);
+  assert.match(notes[1].msg, /boom/);
+});
+
+test('wb-backend: without a usable switcher nothing changes (no CAPS.WINDOWS, no switchWindow)', () => {
+  for (const switcher of [undefined, null, {}, { pick: 'no' }]) {
+    const { source } = folderSource({}, { switcher });
+    assert.equal(source.can(CAPS.WINDOWS), false);
+    assert.equal(source.switchWindow, undefined);
+    assert.deepEqual(source.title(), { windows: false, center: 'proj — DESKTOP-PC' });
+  }
+});

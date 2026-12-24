@@ -9,7 +9,8 @@
 //  * Binary frames are emitted as 'binary' (ArrayBuffer).
 //  * Automatic reconnect with exponential backoff + jitter; liveness probing.
 //  * vsc(windowId, …) relays to a VS Code window, or — for a pseudo window id 'ws:<ws>' (a folder
-//    opened in TermPocket, no VS Code) — maps the extension's methods onto the native fs.* calls.
+//    opened in TermPocket, no VS Code) — maps the extension's methods onto the native fs.* calls,
+//    and editor.tabs / editor.active onto the folder's shared state (its tabs in TermPocket).
 //
 // Local events:  'status' (status, detail) · 'ready' ({info, reconnect}) · 'down' ·
 //                'closed' ({code, reason}: every socket close, after 'down'; also kept as conn.lastClose) ·
@@ -146,8 +147,85 @@ const WS_WINDOW_PREFIX = 'ws:';
 const FOLDER_UNSUPPORTED = 'Not available for folders opened in TermPocket';
 /** Extension methods that map 1:1 onto the native fs.* methods (same params plus ws, same results). */
 const WS_FORWARD = new Set(['fs.list', 'fs.read', 'fs.write', 'fs.stat', 'fs.search', 'fs.mkdir', 'fs.rename', 'fs.delete']);
-/** Answered locally for a folder: there is no VS Code window behind it. */
+/**
+ * Answered locally for a folder: there is no VS Code window behind it. editor.tabs / editor.active
+ * come from the folder's shared state when the PC has it (feature `state`), else these.
+ */
 const WS_LOCAL = { 'editor.tabs': () => [], 'editor.active': () => null, 'diagnostics.list': () => [], 'commands.list': () => [] };
+/** The tabs of a folder's shared state document (STATE_TABS_MAX of editor-monaco.js). */
+const WS_TABS_MAX = 40;
+const RANGE_REF_RE = /^range:([0-9a-f]{40}(?:[0-9a-f]{24})?\^?)\.\.([0-9a-f]{40}(?:[0-9a-f]{24})?)(?:\|[\s\S]+)?$/;
+
+/** A path's key in a folder's shared state (wb/base.js pathKey). */
+const statePathKey = (p) => String(p || '').replace(/[\\/]+$/, '').toLowerCase();
+/** A range ref side for a label: '1a2b3c4^', '1a2b3c4' (wb/gitgraph.js shortRev). */
+function shortRevOf(rev) {
+  const t = String(rev || '');
+  const caret = t.endsWith('^');
+  return (caret ? t.slice(0, -1) : t).slice(0, 7) + (caret ? '^' : '');
+}
+
+/** A diff tab's label, as the workbench shows it (editor-monaco.js tabInfo). */
+function diffTabLabel(name, ref) {
+  if (ref === 'disk') return `${name} (On Disk ↔ Unsaved)`;
+  if (ref.startsWith('sync:')) {
+    return ref.endsWith(':merged') ? `${name} (merge preview ↔ Working Tree)` : `${name} (Upload ↔ Working Tree)`;
+  }
+  const m = RANGE_REF_RE.exec(ref);
+  if (m) return `${name} (${shortRevOf(m[1])} ↔ ${shortRevOf(m[2])})`;
+  return `${name} (Working Tree)`;
+}
+
+/** The {line, column} a folder's view state keeps for `path` (1-based), or {}. */
+function viewPos(viewState, path) {
+  const v = viewState && typeof viewState === 'object' && !Array.isArray(viewState) ? viewState[statePathKey(path)] : null;
+  if (!v || typeof v !== 'object') return {};
+  const line = Number(v.line) | 0;
+  const column = Number(v.column) | 0;
+  return line > 0 ? { line, column: column > 0 ? column : 1 } : {};
+}
+
+/**
+ * A folder's shared state document (state.get {ws} → {rev, doc}; doc.editors = {v:1, tabs:[{path,
+ * ref?, preview?}], active: 'file:<pathKey>' | 'diff:<ref>:<pathKey>'}, doc.viewState = {<pathKey>:
+ * {line, column, …}}) → the extension's editor.tabs: [{path, label, isActive, isPreview, ref?,
+ * line?, column?, group: 0}] (at most 40, no repeats; a diff tab is labelled like the workbench's).
+ */
+export function wsEditorTabs(doc) {
+  const d = doc && typeof doc === 'object' ? doc : {};
+  const ed = d.editors && typeof d.editors === 'object' ? d.editors : {};
+  const list = Array.isArray(ed.tabs) ? ed.tabs : [];
+  const activeKey = typeof ed.active === 'string' ? ed.active : '';
+  const seen = new Set();
+  const out = [];
+  for (const t of list) {
+    if (out.length >= WS_TABS_MAX) break;
+    if (!t || typeof t !== 'object' || typeof t.path !== 'string' || !t.path) continue;
+    const ref = typeof t.ref === 'string' && t.ref ? t.ref : '';
+    const key = ref ? `diff:${ref}:${statePathKey(t.path)}` : `file:${statePathKey(t.path)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const name = baseName(t.path);
+    const tab = {
+      path: t.path,
+      label: ref ? diffTabLabel(name, ref) : name,
+      isActive: key === activeKey,
+      isPreview: t.preview === true,
+      group: 0,
+      ...viewPos(d.viewState, t.path),
+    };
+    if (ref) tab.ref = ref;
+    out.push(tab);
+  }
+  return out;
+}
+
+/** The same document → the extension's editor.active: {path, line, column} of the active tab, or null. */
+export function wsEditorActive(doc) {
+  const tab = wsEditorTabs(doc).find((t) => t.isActive);
+  if (!tab) return null;
+  return { path: tab.path, line: tab.line || 1, column: tab.column || 1 };
+}
 
 /** True for a pseudo window id 'ws:<ws>' (a folder opened in TermPocket). */
 export function isWsWindow(windowId) {
@@ -268,8 +346,10 @@ export class Conn extends Emitter {
   /**
    * The extension's methods for a folder opened in TermPocket (`ws`), with the extension's
    * result shapes: workspace.info → {name, folders, activeFile}; fs.* → the native fs.* with `ws`;
-   * editor.tabs/editor.active/diagnostics.list/commands.list answered locally; anything else
-   * (editor.open/close/save, commands.run …) → RpcError E_UNSUPPORTED.
+   * editor.tabs / editor.active → the folder's tabs in TermPocket (state.get {ws}: wsEditorTabs,
+   * wsEditorActive; one state.get for both while it runs), or [] / null when the PC has no shared
+   * state; diagnostics.list/commands.list answered locally; anything else (editor.open/close/save,
+   * commands.run …) → RpcError E_UNSUPPORTED.
    */
   vscWs(ws, m, p, { timeout = 35000 } = {}) {
     const params = p && typeof p === 'object' ? p : {};
@@ -284,8 +364,26 @@ export class Conn extends Emitter {
       });
     }
     if (WS_FORWARD.has(m)) return this.request(m, { ...params, ws }, { timeout });
+    if ((m === 'editor.tabs' || m === 'editor.active') && this.has('state')) {
+      return this._wsState(ws, timeout).then((r) => {
+        const doc = r && typeof r === 'object' ? r.doc : null;
+        return m === 'editor.tabs' ? wsEditorTabs(doc) : wsEditorActive(doc);
+      });
+    }
     if (Object.prototype.hasOwnProperty.call(WS_LOCAL, m)) return Promise.resolve(WS_LOCAL[m]());
     return Promise.reject(new RpcError(FOLDER_UNSUPPORTED, m, 'E_UNSUPPORTED'));
+  }
+
+  /** state.get {ws}, shared by the calls made while it runs (editor.tabs and editor.active together). */
+  _wsState(ws, timeout) {
+    if (!this._wsStateLoads) this._wsStateLoads = new Map();
+    let p = this._wsStateLoads.get(ws);
+    if (!p) {
+      p = this.request('state.get', { ws }, { timeout: Math.min(timeout, 30000) })
+        .finally(() => { if (this._wsStateLoads.get(ws) === p) this._wsStateLoads.delete(ws); });
+      this._wsStateLoads.set(ws, p);
+    }
+    return p;
   }
 
   /** Fire-and-forget event to the agent (symmetric envelope). */
