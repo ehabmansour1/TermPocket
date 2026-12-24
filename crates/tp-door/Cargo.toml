@@ -29,6 +29,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }   # NO preserve_order: it would change tp-services' Value order; float_roundtrip: numbers parse exactly as JavaScript's do (jsonfile)
 bytes = "1"
+# 1.0.5 in the lock (tp-services): the helper script path without the \\?\ prefix PowerShell refuses.
+dunce = "1"
 url = "2"
 regex = "1"   # 1.13 in the lock; redaction (lookarounds emulated, m67 §3.4)
 sha2 = "0.10"   # NOT 0.11: hmac 0.12 needs digest 0.10

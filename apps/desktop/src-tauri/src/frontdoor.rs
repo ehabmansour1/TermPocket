@@ -457,6 +457,16 @@ pub fn web_root(env: Option<OsString>, resource_dir: Option<&Path>) -> Option<Pa
     dir.join("index.html").is_file().then_some(dir)
 }
 
+/// The app's resource folder (the install folder on Windows, `TermPocket.app/Contents/Resources`
+/// on macOS) without the `\\?\` prefix Tauri gives it on Windows: PowerShell's Join-Path refuses
+/// such a path, so the window app's helper (screen, battery, clipboard) never started (0.8.0 to
+/// 0.9.0; the `engine` subcommand, which the release gate runs, finds it from current_exe).
+pub fn resource_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<PathBuf> {
+    use tauri::Manager;
+    let dir = app.path().resource_dir().ok()?;
+    Some(dunce::simplified(&dir).to_path_buf())
+}
+
 /// `<resources>/helper` when it is there.
 pub fn helper_dir(resource_dir: Option<&Path>) -> Option<PathBuf> {
     let dir = resource_dir?.join(HELPER_DIR);

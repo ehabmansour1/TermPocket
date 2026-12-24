@@ -391,7 +391,10 @@ async function checkUsage(exe, base) {
  * --web-root, the web folder comes from TERMPOCKET_WEB_DIR instead (the subcommand's default, §2.7).
  */
 async function startDoor(exe, run, base, home, data, opts, { webFromEnv = false } = {}) {
-  const args = ['engine', '--managed', '--home', home, '--data', data, ...(webFromEnv ? [] : ['--web-root', opts.web]), '--helper-dir', opts.helper];
+  // On Windows the helper folder goes in the \\?\ form the window app gets from Tauri's resource_dir (PowerShell's
+  // Join-Path refused it: no helper in the window app up to 0.9.0); the sys.info battery/monitors check below covers it.
+  const helperArg = process.platform === 'win32' ? `\\\\?\\${opts.helper}` : opts.helper;
+  const args = ['engine', '--managed', '--home', home, '--data', data, ...(webFromEnv ? [] : ['--web-root', opts.web]), '--helper-dir', helperArg];
   const env = childEnv(home);
   if (webFromEnv) env.TERMPOCKET_WEB_DIR = opts.web;
   console.log(`smoke-door: run ${run}: ${webFromEnv ? `TERMPOCKET_WEB_DIR=${opts.web} ` : ''}${exe} ${args.join(' ')}`);

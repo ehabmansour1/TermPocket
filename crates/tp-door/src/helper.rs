@@ -73,9 +73,11 @@ pub(crate) struct Launch {
 #[cfg(windows)]
 impl Launch {
     /// `powershell.exe -NoProfile -NonInteractive -NoLogo -ExecutionPolicy Bypass -File
-    /// <dir>\winhelper.ps1` (it loads winhelper.cs from its own folder).
+    /// <dir>\winhelper.ps1` (it loads winhelper.cs from its own folder). `dir` loses a `\\?\`
+    /// prefix first (Tauri's resource folder has one): PowerShell's Join-Path refuses such a
+    /// path, so the window app's helper never started (0.8.0 to 0.9.0).
     fn powershell(dir: &std::path::Path) -> Launch {
-        let script = dir.join("winhelper.ps1");
+        let script = dunce::simplified(dir).join("winhelper.ps1");
         let mut args: Vec<OsString> = [
             "-NoProfile",
             "-NonInteractive",
@@ -1332,5 +1334,34 @@ mod tests {
         assert!(ends(&lines, &format!("[dryrun] input.text {shown}")));
         dry.force(false);
         assert!(!dry.active());
+    }
+
+    /// The script path PowerShell gets has no `\\?\` prefix (Tauri's resource folder has one).
+    #[cfg(windows)]
+    #[test]
+    fn the_script_path_is_plain() {
+        let verbatim = std::path::Path::new(r"\\?\C:\Program Files\TermPocket\helper");
+        let launch = Launch::powershell(verbatim);
+        let script = launch.args.last().unwrap();
+        assert_eq!(script, r"C:\Program Files\TermPocket\helper\winhelper.ps1");
+        let plain = Launch::powershell(std::path::Path::new(r"D:\Apps\TermPocket\helper"));
+        assert_eq!(plain.args.last().unwrap(), r"D:\Apps\TermPocket\helper\winhelper.ps1");
+    }
+
+    /// The real helper (PowerShell compiling winhelper.cs) starts from a `\\?\` folder, the form
+    /// the window app gets from Tauri (std's canonicalize gives the same form).
+    #[cfg(windows)]
+    #[test]
+    fn the_real_helper_starts_from_a_verbatim_folder() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("helper");
+        let dir = std::fs::canonicalize(src).unwrap();
+        assert!(dir.to_string_lossy().starts_with(r"\\?\"), "{}", dir.display());
+        let (log, lines) = logger();
+        let h = Helper::build(native_backend(Some(dir)), log, Timing::default());
+        rt().block_on(async {
+            let r = h.call("ping", json!({}), Duration::from_secs(60)).await;
+            assert_eq!(r, Ok(json!({"pong": true})), "{:?}", lines.lock().unwrap());
+            h.dispose().await;
+        });
     }
 }

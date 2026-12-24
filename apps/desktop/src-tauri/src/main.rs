@@ -482,7 +482,7 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("TermPocket: cannot create its folders: {e}");
     }
     let app_version = app.package_info().version.to_string();
-    let resources = app.path().resource_dir().ok();
+    let resources = frontdoor::resource_dir(app.handle());
     let services = start_services(&paths, app_version.clone());
     // The phone app (`<resources>/web`; TERMPOCKET_WEB_DIR in development).
     let env_web = std::env::var_os(frontdoor::WEB_DIR_ENV);
@@ -597,7 +597,7 @@ fn start_terminals(app: &AppHandle, host: &Host) {
         return;
     };
     let paths = &host.paths;
-    let resources = app.path().resource_dir().ok();
+    let resources = frontdoor::resource_dir(app);
     let source = ptyd::ptyd_source(resources.as_deref());
     let mut version = ANY_PTYD.to_string();
     let mut exe = None;

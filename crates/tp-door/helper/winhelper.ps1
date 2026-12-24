@@ -15,8 +15,16 @@ function Write-Fatal([string]$message) {
     [Environment]::Exit(1)
 }
 
+# [System.IO.Path]::Combine, not Join-Path: Join-Path resolves a PowerShell drive and fails on a
+# \\?\ folder ("the value of argument "drive" is null").
 try {
-    $source = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'winhelper.cs'), [System.Text.Encoding]::UTF8)
+    $source = [System.IO.File]::ReadAllText([System.IO.Path]::Combine($PSScriptRoot, 'winhelper.cs'), [System.Text.Encoding]::UTF8)
+}
+catch {
+    Write-Fatal ("helper source unreadable: " + ($_.Exception.Message -replace '\s+', ' '))
+}
+
+try {
     Add-Type -TypeDefinition $source -Language CSharp -ReferencedAssemblies @(
         'System.Drawing',
         'System.Windows.Forms',
