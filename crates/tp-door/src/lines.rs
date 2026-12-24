@@ -290,7 +290,10 @@ mod tests {
         assert_eq!(ready.to_string(), want);
         let pair = pair_line("http://[::1]:9");
         assert_eq!(pair, json!({"t": "pair", "url": "http://[::1]:9/pair"}));
-        assert_eq!(tailscale_line(None), json!({"t": "tailscale", "state": "off"}));
+        assert_eq!(
+            tailscale_line(None),
+            json!({"t": "tailscale", "state": "off"})
+        );
         let on = tailscale_line(Some("https://pc.example.com"));
         assert_eq!(on["url"], "https://pc.example.com");
         assert_eq!(devices_warning_line("x")["detail"], "x");
@@ -303,6 +306,8 @@ mod tests {
         let want = json!({"t": "device.connected", "id": "d_1", "name": "Pixel",
             "kind": "phone", "via": "relay", "at": 5});
         assert_eq!(seen, want);
-        assert!(device_connected_line("legacy", "x", None, "direct", 5).get("kind").is_none());
+        assert!(device_connected_line("legacy", "x", None, "direct", 5)
+            .get("kind")
+            .is_none());
     }
 }

@@ -8,7 +8,8 @@ use serde_json::Value;
 use crate::log::local_hhmm;
 
 /// `Content-Security-Policy` of the page.
-pub(crate) const PAIR_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
+pub(crate) const PAIR_CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
                                    form-action 'none'; frame-ancestors 'none'";
 
 /// What the page shows besides the session.
@@ -140,7 +141,10 @@ pub(crate) fn render(session: &Value, env: &PageEnv) -> String {
     } else {
         LEGACY_OFF
     };
-    let code = session.get("code").and_then(Value::as_str).unwrap_or_default();
+    let code = session
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let expires = session
         .get("expiresAt")
         .and_then(Value::as_u64)
@@ -166,10 +170,17 @@ pub(crate) fn render(session: &Value, env: &PageEnv) -> String {
     out.push_str("<title>Pair a device</title>\n");
     out.push_str(STYLE);
     out.push_str("</head>\n<body><main>\n<h1>Pair a device</h1>\n");
-    out.push_str(&format!("<div class=\"code\">{}</div>\n", escape_html(code)));
+    out.push_str(&format!(
+        "<div class=\"code\">{}</div>\n",
+        escape_html(code)
+    ));
     let until = escape_html(&local_hhmm(expires));
-    out.push_str(&format!("<p>Valid until {until}. Each code works once.</p>\n"));
-    out.push_str(&format!("{qr}\n{link_block}\n{reach}{old_note}\n{routes}\n"));
+    out.push_str(&format!(
+        "<p>Valid until {until}. Each code works once.</p>\n"
+    ));
+    out.push_str(&format!(
+        "{qr}\n{link_block}\n{reach}{old_note}\n{routes}\n"
+    ));
     out.push_str("<p><a href=\"/pair?new=1\">New code</a></p>\n");
     out.push_str(NOTES);
     out.push('\n');

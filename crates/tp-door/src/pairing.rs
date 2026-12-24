@@ -83,17 +83,6 @@ impl PairFailure {
         }
     }
 
-    /// The close of the socket after the error frame (m67 §6.6): `E_DENIED` → 4403 `denied`,
-    /// `E_PAIR` → 4401 `bad pairing code`, `E_BUSY` → 4401 `busy`, else 4401
-    /// `bad pairing request`.
-    pub(crate) fn close(&self) -> (u16, &'static str) {
-        match self.code {
-            "E_DENIED" => (4403, "denied"),
-            "E_PAIR" => (4401, "bad pairing code"),
-            "E_BUSY" => (4401, "busy"),
-            _ => (4401, "bad pairing request"),
-        }
-    }
 }
 
 /// Typed or scanned code → the 10 canonical characters (uppercase; `-` and white space removed;
@@ -184,7 +173,12 @@ impl Request {
 
 type Answer = Result<Value, PairFailure>;
 /// What an Allow came to: `(result, answer, decide() result, (device id, name))`.
-type Minted = (&'static str, Answer, Option<&'static str>, Option<(String, String)>);
+type Minted = (
+    &'static str,
+    Answer,
+    Option<&'static str>,
+    Option<(String, String)>,
+);
 
 struct Waiting {
     request: Request,
@@ -220,7 +214,8 @@ impl St {
 
     /// Drops expired and burned sessions.
     fn prune(&mut self, now: u64) {
-        self.sessions.retain(|s| s.expires_at > now && s.misses < MAX_MISSES);
+        self.sessions
+            .retain(|s| s.expires_at > now && s.misses < MAX_MISSES);
     }
 
     /// The tags to send when they changed (or always with `force`).
@@ -394,7 +389,8 @@ impl Pairing {
         self.send_tags(tags);
         self.expire_later(self.code_ms + 50);
         let until = local_hhmm(expires_at);
-        self.log.info(&format!("pairing code created (valid until {until})"));
+        self.log
+            .info(&format!("pairing code created (valid until {until})"));
         Ok(self.describe(&pair_id, &code, expires_at))
     }
 
@@ -494,7 +490,9 @@ impl Pairing {
             via,
             ..
         } = &request;
-        self.log.info(&format!("pairing request {req}: {name} ({kind}) via {via}{from}"));
+        self.log.info(&format!(
+            "pairing request {req}: {name} ({kind}) via {via}{from}"
+        ));
         let mut rx = rx;
         let approval = Duration::from_millis(self.approval_ms);
         tokio::select! {
@@ -555,7 +553,11 @@ impl Pairing {
                 for s in st.sessions.iter_mut() {
                     s.misses += 1;
                 }
-                let burned = st.sessions.iter().filter(|s| s.misses >= MAX_MISSES).count();
+                let burned = st
+                    .sessions
+                    .iter()
+                    .filter(|s| s.misses >= MAX_MISSES)
+                    .count();
                 st.prune(now);
                 let tags = st.tags_update(now, false);
                 drop(st);
@@ -620,7 +622,8 @@ impl Pairing {
             return None;
         }
         let what = if allow { "allow" } else { "deny" };
-        self.log.info(&format!("pairing request {req}: {what} from {by}"));
+        self.log
+            .info(&format!("pairing request {req}: {what} from {by}"));
         self.finish(req, Outcome::Decided(allow))
     }
 
@@ -675,7 +678,9 @@ impl Pairing {
             Err(e) => {
                 let req = &r.req;
                 let msg = &e.message;
-                self.log.error(&format!("pairing request {req}: cannot add the device: {msg}"));
+                self.log.error(&format!(
+                    "pairing request {req}: cannot add the device: {msg}"
+                ));
                 let failure = PairFailure {
                     code: e.code.unwrap_or("E_BUSY"),
                     message: e.message,
@@ -698,7 +703,8 @@ impl Pairing {
         event["name"] = Value::from(name);
         self.line(&line);
         self.local("pair.done", event);
-        self.log.info(&format!("pairing request {} ({}): {result}", r.req, r.name));
+        self.log
+            .info(&format!("pairing request {} ({}): {result}", r.req, r.name));
     }
 
     /// `test.clock` (--test): the clock moved; codes and waiting requests whose time has passed
@@ -919,17 +925,26 @@ mod tests {
         assert_eq!(format_code("ABCDEFGHJK"), "ABCDE-FGHJK");
         let tag = pair_tag("ABCDEFGHJK");
         assert_eq!(tag.len(), 32);
-        assert!(tag.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(tag
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         let failure = PairFailure::new("E_DENIED", E_DENIED_NO);
         assert_eq!(failure.close(), (4403, "denied"));
-        assert_eq!(PairFailure::new("E_BADPARAM", "x").close(), (4401, "bad pairing request"));
+        assert_eq!(
+            PairFailure::new("E_BADPARAM", "x").close(),
+            (4401, "bad pairing request")
+        );
     }
 
     #[test]
     fn begin_page_and_tags() {
         rt().block_on(async {
             let f = fixture(None);
-            let r = f.pairing.call("pair.begin", json!({}), &local()).await.unwrap();
+            let r = f
+                .pairing
+                .call("pair.begin", json!({}), &local())
+                .await
+                .unwrap();
             let s = r.unwrap();
             let code = s["code"].as_str().unwrap().to_string();
             assert_eq!(code.len(), 11);
@@ -949,12 +964,23 @@ mod tests {
             let page = f.pairing.page(true);
             assert!(!page.contains(&code));
             assert_eq!(f.pairing.tags().len(), 2);
-            let view = f.pairing.call("pair.begin", json!({"scope": "view"}), &local()).await;
+            let view = f
+                .pairing
+                .call("pair.begin", json!({"scope": "view"}), &local())
+                .await;
             assert_eq!(view.unwrap().unwrap_err().code, Some("E_BADPARAM"));
             let phone = Caller::default();
-            let r = f.pairing.call("pair.begin", json!({}), &phone).await.unwrap();
+            let r = f
+                .pairing
+                .call("pair.begin", json!({}), &phone)
+                .await
+                .unwrap();
             assert_eq!(r.unwrap_err().code, Some("E_FORBIDDEN"));
-            assert!(f.pairing.call("pair.other", json!({}), &local()).await.is_none());
+            assert!(f
+                .pairing
+                .call("pair.other", json!({}), &local())
+                .await
+                .is_none());
             // Codes expire with the clock.
             f.cfg.clock.advance(CODE_MS);
             f.pairing.tick();
@@ -972,7 +998,9 @@ mod tests {
             let p = json!({"code": code, "name": " Pixel ", "kind": "phone"});
             let pairing = Arc::clone(&f.pairing);
             let task = tokio::spawn(async move {
-                pairing.exchange_with(&p, "relay", "203.0.113.9 x", sink).await
+                pairing
+                    .exchange_with(&p, "relay", "203.0.113.9 x", sink)
+                    .await
             });
             let req = loop {
                 tokio::task::yield_now().await;
@@ -980,9 +1008,16 @@ mod tests {
                     break r["req"].as_str().unwrap().to_string();
                 }
             };
-            assert!(f.pairing.tags().is_empty(), "a used code is no longer a live tag");
+            assert!(
+                f.pairing.tags().is_empty(),
+                "a used code is no longer a live tag"
+            );
             assert_eq!(f.pairing.decide(&req, true, "host"), Some("allowed"));
-            assert_eq!(f.pairing.decide(&req, false, "host"), None, "first answer wins");
+            assert_eq!(
+                f.pairing.decide(&req, false, "host"),
+                None,
+                "first answer wins"
+            );
             let r = task.await.unwrap().unwrap();
             assert_eq!(r["scope"], "full");
             assert_eq!(r["name"], "DEV-PC");
@@ -1018,21 +1053,31 @@ mod tests {
             for _ in 0..9 {
                 let (sink, _o, _c) = socket();
                 let p = json!({"code": "00000-00000", "name": "x"});
-                let e = f.pairing.exchange_with(&p, "direct", "", sink).await.unwrap_err();
+                let e = f
+                    .pairing
+                    .exchange_with(&p, "direct", "", sink)
+                    .await
+                    .unwrap_err();
                 assert!(e.failure);
                 assert_eq!(e.message, E_PAIR_WRONG);
             }
             assert_eq!(f.pairing.tags().len(), 1, "9 misses: still live");
             let (sink, _o, _c) = socket();
             let bad = json!({"code": "nope", "name": "x"});
-            let e = f.pairing.exchange_with(&bad, "direct", "", sink).await.unwrap_err();
+            let e = f
+                .pairing
+                .exchange_with(&bad, "direct", "", sink)
+                .await
+                .unwrap_err();
             assert_eq!((e.code, e.failure), ("E_BADPARAM", false));
             // Deny.
             let (sink, _o, _c) = socket();
             let p = json!({"code": code, "name": "Laptop", "kind": "computer"});
             let pairing = Arc::clone(&f.pairing);
             let task = tokio::spawn(async move {
-                pairing.exchange_with(&p, "tailscale", "100.1.2.3", sink).await
+                pairing
+                    .exchange_with(&p, "tailscale", "100.1.2.3", sink)
+                    .await
             });
             let req = loop {
                 tokio::task::yield_now().await;
@@ -1054,9 +1099,8 @@ mod tests {
             let (sink, _o, _c) = socket();
             let p = json!({"code": code, "name": "Tablet"});
             let pairing = Arc::clone(&f.pairing);
-            let task = tokio::spawn(async move {
-                pairing.exchange_with(&p, "direct", "", sink).await
-            });
+            let task =
+                tokio::spawn(async move { pairing.exchange_with(&p, "direct", "", sink).await });
             while f.pairing.pending().is_empty() {
                 tokio::task::yield_now().await;
             }
@@ -1069,9 +1113,8 @@ mod tests {
             let (sink, open, close) = socket();
             let p = json!({"code": code, "name": "Tablet"});
             let pairing = Arc::clone(&f.pairing);
-            let task = tokio::spawn(async move {
-                pairing.exchange_with(&p, "direct", "", sink).await
-            });
+            let task =
+                tokio::spawn(async move { pairing.exchange_with(&p, "direct", "", sink).await });
             while f.pairing.pending().is_empty() {
                 tokio::task::yield_now().await;
             }

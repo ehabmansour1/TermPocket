@@ -153,11 +153,11 @@ fn helper_block(h: Option<&Value>) -> Value {
 /// `/status.ptyHost` (server.js:851-862).
 fn pty_host_block(ph: Option<&Value>) -> Value {
     let get = |k: &str| ph.and_then(|h| h.get(k));
-    let mode = match get("mode").and_then(Value::as_str) {
-        Some(m @ ("ptyd" | "node")) => m,
-        _ => "none",
-    };
-    let version = get("version").and_then(Value::as_str).filter(|v| !v.is_empty());
+    let known = |m: &&str| matches!(*m, "ptyd" | "node");
+    let mode = get("mode").and_then(Value::as_str).filter(known).unwrap_or("none");
+    let version = get("version")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty());
     json!({
         "mode": mode,
         "running": truthy(get("running")),
@@ -333,7 +333,8 @@ impl Monitor {
                 let n = result["steps"].as_array().map_or(0, Vec::len);
                 me.log.info(&format!("self-test passed ({n} steps)"));
             } else {
-                me.log.warn(&format!("self-test failed: {}", failed.join("; ")));
+                me.log
+                    .warn(&format!("self-test failed: {}", failed.join("; ")));
             }
             let text = me.log.redact_literals(&result.to_string());
             let redacted = serde_json::from_str(&text).unwrap_or(result);
@@ -360,13 +361,19 @@ mod tests {
         assert_eq!(h["lastError"], "windows helper not available");
         assert_eq!(h["pid"], Value::Null);
         let h = helper_block(Some(&json!({"running": true, "pid": 42, "restarts": 2})));
-        assert_eq!(h, json!({"running": true, "pid": 42, "restarts": 2, "lastError": null}));
+        assert_eq!(
+            h,
+            json!({"running": true, "pid": 42, "restarts": 2, "lastError": null})
+        );
         let p = pty_host_block(Some(&json!({"mode": "ptyd", "sessions": 3, "version": ""})));
         assert_eq!(p["mode"], "ptyd");
         assert_eq!(p["sessions"], 3);
         assert_eq!(p["version"], Value::Null);
         assert_eq!(pty_host_block(None)["mode"], "none");
-        let r = relay_block(true, Some(&json!({"url": "wss://pc.example.com", "sessions": 2})));
+        let r = relay_block(
+            true,
+            Some(&json!({"url": "wss://pc.example.com", "sessions": 2})),
+        );
         assert_eq!(r["configured"], true);
         assert_eq!(r["sessions"], 2);
         assert_eq!(r["lastError"], Value::Null);

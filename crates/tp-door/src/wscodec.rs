@@ -169,6 +169,8 @@ impl OutQueue {
     pub(crate) fn sent(&self, n: usize) {
         let sub = |q: usize| Some(q.saturating_sub(n));
         let queued = &self.shared.queued;
+        // fetch_update is try_update on the newest Rust only; keep the name every toolchain has.
+        #[allow(deprecated)]
         let _ = queued.fetch_update(Ordering::SeqCst, Ordering::SeqCst, sub);
     }
 
@@ -300,7 +302,7 @@ where
             f = frames.next() => f,
         };
         let msg = match item {
-            None | Some(Err(ReadErr::Io(_))) => break (1006, String::new()),
+            None | Some(Err(ReadErr::Io)) => break (1006, String::new()),
             Some(Err(ReadErr::Proto(code))) => {
                 queue.mark_closing();
                 queue.control(Out::Fail(code));
@@ -369,14 +371,15 @@ enum Msg {
 /// Why reading stopped.
 #[derive(Debug)]
 enum ReadErr {
-    Io(io::Error),
+    /// The transport failed (the error itself is not needed: the socket ends 1006).
+    Io,
     /// A protocol failure with its close code.
     Proto(u16),
 }
 
 impl From<io::Error> for ReadErr {
-    fn from(e: io::Error) -> ReadErr {
-        ReadErr::Io(e)
+    fn from(_: io::Error) -> ReadErr {
+        ReadErr::Io
     }
 }
 
@@ -1083,7 +1086,10 @@ mod tests {
         assert!(check_upgrade(&Method::GET, &headers(&bad), true).is_ok());
         let mut more = good.to_vec();
         more.push(("sec-websocket-protocol", "termpocket, other"));
-        more.push(("sec-websocket-extensions", "permessage-deflate; client_max_window_bits"));
+        more.push((
+            "sec-websocket-extensions",
+            "permessage-deflate; client_max_window_bits",
+        ));
         let a = check_upgrade(&Method::GET, &headers(&more), true).unwrap();
         assert_eq!(a.protocol.as_deref(), Some("termpocket"));
         assert_eq!(a.deflate, Some(Params::default()));
@@ -1092,7 +1098,13 @@ mod tests {
         more.push(("sec-websocket-protocol", "termpocket"));
         let want = "Invalid Sec-WebSocket-Protocol header";
         assert_eq!(msg(Method::GET, &more), want);
-        assert!(is_upgrade(&headers(&[("connection", "keep-alive, Upgrade"), good[0]])));
-        assert!(!is_upgrade(&headers(&[("connection", "keep-alive"), good[0]])));
+        assert!(is_upgrade(&headers(&[
+            ("connection", "keep-alive, Upgrade"),
+            good[0]
+        ])));
+        assert!(!is_upgrade(&headers(&[
+            ("connection", "keep-alive"),
+            good[0]
+        ])));
     }
 }

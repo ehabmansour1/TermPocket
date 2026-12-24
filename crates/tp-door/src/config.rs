@@ -165,7 +165,10 @@ pub(crate) fn js_number_text(text: &str) -> f64 {
                 f64::INFINITY
             };
         }
-        rest if rest.chars().any(|c| c.is_ascii_alphabetic() && c != 'e' && c != 'E') => {
+        rest if rest
+            .chars()
+            .any(|c| c.is_ascii_alphabetic() && c != 'e' && c != 'E') =>
+        {
             return f64::NAN;
         }
         _ => {}
@@ -175,7 +178,10 @@ pub(crate) fn js_number_text(text: &str) -> f64 {
 
 /// `JSON.stringify(v)` of a config value (error texts).
 fn json_text(v: &OValue) -> String {
-    jsonfile::to_text(v).trim_end().replace("\n  ", "").replace('\n', "")
+    jsonfile::to_text(v)
+        .trim_end()
+        .replace("\n  ", "")
+        .replace('\n', "")
 }
 
 /// config.js `parsePort`.
@@ -211,7 +217,11 @@ pub(crate) fn generate_machine_id(now: u64) -> Result<String, String> {
     }
     let bytes = random_bytes(16)?;
     let mut out = String::from_utf8_lossy(&time).into_owned();
-    out.extend(bytes.iter().map(|b| char::from(CROCKFORD[usize::from(b & 31)])));
+    out.extend(
+        bytes
+            .iter()
+            .map(|b| char::from(CROCKFORD[usize::from(b & 31)])),
+    );
     Ok(out)
 }
 
@@ -313,9 +323,8 @@ pub(crate) fn load(dir: &Path, env: &Env) -> Result<Loaded, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let stored = match std::fs::read_to_string(&file) {
         Ok(text) => {
-            let doc = jsonfile::parse(&text).map_err(|e| {
-                format!("config file {} is not valid JSON: {e}", file.display())
-            })?;
+            let doc = jsonfile::parse(&text)
+                .map_err(|e| format!("config file {} is not valid JSON: {e}", file.display()))?;
             match doc {
                 OValue::Obj(fields) => Some(fields),
                 _ => {
@@ -345,7 +354,10 @@ fn runtime(
 ) -> Result<Loaded, String> {
     let port = match env.value("PORT") {
         Some(p) => parse_port(&OValue::Str(p.to_string()), "TERMPOCKET_PORT")?,
-        None => parse_port(field(fields, "port").unwrap_or(&OValue::Null), "config.port")?,
+        None => parse_port(
+            field(fields, "port").unwrap_or(&OValue::Null),
+            "config.port",
+        )?,
     };
     let mut host = field(fields, "host")
         .and_then(OValue::as_str)
@@ -396,7 +408,9 @@ fn runtime(
 
 /// A string field, or `""`.
 fn text<'a>(fields: &'a [(String, OValue)], key: &str) -> &'a str {
-    field(fields, key).and_then(OValue::as_str).unwrap_or_default()
+    field(fields, key)
+        .and_then(OValue::as_str)
+        .unwrap_or_default()
 }
 
 /// shellSetting.js `cleanShell`: the stored form of a `shell` parameter (`null`/empty: the factory

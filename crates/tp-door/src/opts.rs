@@ -73,9 +73,8 @@ fn knob_ms(value: &OsStr) -> Option<u64> {
 /// `^(\d{1,6}),(\d{1,9})$`, both at least 1.
 fn rate_limit(value: &OsStr) -> Option<(u32, u64)> {
     let (max, window) = value.to_str()?.split_once(',')?;
-    let digits = |s: &str, n: usize| {
-        (1..=n).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
-    };
+    let digits =
+        |s: &str, n: usize| (1..=n).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
     if !digits(max, 6) || !digits(window, 9) {
         return None;
     }
@@ -262,7 +261,11 @@ mod tests {
         assert_eq!(o.pair_approval_ms, Some(1));
         let fixture = o.test_web_root.unwrap();
         assert!(fixture.is_absolute() && fixture.ends_with("fixture"));
-        assert!(!parse(&args(&["--home", &home, "--data", &data])).unwrap().serve);
+        assert!(
+            !parse(&args(&["--home", &home, "--data", &data]))
+                .unwrap()
+                .serve
+        );
     }
 
     #[test]
@@ -270,12 +273,28 @@ mod tests {
         for v in ["0", "3600001", "1.5", "-1", "", "1e3", "12345678"] {
             assert_eq!(knob_ms(OsStr::new(v)), None, "{v}");
         }
-        for v in ["0,1", "1,0", "1234567,1", "1,1234567890", "1", ",1", "1,", "a,1", "1,2,3"] {
+        for v in [
+            "0,1",
+            "1,0",
+            "1234567,1",
+            "1,1234567890",
+            "1",
+            ",1",
+            "1,",
+            "a,1",
+            "1,2,3",
+        ] {
             assert_eq!(rate_limit(OsStr::new(v)), None, "{v}");
         }
-        assert_eq!(rate_limit(OsStr::new("999999,999999999")), Some((999_999, 999_999_999)));
+        assert_eq!(
+            rate_limit(OsStr::new("999999,999999999")),
+            Some((999_999, 999_999_999))
+        );
         let (home, data) = (abs("home"), abs("data"));
         let relative: [&str; 6] = ["--config", &home, "--data", &data, "--web-root", "web"];
-        assert!(parse(&args(&relative)).is_none(), "--web-root must be absolute");
+        assert!(
+            parse(&args(&relative)).is_none(),
+            "--web-root must be absolute"
+        );
     }
 }

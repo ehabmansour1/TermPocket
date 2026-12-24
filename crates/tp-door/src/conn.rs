@@ -357,7 +357,10 @@ impl ConnHandle {
                 Err(_) => {
                     lock(&inner.pending).remove(&id);
                     let ms = timeout.as_millis();
-                    Err(RpcError::local(format!("timeout: {m} ({ms} ms)"), "ETIMEDOUT"))
+                    Err(RpcError::local(
+                        format!("timeout: {m} ({ms} ms)"),
+                        "ETIMEDOUT",
+                    ))
                 }
             }
         })
@@ -538,7 +541,10 @@ mod tests {
     /// A connection over a pipe: the test plays the wire.
     fn conn() -> (ConnHandle, PipeEnd) {
         let (t, end) = pipe();
-        (ConnHandle::start(t, "test", Log::new(Arc::new(|_: &str| {}))), end)
+        (
+            ConnHandle::start(t, "test", Log::new(Arc::new(|_: &str| {}))),
+            end,
+        )
     }
 
     async fn sent(end: &mut PipeEnd) -> Value {
@@ -555,10 +561,16 @@ mod tests {
 
     #[test]
     fn frames_parse_as_rpc_js() {
-        assert!(matches!(parse_frame(r#"{"t":"req","id":1,"m":"a"}"#), Some(Frame::Req { .. })));
-        assert!(matches!(parse_frame(r#"{"t":"req","id":"x","m":"a","p":[]}"#), Some(_)));
-        assert!(matches!(parse_frame(r#"{"t":"res","id":2.5,"ok":false}"#), Some(_)));
-        assert!(matches!(parse_frame(r#"{"t":"evt","ev":"e"}"#), Some(Frame::Evt { .. })));
+        assert!(matches!(
+            parse_frame(r#"{"t":"req","id":1,"m":"a"}"#),
+            Some(Frame::Req { .. })
+        ));
+        assert!(parse_frame(r#"{"t":"req","id":"x","m":"a","p":[]}"#).is_some());
+        assert!(parse_frame(r#"{"t":"res","id":2.5,"ok":false}"#).is_some());
+        assert!(matches!(
+            parse_frame(r#"{"t":"evt","ev":"e"}"#),
+            Some(Frame::Evt { .. })
+        ));
         let long = format!(r#"{{"t":"req","id":"{}","m":"a"}}"#, "x".repeat(65));
         for bad in [
             "nope",
@@ -617,9 +629,11 @@ mod tests {
             let r = sent(&mut end).await;
             let want = json!({"t":"res","id":1,"ok":false,"e":"unknown method: x.y"});
             assert_eq!(r, want);
-            c.on_request(Arc::new(|c: &ConnHandle, id: Value, m: String, p: Value| {
-                c.respond(&id, &Ok(json!({"m": m, "p": p})));
-            }));
+            c.on_request(Arc::new(
+                |c: &ConnHandle, id: Value, m: String, p: Value| {
+                    c.respond(&id, &Ok(json!({"m": m, "p": p})));
+                },
+            ));
             feed(&end, r#"{"t":"req","id":"a","m":"echo"}"#).await;
             assert_eq!(sent(&mut end).await["r"], json!({"m": "echo", "p": {}}));
             feed(&end, r#"{"t":"evt","ev":"hello","p":[1]}"#).await;

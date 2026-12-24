@@ -117,7 +117,9 @@ mod tests {
         b.add("x.two", constant(4));
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let s2 = Arc::clone(&seen);
-        b.on_client_close(Arc::new(move |c: &str| s2.lock().unwrap().push(c.to_string())));
+        b.on_client_close(Arc::new(move |c: &str| {
+            s2.lock().unwrap().push(c.to_string())
+        }));
         a.extend(b);
         assert!(a.has("x.two") && !a.has("x.three"));
         assert_eq!(a.defined_twice(), ["x.one", "x.one"]);

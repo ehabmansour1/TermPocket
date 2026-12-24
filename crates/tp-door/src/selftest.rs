@@ -122,12 +122,10 @@ fn network_error(e: &reqwest::Error) -> String {
 type Fetched = (u16, Value, String);
 
 /// monitor.js `getJson`.
-async fn get_json(
-    client: &reqwest::Client,
-    url: &str,
-    timeout_ms: u64,
-) -> Result<Fetched, String> {
-    let host = Url::parse(url).map(|u| tls::authority(&u)).unwrap_or_default();
+async fn get_json(client: &reqwest::Client, url: &str, timeout_ms: u64) -> Result<Fetched, String> {
+    let host = Url::parse(url)
+        .map(|u| tls::authority(&u))
+        .unwrap_or_default();
     let send = client.get(url).header("Cache-Control", "no-store").send();
     let res = match tokio::time::timeout(Duration::from_millis(timeout_ms), send).await {
         Err(_) => {
@@ -176,11 +174,7 @@ pub(crate) async fn ws_round_trip(rt: RoundTrip<'_>) -> Result<String, String> {
     }
 }
 
-async fn round_trip(
-    rt: &RoundTrip<'_>,
-    t0: Instant,
-    auth_ms: &mut u64,
-) -> Result<String, String> {
+async fn round_trip(rt: &RoundTrip<'_>, t0: Instant, auth_ms: &mut u64) -> Result<String, String> {
     let url = Url::parse(rt.url).map_err(|e| format!("Invalid URL: {e}"))?;
     let extra: Vec<(&str, String)> = rt
         .origin
@@ -308,7 +302,11 @@ async fn public_healthz(
     let (status, body, text) = get_json(&client, &url, ms).await?;
     if status != 200 || body.get("ok") != Some(&Value::Bool(true)) {
         let head = js_slice(&text, 120);
-        let head = if head.is_empty() { "empty response" } else { head };
+        let head = if head.is_empty() {
+            "empty response"
+        } else {
+            head
+        };
         return Err(format!("HTTP {status}: {head}"));
     }
     let online = match body.get("online") {
@@ -320,7 +318,10 @@ async fn public_healthz(
         return Err(msg.to_string());
     }
     Ok(if relay {
-        format!("HTTP 200, relay {}, pcOnline: true", shown(body.get("relay")))
+        format!(
+            "HTTP 200, relay {}, pcOnline: true",
+            shown(body.get("relay"))
+        )
     } else {
         format!("HTTP 200, version {}", shown(body.get("version")))
     })
@@ -376,7 +377,14 @@ pub(crate) async fn run(ctx: Ctx) -> Value {
     let url = format!("{local_base}/healthz");
     let c = client.clone();
     let step = |ms| local_healthz(c, url, ms);
-    timed_step(&mut steps, "Local agent responds (/healthz)", deadline, 3000, step).await;
+    timed_step(
+        &mut steps,
+        "Local agent responds (/healthz)",
+        deadline,
+        3000,
+        step,
+    )
+    .await;
 
     let name = format!("Local WebSocket: auth + {method}");
     let phone = Phone {
@@ -479,7 +487,10 @@ mod tests {
         assert_eq!(steps[0]["name"], "Local agent responds (/healthz)");
         assert_eq!(steps[0]["ok"], false);
         let detail = steps[0]["detail"].as_str().unwrap();
-        assert!(detail.starts_with(&format!("cannot reach 127.0.0.1:{port}: ")), "{detail}");
+        assert!(
+            detail.starts_with(&format!("cannot reach 127.0.0.1:{port}: ")),
+            "{detail}"
+        );
         assert_eq!(steps[1]["name"], "Local WebSocket: auth + sys.info");
         assert_eq!(steps[1]["ok"], false);
         assert_eq!(steps[2]["name"], "Public access");

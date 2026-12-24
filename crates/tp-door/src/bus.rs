@@ -26,15 +26,7 @@ use crate::ptyfacade::{BoxReply, PtyBus, PtyFacade};
 use crate::util::lock;
 
 /// The namespaces forwarded to tp-services (svcClient `SVC_NS`).
-const SVC_NS: [&str; 7] = [
-    "workspace",
-    "fs",
-    "git",
-    "state",
-    "buffer",
-    "sync",
-    "pty",
-];
+const SVC_NS: [&str; 7] = ["workspace", "fs", "git", "state", "buffer", "sync", "pty"];
 /// Answered by the door itself even though their namespace is forwarded (`SVC_LOCAL`).
 const SVC_LOCAL: [&str; 1] = ["pty.list"];
 /// The features of a connected tp-services.
@@ -454,8 +446,8 @@ impl Bus {
         self.call_with(m, p, Some(c), done);
     }
 
-    /// A call as `c`, awaited.
-    #[cfg_attr(not(test), allow(dead_code))] // WP6 (door.rs: syncnet, relay share, …)
+    /// A call as `c`, awaited (m67 §13.0; nothing awaits one yet).
+    #[allow(dead_code)]
     pub(crate) async fn call(&self, m: &str, p: Value, c: &Caller) -> Reply {
         let rx = self.call_rx(m, p, Some(c));
         rx.await.unwrap_or_else(|_| Err(no_svc()))

@@ -3,7 +3,6 @@
 //! deadline, the first request (`auth` / `pair.exchange` on `/ws`, `hello` after an optional
 //! `hello.challenge` on `/vscode`), then the accepted client's dispatch.
 
-use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -754,8 +753,14 @@ mod tests {
 
     #[test]
     fn tokens_nonces_and_codes() {
-        assert!(token_matches("secret-token-1234", Some(&json!("secret-token-1234"))));
-        assert!(!token_matches("secret-token-1234", Some(&json!("secret-token-123"))));
+        assert!(token_matches(
+            "secret-token-1234",
+            Some(&json!("secret-token-1234"))
+        ));
+        assert!(!token_matches(
+            "secret-token-1234",
+            Some(&json!("secret-token-123"))
+        ));
         assert!(!token_matches("", Some(&json!(""))));
         assert!(!token_matches("x", Some(&json!(1))));
         assert!(proof_matches("abc", Some(&json!("abc"))) && !proof_matches("abc", None));

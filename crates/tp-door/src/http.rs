@@ -156,7 +156,9 @@ impl FrontDoor {
     pub(crate) async fn bind(deps: FrontDoorDeps) -> Result<FrontDoor, BindError> {
         let cfg = Arc::clone(&deps.cfg);
         let target = (cfg.host.as_str(), cfg.port);
-        let listener = TcpListener::bind(target).await.map_err(|e| bind_error(&e))?;
+        let listener = TcpListener::bind(target)
+            .await
+            .map_err(|e| bind_error(&e))?;
         let addr = listener.local_addr().map_err(|e| bind_error(&e))?;
         let machine = crate::sysinfo::os_info().hostname;
         let policy = Arc::new(Policy::new(&cfg, &machine));
@@ -419,7 +421,11 @@ async fn handle(front: Arc<Front>, remote: SocketAddr, req: Request<Incoming>) -
     // Node's HTTP layer (requireHostHeader, RFC 9112 §3.2): an HTTP/1.1 request without any Host
     // header is a bare 400 that ends the connection; an empty Host goes on to the 421 below.
     if req.version() == Version::HTTP_11 && !req.headers().contains_key(HOST) {
-        return response(400, &[("Connection", "close".to_string())], full(Bytes::new()));
+        return response(
+            400,
+            &[("Connection", "close".to_string())],
+            full(Bytes::new()),
+        );
     }
     let head = req.method() == Method::HEAD;
     let Some(url) = parse_target(&target) else {

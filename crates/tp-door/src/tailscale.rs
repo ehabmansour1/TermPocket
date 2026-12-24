@@ -57,7 +57,10 @@ async fn exec_json(file: &Path, args: &[&str]) -> Option<Value> {
         // CREATE_NO_WINDOW
         cmd.creation_flags(0x0800_0000);
     }
-    let out = tokio::time::timeout(EXEC_TIMEOUT, cmd.output()).await.ok()?.ok()?;
+    let out = tokio::time::timeout(EXEC_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -77,10 +80,12 @@ pub(crate) fn url_from_status(status: &Value, port: u16) -> Option<String> {
             if re.is_match(proxy) {
                 let mut parts = host_port.split(':');
                 let host = parts.next().unwrap_or_default();
-                return Some(match parts.next().filter(|p| !p.is_empty() && *p != "443") {
-                    Some(p) => format!("https://{host}:{p}"),
-                    None => format!("https://{host}"),
-                });
+                return Some(
+                    match parts.next().filter(|p| !p.is_empty() && *p != "443") {
+                        Some(p) => format!("https://{host}:{p}"),
+                        None => format!("https://{host}"),
+                    },
+                );
             }
         }
     }

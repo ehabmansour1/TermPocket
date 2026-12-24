@@ -144,7 +144,9 @@ impl Hub {
         pty.set_mirror_sink(Some(sink));
         let weak = Arc::downgrade(&hub);
         pty.set_window_name(Some(Arc::new(move |w: &str| {
-            weak.upgrade().and_then(|h| h.name_of(w)).unwrap_or_default()
+            weak.upgrade()
+                .and_then(|h| h.name_of(w))
+                .unwrap_or_default()
         })));
         hub
     }
@@ -168,7 +170,10 @@ impl Hub {
 
     /// The connected windows (`vsc.windows`).
     pub(crate) fn window_list(&self) -> Vec<Value> {
-        lock(&self.windows).iter().map(|w| w.info.to_json()).collect()
+        lock(&self.windows)
+            .iter()
+            .map(|w| w.info.to_json())
+            .collect()
     }
 
     fn broadcast_windows(&self) {
@@ -236,7 +241,9 @@ impl Hub {
         let shown = info.name.clone();
         lock(&self.windows).push(Window { seq, info, conn });
         let tail = pid.map(|p| format!(", pid {p}")).unwrap_or_default();
-        self.log.info(&format!("vscode window \"{shown}\" ({window_id}) connected{tail}"));
+        self.log.info(&format!(
+            "vscode window \"{shown}\" ({window_id}) connected{tail}"
+        ));
         let me = self.me.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
@@ -263,14 +270,18 @@ impl Hub {
         };
         self.pty.clear_mirrors_for_window(window);
         let name = &gone.info.name;
-        self.log.info(&format!("vscode window \"{name}\" ({window}) disconnected"));
+        self.log
+            .info(&format!("vscode window \"{name}\" ({window}) disconnected"));
         self.broadcast_windows();
     }
 
     /// An event from an extension window.
     pub(crate) fn on_event(&self, window: &str, ev: &str, p: Value) {
         let params = if p.is_object() { p.clone() } else { json!({}) };
-        let id = params.get("ptyId").and_then(Value::as_str).unwrap_or_default();
+        let id = params
+            .get("ptyId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         match ev {
             "window.update" => {
                 {
@@ -300,7 +311,8 @@ impl Hub {
                 if let Some(d) = params.get("d").filter(|d| d.is_string()) {
                     if let Err(e) = self.pty.input(id, Some(d)) {
                         let msg = e.message;
-                        self.log.debug(&format!("vscode {window}: mirror.input failed: {msg}"));
+                        self.log
+                            .debug(&format!("vscode {window}: mirror.input failed: {msg}"));
                     }
                 }
             }
@@ -309,7 +321,8 @@ impl Hub {
                     let (cols, rows) = (params.get("cols"), params.get("rows"));
                     if let Err(e) = self.pty.resize(id, cols, rows) {
                         let msg = e.message;
-                        self.log.debug(&format!("vscode {window}: mirror.resize failed: {msg}"));
+                        self.log
+                            .debug(&format!("vscode {window}: mirror.resize failed: {msg}"));
                     }
                 }
             }
@@ -328,7 +341,9 @@ impl Hub {
                 if INTERNAL_EVENTS.contains(&ev) {
                     return;
                 }
-                let known = lock(&self.windows).iter().any(|w| w.info.window_id == window);
+                let known = lock(&self.windows)
+                    .iter()
+                    .any(|w| w.info.window_id == window);
                 if known {
                     self.emit("vsc.event", json!({"windowId": window, "ev": ev, "p": p}));
                 }
@@ -576,9 +591,11 @@ impl crate::http::VscodeHandler for HubHandler {
         let (result, seq) = self.0.hello(ext, &p)?;
         let window = text(p.get("windowId"), 200);
         let (hub, w) = (Arc::downgrade(&self.0), window.clone());
-        conn.on_request(Arc::new(move |c: &ConnHandle, id: Value, m: String, p: Value| {
-            ext_request(&hub, &w, c, id, m, p);
-        }));
+        conn.on_request(Arc::new(
+            move |c: &ConnHandle, id: Value, m: String, p: Value| {
+                ext_request(&hub, &w, c, id, m, p);
+            },
+        ));
         let (hub, w) = (Arc::downgrade(&self.0), window.clone());
         conn.on_event(Arc::new(move |ev: &str, p: Value| {
             if let Some(hub) = hub.upgrade() {
@@ -622,7 +639,10 @@ mod tests {
         }
         fn close(&self, code: u16, reason: &str) {
             self.open.store(false, Ordering::SeqCst);
-            self.seen.lock().unwrap().push(format!("close {code} {reason}"));
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("close {code} {reason}"));
         }
     }
 
@@ -645,9 +665,15 @@ mod tests {
     #[test]
     fn call_errors_keep_wire_codes() {
         let e = call_error(rpc_error("connection closed (a)", "ECONNCLOSED"));
-        assert_eq!((e.message.as_str(), e.code), ("vscode window disconnected", None));
+        assert_eq!(
+            (e.message.as_str(), e.code),
+            ("vscode window disconnected", None)
+        );
         let e = call_error(rpc_error("no such file", "E_NOTFOUND"));
-        assert_eq!((e.message.as_str(), e.code), ("no such file", Some("E_NOTFOUND")));
+        assert_eq!(
+            (e.message.as_str(), e.code),
+            ("no such file", Some("E_NOTFOUND"))
+        );
         assert_eq!(e.data, Some(json!({"x": 1})));
         let e = call_error(rpc_error("boom", "ENOENT"));
         assert_eq!((e.code, e.data), (None, None));
@@ -668,7 +694,9 @@ mod tests {
         rt.block_on(async {
             let hub = hub();
             let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-            let e = hub.hello(conn(&seen, Ok(json!(1))), &json!({})).unwrap_err();
+            let e = hub
+                .hello(conn(&seen, Ok(json!(1))), &json!({}))
+                .unwrap_err();
             assert_eq!(e, "hello: windowId required");
             let first = conn(&seen, Ok(json!(1)));
             let p = json!({"windowId": "w1", "folders": ["a", 3, "b"], "focused": true});
@@ -677,7 +705,10 @@ mod tests {
             let list = hub.window_list();
             assert_eq!(list[0]["name"], "VS Code");
             assert_eq!(list[0]["folders"], json!(["a", "b"]));
-            let second = conn(&seen, Err(rpc_error("timeout: x.y (30000 ms)", "ETIMEDOUT")));
+            let second = conn(
+                &seen,
+                Err(rpc_error("timeout: x.y (30000 ms)", "ETIMEDOUT")),
+            );
             let (_, seq2) = hub.hello(second.clone(), &p).unwrap();
             assert!(!first.is_open());
             assert!(seen
@@ -685,14 +716,29 @@ mod tests {
                 .unwrap()
                 .contains(&"close 4409 replaced by a new connection".to_string()));
             hub.on_close("w1", seq1);
-            assert_eq!(hub.window_list().len(), 1, "a replaced connection's close is ignored");
+            assert_eq!(
+                hub.window_list().len(),
+                1,
+                "a replaced connection's close is ignored"
+            );
             let me = Caller::default();
-            let r = hub.call("vsc.call", json!({"m": "x.y"}), &me).await.unwrap();
+            let r = hub
+                .call("vsc.call", json!({"m": "x.y"}), &me)
+                .await
+                .unwrap();
             assert_eq!(r.unwrap_err().message, "vscode timeout");
-            let r = hub.call("vsc.call", json!({"windowId": "w1"}), &me).await.unwrap();
+            let r = hub
+                .call("vsc.call", json!({"windowId": "w1"}), &me)
+                .await
+                .unwrap();
             assert_eq!(r.unwrap_err().message, "m (method name) required");
-            let r = hub.call("vsc.call", json!({"windowId": "w2", "m": "a"}), &me).await;
-            assert_eq!(r.unwrap().unwrap_err().message, "vscode window not connected");
+            let r = hub
+                .call("vsc.call", json!({"windowId": "w2", "m": "a"}), &me)
+                .await;
+            assert_eq!(
+                r.unwrap().unwrap_err().message,
+                "vscode window not connected"
+            );
             let r = hub.on_request("w1", "clipboard.info", json!({})).await;
             assert_eq!(r.unwrap_err().message, "clipboard not available");
             let r = hub.on_request("w1", "nope", json!({})).await;
@@ -721,13 +767,22 @@ mod tests {
             let hub = hub();
             let both = json!({"formats": ["UnicodeText", "Chromium internal source URL"]});
             hub.set_clipboard(Some(fixed(both)));
-            let r = hub.on_request("w1", "clipboard.info", json!({})).await.unwrap();
+            let r = hub
+                .on_request("w1", "clipboard.info", json!({}))
+                .await
+                .unwrap();
             assert_eq!(r["restorable"], true);
             hub.set_clipboard(Some(fixed(json!({"formats": ["PNG"]}))));
-            let r = hub.on_request("w1", "clipboard.info", json!({})).await.unwrap();
+            let r = hub
+                .on_request("w1", "clipboard.info", json!({}))
+                .await
+                .unwrap();
             assert_eq!(r, json!({"formats": ["PNG"], "restorable": false}));
             hub.set_clipboard(Some(fixed(json!({"formats": [], "restorable": false}))));
-            let r = hub.on_request("w1", "clipboard.info", json!({})).await.unwrap();
+            let r = hub
+                .on_request("w1", "clipboard.info", json!({}))
+                .await
+                .unwrap();
             assert_eq!(r["restorable"], false);
         });
     }

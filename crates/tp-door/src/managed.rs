@@ -157,7 +157,10 @@ pub(crate) fn start(s: ServeSetup, rt: &Runtime) -> Result<Arc<Serve>, String> {
         Err(e) => {
             let message = format!("cannot load config: {e}");
             log.error(&message);
-            emit(&s.on_line, &lines::fatal_with(&message, Some("ECONFIG"), None));
+            emit(
+                &s.on_line,
+                &lines::fatal_with(&message, Some("ECONFIG"), None),
+            );
             return Err(message);
         }
     };
@@ -172,7 +175,11 @@ pub(crate) fn start(s: ServeSetup, rt: &Runtime) -> Result<Arc<Serve>, String> {
              bundled demo desktop; input and power actions are dry-run"
         ));
     }
-    let routes = Arc::new(Routes::new(loaded.public_url.clone(), &loaded.host, loaded.port));
+    let routes = Arc::new(Routes::new(
+        loaded.public_url.clone(),
+        &loaded.host,
+        loaded.port,
+    ));
     let cfg = Arc::new(RuntimeConfig {
         config_dir: s.config_dir.clone(),
         config_path: loaded.config_path.clone(),
@@ -246,7 +253,12 @@ pub(crate) fn start(s: ServeSetup, rt: &Runtime) -> Result<Arc<Serve>, String> {
             let config_path = Some(cfg.config_path.clone());
             let pty = PtyFacade::new(Some(pty_bus), log.scope("pty"), config_path);
             let call_timeout = cfg.knobs.vsc_call_timeout_ms.map(Duration::from_millis);
-            let hub = Hub::new(log.scope("vscode"), Arc::clone(&pty), &cfg.version, call_timeout);
+            let hub = Hub::new(
+                log.scope("vscode"),
+                Arc::clone(&pty),
+                &cfg.version,
+                call_timeout,
+            );
             let (first, _) = watch::channel(None);
             Serve {
                 me: me.clone(),
@@ -334,10 +346,11 @@ fn helper_part(
     let dry = Arc::new(DryRun::new(log));
     let input = Input::new(Arc::clone(&helper), Arc::clone(&dry), log);
     let weak = me.clone();
-    let sink: screen::FrameSink = Arc::new(move |c: &Client, meta: &Value, frame: Option<&[u8]>| {
-        let clients = weak.upgrade().and_then(|serve| serve.clients());
-        clients.is_some_and(|cl| cl.send_frame(&c.id, meta.clone(), frame.map(<[u8]>::to_vec)))
-    });
+    let sink: screen::FrameSink =
+        Arc::new(move |c: &Client, meta: &Value, frame: Option<&[u8]>| {
+            let clients = weak.upgrade().and_then(|serve| serve.clients());
+            clients.is_some_and(|cl| cl.send_frame(&c.id, meta.clone(), frame.map(<[u8]>::to_vec)))
+        });
     let weak = me.clone();
     let backed_up: screen::BackedUp = Arc::new(move |c: &Client| {
         let clients = weak.upgrade().and_then(|serve| serve.clients());
@@ -469,13 +482,19 @@ fn system_method(s: Arc<Serve>, m: &'static str, p: Value, _c: Caller) -> ReplyF
 
 /// Called in the caller's order: the screen and input take their place in its queue now.
 fn screen_method(s: Arc<Serve>, m: &'static str, p: Value, c: Caller) -> ReplyFuture {
-    let client = (!c.client.is_empty()).then(|| Client { link: LINK, id: c.client });
+    let client = (!c.client.is_empty()).then_some(Client {
+        link: LINK,
+        id: c.client,
+    });
     let fut = s.parts.screen.dispatch(m, p, client);
     fut.unwrap_or_else(|| input::ready(Err(unknown(m))))
 }
 
 fn input_method(s: Arc<Serve>, m: &'static str, p: Value, c: Caller) -> ReplyFuture {
-    let client = (!c.client.is_empty()).then(|| Client { link: LINK, id: c.client });
+    let client = (!c.client.is_empty()).then_some(Client {
+        link: LINK,
+        id: c.client,
+    });
     let fut = s.parts.input.dispatch(m, p, client);
     fut.unwrap_or_else(|| input::ready(Err(unknown(m))))
 }
@@ -532,20 +551,23 @@ impl Serve {
                 cl.send_to(client, ev, p);
             }
         });
-        self.pty.set_clients(Some(Arc::clone(&broadcast)), Some(send_to));
+        self.pty
+            .set_clients(Some(Arc::clone(&broadcast)), Some(send_to));
         self.hub.set_broadcast(Some(broadcast));
         let weak = self.me.clone();
-        self.pairing.set_local_events(Some(Arc::new(move |ev: &str, p: Value| {
-            if let Some(cl) = weak.upgrade().and_then(|s| s.clients()) {
-                cl.notify_local(ev, p);
-            }
-        })));
+        self.pairing
+            .set_local_events(Some(Arc::new(move |ev: &str, p: Value| {
+                if let Some(cl) = weak.upgrade().and_then(|s| s.clients()) {
+                    cl.notify_local(ev, p);
+                }
+            })));
         let weak = self.me.clone();
-        self.pairing.set_tags_sink(Some(Arc::new(move |tags: Vec<String>| {
-            if let Some(serve) = weak.upgrade() {
-                serve.set_pair_tags(tags);
-            }
-        })));
+        self.pairing
+            .set_tags_sink(Some(Arc::new(move |tags: Vec<String>| {
+                if let Some(serve) = weak.upgrade() {
+                    serve.set_pair_tags(tags);
+                }
+            })));
         let pairing = Arc::downgrade(&self.pairing);
         self.devices.set_pending_source(Some(Arc::new(move || {
             pairing.upgrade().map_or_else(Vec::new, |p| p.pending())
@@ -573,7 +595,11 @@ impl Serve {
                     self.log.error(&message);
                     message
                 };
-                self.emit(&lines::fatal_with(&message, Some(code.as_str()), Some(port)));
+                self.emit(&lines::fatal_with(
+                    &message,
+                    Some(code.as_str()),
+                    Some(port),
+                ));
                 self.set_ready(Err(message));
                 return;
             }
@@ -584,7 +610,12 @@ impl Serve {
             return;
         }
         self.public_url_changed();
-        self.emit(&lines::ready_line(&self.cfg.machine_id, &self.cfg.version, bound, &host));
+        self.emit(&lines::ready_line(
+            &self.cfg.machine_id,
+            &self.cfg.version,
+            bound,
+            &host,
+        ));
         self.emit(&lines::pair_line(&loopback_url(&host, bound)));
         if let Some(detail) = self.devices.warning() {
             self.emit(&lines::devices_warning_line(&detail));
@@ -603,7 +634,9 @@ impl Serve {
         self.public_url_changed();
         self.emit(&lines::tailscale_line(tailscale.as_deref()));
         let config_path = self.cfg.config_path.display().to_string();
-        self.log.info(&format!("listening on {host}:{bound} (managed; config {config_path})"));
+        self.log.info(&format!(
+            "listening on {host}:{bound} (managed; config {config_path})"
+        ));
     }
 
     fn set_ready(&self, r: Result<(), String>) {
@@ -614,7 +647,9 @@ impl Serve {
     /// Blocks until the listener is bound (or failed, or `timeout` passed).
     pub(crate) fn wait_ready(&self, timeout: Duration) -> Result<(), String> {
         let guard = lock(&self.ready);
-        let waited = self.ready_cv.wait_timeout_while(guard, timeout, |r| r.is_none());
+        let waited = self
+            .ready_cv
+            .wait_timeout_while(guard, timeout, |r| r.is_none());
         let (guard, _) = match waited {
             Ok(done) => done,
             Err(poisoned) => poisoned.into_inner(),
@@ -697,7 +732,12 @@ impl Serve {
                 serve.sync_line(line);
             }
         });
-        let sync = SyncNet::start(&self.cfg.config_dir, self.log.scope("sync"), tls, to_services);
+        let sync = SyncNet::start(
+            &self.cfg.config_dir,
+            self.log.scope("sync"),
+            tls,
+            to_services,
+        );
         door::apply_sync_retry(&sync, self.sync_retry_ms);
         sync.set_identity(&self.cfg.machine_id, &self.cfg.hostname);
         let devices = Arc::downgrade(&self.devices);
@@ -737,7 +777,10 @@ impl Serve {
         if let Some(client) = client {
             return (configured, Some(client.status()));
         }
-        (configured, disabled.map(|m| lines::relay_disabled_status(&m)))
+        (
+            configured,
+            disabled.map(|m| lines::relay_disabled_status(&m)),
+        )
     }
 
     /// (Re)starts the relay client with relay.json as loaded (or stops it: `off`); the receiver
@@ -1053,11 +1096,15 @@ impl StatusSources for Sources {
     }
 
     fn vscode(&self) -> Value {
-        self.0.upgrade().map_or_else(|| json!([]), |s| s.hub.monitor_status())
+        self.0
+            .upgrade()
+            .map_or_else(|| json!([]), |s| s.hub.monitor_status())
     }
 
     fn terminals(&self) -> Value {
-        self.0.upgrade().map_or_else(|| json!([]), |s| s.pty.terminals())
+        self.0
+            .upgrade()
+            .map_or_else(|| json!([]), |s| s.pty.terminals())
     }
 
     fn screen(&self) -> Value {

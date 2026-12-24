@@ -170,7 +170,11 @@ mod tests {
 
     #[test]
     fn routes_in_order_and_once() {
-        let r = Routes::new(Some("https://pc.example.com/x".to_string()), "127.0.0.1", 8765);
+        let r = Routes::new(
+            Some("https://pc.example.com/x".to_string()),
+            "127.0.0.1",
+            8765,
+        );
         assert_eq!(r.link_base().as_deref(), Some("https://pc.example.com/x"));
         assert_eq!(r.public_url().as_deref(), Some("https://pc.example.com/x"));
         r.set_relay(Some("wss://pc.example.com/"));
@@ -202,7 +206,10 @@ mod tests {
         assert_eq!(r.lan_urls(&ips), ["http://192.168.1.2:9000"]);
         assert_eq!(r.public_url(), None);
         r.set_relay(Some("ws://relay.example.com:8080/x"));
-        assert_eq!(r.public_url().as_deref(), Some("http://relay.example.com:8080"));
+        assert_eq!(
+            r.public_url().as_deref(),
+            Some("http://relay.example.com:8080")
+        );
         assert_eq!(loopback_url("0.0.0.0", 1), "http://127.0.0.1:1");
         assert_eq!(loopback_url("::", 1), "http://127.0.0.1:1");
         assert_eq!(loopback_url("::1", 2), "http://[::1]:2");

@@ -284,7 +284,7 @@ impl Policy {
             }
         }
         let name = url_hostname(u.as_str());
-        self.configured_hosts().iter().any(|h| *h == name)
+        self.configured_hosts().contains(&name)
     }
 }
 
@@ -449,9 +449,18 @@ mod tests {
     #[test]
     fn monitor_origins() {
         assert!(monitor_origin_ok(None, Some("127.0.0.1:8765")));
-        assert!(monitor_origin_ok(Some("http://127.0.0.1:8765"), Some("127.0.0.1:8765")));
-        assert!(!monitor_origin_ok(Some("https://127.0.0.1:8765"), Some("127.0.0.1:8765")));
-        assert!(!monitor_origin_ok(Some("http://localhost:8765"), Some("127.0.0.1:8765")));
+        assert!(monitor_origin_ok(
+            Some("http://127.0.0.1:8765"),
+            Some("127.0.0.1:8765")
+        ));
+        assert!(!monitor_origin_ok(
+            Some("https://127.0.0.1:8765"),
+            Some("127.0.0.1:8765")
+        ));
+        assert!(!monitor_origin_ok(
+            Some("http://localhost:8765"),
+            Some("127.0.0.1:8765")
+        ));
         assert!(!monitor_origin_ok(Some("null"), Some("127.0.0.1:8765")));
     }
 

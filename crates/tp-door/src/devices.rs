@@ -126,7 +126,11 @@ fn dummy_hash() -> String {
 fn new_device_id() -> Result<String, String> {
     let bytes = random_bytes(26)?;
     let mut id = String::from("d_");
-    id.extend(bytes.iter().map(|b| char::from(CROCKFORD[usize::from(b & 31)])));
+    id.extend(
+        bytes
+            .iter()
+            .map(|b| char::from(CROCKFORD[usize::from(b & 31)])),
+    );
     Ok(id)
 }
 
@@ -142,14 +146,26 @@ fn sanitize(e: &OValue) -> Option<Entry> {
     let OValue::Obj(_) = e else {
         return None;
     };
-    let id = e.get("id").and_then(OValue::as_str).filter(|i| device_id_ok(i))?;
-    let hash = e.get("tokenHash").and_then(OValue::as_str).filter(|h| b64url_43(h))?;
+    let id = e
+        .get("id")
+        .and_then(OValue::as_str)
+        .filter(|i| device_id_ok(i))?;
+    let hash = e
+        .get("tokenHash")
+        .and_then(OValue::as_str)
+        .filter(|h| b64url_43(h))?;
     let name = match e.get("name").and_then(OValue::as_str) {
         Some(n) => clean_name(n),
         None => String::new(),
     };
-    let kind = e.get("kind").and_then(OValue::as_str).filter(|k| KINDS.contains(k));
-    let via = e.get("via").and_then(OValue::as_str).filter(|v| VIAS.contains(v));
+    let kind = e
+        .get("kind")
+        .and_then(OValue::as_str)
+        .filter(|k| KINDS.contains(k));
+    let via = e
+        .get("via")
+        .and_then(OValue::as_str)
+        .filter(|v| VIAS.contains(v));
     Some(Entry {
         id: id.to_string(),
         name: if name.is_empty() {
@@ -192,7 +208,10 @@ fn snapshot(st: &Store) -> OValue {
                 ("tokenHash".to_string(), text(&d.token_hash)),
                 ("createdAt".to_string(), OValue::Num(d.created_at.clone())),
                 ("lastSeen".to_string(), num_or_null(&d.last_seen)),
-                ("via".to_string(), d.via.as_deref().map_or(OValue::Null, text)),
+                (
+                    "via".to_string(),
+                    d.via.as_deref().map_or(OValue::Null, text),
+                ),
             ];
             if d.relay_key_shared {
                 f.push(("relayKeyShared".to_string(), OValue::Bool(true)));
@@ -216,14 +235,20 @@ fn coded(code: &'static str, message: impl Into<String>) -> DoorError {
 }
 
 fn bad_param(name: &str) -> DoorError {
-    coded("E_BADPARAM", format!("missing or invalid parameter: {name}"))
+    coded(
+        "E_BADPARAM",
+        format!("missing or invalid parameter: {name}"),
+    )
 }
 
 fn require_local(c: &Caller) -> Result<(), DoorError> {
     if c.local {
         Ok(())
     } else {
-        Err(coded("E_FORBIDDEN", "only TermPocket on this PC can do that"))
+        Err(coded(
+            "E_FORBIDDEN",
+            "only TermPocket on this PC can do that",
+        ))
     }
 }
 
@@ -293,7 +318,8 @@ impl Devices {
             Err(e) => {
                 st.dirty = true;
                 let shown = file.display();
-                self.log.error(&format!("cannot write {shown} ({why}): {e}"));
+                self.log
+                    .error(&format!("cannot write {shown} ({why}): {e}"));
                 false
             }
         }
@@ -397,7 +423,12 @@ impl Devices {
         let entry = Entry {
             id: id.clone(),
             name: clean,
-            kind: if KINDS.contains(&kind) { kind } else { "browser" }.to_string(),
+            kind: if KINDS.contains(&kind) {
+                kind
+            } else {
+                "browser"
+            }
+            .to_string(),
             token_hash: hash_token(&token),
             created_at: Number::from(self.clock.now()),
             last_seen: None,
@@ -414,7 +445,8 @@ impl Devices {
         let (name, kind) = (&public["name"], &public["kind"]);
         let name = name.as_str().unwrap_or_default();
         let kind = kind.as_str().unwrap_or_default();
-        self.log.info(&format!("device paired: {name} ({kind}, {id})"));
+        self.log
+            .info(&format!("device paired: {name} ({kind}, {id})"));
         Ok((public, token))
     }
 
@@ -595,7 +627,8 @@ impl Devices {
             return Err(no_device(&id));
         }
         let closed = cl.close_device(&id, 1000, "kicked", Some(c.client.as_str()));
-        self.log.info(&format!("kicked {id}: {closed} socket(s) closed"));
+        self.log
+            .info(&format!("kicked {id}: {closed} socket(s) closed"));
         cl.notify_local("devices.changed", json!({}));
         Ok(json!({ "closed": closed }))
     }
@@ -617,7 +650,8 @@ impl Devices {
         } else {
             String::new()
         };
-        self.log.info(&format!("legacy pairing turned {state}{tail}"));
+        self.log
+            .info(&format!("legacy pairing turned {state}{tail}"));
         cl.notify_local("devices.changed", json!({}));
         Ok(json!({"enabled": self.legacy_enabled(), "closed": closed}))
     }
@@ -631,7 +665,9 @@ fn no_device(id: &str) -> DoorError {
 /// excluded.
 fn online(cl: &Clients, id: &str) -> usize {
     let list = cl.list();
-    list.iter().filter(|c| c.device_id == id && !c.selftest).count()
+    list.iter()
+        .filter(|c| c.device_id == id && !c.selftest)
+        .count()
 }
 
 /// devices.js `load`.
@@ -724,11 +760,12 @@ mod tests {
         assert_eq!(device["name"], "MyPhone");
         assert!(device_token_ok(&token));
         let text = std::fs::read_to_string(&file).unwrap();
-        let order = "version legacy id name kind scope tokenHash createdAt lastSeen via";
-        let at: Vec<usize> = order
-            .split(' ')
-            .map(|k| text.find(&format!("\"{k}\"")).unwrap())
-            .collect();
+        // devices.js order: version, legacy {enabled, lastSeen}, then each device's keys.
+        let key = |k: &str, from: usize| from + text[from..].find(&format!("\"{k}\"")).unwrap();
+        assert!(key("version", 0) < key("legacy", 0) && key("legacy", 0) < key("devices", 0));
+        let devices = key("devices", 0);
+        let order = "id name kind scope tokenHash createdAt lastSeen via";
+        let at: Vec<usize> = order.split(' ').map(|k| key(k, devices)).collect();
         assert!(at.windows(2).all(|w| w[0] < w[1]), "{text}");
         assert!(!text.contains(&token), "the token is never stored");
         let auth = store.verify(&token).unwrap();

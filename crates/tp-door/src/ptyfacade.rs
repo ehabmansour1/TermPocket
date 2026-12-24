@@ -188,7 +188,9 @@ impl St {
 }
 
 fn is_session(s: &Value) -> bool {
-    s.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+    s.get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
 }
 
 fn coded(code: &'static str, message: impl Into<String>) -> DoorError {
@@ -325,7 +327,10 @@ impl PtyFacade {
     /// Remembers the session a reply carried (a Session, or `{session, …}`).
     fn learn(&self, r: &Value) {
         let mut st = lock(&self.st);
-        let created = r.get("createdAt").and_then(Value::as_f64).is_some_and(f64::is_finite);
+        let created = r
+            .get("createdAt")
+            .and_then(Value::as_f64)
+            .is_some_and(f64::is_finite);
         if is_session(r) && created {
             st.upsert(r);
         } else if let Some(s) = r.get("session").filter(|s| is_session(s)) {
@@ -528,7 +533,10 @@ impl PtyFacade {
                     return;
                 };
                 let client = me.vs_client(&window);
-                match me.forward("pty.attach", json!({ "id": id }), Some(&client)).await {
+                match me
+                    .forward("pty.attach", json!({ "id": id }), Some(&client))
+                    .await
+                {
                     Ok(_) => {
                         let same = lock(&me.st).mirrors.get(&id).is_some_and(|m| m.seq == seq);
                         if same {
@@ -537,7 +545,8 @@ impl PtyFacade {
                     }
                     Err(e) => {
                         let msg = e.message;
-                        me.log.debug(&format!("pty {id}: mirror re-attach failed: {msg}"));
+                        me.log
+                            .debug(&format!("pty {id}: mirror re-attach failed: {msg}"));
                     }
                 }
             });
@@ -562,7 +571,10 @@ impl PtyFacade {
     fn list_loaded(&self, gen: u64, changed_before: u64, r: Reply) {
         let (current, unchanged) = {
             let st = lock(&self.st);
-            (st.conn_gen == gen && !st.disposed, st.changed_seen == changed_before)
+            (
+                st.conn_gen == gen && !st.disposed,
+                st.changed_seen == changed_before,
+            )
         };
         match r {
             Ok(Value::Array(sessions)) if current => {
@@ -580,7 +592,8 @@ impl PtyFacade {
             Ok(_) => {}
             Err(e) => {
                 let msg = e.message;
-                self.log.debug(&format!("terminal list after connecting: {msg}"));
+                self.log
+                    .debug(&format!("terminal list after connecting: {msg}"));
                 if lock(&self.st).conn_gen == gen {
                     self.settle_list();
                 }
@@ -665,7 +678,10 @@ impl PtyFacade {
                 }
             }
             "pty.exit" => {
-                let mine = lock(&self.st).mirrors.get(id).is_some_and(|m| m.window == window);
+                let mine = lock(&self.st)
+                    .mirrors
+                    .get(id)
+                    .is_some_and(|m| m.window == window);
                 if mine {
                     self.mirror_exit(id, p.get("exitCode").and_then(Value::as_i64));
                 }
@@ -797,20 +813,20 @@ impl PtyFacade {
 
     async fn open_mirror_run(&self, id: &str, window: &str, seq: u64) {
         let client = self.vs_client(window);
-        let attached = self.forward("pty.attach", json!({ "id": id }), Some(&client)).await;
+        let attached = self
+            .forward("pty.attach", json!({ "id": id }), Some(&client))
+            .await;
         let failure = match attached {
             Ok(r) => match self.opened(id, window, seq, &r) {
-                Some(Ok(open)) => match open.await {
-                    Ok(_) => None,
-                    Err(e) => Some(e),
-                },
+                Some(Ok(open)) => open.await.err(),
                 Some(Err(e)) => Some(e),
                 None => None,
             },
             Err(e) => Some(e.message),
         };
         if let Some(e) = failure {
-            self.log.warn(&format!("pty {id}: mirror.open in {window} failed: {e}"));
+            self.log
+                .warn(&format!("pty {id}: mirror.open in {window} failed: {e}"));
             let mine = lock(&self.st).mirrors.get(id).is_some_and(|m| m.seq == seq);
             if mine {
                 lock(&self.st).drop_mirror(id, seq);
@@ -894,7 +910,10 @@ impl PtyFacade {
             seq
         };
         let client = self.vs_client(window);
-        let r = match self.forward("pty.attach", json!({ "id": id }), Some(&client)).await {
+        let r = match self
+            .forward("pty.attach", json!({ "id": id }), Some(&client))
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 {
@@ -1095,7 +1114,10 @@ impl PtyFacade {
             "pty.list" => {
                 self.when_listed(LIST_LOAD_WAIT, false).await;
                 let all = self.list();
-                let ws = p.get("ws").and_then(Value::as_str).filter(|w| !w.is_empty());
+                let ws = p
+                    .get("ws")
+                    .and_then(Value::as_str)
+                    .filter(|w| !w.is_empty());
                 match ws {
                     Some(ws) => Ok(all.into_iter().filter(|s| s["ws"] == ws).collect()),
                     None => Ok(Value::Array(all)),
@@ -1159,10 +1181,14 @@ impl PtyFacade {
             return Err(coded("E_BADPARAM", "missing or invalid parameter: shell"));
         };
         let Some(file) = &self.config_path else {
-            return Err(coded("E_UNSUPPORTED", "this engine has no config file to write"));
+            return Err(coded(
+                "E_UNSUPPORTED",
+                "this engine has no config file to write",
+            ));
         };
         config::write_default_shell(file, &shell).map_err(|e| coded("E_IO", e))?;
-        self.log.info(&format!("default shell for new terminals: {shell}"));
+        self.log
+            .info(&format!("default shell for new terminals: {shell}"));
         Ok(json!({ "defaultShell": shell }))
     }
 
@@ -1179,7 +1205,10 @@ impl PtyFacade {
         let reachable = lock(&self.st).host_reachable;
         let mut mode = "none";
         if connected {
-            let given = info.as_ref().and_then(|i| i.get("mode")).and_then(Value::as_str);
+            let given = info
+                .as_ref()
+                .and_then(|i| i.get("mode"))
+                .and_then(Value::as_str);
             mode = match given {
                 Some(m @ ("ptyd" | "node" | "none")) => m,
                 _ if self.has_pty2() => "ptyd",
@@ -1190,10 +1219,16 @@ impl PtyFacade {
         let get = |k: &str| info.as_ref().and_then(|i| i.get(k));
         let pid = get("pid").and_then(Value::as_i64).filter(|p| *p > 0);
         let started = get("startedAt").filter(|v| v.as_f64().is_some_and(f64::is_finite));
-        let version = get("version").and_then(Value::as_str).filter(|v| !v.is_empty());
+        let version = get("version")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty());
         let (sessions, live, dormant) = {
             let st = lock(&self.st);
-            let live = st.cache.iter().filter(|s| s["exited"] != Value::Bool(true)).count();
+            let live = st
+                .cache
+                .iter()
+                .filter(|s| s["exited"] != Value::Bool(true))
+                .count();
             let dormant = st.cache.iter().filter(|s| truthy(&s["dormant"])).count();
             (st.cache.len(), live, dormant)
         };
@@ -1283,7 +1318,10 @@ mod tests {
     impl PtyBus for FakeBus {
         fn call(&self, m: &str, p: Value, client: Option<&Caller>) -> BoxReply {
             let who = client.map(|c| c.client.clone()).unwrap_or_default();
-            self.calls.lock().unwrap().push((m.to_string(), p.clone(), who));
+            self.calls
+                .lock()
+                .unwrap()
+                .push((m.to_string(), p.clone(), who));
             let r = match m {
                 "pty.list" => Ok(json!([{"id": "t0", "title": "old", "pid": 7}])),
                 "pty.create" => Ok(json!({"id": "t1", "title": "x", "pid": 9, "createdAt": 1})),
@@ -1322,14 +1360,23 @@ mod tests {
         }
         fn open(&self, window: &str, session: Value, buffer: String) -> Result<OpenFuture, String> {
             let id = session["id"].as_str().unwrap_or_default().to_string();
-            self.events.lock().unwrap().push(format!("open {window} {id} {buffer}"));
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("open {window} {id} {buffer}"));
             Ok(Box::pin(async { Ok(json!({"tid": 3})) }))
         }
         fn data(&self, window: &str, id: &str, d: &str) {
-            self.events.lock().unwrap().push(format!("data {window} {id} {d}"));
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("data {window} {id} {d}"));
         }
         fn exit(&self, window: &str, id: &str, exit_code: Option<i64>) {
-            self.events.lock().unwrap().push(format!("exit {window} {id} {exit_code:?}"));
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("exit {window} {id} {exit_code:?}"));
         }
     }
 
@@ -1359,10 +1406,15 @@ mod tests {
             assert_eq!(r.unwrap(), json!([]));
             let r = f.call("pty.create", json!({}), &phone()).await.unwrap();
             let e = r.unwrap_err();
-            assert_eq!((e.code, e.message.as_str()), (Some("E_NOSVC"), PTY_NEEDS_APP));
+            assert_eq!(
+                (e.code, e.message.as_str()),
+                (Some("E_NOSVC"), PTY_NEEDS_APP)
+            );
             assert!(f.call("sys.info", json!({}), &phone()).await.is_none());
             assert_eq!(f.host_status()["lastError"], PTY_NEEDS_APP);
-            let e = f.call("pty.setDefaultShell", json!({"shell": 1}), &phone()).await;
+            let e = f
+                .call("pty.setDefaultShell", json!({"shell": 1}), &phone())
+                .await;
             assert_eq!(e.unwrap().unwrap_err().code, Some("E_BADPARAM"));
         });
     }
@@ -1384,12 +1436,20 @@ mod tests {
             });
             f.set_mirror_sink(Some(sink));
             f.on_svc_connected();
-            let r = f.call("pty.list", json!({}), &phone()).await.unwrap().unwrap();
+            let r = f
+                .call("pty.list", json!({}), &phone())
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(r[0]["id"], "t0");
             assert_eq!(r[0]["mirror"], Value::Null);
             // A mirrored create from the phone: the window must exist.
             let bad = json!({"vscodeWindowId": "w9"});
-            let e = f.call("pty.create", bad, &phone()).await.unwrap().unwrap_err();
+            let e = f
+                .call("pty.create", bad, &phone())
+                .await
+                .unwrap()
+                .unwrap_err();
             assert_eq!(e.message, "vscode window not connected");
             let p = json!({"vscodeWindowId": "w1"});
             let s = f.call("pty.create", p, &phone()).await.unwrap().unwrap();
@@ -1400,12 +1460,27 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             f.on_pseudo("vs:w1", "pty.data", &json!({"id": "t1", "d": "late"}));
-            f.on_pseudo("vs:w2", "pty.data", &json!({"id": "t1", "d": "other window"}));
+            f.on_pseudo(
+                "vs:w2",
+                "pty.data",
+                &json!({"id": "t1", "d": "other window"}),
+            );
             let got = events.lock().unwrap().clone();
-            assert_eq!(got, ["open w1 t1 BUF", "data w1 t1 early", "data w1 t1 late"]);
+            assert_eq!(
+                got,
+                ["open w1 t1 BUF", "data w1 t1 early", "data w1 t1 late"]
+            );
             let ops = sent.lock().unwrap().clone();
-            assert_eq!(ops, [json!({"op": "pty.mirror", "id": "t1", "windowId": "w1"})]);
-            let attach = calls.lock().unwrap().iter().find(|c| c.0 == "pty.attach").cloned();
+            assert_eq!(
+                ops,
+                [json!({"op": "pty.mirror", "id": "t1", "windowId": "w1"})]
+            );
+            let attach = calls
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|c| c.0 == "pty.attach")
+                .cloned();
             assert_eq!(attach.unwrap().2, "vs:w1");
             // The terminal leaves the list: mirror.exit after pty.exit, once.
             f.on_svc_event("pty.exit", &json!({"id": "t1", "exitCode": 0}));
@@ -1416,7 +1491,10 @@ mod tests {
             f.on_svc_event("pty.changed", &json!({"sessions": []}));
             assert!(f.list().is_empty());
             let status = f.host_status();
-            assert_eq!((status["mode"].as_str(), status["pid"].as_i64()), (Some("ptyd"), Some(77)));
+            assert_eq!(
+                (status["mode"].as_str(), status["pid"].as_i64()),
+                (Some("ptyd"), Some(77))
+            );
             // A forwarded attach and detach (the front door's ordered forward).
             let r = json!({"session": {"id": "t5", "pid": 3}, "buffer": ""});
             f.on_forwarded("pty.attach", &json!({"id": "t5"}), "c1", &r);
@@ -1432,7 +1510,10 @@ mod tests {
             let r = f.rebind_mirror("w1", "t2").await.unwrap();
             assert_eq!(r["e"], "shown in another VS Code window");
             let r = f.rebind_mirror("w2", "t2").await.unwrap();
-            assert_eq!((r["ok"].as_bool(), r["buffer"].as_str()), (Some(true), Some("BUF")));
+            assert_eq!(
+                (r["ok"].as_bool(), r["buffer"].as_str()),
+                (Some(true), Some("BUF"))
+            );
         });
     }
 
@@ -1447,10 +1528,17 @@ mod tests {
             std::fs::write(&file, "{\"port\":1}").unwrap();
             let f = PtyFacade::new(None, quiet(), Some(file.clone()));
             let p = json!({"shell": "\"C:\\x\\pwsh.exe\""});
-            let r = f.call("pty.setDefaultShell", p, &phone()).await.unwrap().unwrap();
+            let r = f
+                .call("pty.setDefaultShell", p, &phone())
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(r, json!({"defaultShell": "C:\\x\\pwsh.exe"}));
             let text = std::fs::read_to_string(&file).unwrap();
-            assert!(text.contains("\"defaultShell\": \"C:\\\\x\\\\pwsh.exe\""), "{text}");
+            assert!(
+                text.contains("\"defaultShell\": \"C:\\\\x\\\\pwsh.exe\""),
+                "{text}"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
