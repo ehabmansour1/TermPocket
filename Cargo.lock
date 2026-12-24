@@ -4401,7 +4401,7 @@ dependencies = [
 
 [[package]]
 name = "termpocket-ptyd"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "alacritty_terminal",
  "flate2",

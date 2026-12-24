@@ -691,9 +691,17 @@ mod tests {
         ctx.hub.add(Arc::clone(&conn));
         let msg = json!({"id": 1, "op": "spawn", "shell": "titled"});
         rt.block_on(dispatch(&ctx, &conn, msg));
-        std::thread::sleep(Duration::from_millis(150));
         let sess = ctx.reg.find("p1").unwrap();
-        let m = sess.meta2();
+        // The fake writes its titles 0, 20, 320 and 370 ms after it starts, and a slow runner may
+        // take a while to start it: poll for the first program title ("one" is 300 ms later).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let m = loop {
+            let m = sess.meta2();
+            if m.program_title.is_some() || std::time::Instant::now() > deadline {
+                break m;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         // The shell's path is no program title; the status glyph goes.
         assert_eq!(m.program_title.as_deref(), Some("Fix Arabic"));
         assert_eq!((m.title.as_str(), m.title_set), ("titled", false));
