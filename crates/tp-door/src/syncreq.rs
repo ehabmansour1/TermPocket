@@ -261,9 +261,8 @@ fn query_key_ok(k: &str) -> bool {
 
 fn query_value_ok(v: &str) -> bool {
     (1..=64).contains(&v.len())
-        && v.bytes().all(|b| {
-            b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'_' || b == b'-'
-        })
+        && v.bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'_' || b == b'-')
 }
 
 /// `?k=v&k=v2` from `{k: "v" | ["v", "v2"]}`; `""` for none; `None` when a key or value is not
@@ -578,7 +577,10 @@ pub(crate) fn relay_error(r: &Answer) -> DoorError {
         if r.code.as_deref() == Some("nocred") {
             return coded("E_SYNC_NOSERVER", NO_SERVER);
         }
-        let e = r.e.as_deref().filter(|e| !e.is_empty()).unwrap_or("no answer");
+        let e =
+            r.e.as_deref()
+                .filter(|e| !e.is_empty())
+                .unwrap_or("no answer");
         return coded(
             "E_SYNC_OFFLINE",
             format!("your server cannot be reached: {e}"),
@@ -591,7 +593,9 @@ pub(crate) fn relay_error(r: &Answer) -> DoorError {
         return coded("E_SYNC_NOSERVER", OLD_RELAY);
     }
     if r.is_sync_off() {
-        let e = r.json_e().unwrap_or("Upload/Get is turned off on your server");
+        let e = r
+            .json_e()
+            .unwrap_or("Upload/Get is turned off on your server");
         return coded("E_SYNC_NOSERVER", e);
     }
     if r.status == 429 || r.status == 503 {
@@ -695,7 +699,10 @@ async fn exchange(client: &reqwest::Client, req: HttpReq<'_>) -> Answer {
         .header("Cache-Control", "no-store");
     if let Some(body) = req.body {
         b = b
-            .header("Content-Type", req.content_type.unwrap_or("application/json"))
+            .header(
+                "Content-Type",
+                req.content_type.unwrap_or("application/json"),
+            )
             .body(body);
     }
     let mut res = match b.send().await {
@@ -717,7 +724,9 @@ async fn exchange(client: &reqwest::Client, req: HttpReq<'_>) -> Answer {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
     };
-    let ct = header("content-type").unwrap_or_default().to_ascii_lowercase();
+    let ct = header("content-type")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let bin = ct.starts_with("application/octet-stream");
     let is_json = ct.starts_with("application/json");
     let cap = if bin { MAX_BIN_ANSWER } else { MAX_JSON_ANSWER };
@@ -933,15 +942,24 @@ mod tests {
             ..Answer::default()
         };
         let e = relay_error(&Answer::nocred());
-        assert_eq!((e.code, e.message.as_str()), (Some("E_SYNC_NOSERVER"), NO_SERVER));
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (Some("E_SYNC_NOSERVER"), NO_SERVER)
+        );
         let e = relay_error(&Answer::fail("timeout"));
         assert_eq!(e.message, "your server cannot be reached: timeout");
         assert_eq!(relay_error(&a(401, json!({}))).message, REFUSED);
-        assert_eq!(relay_error(&a(404, json!({}))).code, Some("E_SYNC_NOSERVER"));
+        assert_eq!(
+            relay_error(&a(404, json!({}))).code,
+            Some("E_SYNC_NOSERVER")
+        );
         let e = relay_error(&a(404, json!({"code": "E_NOTFOUND", "e": "gone"})));
         assert_eq!((e.code, e.message.as_str()), (Some("E_NOTFOUND"), "gone"));
         let e = relay_error(&a(503, json!({"code": "E_SYNC_OFF", "e": "off here"})));
-        assert_eq!((e.code, e.message.as_str()), (Some("E_SYNC_NOSERVER"), "off here"));
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (Some("E_SYNC_NOSERVER"), "off here")
+        );
         assert_eq!(relay_error(&a(429, json!({}))).message, BUSY);
         assert_eq!(relay_error(&a(507, json!({}))).code, Some("E_SYNC_FULL"));
         let e = relay_error(&a(400, json!({"code": "E_WHATEVER"})));

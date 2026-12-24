@@ -97,15 +97,28 @@ mod tests {
     fn parses_the_conformance_arguments() {
         let (home, data, node, script) = (abs("home"), abs("data"), abs("node"), abs("a.js"));
         let raw = args(&[
-            "--home", &home, "--data", &data, "--pipe", "p1", "--test", "--node-fallback", &node,
-            &script, "--test-relay-retry-ms", "200",
+            "--home",
+            &home,
+            "--data",
+            &data,
+            "--pipe",
+            "p1",
+            "--test",
+            "--node-fallback",
+            &node,
+            &script,
+            "--test-relay-retry-ms",
+            "200",
         ]);
         let o = parse(&raw).unwrap();
         assert_eq!(o.config_dir, PathBuf::from(&home));
         assert_eq!(o.data_dir, PathBuf::from(&data));
         assert_eq!(o.pipe.as_deref(), Some("p1"));
         assert!(o.test);
-        assert_eq!(o.node_fallback, Some((PathBuf::from(&node), PathBuf::from(&script))));
+        assert_eq!(
+            o.node_fallback,
+            Some((PathBuf::from(&node), PathBuf::from(&script)))
+        );
         assert_eq!(o.relay_retry_ms, Some(200));
         assert_eq!(o.sync_retry_ms, None);
     }
@@ -114,9 +127,19 @@ mod tests {
     fn refuses_bad_arguments() {
         let (home, data) = (abs("home"), abs("data"));
         assert!(parse(&args(&["--config", &home])).is_none(), "no --data");
-        assert!(parse(&args(&["--config", "rel", "--data", &data])).is_none(), "relative");
+        assert!(
+            parse(&args(&["--config", "rel", "--data", &data])).is_none(),
+            "relative"
+        );
         assert!(parse(&args(&["--config", &home, "--data", &data, "--bogus", "x"])).is_none());
-        let zero: [&str; 6] = ["--config", &home, "--data", &data, "--test-sync-retry-ms", "0"];
+        let zero: [&str; 6] = [
+            "--config",
+            &home,
+            "--data",
+            &data,
+            "--test-sync-retry-ms",
+            "0",
+        ];
         assert!(parse(&args(&zero)).is_none());
         assert!(parse(&args(&["--config", &home, "--data"])).is_none());
     }

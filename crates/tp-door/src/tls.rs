@@ -79,6 +79,8 @@ pub(crate) fn client_config(extra_root: Option<&Path>) -> Result<Arc<ClientConfi
     if let Some(file) = extra_root {
         add_extra_roots(&mut roots, file)?;
     }
+    // ring has no post-quantum key exchange (hence the deprecation); relays speak classic TLS 1.2/1.3.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -145,10 +147,7 @@ pub(crate) fn authority(url: &Url) -> String {
 
 /// A WebSocket handshake request with exactly the headers tungstenite requires (`Host` from the
 /// URL authority unless `extra` sets one), plus `extra` in order. No extensions are offered.
-pub(crate) fn ws_request(
-    url: &Url,
-    extra: &[(&str, String)],
-) -> Result<http::Request<()>, String> {
+pub(crate) fn ws_request(url: &Url, extra: &[(&str, String)]) -> Result<http::Request<()>, String> {
     let host = extra
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
@@ -160,7 +159,10 @@ pub(crate) fn ws_request(
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .header("Sec-WebSocket-Version", "13")
-        .header("Sec-WebSocket-Key", tungstenite::handshake::client::generate_key());
+        .header(
+            "Sec-WebSocket-Key",
+            tungstenite::handshake::client::generate_key(),
+        );
     for (k, v) in extra {
         if !k.eq_ignore_ascii_case("host") {
             builder = builder.header(*k, v.as_str());
@@ -338,7 +340,10 @@ mod tests {
         let url = Url::parse("wss://pc.example.com:8443/agent?m=01ABCDEFGH").unwrap();
         let auth = ("Authorization", "Bearer k".to_string());
         let req = ws_request(&url, &[auth]).unwrap();
-        assert_eq!(req.uri().to_string(), "wss://pc.example.com:8443/agent?m=01ABCDEFGH");
+        assert_eq!(
+            req.uri().to_string(),
+            "wss://pc.example.com:8443/agent?m=01ABCDEFGH"
+        );
         let h = req.headers();
         assert_eq!(h["host"], "pc.example.com:8443");
         assert_eq!(h["connection"], "Upgrade");

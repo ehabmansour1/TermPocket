@@ -352,7 +352,9 @@ mod tests {
         let url = Url::parse(&format!("ws://127.0.0.1:{port}/agent/data?id=x")).unwrap();
         let req = tls::ws_request(&url, &[]).unwrap();
         let cfg = tls::client_config(None).unwrap();
-        let leg = tls::connect_ws(&url, req, &cfg, Duration::from_secs(5)).await.unwrap();
+        let leg = tls::connect_ws(&url, req, &cfg, Duration::from_secs(5))
+            .await
+            .unwrap();
         (accept.await.unwrap(), leg)
     }
 
@@ -398,7 +400,13 @@ mod tests {
             let (mut phone, leg) = relay_pair().await;
             let done = Arc::new(Mutex::new(false));
             let cfg = tls::client_config(None).unwrap();
-            splice_local(open("abcdefgh", Arc::clone(&done)), leg, port, cfg, quiet_log());
+            splice_local(
+                open("abcdefgh", Arc::clone(&done)),
+                leg,
+                port,
+                cfg,
+                quiet_log(),
+            );
             // Sent before the local leg is open: queued, then delivered in order.
             phone.send(Message::text("hello")).await.unwrap();
             let got = phone.next().await.unwrap().unwrap();
@@ -458,7 +466,9 @@ mod tests {
             }
             assert!(*done.lock().unwrap());
             let lines = lines.lock().unwrap().clone();
-            assert!(lines.iter().any(|l| l.contains("local socket for relay client zyxwvu: ")));
+            assert!(lines
+                .iter()
+                .any(|l| l.contains("local socket for relay client zyxwvu: ")));
         });
     }
 

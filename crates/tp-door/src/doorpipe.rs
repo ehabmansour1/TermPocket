@@ -238,7 +238,9 @@ impl Conn<'_> {
                 message: "too many requests".to_string(),
                 data: None,
             };
-            let _ = self.out.send(lines::to_line(&lines::res_frame(&id, Err(busy))));
+            let _ = self
+                .out
+                .send(lines::to_line(&lines::res_frame(&id, Err(busy))));
             return;
         }
         self.inflight.fetch_add(1, Ordering::SeqCst);
@@ -401,7 +403,10 @@ mod tests {
             let _ = next_json(&mut other).await;
             send(&mut wr2, &json!({"op": "auth", "proof": "nope"})).await;
             let end = tokio::time::timeout(Duration::from_secs(10), other.next_line()).await;
-            assert!(matches!(end, Ok(Ok(None)) | Ok(Err(_))), "closed after a wrong proof");
+            assert!(
+                matches!(end, Ok(Ok(None)) | Ok(Err(_))),
+                "closed after a wrong proof"
+            );
         });
         let host_lines = managed.lock().unwrap().clone();
         let off = r#"{"state":"off","t":"relay"}"#;

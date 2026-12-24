@@ -285,7 +285,10 @@ impl RelayClient {
                 Some(crate::door::supervise("relay client", &log, factory))
             }
             Err(_) => {
-                shared.env.log.error("relay: started outside a runtime; not connecting");
+                shared
+                    .env
+                    .log
+                    .error("relay: started outside a runtime; not connecting");
                 None
             }
         };
@@ -353,7 +356,10 @@ impl RelayClient {
         self.shared.stop_tx.send_replace(true);
         let task = lock(&self.task).take();
         if let Some(mut task) = task {
-            if tokio::time::timeout(Duration::from_secs(2), &mut task).await.is_err() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
                 task.abort();
             }
         }
@@ -374,7 +380,9 @@ fn clean_pair_tags(tags: &[String]) -> Vec<String> {
 
 /// Exactly `n` lowercase hex digits.
 fn is_hex(s: &str, n: usize) -> bool {
-    s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == n
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// `Number.isSafeInteger(v) && v >= 0`.
@@ -396,7 +404,9 @@ fn safe_uint(v: Option<&Value>) -> Option<u64> {
 /// A relay 1.2 `{t:"sync"}` message as `on_sync` receives it, or `None` (relayClient.js:39-58).
 pub(crate) fn parse_sync_push(m: &Value) -> Option<Value> {
     let obj = m.as_object()?;
-    let epoch_ok = |v: Option<&Value>| v.and_then(Value::as_str).filter(|e| is_hex(e, 16));
+    fn epoch_ok(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str).filter(|e| is_hex(e, 16))
+    }
     match obj.get("reset") {
         Some(Value::Bool(true)) => {
             let epoch = epoch_ok(obj.get("epoch"))?;
@@ -439,7 +449,10 @@ pub(crate) fn parse_hello_sync(v: Option<&Value>) -> Option<(String, u64)> {
     if obj.get("api").and_then(Value::as_f64) != Some(1.0) {
         return None;
     }
-    let epoch = obj.get("epoch").and_then(Value::as_str).filter(|e| is_hex(e, 16))?;
+    let epoch = obj
+        .get("epoch")
+        .and_then(Value::as_str)
+        .filter(|e| is_hex(e, 16))?;
     let head = safe_uint(obj.get("head"))?;
     Some((epoch.to_string(), head))
 }
@@ -453,7 +466,10 @@ fn js_text(v: Option<&Value>) -> String {
 }
 
 fn stale_text(silent_ms: u64) -> String {
-    format!("relay not answering (no reply for {} s)", round_secs(silent_ms))
+    format!(
+        "relay not answering (no reply for {} s)",
+        round_secs(silent_ms)
+    )
 }
 
 /// The state as `on_state` reports it (relayClient.js `currentState`).
@@ -473,7 +489,8 @@ fn current_state(st: &St, t: &Timings) -> (&'static str, Option<String>) {
 }
 
 fn opt_text<T: ToString>(v: &Option<T>) -> String {
-    v.as_ref().map_or_else(|| "null".to_string(), ToString::to_string)
+    v.as_ref()
+        .map_or_else(|| "null".to_string(), ToString::to_string)
 }
 
 fn report(sh: &Shared) {
@@ -681,7 +698,10 @@ fn tick(sh: &Shared) -> Tick {
         now_ms().saturating_sub(st.last_pong) > t.silence_ms
     };
     if silent {
-        let e = format!("relay silent for {} s; reconnecting", round_secs(t.silence_ms));
+        let e = format!(
+            "relay silent for {} s; reconnecting",
+            round_secs(t.silence_ms)
+        );
         lock(&sh.st).last_error = Some(e.clone());
         sh.env.log.warn(&e);
         return Tick::Silent;
@@ -715,7 +735,9 @@ async fn session(
         .as_ref()
         .map(|m| format!(" as {m}"))
         .unwrap_or_default();
-    sh.env.log.info(&format!("connected to relay {}{as_m}", sh.url));
+    sh.env
+        .log
+        .info(&format!("connected to relay {}{as_m}", sh.url));
     report(sh);
     let (mut out, mut inp) = ws.split();
     let period = Duration::from_millis(t.ping_ms.max(1));
@@ -829,7 +851,10 @@ fn on_hello(sh: &Arc<Shared>, m: &Value) {
     }
     report(sh);
     if let Some((epoch, head)) = hello_sync {
-        emit_sync(sh, json!({"seq": head, "tags": null, "epoch": epoch, "hello": true}));
+        emit_sync(
+            sh,
+            json!({"seq": head, "tags": null, "epoch": epoch, "hello": true}),
+        );
     }
 }
 
@@ -947,11 +972,23 @@ mod tests {
         let e = "0123456789abcdef";
         let tag = "d70bb4348da240ef48f3c0c3697b9a99";
         let ok = [
-            (json!({"t":"sync","reset":true,"epoch":e}), json!({"reset":true,"epoch":e})),
+            (
+                json!({"t":"sync","reset":true,"epoch":e}),
+                json!({"reset":true,"epoch":e}),
+            ),
             (json!({"seq":5}), json!({"seq":5,"tags":null})),
-            (json!({"seq":5.0,"tags":null,"reset":false}), json!({"seq":5,"tags":null})),
-            (json!({"seq":0,"tags":[tag,tag],"epoch":e}), json!({"seq":0,"tags":[tag],"epoch":e})),
-            (json!({"seq":9007199254740991u64}), json!({"seq":9007199254740991u64,"tags":null})),
+            (
+                json!({"seq":5.0,"tags":null,"reset":false}),
+                json!({"seq":5,"tags":null}),
+            ),
+            (
+                json!({"seq":0,"tags":[tag,tag],"epoch":e}),
+                json!({"seq":0,"tags":[tag],"epoch":e}),
+            ),
+            (
+                json!({"seq":9007199254740991u64}),
+                json!({"seq":9007199254740991u64,"tags":null}),
+            ),
         ];
         for (input, want) in ok {
             assert_eq!(parse_sync_push(&input), Some(want), "{input}");
@@ -976,8 +1013,14 @@ mod tests {
         }
         let hello = json!({"api":1,"epoch":e,"head":7});
         assert_eq!(parse_hello_sync(Some(&hello)), Some((e.to_string(), 7)));
-        assert_eq!(parse_hello_sync(Some(&json!({"api":2,"epoch":e,"head":7}))), None);
-        assert_eq!(parse_hello_sync(Some(&json!({"api":1,"epoch":e,"head":-1}))), None);
+        assert_eq!(
+            parse_hello_sync(Some(&json!({"api":2,"epoch":e,"head":7}))),
+            None
+        );
+        assert_eq!(
+            parse_hello_sync(Some(&json!({"api":1,"epoch":e,"head":-1}))),
+            None
+        );
         assert_eq!(parse_hello_sync(None), None);
     }
 
@@ -1107,7 +1150,10 @@ mod tests {
                 let mut data = tokio_tungstenite::accept_hdr_async(tcp, cb).await.unwrap();
                 let _ = data.next().await;
                 // Replaced: close 4000.
-                let frame = CloseFrame { code: CloseCode::from(4000), reason: "replaced".into() };
+                let frame = CloseFrame {
+                    code: CloseCode::from(4000),
+                    reason: "replaced".into(),
+                };
                 ctl.send(Message::Close(Some(frame))).await.unwrap();
                 let _ = ctl.next().await;
                 listener
@@ -1131,7 +1177,12 @@ mod tests {
             let opens = seen.opens.lock().unwrap().clone();
             let host = format!("127.0.0.1:{port}");
             let origin = Some("https://pc.example.com".to_string());
-            let want = ("abcdefgh12".to_string(), "203.0.113.9".to_string(), origin, host);
+            let want = (
+                "abcdefgh12".to_string(),
+                "203.0.113.9".to_string(),
+                origin,
+                host,
+            );
             assert_eq!(opens[0], want);
             wait_until("replaced", || {
                 client.status()["lastError"] == REPLACED_ERROR
@@ -1196,7 +1247,9 @@ mod tests {
             let retried = || client.status()["reconnects"].as_u64().unwrap_or(0) >= 2;
             wait_until("a retry", retried).await;
             let states = seen.states.lock().unwrap().clone();
-            assert!(states.iter().any(|s| s.0 == "error" && s.1.as_deref() == Some(want)));
+            assert!(states
+                .iter()
+                .any(|s| s.0 == "error" && s.1.as_deref() == Some(want)));
             assert_eq!(client.status()["connected"], false);
             client.stop().await;
             server.abort();

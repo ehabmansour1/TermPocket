@@ -162,9 +162,11 @@ pub(crate) fn from_value(v: &Value) -> OValue {
         Value::Number(n) => OValue::Num(n.clone()),
         Value::String(s) => OValue::Str(s.clone()),
         Value::Array(items) => OValue::Arr(items.iter().map(from_value).collect()),
-        Value::Object(map) => {
-            OValue::Obj(map.iter().map(|(k, v)| (k.clone(), from_value(v))).collect())
-        }
+        Value::Object(map) => OValue::Obj(
+            map.iter()
+                .map(|(k, v)| (k.clone(), from_value(v)))
+                .collect(),
+        ),
     }
 }
 
@@ -432,7 +434,10 @@ mod tests {
         assert_eq!(to_text(&v), "{\n  \"z\": 3,\n  \"a\": 2\n}\n");
         assert_eq!(v.get("z"), Some(&OValue::Num(Number::from(3))));
         assert!(parse("{").is_err());
-        assert_eq!(OValue::Arr(vec![OValue::Null, OValue::Str("a".into())]).js_string(), ",a");
+        assert_eq!(
+            OValue::Arr(vec![OValue::Null, OValue::Str("a".into())]).js_string(),
+            ",a"
+        );
         let back = to_value(&v);
         assert_eq!(back["a"], 2);
         assert_eq!(from_value(&back).get("z"), v.get("z"));
@@ -443,12 +448,17 @@ mod tests {
         let dir = temp("write");
         let file = dir.join("relay.json");
         assert_eq!(read(&file).unwrap(), None);
-        let v = OValue::Obj(vec![("url".into(), OValue::Str("wss://pc.example.com".into()))]);
+        let v = OValue::Obj(vec![(
+            "url".into(),
+            OValue::Str("wss://pc.example.com".into()),
+        )]);
         write_atomic(&file, &v).unwrap();
         assert_eq!(read(&file).unwrap(), Some(v.clone()));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), to_text(&v));
         let tmp = tmp_path(&file);
-        assert!(tmp.to_string_lossy().ends_with(&format!("relay.json.{}.tmp", std::process::id())));
+        assert!(tmp
+            .to_string_lossy()
+            .ends_with(&format!("relay.json.{}.tmp", std::process::id())));
         assert!(!tmp.exists());
         #[cfg(unix)]
         {

@@ -874,7 +874,10 @@ fn install_panic_hook() {
         let payload = info.payload();
         let message = match payload.downcast_ref::<&str>() {
             Some(text) => (*text).to_string(),
-            None => payload.downcast_ref::<String>().cloned().unwrap_or_default(),
+            None => payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default(),
         };
         let place = info
             .location()

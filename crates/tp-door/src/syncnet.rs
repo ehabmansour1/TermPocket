@@ -32,8 +32,7 @@ use crate::door::{Caller, DoorError, Reply};
 use crate::jsonfile::{self, OValue};
 use crate::log::Log;
 use crate::syncreq::{
-    self as req, coded, Answer, HttpReq, Limits, Prepared, BUSY, DEFAULT_LIMITS, NO_SERVER,
-    REFUSED,
+    self as req, coded, Answer, HttpReq, Limits, Prepared, BUSY, DEFAULT_LIMITS, NO_SERVER, REFUSED,
 };
 use crate::util::{lock, random_bytes};
 
@@ -338,7 +337,10 @@ fn last6(id: &str) -> &str {
 }
 
 fn bad_param(name: &str) -> DoorError {
-    coded("E_BADPARAM", format!("missing or invalid parameter: {name}"))
+    coded(
+        "E_BADPARAM",
+        format!("missing or invalid parameter: {name}"),
+    )
 }
 
 // ---- the transport ----------------------------------------------------------------------------
@@ -429,7 +431,11 @@ impl SyncNet {
         let name = req::clean_device(Some(&Value::from(name)));
         let mut st = lock(&self.inner.st);
         st.machine = req::machine_ok(machine_id).then(|| machine_id.to_string());
-        st.name = if name.is_empty() { "PC".to_string() } else { name };
+        st.name = if name.is_empty() {
+            "PC".to_string()
+        } else {
+            name
+        };
     }
 
     /// relay.json in use: `(url, key)` with url `wss://…`, or `None`.
@@ -490,7 +496,10 @@ async fn dispatch(inner: &Arc<Inner>, m: &str, p: &Value, c: &Caller) -> Reply {
         if c.local {
             Ok(())
         } else {
-            Err(coded("E_FORBIDDEN", "only TermPocket on this PC can do that"))
+            Err(coded(
+                "E_FORBIDDEN",
+                "only TermPocket on this PC can do that",
+            ))
         }
     };
     match m {
@@ -521,11 +530,15 @@ async fn dispatch(inner: &Arc<Inner>, m: &str, p: &Value, c: &Caller) -> Reply {
                     "only this PC or a paired computer can do that",
                 ));
             };
-            inner.enroll(p.get("machineId"), p.get("name"), device).await
+            inner
+                .enroll(p.get("machineId"), p.get("name"), device)
+                .await
         }
         "syncnet.set" => {
             require_local()?;
-            inner.set(p.get("url"), p.get("id"), p.get("secret")).await?;
+            inner
+                .set(p.get("url"), p.get("id"), p.get("secret"))
+                .await?;
             Ok(inner.status(None))
         }
         "syncnet.forget" => {
@@ -604,7 +617,11 @@ impl Inner {
             "how": st.cred.as_ref().map(|c| c.how),
         });
         if let Value::Object(m) = &mut out {
-            if let Some(d) = st.detail.as_ref().filter(|d| st.state != "ok" && !d.is_empty()) {
+            if let Some(d) = st
+                .detail
+                .as_ref()
+                .filter(|d| st.state != "ok" && !d.is_empty())
+            {
                 m.insert("detail".to_string(), Value::from(req::cut_utf16(d, 300)));
             }
             if let Some(p) = probe {
@@ -666,7 +683,8 @@ impl Inner {
             .map_err(|e| io_text(&e))
             .and_then(|()| jsonfile::write_atomic(&self.file, &doc));
         if let Err(e) = written {
-            self.log.error(&format!("sync: cannot write {SYNC_FILE}: {e}"));
+            self.log
+                .error(&format!("sync: cannot write {SYNC_FILE}: {e}"));
         }
     }
 
@@ -897,7 +915,9 @@ impl Inner {
             self.set_state("none", Some("this PC has no machine id".to_string()));
             return;
         };
-        let body = json!({"machineId": machine, "name": name}).to_string().into_bytes();
+        let body = json!({"machineId": machine, "name": name})
+            .to_string()
+            .into_bytes();
         let auth = format!("Bearer {}", relay.key);
         let r = self
             .http(HttpReq {
@@ -1010,7 +1030,10 @@ impl Inner {
         // Number.isSafeInteger(msg.id): other ids are ignored.
         let Some(id) = line
             .get("id")
-            .filter(|v| v.as_i64().is_some_and(|n| (-MAX_SAFE..=MAX_SAFE).contains(&n)))
+            .filter(|v| {
+                v.as_i64()
+                    .is_some_and(|n| (-MAX_SAFE..=MAX_SAFE).contains(&n))
+            })
             .cloned()
         else {
             return;
@@ -1023,6 +1046,8 @@ impl Inner {
             Err(a) => return self.answer(&id, &a),
         };
         // At most MAX_QUEUE waiting behind the requests in flight (syncNet.js:715).
+        // fetch_update is try_update on the newest Rust only; keep the name every toolchain has.
+        #[allow(deprecated)]
         let accepted = self
             .pending
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
@@ -1139,9 +1164,10 @@ impl Inner {
                 }
             }
             // One enrolment per machineId and per paired device at a time.
-            let busy = st.enrolling.iter().any(|(mid, by)| {
-                mid == m || (d.is_some() && by.as_deref() == d.as_deref())
-            });
+            let busy = st
+                .enrolling
+                .iter()
+                .any(|(mid, by)| mid == m || (d.is_some() && by.as_deref() == d.as_deref()));
             if busy {
                 return Err(coded(
                     "E_BUSY",
@@ -1217,7 +1243,10 @@ impl Inner {
         let Some(id) = id.and_then(Value::as_str).filter(|s| req::sync_id_ok(s)) else {
             return Err(bad_param("id"));
         };
-        let Some(secret) = secret.and_then(Value::as_str).filter(|s| req::sync_secret_ok(s)) else {
+        let Some(secret) = secret
+            .and_then(Value::as_str)
+            .filter(|s| req::sync_secret_ok(s))
+        else {
             return Err(bad_param("secret"));
         };
         self.log.add_secret(secret);
@@ -1323,11 +1352,18 @@ impl Inner {
         };
         let (key, cred, created) = {
             let st = lock(&self.st);
-            (st.key_relay().is_some(), st.cred.clone(), st.created.clone())
+            (
+                st.key_relay().is_some(),
+                st.cred.clone(),
+                st.created.clone(),
+            )
         };
         let mut out: Vec<Value> = Vec::new();
         for d in list {
-            let Some(id) = d.get("id").and_then(Value::as_str).filter(|s| req::sync_id_ok(s))
+            let Some(id) = d
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| req::sync_id_ok(s))
             else {
                 continue;
             };
@@ -1457,7 +1493,12 @@ mod tests {
     use super::*;
 
     fn obj(fields: Vec<(&str, OValue)>) -> OValue {
-        OValue::Obj(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        OValue::Obj(
+            fields
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
     }
 
     fn s(x: &str) -> OValue {
@@ -1485,7 +1526,10 @@ mod tests {
             (
                 "enrolled",
                 obj(vec![
-                    ("d_01ARZ3NDEKTSV4RRFFQ69G5FAV", s("01CONFORMANCE000000000000B")),
+                    (
+                        "d_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                        s("01CONFORMANCE000000000000B"),
+                    ),
                     ("bad", s("01CONFORMANCE000000000000C")),
                 ]),
             ),

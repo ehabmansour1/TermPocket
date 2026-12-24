@@ -447,7 +447,12 @@ impl Core {
                 core.from_sync(line);
             }
         });
-        let sync = SyncNet::start(&self.config_dir, self.log.scope("sync"), tls_cfg, to_services);
+        let sync = SyncNet::start(
+            &self.config_dir,
+            self.log.scope("sync"),
+            tls_cfg,
+            to_services,
+        );
         apply_sync_retry(&sync, self.sync_retry_ms);
         let sync = Arc::new(sync);
         let existing = {
@@ -863,8 +868,11 @@ pub fn start(cfg: DoorConfig) -> Result<Door, String> {
     #[cfg(feature = "test-knobs")]
     let knobs = cfg.knobs.clone();
     #[cfg(feature = "test-knobs")]
-    let (extra_root, retry_ms, sync_retry_ms) =
-        (knobs.extra_root.clone(), knobs.relay_retry_ms, knobs.sync_retry_ms);
+    let (extra_root, retry_ms, sync_retry_ms) = (
+        knobs.extra_root.clone(),
+        knobs.relay_retry_ms,
+        knobs.sync_retry_ms,
+    );
     #[cfg(not(feature = "test-knobs"))]
     let (extra_root, retry_ms, sync_retry_ms): (Option<PathBuf>, Option<u64>, Option<u64>) =
         (None, None, None);
@@ -950,9 +958,8 @@ pub fn start(cfg: DoorConfig) -> Result<Door, String> {
     {
         let _entered = rt.enter();
         let accept_core = Arc::clone(&core);
-        let factory = move || {
-            crate::doorpipe::accept_loop(Arc::clone(&accept_core), Arc::clone(&listener))
-        };
+        let factory =
+            move || crate::doorpipe::accept_loop(Arc::clone(&accept_core), Arc::clone(&listener));
         supervise("door pipe", &log, factory);
     }
     log.scope("door").info(&format!("listening on {pipe}"));
@@ -1037,8 +1044,10 @@ mod tests {
 
     #[test]
     fn callers_and_errors() {
-        let c = caller_from(&json!({"id": "c3", "via": "relay", "name": "Pixel", "device": "Phone",
-            "local": 1, "deviceId": "d_X", "kind": "tablet"}));
+        let c = caller_from(
+            &json!({"id": "c3", "via": "relay", "name": "Pixel", "device": "Phone",
+            "local": 1, "deviceId": "d_X", "kind": "tablet"}),
+        );
         assert_eq!(c.client, "c3");
         assert_eq!(c.via, "relay");
         assert!(!c.local, "only true counts");

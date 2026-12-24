@@ -46,20 +46,14 @@ pub(crate) fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
 pub(crate) fn is_js_space(c: char) -> bool {
     matches!(
         c,
-        '\t' | '\n'
-            | '\u{0B}'
-            | '\u{0C}'
-            | '\r'
-            | ' '
-            | '\u{A0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200A}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
-            | '\u{FEFF}'
+        '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
     )
 }
 
@@ -150,7 +144,10 @@ mod tests {
         let b = hmac_b64url("secret-0123456789", "termpocket-svcclient", "sn", "cn");
         assert_eq!(a.len(), 43);
         assert_ne!(a, b);
-        assert_eq!(a, tp_ipc::auth::proof("secret-0123456789", "termpocket-svc", "cn", "sn"));
+        assert_eq!(
+            a,
+            tp_ipc::auth::proof("secret-0123456789", "termpocket-svc", "cn", "sn")
+        );
         // The label, a and b are joined with newlines: moving the separator changes the proof.
         let c = hmac_b64url("secret-0123456789", "termpocket-svc", "cn\nsn", "");
         assert_ne!(a, c);
@@ -173,7 +170,10 @@ mod tests {
         assert_eq!(js_slice("abc", 10), "abc");
         assert_eq!(cut_bytes("aé", 2), "a");
         assert_eq!(cut_bytes("aé", 3), "aé");
-        assert_eq!(encode_uri_component("a b/c?d=é!*'()~"), "a%20b%2Fc%3Fd%3D%C3%A9!*'()~");
+        assert_eq!(
+            encode_uri_component("a b/c?d=é!*'()~"),
+            "a%20b%2Fc%3Fd%3D%C3%A9!*'()~"
+        );
         assert_eq!(round_secs(1499), 1);
         assert_eq!(round_secs(1500), 2);
         assert!(is_js_space('\u{3000}'));

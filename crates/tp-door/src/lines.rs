@@ -32,7 +32,11 @@ pub(crate) fn relay_line(
         .filter(|u| !u.is_empty())
         .or(origin);
     m.insert("url".into(), url.map_or(Value::Null, Value::from));
-    if let Some(v) = info.get("version").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+    if let Some(v) = info
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+    {
         m.insert("version".into(), Value::from(v));
     }
     if let Some(b) = info.get("multi").and_then(Value::as_bool) {
@@ -156,7 +160,13 @@ mod tests {
             "version": "1.2.0", "multi": true, "app": true});
         assert_eq!(line, want);
         let info = json!({"url": "", "version": null, "multi": null, "isDefault": false});
-        let line = relay_line("error", Some("boom"), &info, Some("https://o.example.com"), false);
+        let line = relay_line(
+            "error",
+            Some("boom"),
+            &info,
+            Some("https://o.example.com"),
+            false,
+        );
         let want = json!({"t": "relay", "state": "error", "detail": "boom",
             "url": "https://o.example.com", "isDefault": false});
         assert_eq!(line, want);
@@ -169,7 +179,10 @@ mod tests {
     #[test]
     fn res_frames_follow_rpc_js() {
         let ok = res_frame(&json!(3.0), Ok(json!({"a": 1})));
-        assert_eq!(to_line(&ok), "{\"id\":3,\"ok\":true,\"r\":{\"a\":1},\"t\":\"res\"}\n");
+        assert_eq!(
+            to_line(&ok),
+            "{\"id\":3,\"ok\":true,\"r\":{\"a\":1},\"t\":\"res\"}\n"
+        );
         let e = DoorError {
             code: Some("E_RELAY"),
             message: "no".to_string(),

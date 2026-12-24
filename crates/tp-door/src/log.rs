@@ -383,7 +383,10 @@ pub(crate) fn redact_patterns(text: &str) -> String {
     let bounded =
         |b: Option<char>, a: Option<char>| !b.is_some_and(id_char) && !a.is_some_and(id_char);
     let whole = |_: &Captures| REDACTED.to_string();
-    let mut s = p.token_link.replace_all(text, "${1}[redacted]").into_owned();
+    let mut s = p
+        .token_link
+        .replace_all(text, "${1}[redacted]")
+        .into_owned();
     s = p.pair_link.replace_all(&s, "${1}[redacted]").into_owned();
     s = replace_checked(&s, &p.device_token, &bounded, &whole);
     s = p.query.replace_all(&s, "${1}[redacted]").into_owned();
@@ -532,7 +535,10 @@ mod tests {
         assert_eq!(ring[198]["scope"], "agent");
         assert_eq!(ring[198]["msg"], "[bad scope] kept");
         assert_eq!(ring[199]["msg"], "key [redacted] ok");
-        assert_eq!(log.redact_literals("short super-secret-relay-key"), "short [redacted]");
+        assert_eq!(
+            log.redact_literals("short super-secret-relay-key"),
+            "short [redacted]"
+        );
     }
 
     #[test]
@@ -540,7 +546,9 @@ mod tests {
         let (log, _lines) = capture();
         let got = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&got);
-        log.set_tap(Some(Arc::new(move |e: &Value| seen.lock().unwrap().push(e.clone()))));
+        log.set_tap(Some(Arc::new(move |e: &Value| {
+            seen.lock().unwrap().push(e.clone())
+        })));
         log.scope("sync").warn("sync: server unreachable");
         log.debug("not this");
         let got = got.lock().unwrap().clone();
@@ -561,7 +569,11 @@ mod tests {
             let want = case["out"].as_str().unwrap();
             let secrets: Vec<String> = case["secrets"]
                 .as_array()
-                .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default();
             let got = if case["patterns"] == false {
                 replace_literals(input, &secrets)

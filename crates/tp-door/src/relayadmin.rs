@@ -49,7 +49,10 @@ fn forbidden() -> DoorError {
 }
 
 fn bad_param(name: &str) -> DoorError {
-    coded("E_BADPARAM", format!("missing or invalid parameter: {name}"))
+    coded(
+        "E_BADPARAM",
+        format!("missing or invalid parameter: {name}"),
+    )
 }
 
 /// `^d_[0-9A-HJKMNP-TV-Z]{26}$` (a paired device's id).
@@ -57,8 +60,7 @@ pub(crate) fn device_id_ok(id: &str) -> bool {
     let Some(rest) = id.strip_prefix("d_") else {
         return false;
     };
-    let crockford =
-        |b: u8| b.is_ascii_digit() || (b.is_ascii_uppercase() && !b"ILOU".contains(&b));
+    let crockford = |b: u8| b.is_ascii_digit() || (b.is_ascii_uppercase() && !b"ILOU".contains(&b));
     rest.len() == 26 && rest.bytes().all(crockford)
 }
 
@@ -110,7 +112,8 @@ fn make_default(host: &dyn RelayHost, c: &Caller) -> Reply {
         return Err(coded("E_RELAY", "this PC does not use a relay"));
     }
     host.make_default();
-    host.log().info("asked the relay to open old phone links on this PC");
+    host.log()
+        .info("asked the relay to open old phone links on this PC");
     Ok(json!({"sent": true}))
 }
 
@@ -188,7 +191,11 @@ async fn set(host: &dyn RelayHost, p: &Value, c: &Caller) -> Reply {
     let health = relaycfg::probe(&client, &url, None, WAIT_STATE)
         .await
         .map_err(|e| {
-            let e = if e.is_empty() { "no answer".to_string() } else { e };
+            let e = if e.is_empty() {
+                "no answer".to_string()
+            } else {
+                e
+            };
             coded("E_RELAY", format!("cannot reach the relay at {url}: {e}"))
         })?;
     if !health.multi {
@@ -211,7 +218,9 @@ async fn set(host: &dyn RelayHost, p: &Value, c: &Caller) -> Reply {
         health.version.as_str()
     };
     let not_default = if default { "" } else { ", not the default PC" };
-    log.info(&format!("relay set to {url} (relay {version}{not_default})"));
+    log.info(&format!(
+        "relay set to {url} (relay {version}{not_default})"
+    ));
     if let Some((state, detail)) = state {
         if state == "error" && detail.unwrap_or_default().contains("HTTP 401") {
             return Err(coded("E_RELAY", "the relay refused the key (HTTP 401)"));
@@ -259,7 +268,10 @@ mod tests {
             self.current.lock().unwrap().clone()
         }
         fn restart(&self, cfg: Option<RelayCfg>) -> Option<FirstState> {
-            self.restarts.lock().unwrap().push(cfg.as_ref().map(|c| c.url.clone()));
+            self.restarts
+                .lock()
+                .unwrap()
+                .push(cfg.as_ref().map(|c| c.url.clone()));
             *self.current.lock().unwrap() = cfg;
             Some(self.first.subscribe())
         }
@@ -318,11 +330,23 @@ mod tests {
                 let r = call(&host, m, &json!({}), &phone).await.unwrap();
                 assert_eq!(code(&r), forbidden, "{m}");
             }
-            assert!(call(&host, "relay.other", &json!({}), &local()).await.is_none());
-            let r = call(&host, "relay.share", &json!({}), &local()).await.unwrap();
-            assert_eq!(code(&r), (Some("E_RELAY"), "this PC does not use a relay".to_string()));
-            let r = call(&host, "relay.set", &json!({"url": null}), &local()).await.unwrap();
-            assert_eq!(code(&r), (Some("E_RELAY"), "this PC has no config folder".to_string()));
+            assert!(call(&host, "relay.other", &json!({}), &local())
+                .await
+                .is_none());
+            let r = call(&host, "relay.share", &json!({}), &local())
+                .await
+                .unwrap();
+            assert_eq!(
+                code(&r),
+                (Some("E_RELAY"), "this PC does not use a relay".to_string())
+            );
+            let r = call(&host, "relay.set", &json!({"url": null}), &local())
+                .await
+                .unwrap();
+            assert_eq!(
+                code(&r),
+                (Some("E_RELAY"), "this PC has no config folder".to_string())
+            );
             *host.current.lock().unwrap() = Some(RelayCfg {
                 url: "wss://pc.example.com".to_string(),
                 key: "k".repeat(40),
@@ -335,12 +359,22 @@ mod tests {
                 device: "Office PC".to_string(),
                 ..phone.clone()
             };
-            let r = call(&host, "relay.share", &json!({}), &pc).await.unwrap().unwrap();
-            assert_eq!(r, json!({"url": "wss://pc.example.com", "key": "k".repeat(40)}));
-            let r = call(&host, "relay.makeDefault", &json!({}), &local()).await.unwrap();
+            let r = call(&host, "relay.share", &json!({}), &pc)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                r,
+                json!({"url": "wss://pc.example.com", "key": "k".repeat(40)})
+            );
+            let r = call(&host, "relay.makeDefault", &json!({}), &local())
+                .await
+                .unwrap();
             assert_eq!(r.unwrap(), json!({"sent": true}));
             let lines = host.lines.lock().unwrap().clone();
-            assert!(lines.iter().any(|l| l.ends_with("relay key shared with Office PC")));
+            assert!(lines
+                .iter()
+                .any(|l| l.ends_with("relay key shared with Office PC")));
             assert!(lines.iter().all(|l| !l.contains(&"k".repeat(40))));
             assert!(device_id_ok("d_0123456789ABCDEFGHJKMNPQRS"));
             assert!(!device_id_ok("d_0123456789ABCDEFGHIJKLMNOP"));
@@ -353,21 +387,29 @@ mod tests {
             let dir = temp("set");
             let host = Host::new(Some(dir.clone()));
             // url:null without relay.json: stop, {url:null}.
-            let r = call(&host, "relay.set", &json!({"url": null}), &local()).await.unwrap();
+            let r = call(&host, "relay.set", &json!({"url": null}), &local())
+                .await
+                .unwrap();
             assert_eq!(r.unwrap(), json!({"url": null}));
             // A hand-made file stays.
             let file = dir.join("relay.json");
             let hand = json!({"url": "wss://pc.example.com", "key": "h".repeat(40)}).to_string();
             std::fs::write(&file, &hand).unwrap();
-            let r = call(&host, "relay.set", &json!({"url": null}), &local()).await.unwrap();
+            let r = call(&host, "relay.set", &json!({"url": null}), &local())
+                .await
+                .unwrap();
             let want = "relay.json was set up by hand: edit or remove it yourself";
             assert_eq!(code(&r), (Some("E_FORBIDDEN"), want.to_string()));
             std::fs::write(&file, "{").unwrap();
-            let r = call(&host, "relay.set", &json!({"url": null}), &local()).await.unwrap();
+            let r = call(&host, "relay.set", &json!({"url": null}), &local())
+                .await
+                .unwrap();
             assert_eq!(code(&r).0, Some("E_FORBIDDEN"));
             // An app-written one is renamed.
             relaycfg::write(&dir, "wss://pc.example.com", &"a".repeat(40), true).unwrap();
-            let r = call(&host, "relay.set", &json!({"url": null}), &local()).await.unwrap();
+            let r = call(&host, "relay.set", &json!({"url": null}), &local())
+                .await
+                .unwrap();
             assert_eq!(r.unwrap(), json!({"url": null}));
             assert!(dir.join("relay.json.removed").exists());
             assert!(!file.exists());
@@ -378,10 +420,19 @@ mod tests {
                 (json!({"url": "wss://pc.example.com/x"}), "url"),
                 (json!({}), "url"),
                 (json!({"url": "wss://pc.example.com"}), "key"),
-                (json!({"url": "wss://pc.example.com", "key": "short"}), "key"),
+                (
+                    json!({"url": "wss://pc.example.com", "key": "short"}),
+                    "key",
+                ),
                 (json!({"url": "wss://pc.example.com", "key": 5}), "key"),
-                (json!({"url": "wss://pc.example.com", "key": k, "default": "no"}), "default"),
-                (json!({"url": "wss://pc.example.com", "key": k, "default": null}), "default"),
+                (
+                    json!({"url": "wss://pc.example.com", "key": k, "default": "no"}),
+                    "default",
+                ),
+                (
+                    json!({"url": "wss://pc.example.com", "key": k, "default": null}),
+                    "default",
+                ),
             ];
             for (p, name) in cases {
                 let r = call(&host, "relay.set", &p, &local()).await.unwrap();

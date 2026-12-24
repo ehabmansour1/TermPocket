@@ -61,10 +61,14 @@ fn check(
     let url = js_trim(&url).trim_end_matches('/').to_string();
     let key = text(key);
     if !ws_scheme(&url) {
-        return Err(format!("{where_}\"url\" must start with wss:// (or ws:// for local tests)"));
+        return Err(format!(
+            "{where_}\"url\" must start with wss:// (or ws:// for local tests)"
+        ));
     }
     if js_len(&key) < MIN_KEY {
-        return Err(format!("{where_}\"key\" missing or shorter than {MIN_KEY} characters"));
+        return Err(format!(
+            "{where_}\"key\" missing or shorter than {MIN_KEY} characters"
+        ));
     }
     Ok((url, key))
 }
@@ -334,7 +338,10 @@ mod tests {
     }
 
     fn vectors() -> Value {
-        serde_json::from_str(include_str!("../../../agent/test/vectors/relay-config.json")).unwrap()
+        serde_json::from_str(include_str!(
+            "../../../agent/test/vectors/relay-config.json"
+        ))
+        .unwrap()
     }
 
     #[test]
@@ -416,7 +423,9 @@ mod tests {
         // A hand-made relay.json is copied over the .bak.
         std::fs::write(&file, "{\"url\":\"wss://hand.example.com\",\"key\":\"x\"}").unwrap();
         write(&dir, "wss://pc.example.com", &key, true).unwrap();
-        assert!(std::fs::read_to_string(&bak).unwrap().contains("hand.example.com"));
+        assert!(std::fs::read_to_string(&bak)
+            .unwrap()
+            .contains("hand.example.com"));
         assert!(write(&dir, "https://pc.example.com", &key, true).is_err());
         assert!(write(&dir, "wss://pc.example.com", "short", true).is_err());
         assert!(remove(&dir).unwrap());
@@ -428,14 +437,23 @@ mod tests {
 
     #[test]
     fn origins_and_machine_ids() {
-        assert_eq!(http_origin("wss://pc.example.com").as_deref(), Some("https://pc.example.com"));
-        assert_eq!(http_origin("WS://127.0.0.1:8080/x").as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(
+            http_origin("wss://pc.example.com").as_deref(),
+            Some("https://pc.example.com")
+        );
+        assert_eq!(
+            http_origin("WS://127.0.0.1:8080/x").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
         let origin = http_origin("wss://pc.example.com:443");
         assert_eq!(origin.as_deref(), Some("https://pc.example.com"));
         assert_eq!(http_origin("nope"), None);
         let host = public_host("wss://pc.example.com:8443");
         assert_eq!(host.as_deref(), Some("pc.example.com:8443"));
-        assert_eq!(public_host("ws://127.0.0.1:80").as_deref(), Some("127.0.0.1"));
+        assert_eq!(
+            public_host("ws://127.0.0.1:80").as_deref(),
+            Some("127.0.0.1")
+        );
         assert!(valid_machine_id("01ABCDEFGH"));
         assert!(!valid_machine_id("short"));
         assert!(!valid_machine_id("has space1"));
