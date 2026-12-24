@@ -525,7 +525,9 @@ impl Registry {
         // the terminal would vanish instead of coming back dormant.
         let first = serde_json::to_vec(&sess.lock().meta).map_err(|e| e.to_string());
         if let Err(e) = first.and_then(|bytes| atomic_write(&dir.join(META_FILE), &bytes)) {
-            ctx.log.warn(&format!("pty {id}: could not write its first meta.json: {e}"));
+            ctx.log.warn(&format!(
+                "pty {id}: could not write its first meta.json: {e}"
+            ));
         }
         lock(&self.inner).sessions.push(Arc::clone(&sess));
         // Before the reader starts: its first output announces the pid on pipe v1.
@@ -1107,7 +1109,8 @@ impl Registry {
         let done = ctx.store.flush(full, wait);
         if !done {
             let secs = wait.as_secs();
-            ctx.log.warn(&format!("checkpoint: the store did not finish in {secs} s"));
+            ctx.log
+                .warn(&format!("checkpoint: the store did not finish in {secs} s"));
         }
         done
     }
