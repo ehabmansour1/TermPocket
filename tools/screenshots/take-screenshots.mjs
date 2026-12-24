@@ -626,7 +626,10 @@ try {
   log(`  terminals running in ${path.basename(bash)}`);
 
   const deadPort = await freePort(); // nothing listens there: the saved PC "STUDIO-MAC" is offline
-  const launch = { headless: !HEADED, args: ['--force-color-profile=srgb', '--disable-features=Translate'] };
+  const launch = { headless: !HEADED, args: ['--force-color-profile=srgb',
+    // Local Network Access (Chrome 142+): the page (http://tauri.localhost, routed here) talks to the engine
+    // on 127.0.0.1, which Chrome would block without a permission prompt in headless mode.
+    '--disable-features=Translate,LocalNetworkAccessChecks,LocalNetworkAccessChecksWebSockets,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights'] };
   browser = await chromium.launch(CHROME ? { ...launch, executablePath: CHROME } : { ...launch, channel: 'chrome' });
   const env = { stack, appWs, docsWs, deadPort };
   await desktopShots(browser, env);
