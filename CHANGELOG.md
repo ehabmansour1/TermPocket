@@ -8,6 +8,15 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 
 ### Added
 
+- **Mirror: the PC app, the Mac app and the website show the same thing.** Each PC keeps one current folder
+  (`workspace.focus`, feature `wsFocus`): a folder chosen on any device is followed by the others, and the open
+  files follow live (the folder's `editors` state is merged as it changes, not only read at open). A follow never
+  asks anything, never brings a window to the front and waits while you type; unsaved editors are backed up first.
+  Each device keeps its own layout, sizes and cursor; a device follows the active file of the others (Follow Active
+  Editor of Other Devices, on by default). The website's Code tab now mirrors the app by default; VS Code windows
+  are in its switcher. `state.changed` carries the new values when they are small, so followers skip a round trip.
+- **Folder switcher: an X on each folder** removes it from the list and ends its terminals (it asks first only when
+  a program is still running in one of them). The "recently opened" section is gone.
 - **Source Control › Graph rows expand to their files**, as in VS Code: a commit lists the files it changed
   (against its first parent), Incoming / Outgoing Changes the files between the merge base and the
   upstream / HEAD; clicking a file opens the read-only diff "a.js (1a2b3c4^ ↔ 1a2b3c4)" (services:
