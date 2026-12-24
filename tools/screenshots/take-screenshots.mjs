@@ -75,6 +75,7 @@ const option = (n, d) => {
 const SVC_BIN = path.resolve(option('--svc', process.env.TERMPOCKET_SVC_BIN || path.join(ROOT, 'target', 'debug', `tp-svc${EXE}`)));
 const PTYD_BIN = path.resolve(option('--ptyd', process.env.TERMPOCKET_PTYD_BIN || path.join(ROOT, 'target', 'debug', `termpocket-ptyd${EXE}`)));
 const OUT = path.resolve(option('--out', path.join(ROOT, 'docs', 'images')));
+let lastPage = null; // the page of the step running now (failed.jpg)
 const LOGS = path.resolve(option('--logs', path.join(ROOT, 'e2e', 'artifacts', 'screenshots')));
 const WORKSPACE = path.resolve(option('--workspace', IS_WIN ? 'C:\\dev\\my-app' : '/opt/dev/my-app'));
 const ONLY = option('--only', '') ? new Set(option('--only', '').split(',').map((s) => s.trim()).filter(Boolean)) : null;
@@ -500,6 +501,7 @@ async function desktopShots(browser, env) {
     },
   });
   const page = await context.newPage();
+  lastPage = page;
 
   // 5. Welcome (no folder): Start, Continue / Recent (both folders), This PC with phone access.
   await page.goto(`${ORIGIN}/workbench.html`);
@@ -564,6 +566,7 @@ async function phoneShots(browser, env) {
   const base = `http://127.0.0.1:${env.stack.port}`;
   const context = await newContext(browser, PHONE, 'phone');
   const page = await context.newPage();
+  lastPage = page;
   await page.goto(`${base}/#token=${encodeURIComponent(env.stack.token)}`);
   await page.waitForSelector('#statusPill[data-status="online"]', { timeout: 30000 });
 
@@ -645,6 +648,8 @@ try {
 } catch (err) {
   failed = err;
   console.error(`FAILED: ${err.stack || err.message}`);
+  // What the page showed when the step failed (a small JPEG in the logs artifact, never in docs/images).
+  try { await lastPage?.screenshot({ path: path.join(LOGS, 'failed.jpg'), type: 'jpeg', quality: 60 }); } catch { /* ignore */ }
 } finally {
   try { await browser?.close(); } catch { /* ignore */ }
   try { await client?.close(); } catch { /* ignore */ }
