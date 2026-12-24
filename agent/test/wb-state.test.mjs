@@ -16,7 +16,7 @@ const tick = () => new Promise((resolve) => { setImmediate(resolve); });
 const settle = async () => { for (let i = 0; i < 4; i++) await tick(); };
 
 /** A store on a fake folder source; server = what state.get answers. */
-function makeStore({ doc = {}, rev = 1 } = {}) {
+function makeStore({ doc = {}, rev = 1, failLoads = 0 } = {}) {
   const server = { doc: JSON.parse(JSON.stringify(doc)), rev };
   const loads = [];
   const patches = [];
@@ -35,6 +35,7 @@ function makeStore({ doc = {}, rev = 1 } = {}) {
   const api = {
     load() {
       loads.push(server.rev);
+      if (failLoads > 0) { failLoads--; return Promise.reject(Object.assign(new Error('offline'), { code: 'E_OFFLINE' })); }
       return Promise.resolve({ doc: JSON.parse(JSON.stringify(server.doc)), rev: server.rev });
     },
     patch(set, del) {
@@ -60,6 +61,7 @@ test('wb-state: the document is read once; get returns copies', async () => {
   v.tabs.push({ path: 'b' });
   assert.equal(st.get('editors').tabs.length, 1);
   assert.equal(st.rev, 7);
+  assert.equal(st.loaded, true);
   assert.throws(() => st.get('bad key'), /invalid key/);
   st.dispose();
 });
@@ -247,5 +249,17 @@ test('wb-state: a refused (too large) patch is not sent again; a change seen mea
   st.flush();
   await settle();
   assert.equal(patches.length, 1);
+  st.dispose();
+});
+
+test('wb-state: a document whose first read failed is not loaded until a read succeeds', async () => {
+  const { st, conn } = makeStore({ doc: { editors: 'pc' }, rev: 2, failLoads: 1 });
+  await st.ready;
+  assert.equal(st.loaded, false, 'the editor never writes its tabs over the folder\'s meanwhile');
+  assert.equal(st.get('editors'), undefined);
+  conn.emit('ready');
+  await settle();
+  assert.equal(st.loaded, true);
+  assert.equal(st.get('editors'), 'pc');
   st.dispose();
 });

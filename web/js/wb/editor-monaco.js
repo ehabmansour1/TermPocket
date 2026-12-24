@@ -632,6 +632,7 @@ export function createEditorService(wb, part) {
       awaitingShow = false; // shown just below
       if (follow) cancelFollow();
       if (!fromNav && !navigating) pushHistory(tab);
+      if (line && tab.kind === 'file') noteSharedLine(tab.path, line, column);
     }
     renderTabs();
     emitActive();
@@ -1211,9 +1212,11 @@ export function createEditorService(wb, part) {
       if (d) saveSharedViewState(d);
     }, 1000);
   }
+  /** The folder's document as read from the PC (never written before: it would replace the folder's). */
+  function sharedLoaded(st) { return !!st && stateReady && st.loaded !== false; }
   function saveSharedViewState(d) {
     const st = sharedState();
-    if (!st || !stateReady || !codeEditor || !d || !d.path || !d.viewMoved) return;
+    if (!sharedLoaded(st) || !codeEditor || !d || !d.path || !d.viewMoved) return;
     const pos = codeEditor.getPosition();
     if (!pos) return;
     d.viewMoved = false;
@@ -1222,10 +1225,23 @@ export function createEditorService(wb, part) {
       const vr = codeEditor.getVisibleRanges();
       top = vr && vr[0] ? vr[0].startLineNumber : undefined;
     } catch { top = undefined; }
-    const entry = { line: pos.lineNumber, column: pos.column, scrollTop: Math.round(codeEditor.getScrollTop() || 0), top, at: Date.now() };
+    putSharedView(st, d.path, { line: pos.lineNumber, column: pos.column, scrollTop: Math.round(codeEditor.getScrollTop() || 0), top, at: Date.now() });
+  }
+  /**
+   * A file opened here at a line (a search result, a problem …): its view state entry is written at
+   * once, so it goes with the tab change and a following device shows that line (the full entry
+   * follows once the file is shown).
+   */
+  function noteSharedLine(path, line, column) {
+    const st = sharedState();
+    if (!sharedLoaded(st) || !path || !(line >= 1)) return;
+    putSharedView(st, path, { line: line | 0, column: Math.max(1, column | 0), at: Date.now() });
+  }
+  /** Put one file's entry into the folder's view state (≤ VIEWSTATE_MAX entries, the oldest dropped). */
+  function putSharedView(st, path, entry) {
     const cur = st.get('viewState');
     const map = cur && typeof cur === 'object' && !Array.isArray(cur) ? { ...cur } : {};
-    const k = pathKey(d.path);
+    const k = pathKey(path);
     const old = map[k];
     if (old && old.line === entry.line && old.column === entry.column && old.scrollTop === entry.scrollTop && old.top === entry.top) return;
     map[k] = entry;
@@ -2299,6 +2315,9 @@ export function createEditorService(wb, part) {
     const st = sharedState();
     if (!st || !stateReady || !alive()) return;
     if (pendingRemote) return; // merged first: applyRemoteEditors renders, and that writes the result
+    // The first state.get failed (offline): never replace the folder's tabs with these; once the
+    // document arrives the merge (another device's change) or the next tab change writes them.
+    if (!sharedLoaded(st)) return;
     const g = groups.get(curWinKey());
     if (!g) return;
     const doc = sharedDoc(g.tabs, null);
@@ -2372,6 +2391,7 @@ export function createEditorService(wb, part) {
         renderTabs();
         emitActive();
         renderCrumbs(next.find((t) => t.key === pick) || null);
+        showSeq++; // a show still loading (of a tab closed there) must not replace the placeholder
         if (wb.visible) showPlaceholder('loading');
         awaitingShow = true;
         followSoon(pick);
@@ -2380,7 +2400,9 @@ export function createEditorService(wb, part) {
       return;
     }
     renderTabs();
-    if (!activeMoved || !following()) return;
+    // localActive: the user chose an editor here that is not written yet (it goes next): newer than
+    // this change, so it is not followed (both devices end on the choice made here).
+    if (!activeMoved || !following() || localActive) return;
     if (remoteActive !== g.activeKey) followSoon(remoteActive);
     else cancelFollow(); // already there: the newest wins
   }

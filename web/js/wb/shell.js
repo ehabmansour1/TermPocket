@@ -1177,6 +1177,8 @@ export function createStateStore(source, conn) {
     flush: () => send().catch(() => {}),
     onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     get rev() { return rev; },
+    /** The document has been read from the PC at least once (false: only what was set here). */
+    get loaded() { return loaded; },
     dispose() {
       if (pendingSet.size || pendingDel.size) send();
       disposed = true;
