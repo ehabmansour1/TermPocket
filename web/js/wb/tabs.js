@@ -1,7 +1,7 @@
 // Editor tab strip and breadcrumbs of the desktop workbench (builder B).
 //
 // Tabs: preview tabs in italics (replaced by the next preview open), double-click pins, dirty dot
-// that turns into × on hover, middle-click closes, drag to reorder, wheel scrolls horizontally,
+// that turns into × on hover, middle-click closes, drag to reorder (isDragging()), wheel scrolls horizontally,
 // context menu (Close / Close Others / Close to the Right / Close Saved / Close All / Keep Open /
 // Copy Path / Copy Relative Path / Reveal in Explorer View / Open on PC).
 // Breadcrumbs: workspace-relative path; each segment opens a picker of that folder (fs.list).
@@ -21,6 +21,7 @@ export function createTabStrip({ onActivate, onClose, onPin, onReorder, onContex
   const strip = h('div', { class: 'wb-tabs', role: 'tablist', 'aria-label': 'Editors' });
   const scroller = h('div', { class: 'wb-tabs-scroll' }, strip);
   let dragKey = null;
+  let dragEl = null; // the dragged tab's element (a drag whose element left the strip is over)
 
   scroller.addEventListener('wheel', (e) => {
     if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { scroller.scrollLeft += e.deltaY; e.preventDefault(); }
@@ -54,10 +55,11 @@ export function createTabStrip({ onActivate, onClose, onPin, onReorder, onContex
       el.addEventListener('contextmenu', (e) => { e.preventDefault(); onContext(t.key, e.clientX, e.clientY); });
       el.addEventListener('dragstart', (e) => {
         dragKey = t.key;
+        dragEl = el;
         el.classList.add('dragging');
         try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', t.path || t.label); } catch { /* ignore */ }
       });
-      el.addEventListener('dragend', () => { dragKey = null; el.classList.remove('dragging'); clearDrop(); });
+      el.addEventListener('dragend', () => { dragKey = null; dragEl = null; el.classList.remove('dragging'); clearDrop(); });
       el.addEventListener('dragover', (e) => {
         if (!dragKey || dragKey === t.key) return;
         e.preventDefault();
@@ -85,7 +87,14 @@ export function createTabStrip({ onActivate, onClose, onPin, onReorder, onContex
   }
   function clearDrop() { for (const x of strip.querySelectorAll('.drop-after, .drop-before')) x.classList.remove('drop-after', 'drop-before'); }
 
-  return { el: scroller, render };
+  /**
+   * A tab is being dragged (the editor waits with re-rendering the strip for another device's
+   * change). A drag whose element is no longer in the strip (re-rendered meanwhile: its dragend may
+   * never come) does not count.
+   */
+  const isDragging = () => dragKey != null && !!dragEl && dragEl.isConnected;
+
+  return { el: scroller, render, isDragging };
 }
 
 /** Context menu of a tab. ctx: {key, path, others, toRight, saved, preview, close*, pin, reveal, openOnPc?, roots} */

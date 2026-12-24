@@ -18,7 +18,7 @@
  * Monaco files in the old Monaco cache are moved into the new one first (no second 4.6 MB download).
  */
 
-const VERSION = 'v19'; // one window, per-screen terminal sizes, Mac fonts and keys; + js/wb/autosync.js (Continue on this Mac)
+const VERSION = 'v20'; // Mirror: live editor tabs; + js/wb/tabsync.js
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
@@ -65,6 +65,7 @@ const CORE = [
   'js/wb/base.js',
   'js/wb/explorer.js',
   'js/wb/tabs.js',
+  'js/wb/tabsync.js',
   'js/wb/editor-monaco.js',
   'js/wb/wb.css',
   'js/wb/c-common.js',
