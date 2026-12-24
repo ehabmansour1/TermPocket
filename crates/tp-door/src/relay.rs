@@ -1039,11 +1039,13 @@ mod tests {
     }
 
     type State = (String, Option<String>, Value);
+    /// `(id, ip, origin, ua)` of an `open`.
+    type Open = (String, String, Option<String>, String);
 
     struct Seen {
         states: Mutex<Vec<State>>,
         syncs: Mutex<Vec<Value>>,
-        opens: Mutex<Vec<(String, String, Option<String>, String)>>,
+        opens: Mutex<Vec<Open>>,
     }
 
     fn sink(seen: &Arc<Seen>) -> RelaySink {

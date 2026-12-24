@@ -38,6 +38,15 @@ import {
 import { startStandIn } from './standin.mjs';
 import { CA_PEM, startTlsFront } from './tlsfront.mjs';
 
+/** `promise`, or an error naming the step after `ms` (so a hang says where it is). */
+function within(promise, ms, what) {
+  let t;
+  const late = new Promise((_, reject) => {
+    t = setTimeout(() => reject(new Error(`timed out after ${ms} ms: ${what}`)), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(t));
+}
+
 const A_ID = '01RELAYCLIENT00000000000A1';
 const T_ID = '01RELAYCLIENT00000000000T1';
 const R_ID = '01RELAYCLIENT00000000000R1';
@@ -120,21 +129,21 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
 
   test('5 relayed close codes and reasons reach the phone: 4401 legacy pairing turned off, 4429 too many failed auth attempts', { timeout: 90_000 }, async () => {
     const a = await sr.waitAgent((x) => x.query.get('m') === A_ID);
-    await local.call('devices.legacy', { enabled: false });
+    await within(local.call('devices.legacy', { enabled: false }), 15_000, 'devices.legacy off');
     try {
-      const p = await sr.openPhone(a, { ip: '203.0.113.20' });
+      const p = await within(sr.openPhone(a, { ip: '203.0.113.20' }), 20_000, 'the legacy phone\'s data socket');
       p.request('auth', { token: A.token, client: 'conformance' }).catch(() => {});
-      assert.deepEqual(await p.closed, { code: 4401, reason: 'legacy pairing turned off' });
+      assert.deepEqual(await within(p.closed, 15_000, 'the legacy phone closed'), { code: 4401, reason: 'legacy pairing turned off' });
     } finally {
-      await local.call('devices.legacy', { enabled: true });
+      await within(local.call('devices.legacy', { enabled: true }), 15_000, 'devices.legacy on');
     }
     for (let i = 0; i < 10; i++) {
-      const p = await sr.openPhone(a, { ip: '203.0.113.66' });
+      const p = await within(sr.openPhone(a, { ip: '203.0.113.66' }), 20_000, `phone ${i + 1}'s data socket`);
       p.request('auth', { token: 'x'.repeat(43), client: 'conformance' }).catch(() => {});
-      assert.equal((await p.closed).code, 4401);
+      assert.equal((await within(p.closed, 15_000, `phone ${i + 1} closed (bad token)`)).code, 4401, `phone ${i + 1}`);
     }
-    const blocked = await sr.openPhone(a, { ip: '203.0.113.66' });
-    assert.deepEqual(await blocked.closed, { code: 4429, reason: 'too many failed auth attempts' });
+    const blocked = await within(sr.openPhone(a, { ip: '203.0.113.66' }), 20_000, 'the blocked phone\'s data socket');
+    assert.deepEqual(await within(blocked.closed, 15_000, 'the blocked phone closed (4429)'), { code: 4429, reason: 'too many failed auth attempts' });
   });
 
   test('6 HTTP 401, then HTTP 502 from the relay: an error line each, then a retry connects', { timeout: 90_000 }, async () => {

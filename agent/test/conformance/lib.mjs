@@ -59,6 +59,8 @@ export const RELAY_SERVER = path.resolve(path.dirname(fileURLToPath(import.meta.
 export const RELAY_AVAILABLE = fs.existsSync(path.join(path.dirname(RELAY_SERVER), 'node_modules', 'ws'));
 export const MACHINE_ID = '01CONFORMANCE000000000000A';
 export const SVC_FEATURES = ['fs', 'git', 'workspace', 'state', 'buffer', 'sync', 'syncAuto', 'gitClone'];
+/** What the door offers the engine (ready.door, M6a; M6b adds "helper"), before config.json nodeFallback. */
+export const DOOR_PARTS = ['relay'];
 export const IS_WIN = process.platform === 'win32';
 /** Case-insensitive file systems (Windows, and macOS by default). */
 export const CASE_INSENSITIVE = IS_WIN || process.platform === 'darwin';
@@ -678,8 +680,10 @@ export async function startStack({
     const ready = await e.next((l) => l.t === 'ready', 'the ready line');
     stack.port = ready.port;
     await waitConnected(stack);
-    // The door stack: Node saw the door's offer (ready.door) before any test looks at who runs what.
-    if (kind === 'door') {
+    // The door stack: Node saw the door's offer (ready.door) before any test looks at who runs what. With
+    // nodeFallback covering every part the door offers nothing, and the engine logs no such line.
+    const offered = DOOR_PARTS.filter((p) => !(Array.isArray(nodeFallback) && nodeFallback.includes(p)));
+    if (kind === 'door' && offered.length) {
       await waitFor(() => /the host is the door/.test(e.stderr()), 15_000, `the engine to see the door\n${e.stderr().slice(-3000)}`);
     }
     if (ptyMode === 'ptyd') {
