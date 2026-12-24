@@ -74,6 +74,8 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 
 ### Fixed
 
+- **Welcome › This PC no longer shows the word "null"** under *Pair a device… / Pair a computer…* when no
+  computer code is shown (also on the "Moved into the app" card).
 - The bundled ConPTY of 0.6.2 now really runs: the terminal host is version 2.1.0 (0.6.2 kept the running
   2.0.0 host, so it still used Windows' own ConPTY). The new host takes over the running terminals without
   ending them; they keep their ConPTY until closed, new terminals use the bundled one.

@@ -25,7 +25,7 @@
 // (installMachineStatus). Remote strings (host names, URLs, details) are rendered with
 // textContent only (h() children).
 
-import { h, setChildren, copyText } from '../ui.js';
+import { h, setChildren, copyText, appendChildren } from '../ui.js';
 import { ci, linkCss, hasCodicon } from './base.js';
 import { cloneRepository, folderName } from './folders.js';
 import { desktopRepoUi, repoSupported } from './newrepo.js';
@@ -454,7 +454,8 @@ export function installWelcome(wb, bridge) {
         render();
       },
     });
-    card.append(h('div', { class: 'tpw-actions' },
+    // appendChildren, not card.append: computerCodeBox() / updatesBox() may be null (append would show "null").
+    appendChildren(card, [h('div', { class: 'tpw-actions' },
       button('Pair a device…', { primary: true, disabled: st.engine !== 'running' && st.engine !== 'legacy',
         title: st.engine === 'running' || st.engine === 'legacy' ? 'Show a pairing code (and its QR code) for a phone or another computer' : 'TermPocket is not running',
         onClick: () => run(bridge.pairDevice()) }),
@@ -465,7 +466,7 @@ export function installWelcome(wb, bridge) {
         : null),
     computerCodeBox(),
     h('label', { class: 'tpw-check' }, autostartBox, h('span', null, 'Start TermPocket when I sign in (keeps phone access and terminals available)')),
-    updatesBox());
+    updatesBox()]);
     return card;
   }
 
@@ -1040,12 +1041,12 @@ export function installWelcome(wb, bridge) {
           button('Try again', { primary: true, disabled: busy, onClick: () => doMigrate('run') }),
           button('Not now', { disabled: busy, onClick: () => doMigrate('decline') })));
     } else if (m.state === 'done') {
-      card.append(h('h2', null, 'Moved into the app'),
+      appendChildren(card, [h('h2', null, 'Moved into the app'),
         h('p', null, until && until > Date.now()
           ? `TermPocket now runs inside this app. You can go back to the previous agent until ${fmtDate(until)}.`
           : 'TermPocket now runs inside this app.'),
         m.detail ? h('p', { class: 'tpw-note' }, m.detail) : null,
-        until && until > Date.now() ? h('div', { class: 'tpw-actions' }, button('Revert to previous agent…', { disabled: busy, onClick: () => doMigrate('revert') })) : null);
+        until && until > Date.now() ? h('div', { class: 'tpw-actions' }, button('Revert to previous agent…', { disabled: busy, onClick: () => doMigrate('revert') })) : null]);
     } else {
       card.append(h('h2', null, 'Previous install'), h('p', null, m.detail || m.state));
     }
