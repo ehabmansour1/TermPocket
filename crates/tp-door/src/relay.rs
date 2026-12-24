@@ -78,10 +78,13 @@ pub(crate) struct RelayEnv {
     pub timings: Timings,
 }
 
+/// `RelaySink::on_state`: `(state, detail, {url, version, multi, isDefault})`.
+pub(crate) type StateFn = Arc<dyn Fn(&str, Option<&str>, &Value) + Send + Sync>;
+
 /// Where a client's news goes. Called from the client's task, never with a lock held.
 pub(crate) struct RelaySink {
     /// `(state, detail, {url, version, multi, isDefault})`; consecutive duplicates are dropped.
-    pub on_state: Arc<dyn Fn(&str, Option<&str>, &Value) + Send + Sync>,
+    pub on_state: StateFn,
     /// `{seq, tags, epoch?}`, `{reset: true, epoch}` or `{seq, tags: null, epoch, hello: true}`.
     pub on_sync: Arc<dyn Fn(Value) + Send + Sync>,
     /// A relayed client: its open data socket. The handler owns the session and must call

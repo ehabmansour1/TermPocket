@@ -114,10 +114,11 @@ pub(crate) fn caller_from(client: &Value) -> Caller {
         Some("tailscale") => "tailscale",
         _ => "direct",
     };
-    let kind = match client.get("kind").and_then(Value::as_str) {
-        Some(k @ ("computer" | "phone" | "browser")) => k,
-        _ => "",
-    };
+    let kind = client
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|k| matches!(*k, "computer" | "phone" | "browser"))
+        .unwrap_or_default();
     Caller {
         client: text("id"),
         via: via.to_string(),
@@ -444,7 +445,7 @@ impl Core {
         let weak = Arc::downgrade(self);
         let to_services: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
             if let Some(core) = weak.upgrade() {
-                core.from_sync(line);
+                core.sync_line(line);
             }
         });
         let sync = SyncNet::start(
@@ -481,7 +482,7 @@ impl Core {
     }
 
     /// A line from the sync transport (`sync.net`, `net.res`) to tp-services.
-    fn from_sync(&self, line: &str) {
+    fn sync_line(&self, line: &str) {
         if let Ok(v) = serde_json::from_str::<Value>(line) {
             if v.get("op").and_then(Value::as_str) == Some("sync.net") {
                 if let Some(state) = v.get("state").and_then(Value::as_str) {
