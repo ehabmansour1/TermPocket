@@ -332,8 +332,11 @@ export function keybindingLabel(kb) {
   const box = h('span', { class: 'wbc-kb' });
   chords.forEach((chord, ci) => {
     if (ci) box.append(h('span', { class: 'wbc-kb-sep' }, ' '));
-    chord.split('+').filter(Boolean).forEach((k, ki) => {
-      if (ki) box.append(h('span', { class: 'wbc-kb-plus' }, '+'));
+    // A Mac label is the symbols then the key ('⇧⌘P', no '+'): one box each, as VS Code and kbBoxes do.
+    const mods = chord.includes('+') ? '' : (chord.match(/^[⌃⌥⇧⌘]+/) || [''])[0];
+    const keys = mods ? [...mods, chord.slice(mods.length)].filter(Boolean) : chord.split('+').filter(Boolean);
+    keys.forEach((k, ki) => {
+      if (ki && !mods) box.append(h('span', { class: 'wbc-kb-plus' }, '+'));
       box.append(h('kbd', { class: 'wbc-kbd' }, k));
     });
   });
