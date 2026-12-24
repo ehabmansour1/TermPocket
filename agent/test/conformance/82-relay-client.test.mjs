@@ -1,6 +1,6 @@
-// Conformance 82: the relay client (m67-spec §11.4; PROTOCOL.md §10.14, §10.19), target-neutral: on the "svc"
-// stack Node runs it, on the "door" stack tp-door does (Node delegates `relay`), and every case asserts who
-// (requireOwner). A scriptable stand-in relay (standin.mjs: raw `ws` servers on 127.0.0.1), the same behind a
+// Conformance 82: the relay client (m67-spec §11.4; PROTOCOL.md §10.14): the front door runs it, and every case
+// asserts that (requireOwner; up to M7 Node ran it on the "svc" stack and tp-door on the "door" stack, §10.19).
+// A scriptable stand-in relay (standin.mjs: raw `ws` servers on 127.0.0.1), the same behind a
 // TLS front with the test CA (tlsfront.mjs), and the real relay 1.2 (relay/server.js, temp RELAY_DATA).
 // Observes: ?m=/default=0, &m= on data sockets, the local leg's headers (/status.phones ip/via), retries after
 // HTTP 401/502, a silent relay, a 1.0 hello, ≤ 3 pairing tags resent after a reconnect, close 4000 and the

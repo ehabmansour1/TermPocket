@@ -975,7 +975,7 @@ fn ask_titles(core: &Arc<Core>) {
             }
         }
         core.host.set_titles(true);
-        crate::pipe::announce(core);
+        crate::link::announce(core);
         apply(core, fx);
     });
     ask(core, "titles", Map::new(), cb);
@@ -1143,7 +1143,7 @@ impl Responder {
     pub(crate) fn send(&self, result: SvcResult) {
         match &self.answer {
             Answer::Line(id) => {
-                if let Some(line) = crate::pipe::response_line(id, result) {
+                if let Some(line) = crate::link::response_line(id, result) {
                     let _ = self.tx.send(line);
                 }
             }

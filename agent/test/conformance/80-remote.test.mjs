@@ -1,10 +1,10 @@
 // Conformance 80: two PCs on one relay, end to end on one runner (m3-spec §10.5). A test relay
-// (relay/server.js on 127.0.0.1 with a temp RELAY_DATA) and two full stacks (engine + tp-svc, temp homes,
+// (relay/server.js on 127.0.0.1 with a temp RELAY_DATA) and two full stacks (front doors, temp homes,
 // port 0, unique pipes): PC A is the relay's default machine, PC B registers with default=0. A "laptop"
 // pairs with A by code through the relay (/ws?pair=<tag>), is approved over A's stdin (pair.decide), then
 // works in a folder of A through /ws?m=A; an "old phone" uses A's master token on /ws without m.
 // Revoke, legacy off and B going offline close the right sockets and nothing else.
-// Skipped without TERMPOCKET_TEST_SVC_BIN or relay/node_modules (npm ci in relay/). Never the user's relay.
+// Skipped without TERMPOCKET_TEST_ENGINE_BIN or relay/node_modules (npm ci in relay/). Never the user's relay.
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';

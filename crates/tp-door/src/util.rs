@@ -27,7 +27,8 @@ pub(crate) fn sha256(b: &[u8]) -> [u8; 32] {
     tp_ipc::util::sha256(b)
 }
 
-/// `b64url(HMAC-SHA256(key, label + "\n" + a + "\n" + b))`: the pipe handshake proofs.
+/// `b64url(HMAC-SHA256(key, label + "\n" + a + "\n" + b))`: the `/ws` and `/vscode` handshake
+/// proofs (gate.rs).
 pub(crate) fn hmac_b64url(key: &str, label: &str, a: &str, b: &str) -> String {
     tp_ipc::auth::proof(key, label, a, b)
 }

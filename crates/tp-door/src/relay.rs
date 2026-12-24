@@ -1,8 +1,8 @@
 //! The relay control socket (m67 §4.2): a port of relayClient.js `startRelayClient`. One
 //! supervised task per client connects `<url>/agent`, answers the relay's messages, pings every
 //! 25 s, reconnects with backoff and reports its state; each `open` becomes a data socket
-//! (`<url>/agent/data?id=…`) handed to `RelaySink::on_open` (M6: the splice to Node,
-//! relaysplice.rs).
+//! (`<url>/agent/data?id=…`) handed to `RelaySink::on_open` (M7: a `/ws` socket of the front
+//! door, relaybridge.rs).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

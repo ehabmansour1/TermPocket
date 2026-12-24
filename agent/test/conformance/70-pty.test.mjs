@@ -1,15 +1,15 @@
-// Conformance 70: terminals of a workspace (PROTOCOL.md §10.11) through the whole M5 stack:
-//   test ──/ws──► engine (ptyFacade.js) ──svc pipe──► tp-svc (pty.*) ──pipe v2──► termpocket-ptyd
+// Conformance 70: terminals of a workspace (PROTOCOL.md §10.11) through the whole stack:
+//   test ──/ws──► front door (ptyfacade.rs, tp-services pty.*, one process) ──pipe v2──► termpocket-ptyd
 // pty.create {ws}, pty.list {ws}, Session.ws, pty.assign, Recent's terminals.live, and terminals and links
-// that survive an engine restart and a tp-svc restart (ptyd keeps the terminal, tp-svc keeps the link).
-// Needs TERMPOCKET_TEST_SVC_BIN and TERMPOCKET_TEST_PTYD_BIN.
+// that survive front door restarts (ptyd keeps the terminal, the link is reloaded from disk).
+// Needs TERMPOCKET_TEST_ENGINE_BIN and TERMPOCKET_TEST_PTYD_BIN.
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { closeAll, IS_WIN, requireCap, rpc, samePath, SKIP_PTYD, startStack, waitFor } from './lib.mjs';
+import { closeAll, IS_WIN, rpc, samePath, SKIP_PTYD, startStack, waitFor } from './lib.mjs';
 
 const SHELL = IS_WIN ? 'cmd.exe' : '/bin/sh';
 /** A command whose output differs from its echo (so the echoed command line never matches). */
@@ -84,26 +84,8 @@ describe('70 terminals of a workspace', { skip: SKIP_PTYD }, () => {
     await a.call('pty.kill', { id: s.id });
   });
 
-  test('after an engine restart (same tp-svc) the terminal and its link survive', { timeout: 120_000 }, async (t) => {
-    // Architecture: no separate services process on the rust target (node-only.json); the target-neutral twin
-    // "front door restart → ptyd terminals and links survive" below covers it there.
-    if (requireCap(t, 'separateSvcProcess', '70-pty.test.mjs::after an engine restart (same tp-svc) the terminal and its link survive')) return;
-    await a.call('pty.attach', { id: first.id });
-    await a.call('pty.input', { id: first.id, d: echoCmd('be', 'fore-engine') });
-    await waitFor(async () => (await buffer(a, first.id)).includes('before-engine'), 15_000, 'output before the restart');
-    await stack.restartEngine();
-    const c = await rpc(stack.port, stack.token, { device: 'Conformance C' });
-    const s = await waitFor(async () => (await c.call('pty.list', { ws })).find((x) => x.id === first.id), 15_000, 'the terminal under its folder');
-    assert.equal(s.ws, ws);
-    assert.equal(s.createdAt, first.createdAt);
-    assert.equal(s.uid, first.uid);
-    assert.equal(s.exited, false);
-    assert.match(await buffer(c, first.id), /before-engine/);
-    a = c;
-  });
-
-  // The target-neutral twin of the engine-restart case (m67 §11.4, WP7): the whole front door restarts (node:
-  // tp-svc/tp-door and Node; rust: the one process); ptyd keeps the terminal, the link comes back from disk.
+  // The front door restarts (m67 §11.4, WP7: the one process; the M6 "engine restart, same tp-svc" case left
+  // with the node target): ptyd keeps the terminal, the link comes back from disk.
   test('front door restart → ptyd terminals and links survive', { timeout: 180_000 }, async () => {
     const pidsBefore = stack.ptydInfos().map((x) => x.info.pid);
     assert.equal(pidsBefore.length, 1, 'one ptyd for this stack');
@@ -126,6 +108,8 @@ describe('70 terminals of a workspace', { skip: SKIP_PTYD }, () => {
     a = c;
   });
 
+  // restartAll: since m67 WP7 Phase C the same as a front door restart (one process). The test name keeps its
+  // M5 wording: it is the test's id in the parity cells.
   test('after a tp-svc restart the terminal (ptyd lives on) and its link survive', { timeout: 180_000 }, async () => {
     const pidsBefore = stack.ptydInfos().map((x) => x.info.pid);
     assert.equal(pidsBefore.length, 1, 'one ptyd for this stack');
@@ -136,7 +120,7 @@ describe('70 terminals of a workspace', { skip: SKIP_PTYD }, () => {
     assert.ok(c.info.features.includes('pty2'));
     assert.deepEqual(stack.ptydInfos().map((x) => x.info.pid), pidsBefore, 'the same ptyd process');
     const s = await waitFor(async () => (await c.call('pty.list', { ws })).find((x) => x.id === first.id), 30_000, 'the terminal under its folder');
-    assert.equal(s.ws, ws, 'tp-svc kept the link');
+    assert.equal(s.ws, ws, 'the link survived');
     assert.equal(s.createdAt, first.createdAt);
     assert.equal(s.exited, false);
     await waitFor(async () => (await live(c)) === 1, 10_000, 'terminals.live = 1 after the restart');

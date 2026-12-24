@@ -4,7 +4,7 @@
 //!   token, `relay.json`, `devices.json`, plus the app's `machines.json`. Windows:
 //!   `%APPDATA%\TermPocket`, the folder the legacy agent already uses, so a migrated install keeps
 //!   its pairing. macOS: `~/Library/Application Support/TermPocket`. `TERMPOCKET_HOME` (or the
-//!   pre-rename `VSCONTROL_HOME`) replaces it, like `getConfigDir()` in agent/src/config.js.
+//!   pre-rename `VSCONTROL_HOME`) replaces it, like the 1.x agent's `getConfigDir()`.
 //! - `data_dir`: everything that is not configuration: `runtime/` (versioned engine and ptyd
 //!   copies), `logs/`, `migration.json`, the terminal host's `ptyd/` and `sessions/`. Windows:
 //!   `%LOCALAPPDATA%\TermPocketData`, outside the installer's `$INSTDIR`

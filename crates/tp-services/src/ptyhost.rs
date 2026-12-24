@@ -67,7 +67,7 @@ pub struct PtydConfig {
     pub version: String,
     /// `<config>`: the Node host's `ptyhost.json` lives there.
     pub config_dir: PathBuf,
-    /// Start hosts as plain child processes (tp-svc with `TERMPOCKET_PTYD_SPAWN=child`, for
+    /// Start hosts as plain child processes (tp-door with `TERMPOCKET_PTYD_SPAWN=child`, for
     /// tests that clean up after themselves). The app leaves it false.
     pub plain_child: bool,
 }
@@ -620,7 +620,7 @@ impl Supervisor {
             let line = format!("terminals: no terminal host ({why}); retrying in 30 s");
             core.log(&line);
             core.host.set_none();
-            crate::pipe::announce(core);
+            crate::link::announce(core);
             // The next round tries ptyd again: maybe it can start now.
             self.fallback = false;
             nap(core, RETRY_NONE).await;
@@ -795,7 +795,7 @@ impl Supervisor {
             let _ = core.host.send("policy", policy);
         }
         tokio::spawn(pump(Arc::clone(core), gen, reader));
-        crate::pipe::announce(core);
+        crate::link::announce(core);
         let protocol = if v2 { 2 } else { 1 };
         let line = format!("terminals: {mode} {version} pid {pid} (pipe v{protocol})");
         core.log(&line);

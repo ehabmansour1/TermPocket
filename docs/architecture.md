@@ -48,8 +48,9 @@ TermPocket(.exe) --background            the host: tray / menu bar, autostart, e
        └─ Windows helper: powershell -File <app>/helper/winhelper.ps1, in a job object of its own
 ```
 
-- **Same port, token and files.** The front door is a port of the agent below, checked against it by the same
-  conformance tests (PROTOCOL.md §7). It reads and writes `config.json`, `devices.json`, `relay.json` and
+- **Same port, token and files.** The front door is a port of the 1.x Node agent, and was checked against it by
+  the same conformance tests until the agent left this branch (M7 phase C; the tests now run against the front
+  door alone, PROTOCOL.md §7). It reads and writes `config.json`, `devices.json`, `relay.json` and
   `sync.json` in the agent's format (key order kept), so phones and computers never pair again, and an older
   app still reads what it wrote.
 - **Start and stop.** The app starts the file services, then the terminal host, then the front door, which
@@ -72,33 +73,29 @@ TermPocket(.exe) --background            the host: tray / menu bar, autostart, e
 
 **Up to M6 (0.8)** the front door was the bundled Node engine. In M6 the app's process already ran the "door"
 part of `crates/tp-door` (the relay client, the Upload/Get transport and the Windows helper), which the engine
-reached over the services pipe and delegated those parts to (PROTOCOL.md §10.19). From M7 that path exists
-only for the Node reference in the tests, and `config.json` `nodeFallback` has no effect.
+reached over the services pipe and delegated those parts to (PROTOCOL.md §10.19). M7 phase C removed that path
+(the services pipe, `tp-svc`, the door's Proxy mode and the Node engine); `config.json` `nodeFallback` has no
+effect.
 
-### Agent (`agent/`): the reference, and the standalone agent
+### Test tooling (`agent/`)
 
-The Node agent: the reference implementation the conformance suite (`agent/test/conformance`, target `node`)
-checks the app's front door against, and the agent that also runs on its own (`npm start`; since M5 without
-terminals: they need the app's terminal host). Plain ESM JavaScript for Node.js 20+ (tested with 24), no build
-step. Few dependencies: `ws`, `@lydell/node-pty` (prebuilt ConPTY binaries, no compiler; only the v1 test host
-loads it), `qrcode-terminal`, and xterm.js / Monaco only to vendor them into `web/vendor/`.
+Since M7 phase C (the deletion PR) `agent/` holds no engine: the Node agent (`agent/src`, `agent/monitor`),
+up to M7 the reference the conformance suite ran as its `node` target, stays on the `release/1.x` branch with
+the 1.x releases. Plain ESM JavaScript for Node.js 24, no build step. Dependencies: `ws`, and xterm.js / Monaco
+only to vendor them into `web/vendor/`; the tests also use `@lydell/node-pty` (prebuilt ConPTY binaries, no
+compiler; only the v1 test host loads it) and `@xterm/headless`.
 
-| Module | Role |
+| Folder | Role |
 |---|---|
-| `src/index.js` | Entry: config, server, pairing banner and QR, Tailscale detection, relay client, shutdown |
-| `src/config.js` | `config.json` (created on first run), env overrides, migration from the pre-rename folder |
-| `src/server.js` | HTTP static files, `/healthz`, `/pair`, `/status`, `/monitor`; WebSocket routing; Host / Origin checks; auth and rate limit; the RPC dispatch table |
-| `src/rpc.js` | The JSON envelope: requests, responses, events |
-| `src/ptyFacade.js` | Terminals as the phone sees them (M5): forwards `pty.*` to the file services, keeps the session list for `pty.list` and `/status`, plumbs VS Code mirrors. Never loads node-pty |
-| `src/svcClient.js` | The services pipe to the file services (files, Git, workspaces, terminals): `tp-svc` or `tp-door` in Proxy mode in the tests, the app up to M6 |
-| `test/legacy/ptycore.js`, `ptyhost.js`, `ptyhostClient.js` | The v1 terminal host reference (session core, host, client). Out of the shipped engine since desktop app M6b (node-pty is a devDependency); only the pipe-v1 tests run it |
-| `src/vscodeHub.js` | Registry of VS Code windows; relays `vsc.call`; mirrored-terminal plumbing |
-| `src/system.js` | `sys.info`, processes, power, clipboard, open |
-| `src/screen.js` | Screen streaming with flow control, mouse and keyboard input |
-| `src/winhelper.js` + `.ps1` / `.cs` | The long-lived PowerShell helper that compiles C# in memory |
-| `src/relayClient.js` | Outbound bridge to the optional relay |
-| `src/monitor.js`, `monitor/` | Self-test and the local dashboard |
-| `src/demo.js`, `demo/` | Demo mode (made-up PC and desktop for screenshots) |
+| `test/conformance/` | The front door end to end, black-box (`tp-door --serve` with test knobs, or the shipping `TermPocket engine --managed` in the release-binary gate), with termpocket-ptyd and a relay on 127.0.0.1 |
+| `test/*.test.mjs` | Unit tests: the app's modules, the relay, the v1 terminal host, shells |
+| `test/legacy/` | The v1 terminal host reference (`ptycore.js`, `ptyhost.js`, `ptyhostClient.js`, with `env.js` / `legacyEnv.js` for the 1.x folder and env rules). Out of the shipped app since desktop app M6b (node-pty is a devDependency); only the pipe-v1 tests run it |
+| `test/vectors/` | Vectors the Rust tests and the suite both check (handshake proofs, key names, screen frames, …) |
+| `demo/` | Demo mode's synthetic desktop (the front door's `--demo-dir`) |
+| `scripts/vendor.js` | Copies xterm.js and Monaco into `web/vendor/` (run by `npm install`) |
+
+The Windows helper's files (`winhelper.ps1`, `winhelper.cs`) are in `crates/tp-door/helper/`; the app ships them
+in `<resources>/helper/`. The dashboard's files are in `crates/tp-door/assets/monitor/`, built into the app.
 
 **Why a PowerShell helper and not a native exe?** Antivirus products block freshly compiled, unsigned
 executables. One `powershell.exe -NoProfile` process loads C# with `Add-Type` (compiled in memory in about
@@ -106,7 +103,7 @@ executables. One `powershell.exe -NoProfile` process loads C# with `Add-Type` (c
 encoding, `SendInput`, clipboard, process and power calls. It starts on first use and restarts if it dies.
 
 **Why it is not a service.** Screen capture and input injection need the interactive desktop session, so
-the app (like the standalone agent) runs as you, started at logon by a per-user scheduled task (a LaunchAgent
+the app (like the standalone 1.x agent) runs as you, started at logon by a per-user scheduled task (a LaunchAgent
 on macOS).
 
 ### Terminals host (termpocket-ptyd)
@@ -117,8 +114,8 @@ terminal's history on disk (`%LOCALAPPDATA%\TermPocketData\sessions`). The app's
 only client: they own the `pty.*` methods (attachments, size owner, folder links, VS Code mirrors) and talk to
 ptyd over a per-user pipe authenticated with a secret only your account can read (HMAC challenge-response,
 PROTOCOL.md §10.18). The front door forwards `pty.*` to the services in-process and keeps only a cache of the
-session list (`crates/tp-door/src/ptyfacade.rs`; in the Node reference `src/ptyFacade.js`, over the services
-pipe); neither ever loads node-pty.
+session list (`crates/tp-door/src/ptyfacade.rs`; up to M7 the Node engine's `src/ptyFacade.js` did the same
+over the services pipe); neither ever loads node-pty.
 
 - **Durable.** ptyd runs outside the app's process tree (on Windows outside the logon task's job object), so
   terminals survive restarts, crashes and updates of the front door, of the services and of the app.
@@ -193,16 +190,15 @@ Opening a file on the phone:
 Typing into a mirrored terminal on the phone: `pty.input {id, d}` → the app's front door → its file services
 (in the same process, no pipe) → termpocket-ptyd (terminal host pipe) → ConPTY. Output flows back as `data`
 events from ptyd → services → front door → `pty.data` to every attached phone and `mirror.data` to the VS Code
-window showing it. (With the Node reference the front door is the agent, and the services are a separate
-process on the services pipe.)
+window showing it.
 
 ## Tests
 
 `agent` and `vscode-extension` have `node:test` suites (the extension against a VS Code mock);
 `web/tools/check-refs.mjs` checks the app statically; `agent/test/conformance` runs a whole PC end to end
-(front door, file services, termpocket-ptyd, a relay on 127.0.0.1) on two targets with the same tests: `node`
-(the agent behind `tp-svc` or `tp-door`) and `rust` (`tp-door --serve`; and in the release-binary gate the
-shipping `TermPocket engine --managed`). `crates/*` have Rust unit tests; the `wscodec` job runs the Autobahn
+(front door, file services, termpocket-ptyd, a relay on 127.0.0.1) against `tp-door --serve` (and in the
+release-binary gate the shipping `TermPocket engine --managed`); up to M7 it also ran every test against the
+Node agent (target `node`), removed in M7 phase C. `crates/*` have Rust unit tests; the `wscodec` job runs the Autobahn
 WebSocket suite against the front door; `apps/desktop/scripts/smoke-door.mjs` checks the built app's front
 door (ready line, `/healthz`, `/ws`, `/vscode`, `/pair`, the static files, `pty.list`, a clean exit); `e2e/`
 runs the real stack with dry-run input, an isolated VS Code instance and headless Chrome. See

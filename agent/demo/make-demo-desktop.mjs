@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Renders agent/demo/desktop.html (a made-up Windows desktop, see that file) to the JPEG frames the
-// agent's demo mode streams instead of the real screen (TERMPOCKET_DEMO=1, agent/src/demo.js):
+// front door's demo mode streams instead of the real screen (TERMPOCKET_DEMO=1 with --demo-dir agent/demo,
+// crates/tp-door/src/demo.rs):
 //
 //   node agent/demo/make-demo-desktop.mjs
 //

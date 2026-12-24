@@ -3,9 +3,9 @@
 // plus the desktop terminal look, the old-extension banner, the watermark fix and the phone layout.
 //
 // Everything runs on this machine, localhost only:
-//   * the app's terminal stack the way the app wires it (M5): tp-svc with termpocket-ptyd and the engine
-//     (--managed) on 127.0.0.1:<free port>, temp TERMPOCKET_HOME and data folder, TERMPOCKET_DRYRUN_INPUT=1,
-//     pipes of their own (never the user's real terminal host). Needs TERMPOCKET_TEST_SVC_BIN and
+//   * the app's terminal stack the way the app wires it: the front door (tp-door --serve, --managed) with
+//     termpocket-ptyd on 127.0.0.1:<free port>, temp TERMPOCKET_HOME and data folder, TERMPOCKET_DRYRUN_INPUT=1,
+//     pipes of their own (never the user's real terminal host). Needs TERMPOCKET_TEST_ENGINE_BIN and
 //     TERMPOCKET_TEST_PTYD_BIN (built binaries; see agent/test/conformance/lib.mjs ManagedAgent);
 //   * ONE isolated VS Code (temp profile, this repo's extension) launched through lib/harness.mjs, which
 //     keeps its windows off-screen and un-activated;
@@ -14,7 +14,7 @@
 // Flow:
 //   1. desktop Code tab → TERMINAL panel → "+" creates a mirrored (phone-visible) terminal; typing in the
 //      PWA produces output and starts a full-screen TUI (alternate screen, live counter, key echo);
-//   2. the TEST engine process is restarted (tp-svc and ptyd keep running): the session keeps running in
+//   2. the TEST front door process is restarted (ptyd keeps running): the session keeps running in
 //      ptyd (same id, same ptyd pid, pty.list ids stable, new ids continue after the highest), the PWA
 //      reconnects and re-attaches with the full scrollback, the TUI is still live and takes keys, the
 //      isolated VS Code re-binds its mirror terminal (mirror.rebind) — it shows the output from before
@@ -244,7 +244,7 @@ async function main() {
   writeWorkspace(dirs);
   fs.writeFileSync(path.join(dirs.workspace, 'tui.js'), TUI);
 
-  await step('start tp-svc + ptyd + engine (temp TERMPOCKET_HOME and data, own pipes, dry-run input) → ptyd', async () => {
+  await step('start the front door + ptyd (temp TERMPOCKET_HOME and data, own pipes, dry-run input) → ptyd', async () => {
     const pid = await agent.start();
     await waitFor(async () => {
       const st = await status();
@@ -345,7 +345,7 @@ async function main() {
 
   /* ------------------------------------------------------- 2. restart the TEST agent */
 
-  await step('restart the test engine (tp-svc and ptyd kept): ptyd pid, pty.list ids and the session survive', async () => {
+  await step('restart the test front door (ptyd kept): ptyd pid, pty.list ids and the session survive', async () => {
     restarting = true;
     client.close();
     const stopped = await agent.stop({ keepTerminals: true });
@@ -594,7 +594,7 @@ async function teardown() {
   }
   const hp = agent.ptydPid();
   if (client) client.close();
-  await step('stop the engine and tp-svc, shut its ptyd down', async () => {
+  await step('stop the front door, shut its ptyd down', async () => {
     const note = await agent.stop();
     if (hp) await waitFor(() => !isAlive(hp), { timeout: 10000, what: 'ptyd exit' });
     return note;

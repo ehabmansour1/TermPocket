@@ -1,20 +1,20 @@
 #!/usr/bin/env node
 // TermPocket README screenshots: the desktop workbench (apps/desktop/ui/workbench.html) and the phone
-// app (web/), taken with headless Chrome from the real web UI served by the real engine.
+// app (web/), taken with headless Chrome from the real web UI served by the real front door.
 //
-//   node tools/screenshots/take-screenshots.mjs --svc target/debug/tp-svc --ptyd target/debug/termpocket-ptyd
+//   node tools/screenshots/take-screenshots.mjs --door target/debug/tp-door --ptyd target/debug/termpocket-ptyd
 //
-// Meant for CI (.github/workflows/screenshots.yml, "Run workflow"): it needs the debug builds of tp-svc
-// and termpocket-ptyd (cargo build -p tp-services --bin tp-svc; cargo build -p termpocket-ptyd), npm ci in
+// Meant for CI (.github/workflows/screenshots.yml, "Run workflow"): it needs the debug builds of tp-door
+// and termpocket-ptyd (cargo build -p tp-door --bin tp-door; cargo build -p termpocket-ptyd), npm ci in
 // agent/ (vendors xterm.js and Monaco into web/vendor) and in e2e/ (playwright-core, no browser download),
 // and an installed Google Chrome (or --chrome <path>).
 //
 // What runs, all on 127.0.0.1 and in temp folders of its own (the user's install, port 8765, %APPDATA%\TermPocket
 // and its terminal host are never touched):
-//   * tp-svc (the file services) with termpocket-ptyd (the terminal host) as a plain child, and the engine
-//     (node agent/src/index.js --managed) in demo mode (TERMPOCKET_DEMO=1: host "DEV-PC", sample IPs and
-//     machine, input dry-run) on a random port (TERMPOCKET_PORT=0) with a known token, wired as the app
-//     wires them (the services handoff line on the engine's stdin);
+//   * the front door (tp-door --serve: the file services, the phone app, /ws, in one process, as the app
+//     runs it) with termpocket-ptyd (the terminal host) as a plain child, in demo mode (TERMPOCKET_DEMO=1:
+//     host "DEV-PC", sample IPs and machine, input dry-run) on a random port (TERMPOCKET_PORT=0) with a
+//     known token (the Node engine behind tp-svc that this used until m67 WP7 phase C is gone);
 //   * sample repositories (tools/screenshots/demo-repo.mjs) under a neutral folder (--workspace, default
 //     C:\dev\my-app on Windows, /opt/dev/my-app elsewhere): my-app with two branches, an upstream bare
 //     repository (Incoming / Outgoing in the Graph), uncommitted work and docs/README.ar.md (Arabic); docs-site;
@@ -22,7 +22,7 @@
 //     e2e/screenshots/demo-session.mjs through stand-ins for `npm test`, `npm run dev` and `claude`;
 //   * the workbench page from apps/desktop/dist (staged by apps/desktop/scripts/stage-web.mjs; staged here
 //     when missing) at http://tauri.localhost/ (Playwright routes; no server), with a stand-in for the Tauri
-//     host (tools/screenshots/tauri-shim.mjs); the phone app straight from the engine.
+//     host (tools/screenshots/tauri-shim.mjs); the phone app straight from the front door.
 // Other hosts are blocked in the browser. Before every capture the page text is checked for this machine's
 // name, user name, home / temp / checkout paths and IP addresses; a hit fails the run instead of writing the image.
 //
@@ -36,9 +36,9 @@
 //   <out>/phone/terminals          the phone's Terminals list, 390×844 @2x
 //   <out>/phone/terminal           a live terminal (the scripted coding-agent session)
 //   <out>/phone/pairing            the pairing screen of an unpaired phone
-// The list of files goes to <logs>/screenshots-results.json, with the engine / tp-svc logs.
+// The list of files goes to <logs>/screenshots-results.json, with the front door's log (door.log).
 //
-// Options: --svc <tp-svc> --ptyd <termpocket-ptyd> (default target/debug/…, or env TERMPOCKET_SVC_BIN /
+// Options: --door <tp-door> --ptyd <termpocket-ptyd> (default target/debug/…, or env TERMPOCKET_DOOR_BIN /
 // TERMPOCKET_PTYD_BIN), --out <dir> (default docs/images), --logs <dir> (default e2e/artifacts/screenshots),
 // --workspace <dir>/my-app, --only welcome,editor,… (names as above; phone ones as phone-terminals …),
 // --max-kb <n>, --chrome <path to chrome>, --headed, --keep-temp.
@@ -51,8 +51,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-import { rpc, waitFor, ptydInfos, hostRequest, makeGitEnv, freePort } from '../../agent/test/conformance/lib.mjs';
-import { generateMachineId } from '../../agent/src/config.js';
+import { rpc, waitFor, ptydInfos, hostRequest, makeGitEnv, freePort, generateMachineId } from '../../agent/test/conformance/lib.mjs';
 import { optimizePng } from '../../e2e/screenshots/png.mjs';
 import { buildDemoRepos, removeDemoRepos, shPath } from './demo-repo.mjs';
 import { tauriShim } from './tauri-shim.mjs';
@@ -72,7 +71,7 @@ const option = (n, d) => {
   const i = argv.indexOf(n);
   return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : d;
 };
-const SVC_BIN = path.resolve(option('--svc', process.env.TERMPOCKET_SVC_BIN || path.join(ROOT, 'target', 'debug', `tp-svc${EXE}`)));
+const DOOR_BIN = path.resolve(option('--door', process.env.TERMPOCKET_DOOR_BIN || path.join(ROOT, 'target', 'debug', `tp-door${EXE}`)));
 const PTYD_BIN = path.resolve(option('--ptyd', process.env.TERMPOCKET_PTYD_BIN || path.join(ROOT, 'target', 'debug', `termpocket-ptyd${EXE}`)));
 const OUT = path.resolve(option('--out', path.join(ROOT, 'docs', 'images')));
 let lastPage = null; // the page of the step running now (failed.jpg)
@@ -84,12 +83,11 @@ const CHROME = option('--chrome', process.env.CHROME_PATH || '');
 const HEADED = flag('--headed');
 const KEEP_TEMP = flag('--keep-temp');
 const DIST = path.join(ROOT, 'apps', 'desktop', 'dist');
-const AGENT = path.join(ROOT, 'agent', 'src', 'index.js');
 const SESSION_SOURCE = path.join(ROOT, 'e2e', 'screenshots', 'demo-session.mjs');
 const APP_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'apps', 'desktop', 'package.json'), 'utf8')).version;
 const want = (name) => !ONLY || ONLY.has(name);
 
-const PC_NAME = 'DEV-PC';     // demo mode's host name (agent/src/demo.js DEMO_IDENTITY)
+const PC_NAME = 'DEV-PC';     // demo mode's host name (crates/tp-door/src/demo.rs)
 const PHONE_NAME = 'Pixel 8'; // the device name of this script's own connection ("open on Pixel 8")
 const ORIGIN = 'http://tauri.localhost';
 const OS_NAME = IS_WIN ? 'windows' : process.platform === 'darwin' ? 'mac' : 'linux';
@@ -252,12 +250,12 @@ async function stopChild(c, ms = 8000) {
 }
 
 /**
- * tp-svc (with termpocket-ptyd as a plain child) and the engine in demo mode on fresh temp folders:
+ * The front door (tp-door --serve, with termpocket-ptyd as a plain child) in demo mode on fresh temp folders:
  * {base, home, data, token, machineId, port, gitEnv, stop()}.
  */
 async function startStack() {
-  for (const [what, file] of [['tp-svc (--svc)', SVC_BIN], ['termpocket-ptyd (--ptyd)', PTYD_BIN]]) {
-    if (!fs.existsSync(file)) throw new Error(`${what} not found at ${file}: cargo build -p ${what.startsWith('tp-svc') ? 'tp-services --bin tp-svc' : 'termpocket-ptyd'}`);
+  for (const [what, file] of [['tp-door (--door)', DOOR_BIN], ['termpocket-ptyd (--ptyd)', PTYD_BIN]]) {
+    if (!fs.existsSync(file)) throw new Error(`${what} not found at ${file}: cargo build -p ${what.startsWith('tp-door') ? 'tp-door --bin tp-door' : 'termpocket-ptyd'}`);
   }
   const base = fs.mkdtempSync(path.join(REAL_TMP, 'tp-shots-'));
   const home = path.join(base, 'home');
@@ -267,36 +265,35 @@ async function startStack() {
   const machineId = generateMachineId();
   fs.writeFileSync(path.join(home, 'config.json'), `${JSON.stringify({ port: 0, host: '127.0.0.1', token, machineId }, null, 2)}\n`);
   const gitEnv = makeGitEnv(base);
-  const pipe = IS_WIN
-    ? `\\\\.\\pipe\\termpocket-svc-shots-${process.pid}-${crypto.randomBytes(3).toString('hex')}`
-    : path.join(os.tmpdir(), `tp-svc-shots-${process.pid}-${crypto.randomBytes(3).toString('hex')}.sock`);
 
-  const svc = startChild(SVC_BIN, ['--config', home, '--data', data, '--pipe', pipe, '--ptyd', PTYD_BIN],
-    { ...cleanEnv(), ...gitEnv, TERMPOCKET_PTYD_SPAWN: 'child' }, 'tp-svc', path.join(LOGS, 'tp-svc.log'));
-  const stack = { base, home, data, token, machineId, gitEnv, port: 0, svc, engine: null };
+  // The app's own flags (`TermPocket engine` takes the same): the helper, the demo desktop and the web app
+  // from this checkout. stdout carries the JSON lines (ready, fatal); stdin EOF stops it.
+  const engine = startChild(DOOR_BIN, [
+    '--serve', '--home', home, '--data', data, '--ptyd', PTYD_BIN,
+    '--helper-dir', path.join(ROOT, 'crates', 'tp-door', 'helper'),
+    '--demo-dir', path.join(ROOT, 'agent', 'demo'),
+    '--web-root', path.join(ROOT, 'web'),
+  ], {
+    ...cleanEnv(),
+    ...gitEnv,
+    TERMPOCKET_HOME: home,
+    TERMPOCKET_PORT: '0',
+    TERMPOCKET_HOST: '127.0.0.1',
+    TERMPOCKET_DRYRUN_INPUT: '1',
+    TERMPOCKET_DEMO: '1',
+    TERMPOCKET_PTYD_SPAWN: 'child',
+  }, 'tp-door', path.join(LOGS, 'door.log'));
+  const stack = { base, home, data, token, machineId, gitEnv, port: 0, engine };
   stack.stop = async () => {
     await stopChild(stack.engine);
-    await stopChild(stack.svc);
-    // tp-svc leaves its terminal host running on exit (as the app does): end it, it is ours.
+    // The front door leaves its terminal host running on exit (as the app does): end it, it is ours.
     for (const { info } of ptydInfos(data)) {
       try { await hostRequest(info, 'shutdown', {}, { timeoutMs: 5000 }); } catch { /* not ours or gone */ }
     }
   };
   try {
-    const hand = await svc.next((l) => l.t === 'svc' || l.t === 'fatal', 'the services handoff line');
-    if (hand.t === 'fatal') throw new Error(`tp-svc failed to start: ${hand.message}`);
-    const engine = startChild(process.execPath, [AGENT, '--managed'], {
-      ...cleanEnv(),
-      ...gitEnv,
-      TERMPOCKET_HOME: home,
-      TERMPOCKET_PORT: '0',
-      TERMPOCKET_HOST: '127.0.0.1',
-      TERMPOCKET_DRYRUN_INPUT: '1',
-      TERMPOCKET_DEMO: '1',
-    }, 'engine', path.join(LOGS, 'engine.log'));
-    stack.engine = engine;
-    engine.child.stdin.write(`${JSON.stringify({ t: 'svc', pipe: hand.pipe, secret: hand.secret })}\n`);
-    const ready = await engine.next((l) => l.t === 'ready', 'the ready line');
+    const ready = await engine.next((l) => l.t === 'ready' || l.t === 'fatal', 'the ready line');
+    if (ready.t === 'fatal') throw new Error(`tp-door failed to start: ${ready.message}\n${engine.tail()}`);
     stack.port = ready.port;
     const need = ['fs', 'git', 'workspace', 'state', 'pty2'];
     await waitFor(async () => {
@@ -309,7 +306,7 @@ async function startStack() {
       } finally {
         c?.close();
       }
-    }, 90000, `the engine features ${need.join(', ')}\n--- engine ---\n${engine.tail()}\n--- tp-svc ---\n${svc.tail()}`);
+    }, 90000, `the front door features ${need.join(', ')}\n--- tp-door ---\n${engine.tail()}`);
     return stack;
   } catch (err) {
     await stack.stop().catch(() => {});
@@ -615,8 +612,8 @@ try {
   stageWeb();
 
   stack = await startStack();
-  log(`  engine on 127.0.0.1:${stack.port} (demo mode), tp-svc + termpocket-ptyd running`);
-  FORBIDDEN = forbiddenStrings([stack.base, SVC_BIN, PTYD_BIN]);
+  log(`  front door on 127.0.0.1:${stack.port} (demo mode), tp-door + termpocket-ptyd running`);
+  FORBIDDEN = forbiddenStrings([stack.base, DOOR_BIN, PTYD_BIN]);
 
   repos = buildDemoRepos({ parent: path.dirname(WORKSPACE), gitEnv: stack.gitEnv, sessionSource: SESSION_SOURCE, tmpDir: stack.base });
   log(`  demo repositories in ${repos.parent}`);

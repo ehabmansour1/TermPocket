@@ -7,11 +7,11 @@ use std::sync::atomic::{self, AtomicU64};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
-const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
 
 /// Numbers the temporary files of [`atomic_write`] within this process.
@@ -27,6 +27,19 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
+}
+
+/// HMAC-SHA256 of `msg` under `key`.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<[u8; 32], String> {
+    let mut mac = match Hmac::<Sha256>::new_from_slice(key) {
+        Ok(m) => m,
+        Err(e) => return Err(e.to_string()),
+    };
+    mac.update(msg);
+    let tag = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&tag);
+    Ok(out)
 }
 
 /// The SHA-256 of a file, read in 64 KiB chunks.
@@ -55,24 +68,6 @@ pub fn hex(bytes: &[u8]) -> String {
     for b in bytes {
         out.push(table_char(HEX, b >> 4));
         out.push(table_char(HEX, b & 0x0f));
-    }
-    out
-}
-
-/// Base64url (RFC 4648 §5) without padding.
-pub fn b64url(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk.first().copied().unwrap_or(0);
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        // 1, 2 or 3 input bytes give 2, 3 or 4 characters.
-        for i in 0..=chunk.len() {
-            let shift = 18 - 6 * i;
-            let index = (n >> shift) & 0x3f;
-            out.push(table_char(B64URL, index as u8));
-        }
     }
     out
 }
@@ -367,18 +362,19 @@ mod tests {
     #[test]
     fn encodings() {
         assert_eq!(hex(&[0x00, 0x9f, 0xff]), "009fff");
-        assert_eq!(b64url(b""), "");
-        assert_eq!(b64url(b"f"), "Zg");
-        assert_eq!(b64url(b"fo"), "Zm8");
-        assert_eq!(b64url(b"foo"), "Zm9v");
-        assert_eq!(b64url(b"foobar"), "Zm9vYmFy");
-        assert_eq!(b64url(&[0xfb, 0xff]), "-_8");
         let digest = hex(&sha256(b"abc"));
         let want = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         assert_eq!(digest, want);
         let a = random_bytes::<32>().unwrap();
         let b = random_bytes::<32>().unwrap();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn rfc_4231_case_2() {
+        let tag = hmac_sha256(b"Jefe", b"what do ya want for nothing?").unwrap();
+        let want = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+        assert_eq!(hex(&tag), want);
     }
 
     #[test]

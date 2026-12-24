@@ -14,10 +14,12 @@ the [Code of Conduct](CODE_OF_CONDUCT.md).
 - **[PROTOCOL.md](PROTOCOL.md) is the contract** between the agent, the VS Code extension and the app. A
   change to a message changes PROTOCOL.md in the same pull request, and stays backwards compatible where it
   can (older extensions and agents must keep working or say clearly what to update).
-- **No build steps.** The agent is plain ESM JavaScript, the extension plain CommonJS, the app vanilla ES
-  modules + CSS. No TypeScript, bundler, framework or CDN.
-- **Few dependencies.** The agent uses `ws`, `@lydell/node-pty` (prebuilt — not `node-pty`, which needs a
-  compiler), `qrcode-terminal`, and xterm.js / Monaco only for vendoring. Ask before adding one.
+- **No build steps** for the JavaScript. The tooling in `agent/` is plain ESM JavaScript, the extension plain
+  CommonJS, the app vanilla ES modules + CSS. No TypeScript, bundler, framework or CDN. (The desktop app's
+  PC side is Rust, built with cargo: `crates/`, `apps/desktop/`.)
+- **Few dependencies.** `agent/` uses `ws`, and xterm.js / Monaco only for vendoring; its tests also use
+  `@lydell/node-pty` (prebuilt — not `node-pty`, which needs a compiler) and `@xterm/headless`. Ask before
+  adding one.
 - **No custom executables.** Antivirus products block freshly compiled unsigned exes. Native Windows work
   goes through the PowerShell helper (C# loaded with `Add-Type`).
 - **Security first.** Remote data is rendered as text, never `innerHTML`. Don't weaken the Host / Origin
@@ -28,7 +30,9 @@ the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 | Folder | What | Language |
 |---|---|---|
-| `agent/` | PC agent and terminals host | Node.js 20+ ESM |
+| `apps/desktop/` | The desktop app (Tauri 2): tray, windows, installer | Rust + vanilla JS |
+| `crates/` | The front door (`tp-door`), file services (`tp-services`), terminal host (`ptyd`) | Rust |
+| `agent/` | Test tooling: unit tests, the conformance suite, the demo desktop, vendoring of xterm.js / Monaco (the Node agent itself stays on `release/1.x`) | Node.js 24 ESM |
 | `vscode-extension/` | VS Code extension | CommonJS, stable VS Code API, `^1.93.0` |
 | `web/` | The PWA | Vanilla JS / CSS |
 | `relay/` | Optional self-hosted relay | Node.js ESM |
@@ -50,28 +54,34 @@ cd e2e && npm install && cd ..
 
 `npm install` in `agent/` also copies xterm.js and Monaco into `web/vendor/` (git-ignored).
 
-Run a development agent **without touching your real install**:
+Run a development front door (the app's PC side without its tray and windows) **without touching your
+real install**. It needs a Rust toolchain; every path must be absolute:
 
 ```powershell
-$env:TERMPOCKET_HOME = "$env:TEMP\termpocket-dev"   # its own config.json and token
+cargo build -p tp-door --bin tp-door
+cargo build -p termpocket-ptyd
+$dev = "$env:TEMP\termpocket-dev"                   # its own config.json, token and data
 $env:TERMPOCKET_PORT = '18765'
 $env:TERMPOCKET_DRYRUN_INPUT = '1'                  # mouse, keyboard, power, kill, clipboard-set, open: logged only
-node agent\src\index.js
+.\target\debug\tp-door.exe --serve --home "$dev\config" --data "$dev\data" `
+  --ptyd "$PWD\target\debug\termpocket-ptyd.exe" --web-root "$PWD\web" --helper-dir "$PWD\crates\tp-door\helper"
 ```
 
-With a separate `TERMPOCKET_HOME` the agent also gets its own terminals host pipe, so it never adopts or
-stops your real terminals.
+It stops when its stdin closes. With its own `--home` and `--data` it also gets its own terminal host
+pipes (named after the data folder), so it never adopts or stops your real terminals. The flags:
+[PROTOCOL.md §10.3](PROTOCOL.md).
 
 ## Tests
 
 Run each line on its own from the repository root (in `cmd`):
 
 ```bat
-cd agent && npm test                       & rem core + system/screen tests (node:test)
+cd agent && npm test                       & rem unit tests (node:test): web modules, relay, v1 terminal host
+cd agent && npm run test:conformance       & rem the front door end to end (needs TERMPOCKET_TEST_ENGINE_BIN)
 cd vscode-extension && npm test            & rem extension tests against a VS Code mock
 cd vscode-extension && npm run check       & rem syntax / manifest check
 node web\tools\check-refs.mjs --strict     & rem the PWA: references, SW list, manifest, imports, syntax
-cd e2e && npm test                         & rem integration: real agent + isolated VS Code + headless Chrome
+cd e2e && npm test                         & rem integration: real front door + isolated VS Code + headless Chrome
 cd e2e && npm run test:pwa                 & rem the phone app, feature by feature
 cd e2e && npm run test:desktop             & rem laptop layout and Remote Desktop mode
 cd e2e && npm run test:live                & rem Live view of ordinary VS Code terminals
@@ -80,9 +90,12 @@ cd e2e && npm run test:durable             & rem durable terminals + snapshots, 
 cd e2e && npm run test:durable-terminals   & rem durable terminals through the PWA
 ```
 
-The end-to-end suites are safe to run on your own PC:
+The conformance suite and the end-to-end suites start the front door (`tp-door --serve`) and the terminal
+host you built: set `TERMPOCKET_TEST_ENGINE_BIN` to `target\debug\tp-door.exe` (built with
+`cargo build -p tp-door --bin tp-door --features tp-door/test-knobs`) and `TERMPOCKET_TEST_PTYD_BIN` to
+`target\debug\termpocket-ptyd.exe`. They are safe to run on your own PC:
 
-- the agent runs in a temporary `TERMPOCKET_HOME` on a test port with `TERMPOCKET_DRYRUN_INPUT=1`;
+- the front door runs in a temporary home on a test port with `TERMPOCKET_DRYRUN_INPUT=1`;
 - VS Code runs as an **isolated instance** (temporary user-data and extensions folders, the extension
   loaded with `--extensionDevelopmentPath`), launched only through `e2e/lib/harness.mjs`, which keeps its
   windows off-screen. Never launch VS Code any other way from a test;
@@ -95,15 +108,15 @@ tests for new behaviour.
 
 ## Demo mode (screenshots and videos)
 
-`TERMPOCKET_DEMO=1` starts the agent with a made-up identity and a synthetic desktop, so screenshots,
-videos and docs never show your PC:
+`TERMPOCKET_DEMO=1` with `--demo-dir` starts the front door with a made-up identity and a synthetic
+desktop, so screenshots, videos and docs never show your PC:
 
 ```powershell
-$env:TERMPOCKET_HOME = "$env:TEMP\termpocket-demo"   # a throw-away config folder (own token)
+$demo = "$env:TEMP\termpocket-demo"                 # a throw-away home (own token)
 $env:TERMPOCKET_PORT = '18800'
 $env:TERMPOCKET_DEMO = '1'
-$env:TERMPOCKET_DEMO_CWD = 'C:\dev\my-app'          # optional: default folder of new terminals
-node agent\src\index.js
+.\target\debug\tp-door.exe --serve --home "$demo\config" --data "$demo\data" `
+  --ptyd "$PWD\target\debug\termpocket-ptyd.exe" --web-root "$PWD\web" --demo-dir "$PWD\agent\demo"
 ```
 
 - The PC is reported as **DEV-PC**, user **you**, IP addresses `100.101.102.103` and `10.0.0.24`.

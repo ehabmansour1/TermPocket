@@ -1,10 +1,11 @@
-// Conformance 73: terminals v2 (feature `pty2`, PROTOCOL.md §10.17) through the whole M5 stack:
-//   test ──/ws──► engine (ptyFacade.js) ──svc pipe──► tp-svc (pty.*) ──pipe v2──► termpocket-ptyd
+// Conformance 73: terminals v2 (feature `pty2`, PROTOCOL.md §10.17) through the whole stack:
+//   test ──/ws──► front door (ptyfacade.rs, tp-services pty.*, one process) ──pipe v2──► termpocket-ptyd
 // attach shapes (raw buffer, snapshot, delta), the reply/data ordering (D21), visibility, the size owner (D18),
-// keystroke-like calls past the in-flight cap (D22), the engine's list cache while tp-svc is down, dormant
-// terminals after a crash of ptyd (auto-restore, policy "ask", pty.restore) and VS Code mirrors as pseudo
-// clients. (The Node fallback host left the bundle in M6b, m5 D3; 71 keeps it as the v1 reference.)
-// Needs TERMPOCKET_TEST_SVC_BIN and TERMPOCKET_TEST_PTYD_BIN; every stack runs on its own temp folders.
+// keystroke-like calls past the in-flight cap (D22), dormant terminals after a crash of ptyd (auto-restore,
+// policy "ask", pty.restore) and VS Code mirrors as pseudo clients. (The Node fallback host left the bundle in
+// M6b, m5 D3; 71 keeps it as the v1 reference. The engine's list cache while a separate tp-svc was down left
+// with the node target, m67 WP7 Phase C.)
+// Needs TERMPOCKET_TEST_ENGINE_BIN and TERMPOCKET_TEST_PTYD_BIN; every stack runs on its own temp folders.
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -13,8 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { WebSocket } from 'ws';
 
-import { agentProof, extensionProof } from '../../src/server.js';
-import { closeAll, delay, IS_WIN, requireCap, rpc, SKIP_PTYD, startStack, waitFor } from './lib.mjs';
+import { agentProof, closeAll, delay, extensionProof, IS_WIN, rpc, SKIP_PTYD, startStack, waitFor } from './lib.mjs';
 
 const SHELL = IS_WIN ? 'cmd.exe' : '/bin/sh';
 /** A command whose output differs from its echo (the echoed command line never matches the output). */
@@ -244,30 +244,6 @@ describe('73 terminals v2 (pty2)', { skip: SKIP_PTYD }, () => {
     // repaint can print a line again later, so compare the order of first appearance.
     const order = [...new Set([...textOf(b, term.id).matchAll(/seq-(\d\d)-end/g)].map((m) => m[1]))];
     assert.deepEqual(order, tags);
-  });
-
-  test('pty.list answers from the engine cache (< 100 ms) while tp-svc is down', { timeout: 120_000 }, async (t) => {
-    // Architecture: the rust front door has no separate services process to take down (node-only.json).
-    if (requireCap(t, 'separateSvcProcess', '73-pty2.test.mjs::pty.list answers from the engine cache (< 100 ms) while tp-svc is down')) return;
-    await stack.killSvc();
-    const t0 = Date.now();
-    const list = await a.call('pty.list', {});
-    assert.ok(Date.now() - t0 < 100, `pty.list took ${Date.now() - t0} ms`);
-    assert.ok(list.some((s) => s.id === term.id));
-    // Calls fail fast with the "reconnecting" text (once the engine has seen the pipe close).
-    await waitFor(
-      () =>
-        a.call('pty.resize', { id: term.id, cols: 90, rows: 25 }).then(
-          () => false,
-          (err) => err.code === 'E_NOSVC' && /terminal host is reconnecting/.test(err.message),
-        ),
-      10_000,
-      'E_NOSVC "terminal host is reconnecting"',
-    );
-    await stack.restartAll();
-    a = await rpc(stack.port, stack.token, { device: 'Phone A' });
-    b = await rpc(stack.port, stack.token, { device: 'Laptop B' });
-    await b.call('pty.attach', { id: term.id, viewer: { cols: 80, rows: 24, role: 'view' } });
   });
 
   test('dormant after a ptyd crash: auto-restored with its folder link; with policy "ask" it waits for pty.restore', { timeout: 240_000 }, async () => {

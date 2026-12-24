@@ -1,7 +1,6 @@
 //! The door's logger (m67 D22): the engine's line format `YYYY-MM-DD HH:MM:SS LEVEL[ [scope]] text`
 //! (local time, 5-character level field), redaction of every line (monitor.js:40-76), and the
-//! 200-entry ring of `{at, level, scope, msg}` that `/status` shows. Every non-DEBUG entry also
-//! goes to the entry tap (M6: the `{"t":"log"}` lines the door sends to Node).
+//! 200-entry ring of `{at, level, scope, msg}` (every non-DEBUG entry) that `/status` shows.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13,8 +12,6 @@ use crate::util::{is_js_space, js_len, js_slice, lock, now_ms};
 
 /// Where formatted lines go (the host's engine.log writer, or stderr in the bin).
 pub(crate) type Sink = tp_services::LogFn;
-/// Receives every non-DEBUG ring entry (already redacted).
-pub(crate) type EntryTap = Arc<dyn Fn(&Value) + Send + Sync>;
 
 const REDACTED: &str = "[redacted]";
 /// The ring keeps this many entries.
@@ -36,7 +33,6 @@ struct Shared {
     debug: bool,
     secrets: Mutex<Vec<String>>,
     ring: Mutex<VecDeque<Value>>,
-    tap: Mutex<Option<EntryTap>>,
 }
 
 impl Log {
@@ -52,7 +48,6 @@ impl Log {
             debug,
             secrets: Mutex::new(Vec::new()),
             ring: Mutex::new(VecDeque::new()),
-            tap: Mutex::new(None),
         };
         Log {
             shared: Arc::new(shared),
@@ -109,8 +104,7 @@ impl Log {
         }
     }
 
-    /// A literal that must never be shown (≥ 8 characters): the relay key, the pipe secret, sync
-    /// secrets, tokens.
+    /// A literal that must never be shown (≥ 8 characters): the relay key, sync secrets, tokens.
     pub(crate) fn add_secret(&self, s: &str) {
         if js_len(s) < SECRET_MIN {
             return;
@@ -137,11 +131,6 @@ impl Log {
         lock(&self.shared.ring).iter().cloned().collect()
     }
 
-    /// Where every non-DEBUG entry goes as well (M6: `{"t":"log"}` lines to Node).
-    pub(crate) fn set_tap(&self, tap: Option<EntryTap>) {
-        *lock(&self.shared.tap) = tap;
-    }
-
     fn write(&self, level: &str, text: &str) {
         let prefix = if self.scope.is_empty() {
             String::new()
@@ -154,16 +143,10 @@ impl Log {
             return;
         }
         let entry = self.entry(level, text);
-        {
-            let mut ring = lock(&self.shared.ring);
-            ring.push_back(entry.clone());
-            while ring.len() > RING_MAX {
-                ring.pop_front();
-            }
-        }
-        let tap = lock(&self.shared.tap).clone();
-        if let Some(tap) = tap {
-            tap(&entry);
+        let mut ring = lock(&self.shared.ring);
+        ring.push_back(entry);
+        while ring.len() > RING_MAX {
+            ring.pop_front();
         }
     }
 
@@ -546,23 +529,6 @@ mod tests {
             log.redact_literals("short super-secret-relay-key"),
             "short [redacted]"
         );
-    }
-
-    #[test]
-    fn the_tap_gets_every_entry_but_debug() {
-        let (log, _lines) = capture();
-        let got = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&got);
-        log.set_tap(Some(Arc::new(move |e: &Value| {
-            seen.lock().unwrap().push(e.clone())
-        })));
-        log.scope("sync").warn("sync: server unreachable");
-        log.debug("not this");
-        let got = got.lock().unwrap().clone();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0]["scope"], "sync");
-        assert_eq!(got[0]["level"], "WARN");
-        assert_eq!(got[0]["msg"], "sync: server unreachable");
     }
 
     #[test]

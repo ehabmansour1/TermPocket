@@ -10,7 +10,7 @@
 //   3. copies apps/desktop/ui/* (workbench.html, workbench.js, ...) over the top (an M0 launcher.*
 //      left in a working tree is not copied).
 //
-// The engine's own copy of web/ (served to phones by the bundled agent) is staged separately by
+// The copy of web/ the front door serves to phones (resources/web/) is staged separately by
 // stage-resources.mjs. Node built-ins only, no build step: the files are served as they are.
 
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';

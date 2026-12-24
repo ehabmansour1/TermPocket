@@ -20,7 +20,7 @@ pub(crate) const MONITOR_CSP: &str = "default-src 'none'; script-src 'self'; sty
                                       img-src 'self' data:; connect-src 'self'; font-src 'self'; \
                                       base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// The dashboard files (byte copies of agent/monitor/*).
+/// The dashboard files (from the Node agent's agent/monitor/, gone since WP7 Phase C).
 const INDEX_HTML: &[u8] = include_bytes!("../assets/monitor/index.html");
 const MONITOR_CSS: &[u8] = include_bytes!("../assets/monitor/monitor.css");
 const MONITOR_JS: &[u8] = include_bytes!("../assets/monitor/monitor.js");

@@ -1069,7 +1069,7 @@ pub(crate) fn on_net_change(core: &Arc<Core>, dev_changed: bool, changed: bool) 
 }
 
 /// `{"op":"sync.push",…}` from the engine: the relay's `{t:"sync"}` (tags of new records),
-/// its hello, or a reset. Runs on the pipe's reader: the work is left to the fetch thread.
+/// its hello, or a reset. Runs on the link's reader: the work is left to the fetch thread.
 pub(crate) fn on_push(core: &Arc<Core>, msg: &Value) {
     if msg.get("reset").and_then(Value::as_bool) == Some(true) {
         let mut epoch = str_of(msg, "epoch").to_string();

@@ -32,7 +32,7 @@ const FILE = '26-pairing.test.mjs';
 const CODE_RE = /^[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$/;
 const PUBLIC = 'https://pc.example.com';
 
-// Wire constants, inlined (m67 §11.3: the suite never imports agent/src, which Phase C deletes). The same values
+// Wire constants, inlined (m67 §11.3: the suite never imports the code under test). The same values
 // are in agent/test/vectors/devices.json and pairing-codes.json.
 const DEVICE_ID_RE = /^d_[0-9A-HJKMNP-TV-Z]{26}$/;
 const DEVICE_TOKEN_RE = /^d_[0-9A-HJKMNP-TV-Z]{26}\.[A-Za-z0-9_-]{43}$/;

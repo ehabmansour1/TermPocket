@@ -770,7 +770,7 @@ mod tests {
         assert_eq!(Kind::Vscode.name(), "vscode");
     }
 
-    /// agent/test/vectors/vscode-handshake.json (m67 §11.2; shared with core.test.mjs).
+    /// agent/test/vectors/vscode-handshake.json (m67 §11.2).
     #[test]
     fn the_shared_handshake_vectors() {
         let text = include_str!("../../../agent/test/vectors/vscode-handshake.json");

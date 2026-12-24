@@ -1,5 +1,5 @@
-// Conformance 88: the Upload/Get transport (m67-spec §4.6, §11.4; PROTOCOL.md §10.15–10.16), target-neutral: on
-// the "svc" stack Node's syncNet.js runs it, on the "door" stack tp-door's syncnet.rs (requireOwner). The real
+// Conformance 88: the Upload/Get transport (m67-spec §4.6, §11.4; PROTOCOL.md §10.15–10.16): the front door's
+// syncnet.rs runs it (requireOwner; up to M7 Node's syncNet.js ran it on the "svc" stack). The real
 // relay 1.2 behind a recording proxy (every /sync/v1 request seen, some held), and the scriptable stand-in relay
 // for old / off / revoked / unreachable. Observes: registration writes sync.json (key order, 0600 on macOS), the
 // relay key never goes to another origin, ≤ 4 requests in flight, the 60 s deadline, the states and the retry
@@ -242,15 +242,9 @@ describe('88 the Upload/Get transport against the real relay (recording proxy)',
       seen.push(s.state);
       return s.state === 'ok';
     }, 60_000, 'ok again');
-    // RC1 (spec §2.5) is a door property: the door keeps the sync state and Node never overwrites it. On the svc
-    // stack Node owns sync (M5 behaviour) and reports "none" after its ready until its transport has probed the
-    // relay, so a poll may see it there.
-    // The rust target (M7) is one process: killEngine restarts tp-services too, so there is no surviving state to
-    // keep; it must still come back to "ok" from disk (above).
-    if (STACK_KIND === 'door' && !S.single) {
-      assert.ok(!seen.includes('none'), `states after the restart: ${seen.join(', ')}`);
-      assert.equal(seen[0], 'ok', 'the door kept its state; Node never overwrote it');
-    }
+    // The front door is one process (M7): killEngine restarts tp-services too, so there is no surviving state to
+    // keep; it must still come back to "ok" from disk (above). (RC1, spec §2.5, the M6 door keeping the sync
+    // state while a separate Node engine restarted, left with that stack in m67 WP7 Phase C.)
     assert.ok(!S.log.includes(relay.key), 'the relay key never reaches stack.log');
   });
 });

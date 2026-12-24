@@ -18,7 +18,8 @@ const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const { errMsg } = require('./util');
 
-// ---- /vscode handshake proofs (PROTOCOL §5.1) — must match agent/src/server.js -----------------
+// ---- /vscode handshake proofs (PROTOCOL §5.1) — must match the front door (crates/tp-door) -------
+// The shared vectors are agent/test/vectors/vscode-handshake.json (checked by test/rpc.test.js).
 
 /** HMAC-SHA256(token, label \n a \n b) as base64url. */
 function handshakeProof(token, label, a, b) {

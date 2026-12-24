@@ -1,6 +1,7 @@
 //! The net bridge (M4 §4.6): tp-services asks the engine to make allowlisted HTTPS requests to
-//! the relay's `/sync/v1` (`{"t":"net",…}` on the svc pipe) and waits for `{"op":"net.res"}`.
-//! The engine adds the relay credential itself: Rust never sees it, and Node never sees K.
+//! the relay's `/sync/v1` (`{"t":"net",…}` on the door's link) and waits for `{"op":"net.res"}`.
+//! The engine (tp-door) adds the relay credential itself: tp-services never sees it, and the
+//! engine never sees K.
 //!
 //! Also here: the engine's `sync.net` reports (relay state, this device's id, epoch, limits)
 //! and the typed relay calls with their HTTP status → `SvcError` mapping (§4.2).
@@ -194,7 +195,7 @@ pub(crate) fn on_response(core: &Core, msg: &Value) {
 }
 
 /// `{"op":"sync.net","state","dev","epoch","limits","push"}`: the relay state as the engine
-/// sees it. tp-services answers nothing. Runs on the pipe's reader: the state is swapped here,
+/// sees it. tp-services answers nothing. Runs on the link's reader: the state is swapped here,
 /// what follows from a change runs on a thread (it writes files).
 pub(crate) fn on_state(core: &Arc<Core>, msg: &Value) {
     let next = parse_state(msg);

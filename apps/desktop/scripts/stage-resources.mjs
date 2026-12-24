@@ -11,8 +11,8 @@
 //                       TermPocket.app/Contents/Resources/web/ on macOS; a web root is valid when index.html is a file
 //   resources/helper/   the windows helper the front door runs in place (powershell reads winhelper.ps1 once and
 //                       compiles winhelper.cs in memory, so nothing is locked or copied at runtime):
-//                         winhelper.ps1, winhelper.cs   (Windows) copies of agent/src/winhelper.ps1 and .cs (M7 phase
-//                                                       B; phase C moves them to crates/tp-door/helper/, review RC20)
+//                         winhelper.ps1, winhelper.cs   (Windows) copies of crates/tp-door/helper/winhelper.ps1 and
+//                                                       .cs (moved there from agent/src in M7 phase C, review RC20)
 //                         README.txt                    (macOS) "Windows only" (D14): the folder exists on every OS,
 //                                                       so one tauri.conf.json serves both
 //
@@ -38,7 +38,8 @@ import { listFiles } from './engine-manifest.mjs';
 
 const DESKTOP = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ROOT = resolve(DESKTOP, '..', '..');
-const AGENT = join(ROOT, 'agent');
+/** The windows helper's files in the repo (m67 WP7 phase C, review RC20; agent/src until then). */
+const HELPER_SRC = join(ROOT, 'crates', 'tp-door', 'helper');
 const WEB = join(ROOT, 'web');
 const IS_WIN = process.platform === 'win32';
 const ARCHES = new Set(['x64', 'arm64']);
@@ -120,7 +121,7 @@ function stageWeb(dir) {
   });
 }
 
-/** The windows helper's files (agent/src): staged to resources/helper/ on Windows. */
+/** The windows helper's files (crates/tp-door/helper): staged to resources/helper/ on Windows. */
 const HELPER_FILES = ['winhelper.ps1', 'winhelper.cs'];
 const HELPER_README = [
   'TermPocket windows helper',
@@ -137,7 +138,7 @@ function stageHelper(dir) {
     mkdirSync(tmp, { recursive: true });
     if (IS_WIN) {
       for (const f of HELPER_FILES) {
-        const src = join(AGENT, 'src', f);
+        const src = join(HELPER_SRC, f);
         if (!existsSync(src) || !statSync(src).size) fail(`the windows helper file ${rel(ROOT, src)} is missing or empty`);
         cpSync(src, join(tmp, f));
       }

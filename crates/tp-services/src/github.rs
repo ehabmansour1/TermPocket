@@ -1831,7 +1831,7 @@ mod tests {
         let v = status(&core, &json!({}), &me).unwrap();
         assert_eq!(v["state"], "none");
         assert_eq!(v["token"], json!({"stored": false, "canStore": false}));
-        // No keychain (tp-svc): a token cannot be saved.
+        // No keychain (the tp-door binary): a token cannot be saved.
         let p = json!({"token": FAKE_TOKEN});
         let e = set_token(&core, &p, &me).unwrap_err();
         assert_eq!(e.code, "E_GH_NOSTORE");

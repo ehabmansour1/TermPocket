@@ -1,17 +1,18 @@
 name: Screenshots
 
 # Fresh README screenshots of the desktop workbench and the phone app, taken on the runner with headless
-# Google Chrome (playwright-core, no browser download) from the real web UI served by the real engine:
-# tp-svc + termpocket-ptyd (debug builds) and the engine (agent/src/index.js --managed) in demo mode
+# Google Chrome (playwright-core, no browser download) from the real web UI served by the real front door:
+# tp-door --serve + termpocket-ptyd (debug builds; the app runs the same door in-process) in demo mode
 # (TERMPOCKET_DEMO=1, host "DEV-PC") on a random port, sample repositories under a neutral folder
-# (C:\dev on Windows, /opt/dev on Linux). See tools/screenshots/take-screenshots.mjs.
+# (C:\dev on Windows, /opt/dev on Linux). See tools/screenshots/take-screenshots.mjs. (Up to m67 WP7
+# phase C it ran tp-svc and the Node engine from agent/src; both are gone.)
 #
 # Run it from the Actions tab ("Run workflow"). The images (each < 250 KB, PNG or JPEG) are the artifact
-# "screenshots": desktop/ and phone/, to copy into docs/images/. Nothing is committed. The engine and
-# tp-svc logs and screenshots-results.json are the artifact "screenshots-logs".
+# "screenshots": desktop/ and phone/, to copy into docs/images/. Nothing is committed. The front door's
+# log and screenshots-results.json are the artifact "screenshots-logs".
 #
-# windows-latest is the default: the app ships for Windows and macOS, and tp-svc / termpocket-ptyd are
-# tested there (desktop.yml "services" job); ubuntu-latest works only as far as their Linux fallbacks do.
+# windows-latest is the default: the app ships for Windows and macOS, and tp-door / termpocket-ptyd are
+# tested there (desktop.yml "conformance" job); ubuntu-latest works only as far as their Linux fallbacks do.
 # desktop-release.yml (or any workflow) can also call this one (workflow_call).
 
 on:
@@ -80,11 +81,12 @@ jobs:
         with:
           key: screenshots-${{ runner.os }}
 
-      # Debug builds, as the services conformance job uses (no Tauri, no LTO; ptyd keeps panic=unwind).
-      - name: Build tp-svc and termpocket-ptyd (debug)
+      # Debug builds, as the conformance job uses (no Tauri, no LTO; ptyd keeps panic=unwind). tp-door without
+      # its test knobs: the screenshots use the app's own flags only.
+      - name: Build tp-door and termpocket-ptyd (debug)
         shell: bash
         run: |
-          cargo build -p tp-services --bin tp-svc
+          cargo build -p tp-door --bin tp-door
           cargo build -p termpocket-ptyd
 
       - name: Linux - Arabic-capable fonts and the demo folder
@@ -113,7 +115,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
-          args=(--svc "target/debug/tp-svc$exe" --ptyd "target/debug/termpocket-ptyd$exe" --out docs/images --logs "$RUNNER_TEMP/screenshot-logs")
+          args=(--door "target/debug/tp-door$exe" --ptyd "target/debug/termpocket-ptyd$exe" --out docs/images --logs "$RUNNER_TEMP/screenshot-logs")
           [ -n "$ONLY" ] && args+=(--only "$ONLY")
           node tools/screenshots/take-screenshots.mjs "${args[@]}"
 

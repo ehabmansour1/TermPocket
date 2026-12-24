@@ -1,6 +1,6 @@
 // Shared plumbing for the TermPocket end-to-end scripts:
 //   * a temp sandbox (TERMPOCKET_HOME, workspace, isolated VS Code profile),
-//   * the real agent (dry-run input, restartable on the same port and config),
+//   * the real front door (tp-door; dry-run input, restartable on the same port and config),
 //   * an isolated VS Code instance with the extension loaded from source,
 //   * a tiny phone-socket client used for set-up and cross-checks,
 //   * Windows process helpers that only ever touch processes this harness started.
@@ -18,7 +18,6 @@ import WebSocket from 'ws';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const E2E_DIR = path.resolve(HERE, '..');
 export const ROOT = path.resolve(E2E_DIR, '..');
-export const AGENT_ENTRY = path.join(ROOT, 'agent', 'src', 'index.js');
 export const EXTENSION_DIR = path.join(ROOT, 'vscode-extension');
 export const isWin = process.platform === 'win32';
 
@@ -219,13 +218,12 @@ export function removeSandbox(dirs) {
 
 /**
  * The real front door, launched through the conformance harness (agent/test/conformance/target.mjs, m67
- * §11.3): TERMPOCKET_TEST_ENGINE=node (default) runs the services binary (TERMPOCKET_TEST_SVC_BIN, tp-door or
- * tp-svc) and `node agent/src/index.js --managed --test`, =rust runs TERMPOCKET_TEST_ENGINE_BIN (tp-door
- * --serve, or the release host's `engine --managed --test`). Terminals need TERMPOCKET_TEST_PTYD_BIN; without it
- * the stack runs without a terminal host. On the node target without TERMPOCKET_TEST_SVC_BIN, Node runs alone in
- * managed mode (the phone API and the PWA only). `start()` waits for the managed `ready` line and can be called
- * again after `stop()` (same port, same TERMPOCKET_HOME → same token), which is how the reconnect test restarts
- * it. Every process runs with TERMPOCKET_DRYRUN_INPUT=1 and its own folders and pipes.
+ * §11.3): TERMPOCKET_TEST_ENGINE_BIN (tp-door --serve, or the release host's `engine --managed --test`); it is
+ * required (cargo build -p tp-door --bin tp-door --features tp-door/test-knobs; the Node engine that could run
+ * alone left in m67 WP7 Phase C). Terminals need TERMPOCKET_TEST_PTYD_BIN; without it the stack runs without a
+ * terminal host. `start()` waits for the managed `ready` line and can be called again after `stop()` (same
+ * port, same TERMPOCKET_HOME → same token), which is how the reconnect test restarts it. The process runs with
+ * TERMPOCKET_DRYRUN_INPUT=1 and its own folders and pipes.
  */
 export class AgentProcess {
   constructor({ home, port, logFile }) {
@@ -241,7 +239,7 @@ export class AgentProcess {
   async #frontDoor() {
     if (!this.front) {
       const { ManagedAgent, PTYD_BIN } = await import('../../agent/test/conformance/lib.mjs');
-      this.front = new ManagedAgent({ home: this.home, data: this.data, port: this.port, logFile: this.logFile, ptyd: !!PTYD_BIN, servicesOptional: true });
+      this.front = new ManagedAgent({ home: this.home, data: this.data, port: this.port, logFile: this.logFile, ptyd: !!PTYD_BIN });
     }
     return this.front;
   }
@@ -254,12 +252,12 @@ export class AgentProcess {
     return !!this.front && this.front.running;
   }
 
-  /** The front door process's pid (Node on the node target), or null. */
+  /** The front door process's pid, or null. */
   get pid() {
     return this.front?.pid ?? null;
   }
 
-  /** Everything the stack's processes wrote ("[engine] …", "[tp-door] …" lines). */
+  /** Everything the front door wrote ("[engine] …" lines). */
   get output() {
     return this.front ? this.front.output : '';
   }

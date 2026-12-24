@@ -109,6 +109,7 @@ describe('50 state and unsaved buffers', { skip: SKIP }, () => {
     await rejectsWith(a.call('buffer.put', { ws, path: 'big.txt', baseHash: null, content: 'x'.repeat(4 * 1024 * 1024 + 10) }), 'E_TOOBIG');
   });
 
+  // restartAll restarts the front door (one process since m67 WP7 Phase C); the name is the test's id.
   test('state and buffers survive a restart of tp-svc and the engine', { timeout: 120_000 }, async () => {
     const before = await a.call('state.get', { ws });
     await stack.restartAll();

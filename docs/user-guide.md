@@ -112,9 +112,10 @@ The same app adapts to the device. The **desktop layout** turns on by itself whe
   it interrupts) and Ctrl+V pastes. The keyboard button in the terminal header shows the extra-keys row.
 - **Closing a tab only detaches it**; the shell keeps running. Kill it from the list.
 
-### Durable terminals (the terminals host)
+### Durable terminals (the terminals host of the standalone 1.x agent)
 
-Terminals opened from the phone and mirrored terminals run in the *terminals host*, a small background
+With the standalone 1.x agent (the PowerShell install, branch `release/1.x`), terminals opened from the
+phone and mirrored terminals run in the *terminals host*, a small background
 process (`node agent\src\ptyhost.js`) that keeps running when the agent restarts, crashes, is updated or is
 stopped from the tray.
 

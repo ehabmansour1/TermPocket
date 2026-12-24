@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(node_header(&h, "referer"), None);
     }
 
-    /// agent/test/vectors/host-policy.json `peers` (m67 §11.2; shared with core.test.mjs).
+    /// agent/test/vectors/host-policy.json `peers` (m67 §11.2).
     #[test]
     fn the_shared_peer_vectors() {
         let text = include_str!("../../../agent/test/vectors/host-policy.json");

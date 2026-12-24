@@ -23,7 +23,7 @@
 // The host exits when it has had no running sessions AND no authenticated client for `idleMs` (10 min), or on
 // the `shutdown` op (used by uninstall and tests), which also ends every session.
 
-import '../../src/legacyEnv.js'; // first: old VSCONTROL_* variables → TERMPOCKET_* (when run as the host process)
+import './legacyEnv.js'; // first: old VSCONTROL_* variables → TERMPOCKET_* (when run as the host process)
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -33,7 +33,7 @@ import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createPtyCore } from './ptycore.js';
-import { getConfigDir } from '../../src/config.js';
+import { getConfigDir } from './env.js';
 
 export const PTYHOST_PROTOCOL = 1;
 export const PTYHOST_VERSION = '1.0.0';

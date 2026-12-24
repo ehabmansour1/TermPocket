@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import { spawn as spawnChild, execFile } from 'node:child_process';
-import { envValue } from '../../src/config.js';
+import { envValue } from './env.js';
 import { clientProof, defaultPipeName, hostInfoPath, hostProof, proofEquals, PTYHOST_ENTRY } from './ptyhost.js';
 
 export { defaultPipeName, hostInfoPath };

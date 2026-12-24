@@ -5,8 +5,8 @@
 //! relay leg 1000 with no reason (what the splice did when its local leg failed to open). Then
 //! the gate runs on a transport whose wire is the relay leg (a tungstenite client stream): no
 //! deflate, no liveness ping, 16 MiB per message (above: the `/ws` side closes 1009, the relay
-//! gets 1000). Close codes go to the relay by the splice rule (1000 or 3000-4999 kept, else
-//! 1000), reasons kept.
+//! gets 1000). Close codes go to the relay by the splice rule ([`peer_code`]: 1000 or 3000-4999
+//! kept, else 1000), reasons kept.
 
 use std::time::Duration;
 
@@ -24,7 +24,6 @@ use crate::http::{upgrade_allowed, FrontDoor};
 use crate::log::Log;
 use crate::peer::PeerInfo;
 use crate::relay::{RelayOpen, SessionCtl};
-use crate::relaysplice::peer_code;
 use crate::tls::WsClient;
 use crate::util::{cut_bytes, js_slice};
 use crate::wscodec::{self, killed, Inbound, Out, OutQueue, PipeEnd, MAX_PAYLOAD};
@@ -37,6 +36,15 @@ const MAX_REASON: usize = 123;
 type Sink = SplitSink<WsClient, Message>;
 type Stream = SplitStream<WsClient>;
 type OutRx = tokio::sync::mpsc::UnboundedReceiver<Out>;
+
+/// The close code the relay gets (relayClient.js:410-418, the M6 splice rule).
+fn peer_code(code: u16) -> u16 {
+    if code == 1000 || (3000..=4999).contains(&code) {
+        code
+    } else {
+        1000
+    }
+}
 
 /// The synthetic request headers of a relayed client (D11).
 fn relay_headers(open: &RelayOpen, public_host: &str) -> HeaderMap {
@@ -251,5 +259,17 @@ mod tests {
         assert!(!peer.trusted_local && peer.proxied);
         assert_eq!(peer.rate_key(false), "fwd:203.0.113.9");
         assert_eq!(h["origin"], "https://pc.example.com");
+    }
+
+    #[test]
+    fn close_codes_map_as_node() {
+        assert_eq!(peer_code(1000), 1000);
+        assert_eq!(peer_code(4401), 4401);
+        assert_eq!(peer_code(3000), 3000);
+        assert_eq!(peer_code(1001), 1000);
+        assert_eq!(peer_code(1006), 1000);
+        assert_eq!(peer_code(5000), 1000);
+        let long = "é".repeat(100);
+        assert_eq!(cut_bytes(&long, MAX_REASON).len(), 122);
     }
 }

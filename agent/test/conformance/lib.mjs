@@ -1,24 +1,23 @@
-// Conformance-suite harness: the real stack the desktop app runs, minus the webview.
+// Conformance-suite harness: the real front door the desktop app runs, minus the webview.
 //
-//   test ──/ws──► engine (node agent/src/index.js --managed) ──services pipe──► tp-svc (crates/tp-services)
+//   test ──/ws──► front door (tp-door --serve, or TermPocket engine --managed: crates/tp-door + tp-services
+//                 in one process) ──pipe v2──► termpocket-ptyd
 //
-// Everything is skipped unless TERMPOCKET_TEST_SVC_BIN points at a built `tp-svc` binary
-// (cargo build -p tp-services --bin tp-svc). Terminals (M5) live in termpocket-ptyd, which tp-svc launches when
-// TERMPOCKET_TEST_PTYD_BIN points at a built binary (cargo build -p termpocket-ptyd), as a plain child
-// (TERMPOCKET_PTYD_SPAWN=child). The Node fallback host (agent/test/legacy/ptyhost.js since M6b) is no longer
-// a stack option: 71/72 start it directly (ptylib.mjs) as the v1 reference.
-// Every stack gets its own temp config and data folders (so its own ptyd, info files, sessions and pipes),
-// port 0 and a unique services pipe, and close() shuts down every terminal host it started, so the user's
-// real install (port 8765, %APPDATA%\TermPocket, %LOCALAPPDATA%\TermPocketData, its terminal host) is never
-// touched.
+// Everything is skipped unless TERMPOCKET_TEST_ENGINE_BIN points at a built front door (cargo build -p tp-door
+// --bin tp-door --features tp-door/test-knobs; target.mjs). Terminals (M5) live in termpocket-ptyd, which the
+// front door launches when TERMPOCKET_TEST_PTYD_BIN points at a built binary (cargo build -p termpocket-ptyd),
+// as a plain child (TERMPOCKET_PTYD_SPAWN=child). The Node v1 host (agent/test/legacy/ptyhost.js since M6b) is
+// not a stack option: 71/72 start it directly (ptylib.mjs) as the v1 reference.
+// Every stack gets its own temp config and data folders (so its own ptyd, info files, sessions and pipes) and
+// port 0, and close() shuts down every terminal host it started, so the user's real install (port 8765,
+// %APPDATA%\TermPocket, %LOCALAPPDATA%\TermPocketData, its terminal host) is never touched.
 //
-// Desktop app M6 (m67-spec §11.3, target.mjs): TERMPOCKET_TEST_SVC_BIN may also be tp-door (the "door" stack:
-// the door runs the relay client and the Upload/Get transport in-process with tp-services, Node delegates them;
-// M6b: also the windows helper with sys.* proc.* power clip.* screen.* input.*).
-// Safety (M6b): every process of a stack runs with TERMPOCKET_DRYRUN_INPUT=1, so neither Node nor the door
-// ever injects input, runs a power action, kills a process or opens a target on the runner.
-// Observation is target-neutral: `stack.lines` / `stack.allLines` merge the JSON stdout lines of every process
-// of the stack and `stack.log` their stderr; each line carries a non-enumerable `src` ("engine" | "svc").
+// Safety: the front door runs with TERMPOCKET_DRYRUN_INPUT=1, so it never injects input, runs a power action,
+// kills a process or opens a target on the runner.
+// Observation: `stack.lines` / `stack.allLines` are the front door's JSON stdout lines and `stack.log` its
+// stderr; each line carries a non-enumerable `src` ("engine": the one process). Up to M7 a stack could be Node
+// behind a services binary (tp-svc, or tp-door in Proxy mode); that target left in m67 WP7 Phase C, and the
+// fields `single` (true), `svc` (the same process as `engine`) and `svcLog` (= `engineLog`) stay as aliases.
 
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -30,16 +29,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 
-import { generateMachineId, generateToken } from '../../src/config.js';
 import { shutdownPtyHost, readHostInfo } from '../legacy/ptyhostClient.js';
 import { hostProof, clientProof } from '../legacy/ptyhost.js';
-import { ENGINE_BIN, ENGINE_KIND, REQUIRE, STACK_KIND, nodeEngineArgs, rustArgs, splitKnobs, stackKindOf, svcArgs } from './target.mjs';
+import { ENGINE_BIN, REQUIRE, rustArgs } from './target.mjs';
 
 export {
   ENGINE,
   ENGINE_BIN,
   ENGINE_KIND,
-  HANDOVER_BINS,
   RELEASE_BINARY,
   REQUIRE,
   STACK_KIND,
@@ -60,36 +57,24 @@ export function skipUnlessRequired(reason) {
   return reason;
 }
 
-export const SVC_BIN = process.env.TERMPOCKET_TEST_SVC_BIN || '';
-/** The services process's name in messages: tp-svc, or tp-door on the door stack. */
-export const SVC_LABEL = STACK_KIND === 'door' ? 'tp-door' : 'tp-svc';
 /**
- * `{skip}` option for every conformance test file: the node target needs the services binary
- * (TERMPOCKET_TEST_SVC_BIN), the rust target its one binary (TERMPOCKET_TEST_ENGINE_BIN; target.mjs throws
- * without it).
+ * `{skip}` option for every conformance test file: the front door binary (TERMPOCKET_TEST_ENGINE_BIN). Under
+ * TERMPOCKET_TEST_REQUIRE=1 a missing one throws instead.
  */
 export const SKIP = skipUnlessRequired(
-  ENGINE_KIND === 'rust'
-    ? ENGINE_BIN
-      ? false
-      : 'set TERMPOCKET_TEST_ENGINE_BIN'
-    : SVC_BIN
-      ? false
-      : 'set TERMPOCKET_TEST_SVC_BIN to the tp-svc binary (cargo build -p tp-services --bin tp-svc) or tp-door',
+  ENGINE_BIN ? false : 'set TERMPOCKET_TEST_ENGINE_BIN to tp-door (cargo build -p tp-door --bin tp-door --features tp-door/test-knobs)',
 );
-/** termpocket-ptyd (M5): the terminal host tp-svc launches for the stack (`--ptyd`). */
+/** termpocket-ptyd (M5): the terminal host the front door launches for the stack (`--ptyd`). */
 export const PTYD_BIN = process.env.TERMPOCKET_TEST_PTYD_BIN || '';
-/** `{skip}` option for tests that need ptyd (and tp-svc). */
+/** `{skip}` option for tests that need ptyd (and the front door). */
 export const SKIP_PTYD = SKIP || (PTYD_BIN ? false : 'set TERMPOCKET_TEST_PTYD_BIN to the termpocket-ptyd binary (cargo build -p termpocket-ptyd)');
 
-export const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'index.js');
 /** The relay (relay/server.js) the two-PC tests start; it needs its own node_modules (npm ci in relay/). */
 export const RELAY_SERVER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'relay', 'server.js');
 export const RELAY_AVAILABLE = fs.existsSync(path.join(path.dirname(RELAY_SERVER), 'node_modules', 'ws'));
 export const MACHINE_ID = '01CONFORMANCE000000000000A';
+/** The file services' features in the auth result (tp-services, PROTOCOL.md §10.6). */
 export const SVC_FEATURES = ['fs', 'git', 'workspace', 'state', 'buffer', 'sync', 'syncAuto', 'gitClone'];
-/** What the door offers the engine (ready.door: M6a "relay", M6b "helper"), before config.json nodeFallback. */
-export const DOOR_PARTS = ['relay', 'helper'];
 export const IS_WIN = process.platform === 'win32';
 /** Case-insensitive file systems (Windows, and macOS by default). */
 export const CASE_INSENSITIVE = IS_WIN || process.platform === 'darwin';
@@ -120,13 +105,41 @@ export function samePath(a, b) {
   return norm(a) === norm(b);
 }
 
-let seq = 0;
-const uniq = () => `${process.pid}-${++seq}-${crypto.randomBytes(3).toString('hex')}`;
+// ------------------------------------------------------------------------------------------------
+// Identities and proofs (the wire's rules, inlined: the suite never imports the code under test, §11.3)
+// ------------------------------------------------------------------------------------------------
 
-/** A services pipe name of our own (never the app's `termpocket-svc-<h>`). */
-export function testPipeName() {
-  return IS_WIN ? `\\\\.\\pipe\\termpocket-svc-test-${uniq()}` : path.join(os.tmpdir(), `tp-svc-test-${uniq()}.sock`);
+/** Crockford base32 alphabet (no I, L, O, U), as used by ULIDs. */
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+
+/**
+ * A ULID-shaped machine id (PROTOCOL.md §10.1): 26 Crockford base32 chars; the first 10 encode the creation
+ * time in ms (48 bits), the other 16 are 80 random bits.
+ */
+export function generateMachineId(now = Date.now()) {
+  let t = Math.max(0, Math.floor(Number(now) || 0));
+  let time = '';
+  for (let i = 0; i < 10; i++) {
+    time = CROCKFORD[t % 32] + time;
+    t = Math.floor(t / 32);
+  }
+  const bytes = crypto.randomBytes(16);
+  let rand = '';
+  for (let i = 0; i < 16; i++) rand += CROCKFORD[bytes[i] & 31];
+  return time + rand;
 }
+
+/** A config.json token: 32 random bytes, base64url (43 chars, no padding). */
+export function generateToken() {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+/** HMAC-SHA256(token, label \n a \n b) as base64url (PROTOCOL.md §5.1, vectors/vscode-handshake.json). */
+const handshakeProof = (token, label, a, b) => crypto.createHmac('sha256', String(token)).update(`${label}\n${a}\n${b}`, 'utf8').digest('base64url');
+/** What the front door answers to `hello.challenge` on /vscode: label termpocket-agent over (cn, sn). */
+export const agentProof = (token, clientNonce, serverNonce) => handshakeProof(token, 'termpocket-agent', clientNonce, serverNonce);
+/** What the extension sends in `hello`: label termpocket-ext over (sn, cn). */
+export const extensionProof = (token, clientNonce, serverNonce) => handshakeProof(token, 'termpocket-ext', serverNonce, clientNonce);
 
 
 // ------------------------------------------------------------------------------------------------
@@ -156,7 +169,7 @@ export function gitAvailable() {
 }
 
 /**
- * Git settings of the stack (also given to tp-svc): no system config (Windows runners set
+ * Git settings of the stack (also given to the front door): no system config (Windows runners set
  * core.autocrlf=true there), a temp global config with an identity, `main`, no CRLF conversion.
  */
 export function makeGitEnv(dir) {
@@ -220,7 +233,7 @@ function cleanEnv() {
   return env;
 }
 
-/** Like managed.test.mjs: a temp home, port 0, loopback, dry-run input (the engine has no terminals itself). */
+/** The front door's environment: a temp home, port 0, loopback, dry-run input (never the user's install). */
 function agentEnv(home, extra = {}) {
   return {
     ...cleanEnv(),
@@ -313,25 +326,7 @@ async function stopChild(c, { graceful = true, timeoutMs = 8000 } = {}) {
 }
 
 /**
- * Spawn the services binary (`tp-svc --config home --data data --pipe <unique>`, or tp-door with the same flag
- * names as `TermPocket engine`, target.mjs svcArgs) and read its handoff line `{"t":"svc","pipe","secret"}`.
- * `onChild(child)` gets the process wrapper before the line is read. `opts`: svcArgs options (syncKeyFile, ptyd,
- * knobs, extraRoot). `tap`: see startChild. The process always runs dry-run (TERMPOCKET_DRYRUN_INPUT=1).
- */
-async function spawnSvc(home, data, gitEnv, onChild = () => {}, opts = {}, extraEnv = {}, tap = null, bin = SVC_BIN) {
-  const kind = stackKindOf(bin);
-  const label = kind === 'door' ? 'tp-door' : 'tp-svc';
-  const args = svcArgs({ home, data, pipe: testPipeName(), ...opts }, kind);
-  const s = startChild(bin, args, { ...cleanEnv(), TERMPOCKET_DRYRUN_INPUT: '1', ...gitEnv, ...extraEnv }, label, tap);
-  onChild(s);
-  const line = await s.next((l) => l.t === 'svc' || l.t === 'fatal', 'the svc handoff line');
-  if (line.t === 'fatal') throw new Error(`${label} failed to start: ${line.message}\n${s.stderr()}`);
-  if (typeof line.pipe !== 'string' || typeof line.secret !== 'string') throw new Error(`bad handoff line (keys ${Object.keys(line).join(', ')})`);
-  return { proc: s, pipe: line.pipe, secret: line.secret };
-}
-
-/**
- * Write a test config.json (the agent's field names; tp-svc reads `machineId` from it). `extra`: more keys
+ * Write a test config.json (the 1.x field names the front door reads; `machineId` too). `extra`: more keys
  * (e.g. `nodeFallback`, or an unknown key a handover test checks is kept).
  */
 function writeConfig(home, token, machineId = MACHINE_ID, extra = {}) {
@@ -347,39 +342,6 @@ function writeRelayJson(home, { url, key, mayDefault = true }) {
     path.join(home, 'relay.json'),
     `${JSON.stringify({ url, key, ...(mayDefault === false ? { default: false } : {}) }, null, 2)}\n`,
   );
-}
-
-/**
- * tp-svc alone (no engine), for the pipe tests: {home, data, pipe, secret, child, log(), close()}.
- */
-export async function startSvcOnly() {
-  if (!SVC_BIN) throw new Error('TERMPOCKET_TEST_SVC_BIN is not set');
-  const base = fs.mkdtempSync(path.join(REAL_TMP, 'tp-conf-svc-'));
-  const home = path.join(base, 'home');
-  const data = path.join(base, 'data');
-  for (const d of [home, data]) fs.mkdirSync(d, { recursive: true });
-  writeConfig(home, crypto.randomBytes(32).toString('base64url'));
-  let proc = null;
-  const close = async () => {
-    open.delete(handle);
-    await stopChild(proc);
-    try {
-      fs.rmSync(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
-    } catch {
-      /* best effort */
-    }
-  };
-  const handle = { close };
-  open.add(handle);
-  try {
-    const s = await spawnSvc(home, data, makeGitEnv(base), (c) => {
-      proc = c;
-    });
-    return { home, data, pipe: s.pipe, secret: s.secret, child: s.proc.child, log: () => s.proc.stderr(), close };
-  } catch (err) {
-    await close();
-    throw err;
-  }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -539,27 +501,25 @@ export async function closeAll() {
 }
 
 /**
- * Start tp-svc and the engine on fresh temp folders.
+ * Start the front door (target.mjs: `ENGINE_BIN ENGINE_ARGS …`, one process) on fresh temp folders.
  * @param {{ptyd?: boolean, ptyHost?: boolean, machineId?: string, demo?: boolean,
  *          relay?: {url: string, key: string, mayDefault?: boolean}, syncKeyFile?: string|null}} [opts]
- *   ptyd: tp-svc runs termpocket-ptyd (`--ptyd $TERMPOCKET_TEST_PTYD_BIN`, launched as a plain child) and the stack
- *   waits for `pty2`; it throws when the binary is not set. Default: on when TERMPOCKET_TEST_PTYD_BIN is set (then
- *   a missing `pty2` only logs), else no terminal host at all. ptyHost: true is ptyd:true (older callers;
- *   the Node fallback host left the stack in M6b). Every terminal host is shut down by close(). demo: both
- *   processes run with TERMPOCKET_DEMO=1 (the demo identity and desktop; agent/demo via --demo-dir on the door). machineId: this stack's id in config.json (default MACHINE_ID). relay: write
- *   relay.json so the engine registers with that relay (a test relay from startRelay(), never a real one).
- *   syncKeyFile: an absolute path passed to tp-svc as `--sync-key-file` (the Upload/Get key in its stored
- *   form, see syncStoredForm / writeSyncKeyFile; never the keychain). tp-svc reads it when it first needs the
- *   key, so rewrite the file before restartAll() to change the key; a missing file means "no key".
- *   M6 (m67 §11.3): nodeFallback: config.json `nodeFallback` (the parts Node keeps on the door stack); knobs:
- *   tp-door's --test knobs (["--test-relay-retry-ms", "2000"]; tp-svc gets none); extraRoot: a PEM the door's
- *   relay client trusts (with engineEnv {NODE_EXTRA_CA_CERTS} for Node); engineEnv: more engine environment;
- *   config: more config.json keys; home: an existing config folder to reuse (never removed; its config.json
- *   and token are kept); files: more config-folder files ({"devices.json": text}) written before the start;
- *   svcBin: another services binary than TERMPOCKET_TEST_SVC_BIN (95-handover: tp-svc and tp-door on one home).
- *   M7 (target.mjs): engine "node" | "rust" and engineBin (95-handover runs both on one home); webRoot: the folder
- *   the front door serves (12-http-auth's fixture): rust `--web-root` (a release flag), node the
- *   `--test-web-root` knob (Node has no such flag; it serves ../../web).
+ *   ptyd: the front door runs termpocket-ptyd (`--ptyd $TERMPOCKET_TEST_PTYD_BIN`, launched as a plain child) and
+ *   the stack waits for `pty2`; it throws when the binary is not set. Default: on when TERMPOCKET_TEST_PTYD_BIN is
+ *   set (then a missing `pty2` only logs), else no terminal host at all. ptyHost: true is ptyd:true (older
+ *   callers; the Node fallback host left the stack in M6b). Every terminal host is shut down by close(). demo:
+ *   TERMPOCKET_DEMO=1 (the demo identity and desktop; agent/demo via --demo-dir). machineId: this stack's id in
+ *   config.json (default MACHINE_ID). relay: write relay.json so the front door registers with that relay (a
+ *   test relay from startRelay(), never a real one).
+ *   syncKeyFile: an absolute path passed as `--sync-key-file` (the Upload/Get key in its stored form, see
+ *   syncStoredForm / writeSyncKeyFile; never the keychain). It is read when the key is first needed, so rewrite
+ *   the file before restartAll() to change the key; a missing file means "no key".
+ *   nodeFallback: config.json `nodeFallback` (M6: the parts Node kept; the front door ignores it, 82 checks
+ *   that); knobs: the front door's --test knobs (["--test-relay-retry-ms", "2000"]; requireCap(t, 'knobs', key)
+ *   on the release binary); extraRoot: a PEM the relay client trusts; engineEnv: more environment; config: more
+ *   config.json keys; home: an existing config folder to reuse (never removed; its config.json and token are
+ *   kept: 95-handover restarts on one home); files: more config-folder files ({"devices.json": text}) written
+ *   before the start; webRoot: the folder the front door serves (`--web-root`, 12-http-auth's fixture).
  */
 export async function startStack({
   ptyd = undefined,
@@ -575,25 +535,11 @@ export async function startStack({
   config = {},
   home: givenHome = null,
   files = {},
-  svcBin = SVC_BIN,
-  engine: engineKind = ENGINE_KIND,
-  engineBin = ENGINE_BIN,
   webRoot = null,
 } = {}) {
-  // The rust target (M7): one process (tp-door --serve / TermPocket engine), no services binary.
-  const single = engineKind === 'rust';
-  if (single) {
-    if (!engineBin) throw new Error('TERMPOCKET_TEST_ENGINE_BIN is not set');
-    if (!fs.existsSync(engineBin)) throw new Error(`the engine binary does not exist: ${engineBin}`);
-  } else {
-    if (!svcBin) throw new Error('TERMPOCKET_TEST_SVC_BIN is not set');
-    if (!fs.existsSync(svcBin)) throw new Error(`the services binary does not exist: ${svcBin}`);
-  }
-  const kind = single ? 'door' : stackKindOf(svcBin);
-  // Node gets the front-door knobs (index.js --test), the services binary the rest; rust gets them all.
-  const { front: frontKnobs, back: backKnobs } = splitKnobs(knobs);
+  if (!ENGINE_BIN) throw new Error('TERMPOCKET_TEST_ENGINE_BIN is not set');
+  if (!fs.existsSync(ENGINE_BIN)) throw new Error(`the front door binary does not exist: ${ENGINE_BIN}`);
   if (webRoot !== null && !path.isAbsolute(webRoot)) throw new Error(`webRoot must be an absolute path: ${webRoot}`);
-  if (webRoot !== null && !single) frontKnobs.push('--test-web-root', webRoot);
   if (syncKeyFile !== null && !path.isAbsolute(syncKeyFile)) throw new Error(`syncKeyFile must be an absolute path: ${syncKeyFile}`);
   if (ptyHost === 'node') throw new Error('the Node fallback terminal host left the stack in M6b (m5 D3)');
   // Which terminal host: 'ptyd' or 'none'; `explicit` makes a missing pty2 fatal.
@@ -601,16 +547,10 @@ export async function startStack({
   const ptyMode = explicit || (ptyd === undefined && PTYD_BIN) ? 'ptyd' : 'none';
   if (ptyMode === 'ptyd' && !PTYD_BIN) throw new Error('TERMPOCKET_TEST_PTYD_BIN is not set');
   if (ptyMode === 'ptyd' && !fs.existsSync(PTYD_BIN)) throw new Error(`TERMPOCKET_TEST_PTYD_BIN does not exist: ${PTYD_BIN}`);
-  const svcOpts = {
-    syncKeyFile,
-    ptyd: ptyMode === 'ptyd' ? PTYD_BIN : null,
-    knobs: backKnobs,
-    extraRoot,
-  };
-  // A plain child of tp-svc (no WMI / Task Scheduler process on CI runners); close() ends it.
-  const svcEnv = { ...(ptyMode === 'ptyd' ? { TERMPOCKET_PTYD_SPAWN: 'child' } : {}), ...(demo ? { TERMPOCKET_DEMO: '1' } : {}) };
+  // ptyd as a plain child of the front door (no WMI / Task Scheduler process on CI runners); close() ends it.
+  const ptydEnv = ptyMode === 'ptyd' ? { TERMPOCKET_PTYD_SPAWN: 'child' } : {};
   const base = fs.mkdtempSync(path.join(REAL_TMP, 'tp-conf-'));
-  // `home`: reuse a config folder (95-handover: one home across stacks); it is never removed by close().
+  // `home`: reuse a config folder (95-handover: one home across starts); it is never removed by close().
   const home = givenHome ?? path.join(base, 'home');
   const data = path.join(base, 'data');
   const work = path.join(base, 'work');
@@ -619,19 +559,19 @@ export async function startStack({
   if (givenHome && fs.existsSync(path.join(home, 'config.json'))) {
     token = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8').replace(/^\uFEFF/, '')).token;
   } else {
-    token = crypto.randomBytes(32).toString('base64url');
+    token = generateToken();
     writeConfig(home, token, machineId, { ...(nodeFallback ? { nodeFallback } : {}), ...config });
   }
   if (relay) writeRelayJson(home, relay);
   // `files`: more config-folder files written before the start ({"devices.json": "…"}).
   for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(home, name), text);
   const gitEnv = makeGitEnv(base);
-  const engineExtra = { ...gitEnv, ...(demo ? { TERMPOCKET_DEMO: '1' } : {}), ...engineEnv };
-  /** Merged stdout lines (each with a non-enumerable src) and stderr of every process of the stack. */
+  const envOf = () => agentEnv(home, { ...gitEnv, ...engineEnv, ...ptydEnv, ...(demo ? { TERMPOCKET_DEMO: '1' } : {}) });
+  /** The front door's stdout lines (each with a non-enumerable src "engine") and its stderr. */
   const merged = { all: [], run: [], log: '' };
-  const tapOf = (src) => ({
+  const tap = {
     onLine(obj) {
-      Object.defineProperty(obj, 'src', { value: src, enumerable: false });
+      Object.defineProperty(obj, 'src', { value: 'engine', enumerable: false });
       merged.all.push(obj);
       merged.run.push(obj);
       if (merged.all.length > 20_000) merged.all.splice(0, 10_000);
@@ -640,7 +580,7 @@ export async function startStack({
       merged.log += String(d);
       if (merged.log.length > 400_000) merged.log = merged.log.slice(-200_000);
     },
-  });
+  };
 
   const stack = {
     base,
@@ -651,56 +591,49 @@ export async function startStack({
     token,
     machineId,
     gitEnv,
-    /** The --sync-key-file of tp-svc, or null. */
+    /** The --sync-key-file of the front door, or null. */
     syncKeyFile,
-    /** The terminal host tp-svc runs: 'ptyd' or 'none'. */
+    /** The terminal host the front door runs: 'ptyd' or 'none'. */
     ptyMode,
-    /** Both processes run in demo mode (TERMPOCKET_DEMO=1). */
+    /** The front door runs in demo mode (TERMPOCKET_DEMO=1). */
     demo,
-    /** "svc" (tp-svc) or "door" (tp-door, M6; also the rust target, M7). */
-    kind,
-    /** "node" (index.js behind the services binary) or "rust" (one process, M7). */
-    engineKind,
-    /** The rust target: one process, no services pipe; `svc` is the same process as `engine`. */
-    single,
-    /** config.json `nodeFallback` of this stack (the parts Node keeps on the door stack), or null. */
+    /** Always "door" (target.mjs STACK_KIND): the front door owns every part. */
+    kind: 'door',
+    /** Always "rust" (target.mjs ENGINE_KIND). */
+    engineKind: 'rust',
+    /** Always true: one process; `svc` is the same process as `engine` (the M6/M7 field, kept for the tests). */
+    single: true,
+    /** config.json `nodeFallback` of this stack (ignored by the front door since M7), or null. */
     nodeFallback,
     svc: null,
     engine: null,
-    svcLine: '',
-    /** {pipe, secret} of the running tp-svc (null on the rust target). */
-    endpoint: null,
     port: 0,
     get engineLog() {
       return stack.engine ? stack.engine.stderr() : '';
     },
-    /** The services process's stderr; on the rust target the one process's. */
+    /** The front door's stderr (the same as engineLog: there is no services process of its own). */
     get svcLog() {
-      if (single) return stack.engine ? stack.engine.stderr() : '';
-      return stack.svc ? stack.svc.stderr() : '';
+      return stack.engine ? stack.engine.stderr() : '';
     },
-    /**
-     * The parsed stdout lines since the current engine started, of every process (managed mode: ready, relay,
-     * pair.request, …; on the door stack the door's `relay` lines come from tp-door): each has `src`.
-     */
+    /** The parsed stdout lines since the current front door started (managed mode: ready, relay, pair.request, …). */
     get lines() {
       return merged.run;
     },
-    /** Every parsed stdout line of every process since the stack started. */
+    /** Every parsed stdout line since the stack started (across restarts). */
     get allLines() {
       return merged.all;
     },
-    /** The merged stderr of every process of the stack (engine and services). */
+    /** The front door's stderr since the stack started (across restarts). */
     get log() {
       return merged.log;
     },
-    /** stdout lines of the current front door (the engine) that were not one JSON object (must stay empty). */
+    /** stdout lines of the current front door that were not one JSON object (must stay empty). */
     get notJson() {
       return stack.engine ? [...stack.engine.notJson] : [];
     },
   };
 
-  /** Writes one JSON line to the current engine's stdin (managed control lines such as pair.decide). */
+  /** Writes one JSON line to the current front door's stdin (managed control lines such as pair.decide). */
   stack.control = (obj) => {
     if (!stack.engine) throw new Error('the engine is not running');
     stack.engine.child.stdin.write(`${JSON.stringify(obj)}\n`);
@@ -710,7 +643,7 @@ export async function startStack({
    * approval window, the device.connected throttle, device lastSeen. Needs the `knobs` capability.
    */
   stack.clock = (advanceMs) => stack.control({ t: 'test.clock', advanceMs });
-  /** The first stdout line of the current engine matching `pred` (waits; rejects if the engine exits). */
+  /** The first stdout line of the current front door matching `pred` (waits; rejects if it exits). */
   stack.nextLine = (pred, what = 'a stdout line', timeoutMs = 30_000) => {
     if (!stack.engine) throw new Error('the engine is not running');
     const e = stack.engine;
@@ -726,48 +659,17 @@ export async function startStack({
     );
   };
 
-  async function startSvc() {
-    if (single) return; // the rust target has no services process of its own
-    const s = await spawnSvc(
-      home,
-      data,
-      gitEnv,
-      (child) => {
-        stack.svc = child;
-      },
-      svcOpts,
-      svcEnv,
-      tapOf('svc'),
-      svcBin,
-    );
-    stack.svcLine = JSON.stringify({ t: 'svc', pipe: s.pipe, secret: s.secret });
-    stack.endpoint = { pipe: s.pipe, secret: s.secret };
-  }
-
   async function startEngine() {
     merged.run = [];
-    let e;
-    if (single) {
-      // The rust target: `BIN ARGS --home --data …` with the same environment as both node processes.
-      const args = rustArgs({ home, data, syncKeyFile, ptyd: svcOpts.ptyd, knobs, extraRoot, ...(webRoot ? { webRoot } : {}) });
-      e = startChild(engineBin, args, agentEnv(home, { ...engineExtra, ...svcEnv }), 'engine', tapOf('engine'));
-      stack.engine = e;
-      stack.svc = e;
-    } else {
-      e = startChild(process.execPath, nodeEngineArgs(AGENT, frontKnobs), agentEnv(home, engineExtra), 'engine', tapOf('engine'));
-      stack.engine = e;
-      e.child.stdin.write(`${stack.svcLine}\n`);
-    }
+    // `BIN ARGS [--test] --home --data …` (target.mjs rustArgs).
+    const args = rustArgs({ home, data, syncKeyFile, ptyd: ptyMode === 'ptyd' ? PTYD_BIN : null, knobs, extraRoot, ...(webRoot ? { webRoot } : {}) });
+    const e = startChild(ENGINE_BIN, args, envOf(), 'engine', tap);
+    stack.engine = e;
+    stack.svc = e;
     const ready = await e.next((l) => l.t === 'ready' || l.t === 'fatal', 'the ready line');
     if (ready.t === 'fatal') throw new Error(`the engine failed to start: ${ready.message}\n${e.stderr().slice(-3000)}`);
     stack.port = ready.port;
     await waitConnected(stack);
-    // The door stack: Node saw the door's offer (ready.door) before any test looks at who runs what. With
-    // nodeFallback covering every part the door offers nothing, and the engine logs no such line.
-    const offered = DOOR_PARTS.filter((p) => !(Array.isArray(nodeFallback) && nodeFallback.includes(p)));
-    if (!single && kind === 'door' && offered.length) {
-      await waitFor(() => /the host is the door/.test(e.stderr()), 15_000, `the engine to see the door\n${e.stderr().slice(-3000)}`);
-    }
     if (ptyMode === 'ptyd') {
       try {
         await waitFeature(stack, 'pty2', explicit ? 60_000 : 20_000);
@@ -778,31 +680,15 @@ export async function startStack({
     }
   }
 
-  stack.startSvc = startSvc;
-  /** Kill tp-svc (no clean shutdown). Not on the rust target (requireCap(t, 'separateSvcProcess', key) first). */
-  stack.killSvc = async () => {
-    if (single) throw new Error('the rust target has no separate services process: requireCap(t, "separateSvcProcess", key) first');
-    return stopChild(stack.svc, { graceful: false });
-  };
-  /** Stop the engine (stdin EOF); tp-svc keeps running (rust: the one process stops, ptyd keeps running). */
+  /** Stop the front door (stdin EOF); ptyd keeps running with its terminals. */
   stack.stopEngine = async () => stopChild(stack.engine);
-  /**
-   * Stop the engine (stdin EOF) and start a new one with the same tp-svc; `port` changes. On the rust target
-   * this restarts the front door: ptyd (with its terminals) outlives it, the links are reloaded from disk.
-   */
+  /** Stop the front door (stdin EOF) and start it again; `port` changes, ptyd outlives it, links reload from disk. */
   stack.restartEngine = async () => {
     await stopChild(stack.engine);
     await startEngine();
   };
-  /** Stop the whole front door (both processes, or the one) and start it again; terminals stay in ptyd. */
-  stack.restartFrontDoor = async () => {
-    await stopChild(stack.engine);
-    if (!single) {
-      await stopChild(stack.svc);
-      await startSvc();
-    }
-    await startEngine();
-  };
+  /** The same as restartEngine (one process; up to M7 this also restarted the services process). */
+  stack.restartFrontDoor = stack.restartEngine;
   /** The ptyd info files of this stack's data folder. */
   stack.ptydInfos = () => ptydInfos(data);
   /**
@@ -826,17 +712,16 @@ export async function startStack({
     await waitFor(() => pids.every((pid) => !pidAlive(pid)), 10_000, 'ptyd killed');
     return pids;
   };
-  /** Stop both, then start both again on the same folders (a new secret, a new pipe). */
-  stack.restartAll = stack.restartFrontDoor;
-  /** Kill the engine hard (no stdin EOF): the services process keeps running. */
+  /** Stop the front door and start it again on the same folders (a new port). */
+  stack.restartAll = stack.restartEngine;
+  /** Kill the front door hard (no stdin EOF); ptyd keeps running. */
   stack.killEngine = async () => stopChild(stack.engine, { graceful: false });
-  /** Start the engine again on the running services process (after stopEngine / killEngine). */
+  /** Start the front door again (after stopEngine / killEngine). */
   stack.startEngine = startEngine;
   stack.close = async () => {
     open.delete(stack);
     await stopChild(stack.engine);
-    if (!single) await stopChild(stack.svc);
-    // tp-svc leaves its terminal host running on exit (as the app does): end it, it is ours.
+    // The front door leaves its terminal host running on exit (as the app does): end it, it is ours.
     await shutdownTerminalHosts(home, data).catch(() => {});
     await delay(100);
     try {
@@ -848,12 +733,9 @@ export async function startStack({
   open.add(stack);
 
   try {
-    await startSvc();
     await startEngine();
   } catch (err) {
-    const logs = single
-      ? `\n--- engine stderr ---\n${stack.engineLog.slice(-6000)}`
-      : `\n--- engine stderr ---\n${stack.engineLog.slice(-4000)}\n--- tp-svc stderr ---\n${stack.svcLog.slice(-4000)}`;
+    const logs = `\n--- engine stderr ---\n${stack.engineLog.slice(-6000)}`;
     await stack.close();
     err.message += logs;
     throw err;
@@ -868,28 +750,23 @@ export async function startStack({
 /**
  * The app's front door with termpocket-ptyd, wired the way the app wires it, on a GIVEN home and a FIXED port:
  * an isolated VS Code reads the token from `<home>/config.json` and connects to that port. Launched through
- * target.mjs (m67 §11.3): the node target = the services binary (TERMPOCKET_TEST_SVC_BIN: tp-svc or tp-door) +
- * `node agent/src/index.js --managed --test`; the rust target = `TERMPOCKET_TEST_ENGINE_BIN ENGINE_ARGS --home
- * --data --ptyd …` (one process). start() waits for the managed `ready` line. Same safety as startStack: only the
- * caller's temp folders, TERMPOCKET_DRYRUN_INPUT, pipes of its own, and stop() ends the terminal host it started.
- * Its interface follows AgentProcess of e2e/lib/harness.mjs (start, stop, close, base, token, running, output,
- * mark, pid). Needs TERMPOCKET_TEST_PTYD_BIN unless `ptyd: false`.
+ * target.mjs (m67 §11.3): `TERMPOCKET_TEST_ENGINE_BIN ENGINE_ARGS --home --data --ptyd …` (one process).
+ * start() waits for the managed `ready` line. Same safety as startStack: only the caller's temp folders,
+ * TERMPOCKET_DRYRUN_INPUT, pipes of its own, and stop() ends the terminal host it started. Its interface
+ * follows AgentProcess of e2e/lib/harness.mjs (start, stop, close, base, token, running, output, mark, pid).
+ * Needs TERMPOCKET_TEST_ENGINE_BIN, and TERMPOCKET_TEST_PTYD_BIN unless `ptyd: false`.
  */
 export class ManagedAgent {
   /**
-   * @param {{home: string, data: string, port: number, logFile?: string|null, ptyd?: boolean, env?: object,
-   *          servicesOptional?: boolean}} opts
-   *   servicesOptional (node target only): without TERMPOCKET_TEST_SVC_BIN run Node alone in managed mode (no
-   *   fs/git/terminals; the local e2e scripts that only need the phone API and the PWA).
+   * @param {{home: string, data: string, port: number, logFile?: string|null, ptyd?: boolean, env?: object}} opts
    */
-  constructor({ home, data, port, logFile = null, ptyd = true, env = {}, servicesOptional = false }) {
-    this.single = ENGINE_KIND === 'rust';
-    this.noSvc = !this.single && !SVC_BIN && servicesOptional;
-    if (this.noSvc) ptyd = false;
-    const need = this.single ? [['TERMPOCKET_TEST_ENGINE_BIN', ENGINE_BIN]] : this.noSvc ? [] : [['TERMPOCKET_TEST_SVC_BIN', SVC_BIN]];
+  constructor({ home, data, port, logFile = null, ptyd = true, env = {} }) {
+    /** Always true: one process (the M7 field, kept for the callers). */
+    this.single = true;
+    const need = [['TERMPOCKET_TEST_ENGINE_BIN', ENGINE_BIN]];
     if (ptyd) need.push(['TERMPOCKET_TEST_PTYD_BIN', PTYD_BIN]);
     for (const [name, file] of need) {
-      if (!file) throw new Error(`set ${name} (${name === 'TERMPOCKET_TEST_PTYD_BIN' ? 'cargo build -p termpocket-ptyd' : this.single ? 'cargo build -p tp-door --features test-knobs' : 'cargo build -p tp-door, or -p tp-services --bin tp-svc'})`);
+      if (!file) throw new Error(`set ${name} (${name === 'TERMPOCKET_TEST_PTYD_BIN' ? 'cargo build -p termpocket-ptyd' : 'cargo build -p tp-door --bin tp-door --features tp-door/test-knobs'})`);
       if (!fs.existsSync(file)) throw new Error(`${name} does not exist: ${file}`);
     }
     this.ptyd = ptyd;
@@ -899,9 +776,9 @@ export class ManagedAgent {
     this.port = port;
     this.base = `http://127.0.0.1:${port}`;
     this.output = '';
+    /** The same process as `engine` (the M7 field, kept for the callers). */
     this.svc = null;
     this.engine = null;
-    this.svcLine = null;
     this.ready = null;
     this.runs = 0;
     this.log = logFile ? fs.createWriteStream(logFile, { flags: 'w' }) : null;
@@ -920,7 +797,7 @@ export class ManagedAgent {
     return alive(this.engine);
   }
 
-  /** The pid of the front door process (Node on the node target, the one binary on rust), or null. */
+  /** The pid of the front door process, or null. */
   get pid() {
     return this.engine?.child.pid ?? null;
   }
@@ -934,9 +811,9 @@ export class ManagedAgent {
     return this.engine ? this.engine.stderr() : '';
   }
 
+  /** The same as engineLog (one process). */
   get svcLog() {
-    if (this.single) return this.engineLog;
-    return this.svc ? this.svc.stderr() : '';
+    return this.engineLog;
   }
 
   /** Offset into `output` (for log checks after a point). */
@@ -965,9 +842,8 @@ export class ManagedAgent {
   }
 
   /**
-   * Start the front door: on the node target the services binary (with ptyd) unless it runs, then the engine;
-   * on the rust target the one binary. Waits for the managed `ready` line, then for /ws (and `pty2` with ptyd);
-   * resolves the front door's pid.
+   * Start the front door. Waits for the managed `ready` line, then for /ws (and `pty2` with ptyd); resolves the
+   * front door's pid.
    */
   async start() {
     this.runs++;
@@ -976,70 +852,27 @@ export class ManagedAgent {
     this.log?.write(marker);
     const ptydEnv = this.ptyd ? { TERMPOCKET_PTYD_SPAWN: 'child' } : {};
     const env = agentEnv(this.home, { TERMPOCKET_PORT: String(this.port), ...ptydEnv, ...this.extraEnv });
-    let e;
-    if (this.single) {
-      e = startChild(ENGINE_BIN, rustArgs({ home: this.home, data: this.data, ptyd: this.ptyd ? PTYD_BIN : null }), env, 'engine');
-      this.engine = e;
-      this.svc = e;
-      this.#tap(e, 'engine');
-    } else if (this.noSvc) {
-      // Node alone, managed (it waits briefly for a services line, then runs without one; stdin stays open:
-      // EOF would end it).
-      e = startChild(process.execPath, nodeEngineArgs(AGENT), env, 'engine');
-      this.engine = e;
-      this.#tap(e, 'engine');
-    } else {
-      if (!alive(this.svc)) {
-        const label = stackKindOf(SVC_BIN) === 'door' ? 'tp-door' : 'tp-svc';
-        const s = await spawnSvc(
-          this.home,
-          this.data,
-          {},
-          (c) => {
-            this.svc = c;
-            this.#tap(c, label);
-          },
-          { ptyd: this.ptyd ? PTYD_BIN : null },
-          { ...ptydEnv, ...this.extraEnv },
-        );
-        this.svcLine = JSON.stringify({ t: 'svc', pipe: s.pipe, secret: s.secret });
-      }
-      e = startChild(process.execPath, nodeEngineArgs(AGENT), env, 'engine');
-      this.engine = e;
-      this.#tap(e, 'engine');
-      e.child.stdin.write(`${this.svcLine}\n`);
-    }
+    const e = startChild(ENGINE_BIN, rustArgs({ home: this.home, data: this.data, ptyd: this.ptyd ? PTYD_BIN : null }), env, 'engine');
+    this.engine = e;
+    this.svc = e;
+    this.#tap(e, 'engine');
     const ready = await e.next((l) => l.t === 'ready' || l.t === 'fatal', 'the ready line', 60_000);
     if (ready.t === 'fatal') throw new Error(`the front door failed to start: ${ready.message}\n${this.output.slice(-3000)}`);
     this.ready = ready;
-    if (this.noSvc) {
-      await waitFor(async () => {
-        let c = null;
-        try {
-          c = await rpc(this.port, this.token, { track: false });
-          return true;
-        } catch {
-          return false;
-        } finally {
-          c?.close();
-        }
-      }, 60_000, `the front door on port ${this.port}\n${this.output.slice(-3000)}`);
-    } else await waitConnected(this, 60_000);
+    await waitConnected(this, 60_000);
     if (this.ptyd) await waitFeature(this, 'pty2', 60_000);
     return e.child.pid;
   }
 
   /**
    * Stop the front door. `keepTerminals`: like an engine restart in the app (ptyd keeps running, the terminals
-   * with it; on the node target tp-svc keeps running too); otherwise the services process stops too and the
-   * terminal host is shut down.
+   * with it); otherwise the terminal host is shut down too.
    */
   async stop({ keepTerminals = false } = {}) {
     const pid = this.engine?.child.pid;
     await stopChild(this.engine);
-    if (keepTerminals) return `front door ${pid} stopped (${this.single ? '' : 'services and '}ptyd kept)`;
+    if (keepTerminals) return `front door ${pid} stopped (ptyd kept)`;
     const ptyd = this.ptydPid();
-    if (!this.single) await stopChild(this.svc);
     await shutdownTerminalHosts(this.home, this.data).catch(() => {});
     return `front door ${pid} stopped${ptyd ? `, ptyd ${ptyd} shut down` : ''}`;
   }
@@ -1049,7 +882,7 @@ export class ManagedAgent {
   }
 }
 
-/** Wait until a fresh auth on the engine lists `feature` (e.g. `pty2`: tp-svc's terminal host is ptyd). */
+/** Wait until a fresh auth on the front door lists `feature` (e.g. `pty2`: its terminal host is ptyd). */
 export async function waitFeature(stack, feature, timeoutMs = 30_000) {
   await waitFor(
     async () => {
@@ -1064,11 +897,11 @@ export async function waitFeature(stack, feature, timeoutMs = 30_000) {
       }
     },
     timeoutMs,
-    `the feature ${feature}\n--- engine ---\n${stack.engineLog.slice(-3000)}\n--- tp-svc ---\n${stack.svcLog.slice(-3000)}`,
+    `the feature ${feature}\n--- front door ---\n${stack.engineLog.slice(-3000)}`,
   );
 }
 
-/** Wait until a fresh auth on the engine lists the services features (the svc pipe is connected). */
+/** Wait until a fresh auth on the front door lists the file services' features (tp-services is up). */
 export async function waitConnected(stack, timeoutMs = 30_000) {
   await waitFor(
     async () => {
@@ -1083,7 +916,7 @@ export async function waitConnected(stack, timeoutMs = 30_000) {
       }
     },
     timeoutMs,
-    `the engine to connect to tp-svc\n--- engine ---\n${stack.engineLog.slice(-3000)}\n--- tp-svc ---\n${stack.svcLog.slice(-3000)}`,
+    `the front door's file services\n--- front door ---\n${stack.engineLog.slice(-3000)}`,
   );
 }
 
@@ -1413,7 +1246,7 @@ export async function wsClient(url, { headers = {} } = {}) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Upload/Get sync keys for tp-svc --sync-key-file (m4-spec §3.1–3.2; never the keychain)
+// Upload/Get sync keys for the front door's --sync-key-file (m4-spec §3.1–3.2; never the keychain)
 // ------------------------------------------------------------------------------------------------
 
 /**
@@ -1637,10 +1470,7 @@ export async function authPeer(port, token, { headers = {}, perMessageDeflate = 
  * agent's requests (mirror.open, …).
  */
 export async function vscodeWindow(port, token, windowId, { headers = {}, name = 'conformance-window', onRequest = null, folders = [] } = {}) {
-  // HMAC-SHA256(token, label \n a \n b) as base64url (vectors/vscode-handshake.json; never agent/src, §11.3).
-  const proof = (label, a, b) => crypto.createHmac('sha256', String(token)).update(`${label}\n${a}\n${b}`, 'utf8').digest('base64url');
-  const agentProof = (_t, cn, sn) => proof('termpocket-agent', cn, sn);
-  const extensionProof = (_t, cn, sn) => proof('termpocket-ext', sn, cn);
+  // agentProof / extensionProof: HMAC-SHA256(token, label \n a \n b) as base64url (vectors/vscode-handshake.json).
   const peer = await wsPeer(port, { path: '/vscode', headers, onRequest });
   const cn = crypto.randomBytes(32).toString('base64url');
   const ch = await peer.req('hello.challenge', { nonce: cn });
@@ -1671,15 +1501,11 @@ export async function pairDevice(stack, local, { name = 'Pixel 9', kind = 'phone
 }
 
 /**
- * Launch the front door ALONE on `home` (05-managed: starts that must fail): node = `node index.js --managed
- * --test` without a services binary (the start fails before it matters), rust = the one process. → the child
+ * Launch the front door ALONE on `home` (05-managed: starts that must fail), without ptyd. → the child
  * wrapper (lines, notJson, next, exited, stderr); closeAll() ends it.
  */
 export function launchFrontDoor({ home, data, env = {} }) {
-  const c =
-    ENGINE_KIND === 'rust'
-      ? startChild(ENGINE_BIN, rustArgs({ home, data }), agentEnv(home, env), 'engine')
-      : startChild(process.execPath, nodeEngineArgs(AGENT), agentEnv(home, env), 'engine');
+  const c = startChild(ENGINE_BIN, rustArgs({ home, data }), agentEnv(home, env), 'engine');
   const handle = {
     async close() {
       open.delete(handle);

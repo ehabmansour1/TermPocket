@@ -536,9 +536,6 @@ fn start_services(paths: &Paths, version: String) -> Option<tp_services::Service
     let config = tp_services::Config {
         config_dir: paths.config_dir.clone(),
         data_dir: paths.data_dir.clone(),
-        pipe: None,
-        // No pipe: the front door attaches in-process links (m67 §2.5).
-        bind_pipe: false,
         version,
         log: Some(services_logger(paths)),
     };

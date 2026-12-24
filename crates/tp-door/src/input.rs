@@ -37,7 +37,7 @@ pub(crate) const MAX_MONITOR_INDEX: i64 = 64;
 /// Dispose waits this long for the releases.
 const DISPOSE_WAIT: Duration = Duration::from_secs(2);
 
-/// A client socket of a Node link (its `client.id`; ids are only unique per link).
+/// A client socket of a link (its `client.id`; the front door has one link, managed.rs `LINK`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Client {
     pub(crate) link: u64,
@@ -569,18 +569,6 @@ impl Input {
             }
         }
         let _ = self.auto_release(client, "client closed");
-    }
-
-    /// The clients of a Node link with input state (queued or held).
-    pub(crate) fn clients_of(&self, link: u64) -> Vec<Client> {
-        let st = lock(&self.state);
-        let mut out: Vec<Client> = st.held.keys().filter(|c| c.link == link).cloned().collect();
-        for c in st.queues.keys() {
-            if c.link == link && !out.contains(c) {
-                out.push(c.clone());
-            }
-        }
-        out
     }
 
     /// Releases what every client holds; waits for the releases (2 s at most).

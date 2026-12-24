@@ -7,7 +7,6 @@
 //! never links the webview.
 
 pub mod autostart;
-// engine.rs (the Node supervisor) is no longer built; Phase C deletes it (m67 WP7).
 pub mod frontdoor;
 pub mod ghtoken;
 pub mod hoststatus;

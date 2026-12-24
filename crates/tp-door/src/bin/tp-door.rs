@@ -1,42 +1,48 @@
-//! `tp-door`: tp-services plus the door in Proxy mode, without the app (the conformance suite's
-//! svc binary on the `door` stack, m67 §11.3). Prints the door pipe's handoff line, then the
-//! door's managed lines, on stdout; logs on stderr; reads control lines on stdin and exits 0 when
-//! stdin closes (terminals keep running in termpocket-ptyd). A start failure prints
-//! `{"t":"fatal","message"}` and exits 1. With the `test-knobs` feature, `tp-door
-//! --as-fake-helper [--test-helper-start-delay-ms <n>]` is the scripted windows helper the door
-//! starts for `--fake-helper`.
+//! `tp-door`: tp-services, ptyd and the door as the front door in this one process, without the
+//! app (the conformance suite's engine binary, its `rust` target, m67 §11.3). stdout carries the
+//! managed lines only (`ready`, `pair`, …; a failed start has sent `fatal` itself, a failure
+//! before the door starts prints `{"t":"fatal","message"}`); logs go to stderr; stdin takes the
+//! control lines (`pair.decide`, `test.clock`). Exit 0 on stdin EOF or SIGINT/SIGTERM/SIGHUP
+//! (unix), 1 after `fatal`, 2 on a usage error. Terminals keep running in termpocket-ptyd.
+//! `--serve` is accepted and changes nothing (the Proxy mode went in WP7 Phase C).
 //!
-//! `--serve` (M7, the conformance suite's `rust` target): tp-services, ptyd and the door as the
-//! front door in this one process. stdout carries the managed lines only (`ready`, `pair`, …;
-//! a failed start has sent `fatal` itself), stdin the control lines (`pair.decide`,
-//! `test.clock`); exit 0 on stdin EOF or SIGINT/SIGTERM/SIGHUP (unix), 1 after `fatal`.
+//! `tp-door --launch-probe <exe> <out.json>` (moved from m5's tp-svc, review RC10) starts `exe`
+//! the way the app starts termpocket-ptyd (outside every job) and writes
+//! `{"inJob","method","pid"}` (the CI Task Scheduler probe). With the `test-knobs` feature,
+//! `tp-door --as-fake-helper [--test-helper-start-delay-ms <n>]` is the scripted windows helper
+//! the door starts for `--fake-helper`.
 
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
 use tp_door::opts::{self, Opts};
-use tp_door::{DoorConfig, DoorMode, LineFn, LogFn};
-use tp_services::{Config, PtydConfig};
+use tp_door::{DoorConfig, LineFn, LogFn};
+use tp_services::{launch_probe, Config, PtydConfig};
 
 /// The ptyd a test names is used whatever its version.
 const ANY_PTYD: &str = "0.0.0";
 /// A control line longer than this is dropped (index.js keeps a 64 KiB tail).
 const MAX_CONTROL: usize = 64 * 1024;
-/// Serve: how long the listener may take to bind before the start counts as failed.
+/// How long the listener may take to bind before the start counts as failed.
 const READY_WAIT: Duration = Duration::from_secs(60);
 
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let [flag, exe, out] = raw.as_slice() {
+        if flag == "--launch-probe" {
+            return probe(exe, out);
+        }
+    }
     if let Some(code) = fake_helper_mode(&raw) {
         return code;
     }
@@ -46,7 +52,7 @@ fn main() -> ExitCode {
     };
     // Before any thread starts: every later thread inherits the blocked signals (unix).
     #[cfg(unix)]
-    let signals = if o.serve { signals::block() } else { None };
+    let signals = signals::block();
     let mut out = std::io::stdout();
     let log: LogFn = Arc::new(|line: &str| {
         let _ = writeln!(std::io::stderr(), "{line}");
@@ -54,8 +60,6 @@ fn main() -> ExitCode {
     let config = Config {
         config_dir: o.config_dir.clone(),
         data_dir: o.data_dir.clone(),
-        pipe: None,
-        bind_pipe: false,
         version: env!("CARGO_PKG_VERSION").to_string(),
         log: Some(Arc::clone(&log)),
     };
@@ -85,42 +89,20 @@ fn main() -> ExitCode {
     });
     let door = match tp_door::start(door_config(&o, services.clone(), on_line, log)) {
         Ok(door) => door,
-        Err(_) if o.serve => {
+        Err(_) => {
             // The door sent its own `fatal` line.
             services.shutdown();
             return ExitCode::from(1);
         }
-        Err(message) => {
-            services.shutdown();
-            return fatal(&mut out, &message);
-        }
     };
-    if o.serve {
-        #[cfg(unix)]
-        if let Some(set) = signals {
-            signals::watch(set, door.clone(), services.clone());
-        }
-        return serve(&door, &services);
+    #[cfg(unix)]
+    if let Some(set) = signals {
+        signals::watch(set, door.clone(), services.clone());
     }
-    match door.handoff_line() {
-        Ok(line) => {
-            let mut stdout = out.lock();
-            let _ = stdout.write_all(line.as_bytes());
-            let _ = stdout.flush();
-        }
-        Err(message) => {
-            door.stop();
-            services.shutdown();
-            return fatal(&mut out, &message);
-        }
-    }
-    read_control(&door);
-    door.stop();
-    services.shutdown();
-    ExitCode::SUCCESS
+    serve(&door, &services)
 }
 
-/// Serve: wait for the listener (`ready` or `fatal`), then control lines until stdin closes.
+/// Wait for the listener (`ready` or `fatal`), then control lines until stdin closes.
 fn serve(door: &tp_door::Door, services: &tp_services::Services) -> ExitCode {
     if door.wait_ready(READY_WAIT).is_err() {
         door.stop();
@@ -145,13 +127,6 @@ fn door_config(
         data_dir: o.data_dir.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         services,
-        mode: if o.serve {
-            DoorMode::Serve
-        } else {
-            DoorMode::Proxy {
-                pipe: o.pipe.clone(),
-            }
-        },
         web_root: o.web_root.clone(),
         helper_dir: o.helper_dir.clone(),
         demo_dir: o.demo_dir.clone(),
@@ -250,7 +225,7 @@ fn fatal(out: &mut std::io::Stdout, message: &str) -> ExitCode {
     ExitCode::from(1)
 }
 
-/// SIGINT, SIGTERM and SIGHUP end a Serve door cleanly (exit 0): they are blocked in every
+/// SIGINT, SIGTERM and SIGHUP end the door cleanly (exit 0): they are blocked in every
 /// thread and taken by one waiting thread (`sigwait`), which stops the door and exits.
 #[cfg(unix)]
 mod signals {
@@ -291,6 +266,32 @@ mod signals {
 /// `TERMPOCKET_PTYD_SPAWN=child`: terminal hosts are plain child processes.
 fn plain_child() -> bool {
     std::env::var_os("TERMPOCKET_PTYD_SPAWN").is_some_and(|v| v == "child")
+}
+
+/// `--launch-probe <exe> <out.json>` (absolute paths): the started ptyd keeps running (the probe
+/// checks that it survives the end of its Task Scheduler task); its folders are `<out>.home`.
+fn probe(exe: &OsStr, out: &OsStr) -> ExitCode {
+    let (Some(exe), Some(out)) = (absolute(exe), absolute(out)) else {
+        let _ = writeln!(std::io::stderr(), "{}", opts::USAGE);
+        return ExitCode::from(2);
+    };
+    let found = match launch_probe(&exe, &out.with_extension("home")) {
+        Ok(found) => found,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "launch probe failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = std::fs::write(&out, found.to_string()) {
+        let _ = writeln!(std::io::stderr(), "could not write {}: {e}", out.display());
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+fn absolute(value: &OsStr) -> Option<PathBuf> {
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
 }
 
 /// The stored form in `file` (trimmed); no file (or an empty one) → no key.

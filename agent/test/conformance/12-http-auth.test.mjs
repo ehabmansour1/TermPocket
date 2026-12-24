@@ -4,7 +4,7 @@
 // app's origins), /pair (this PC only, CSP), the auth texts and close codes (4401, 4429, auth timeout,
 // "first message must be …"), malformed and binary frames, re-auth, the limiter's per-kind keys,
 // permessage-deflate on /ws but not on /vscode, and the 16 MiB frame limit (1009).
-// The node target serves the fixture through the --test-web-root knob, the rust target through --web-root.
+// The front door serves the fixture through --web-root (a release flag).
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';

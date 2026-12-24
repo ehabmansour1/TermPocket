@@ -234,11 +234,6 @@ impl Helper {
         })
     }
 
-    /// Called whenever `status()` may have changed (the door re-sends its `door` line).
-    pub(crate) fn set_hook(&self, hook: Option<Hook>) {
-        *lock(&self.hook) = hook;
-    }
-
     fn changed(&self) {
         let hook = lock(&self.hook).clone();
         if let Some(hook) = hook {

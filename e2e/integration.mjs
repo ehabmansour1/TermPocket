@@ -15,8 +15,8 @@
 //            --shadow-code (always start VS Code from a hard-linked shadow, see prepareCodeExe())
 //
 // The agent is the app's front door, launched through agent/test/conformance/target.mjs (m67 §11.3) with the
-// conformance environment: TERMPOCKET_TEST_ENGINE=node|rust, TERMPOCKET_TEST_SVC_BIN (node: tp-door or tp-svc),
-// TERMPOCKET_TEST_ENGINE_BIN / _ENGINE_ARGS (rust), TERMPOCKET_TEST_PTYD_BIN (terminals). The run waits for the
+// conformance environment: TERMPOCKET_TEST_ENGINE_BIN / _ENGINE_ARGS (tp-door --serve, one process),
+// TERMPOCKET_TEST_PTYD_BIN (terminals). The run waits for the
 // managed `ready` line. Steps that need the windows helper (screen, input, clipboard) are skipped on macOS (D14).
 //
 // Artefacts (small only): e2e/artifacts/{agent.log, vscode-main.log, results.json, pwa-*.jpg, …}.
@@ -461,13 +461,12 @@ function writeWorkspace() {
 // ------------------------------------------------------------------------------------------------
 
 // The front door is launched through the conformance harness (agent/test/conformance/target.mjs, m67 §11.3):
-// TERMPOCKET_TEST_ENGINE=node (default): the services binary (TERMPOCKET_TEST_SVC_BIN, tp-door or tp-svc) +
-// `node agent/src/index.js --managed --test`; =rust: TERMPOCKET_TEST_ENGINE_BIN (+ TERMPOCKET_TEST_ENGINE_ARGS).
-// TERMPOCKET_TEST_PTYD_BIN is the terminal host. start() waits for the managed `ready` line. Every process
-// runs with TERMPOCKET_DRYRUN_INPUT=1 in this run's temp folders, on its own pipes.
+// TERMPOCKET_TEST_ENGINE_BIN (+ TERMPOCKET_TEST_ENGINE_ARGS), one process (the Node engine left in m67 WP7
+// Phase C). TERMPOCKET_TEST_PTYD_BIN is the terminal host. start() waits for the managed `ready` line. The
+// process runs with TERMPOCKET_DRYRUN_INPUT=1 in this run's temp folders, on its own pipes.
 
 let agent = null;
-/** Everything the front door's processes wrote so far ("[engine] …", "[tp-door] …"). */
+/** Everything the front door wrote so far ("[engine] …"). */
 const agentOutput = () => (agent ? agent.output : '');
 
 async function startAgent() {
@@ -1563,7 +1562,7 @@ async function main() {
       const cfg = JSON.parse(fs.readFileSync(path.join(HOME_DIR, 'config.json'), 'utf8'));
       assert(typeof cfg.token === 'string' && cfg.token.length >= 43, 'token');
       assert(ready && ready.port === PORT && typeof ready.version === 'string' && ready.machineId === cfg.machineId, `ready line ${JSON.stringify(ready)}`);
-      return `pid ${agent.pid} (${agent.single ? 'rust' : 'node'} target), ready ${ready.version} on port ${ready.port}`;
+      return `pid ${agent.pid} (rust front door), ready ${ready.version} on port ${ready.port}`;
     });
     if (!agent || !agent.running) throw new Error('agent did not start');
     const token = JSON.parse(fs.readFileSync(path.join(HOME_DIR, 'config.json'), 'utf8')).token;

@@ -1,7 +1,7 @@
 {
   "name": "termpocket-agent",
   "version": "1.0.0",
-  "description": "TermPocket PC agent: durable terminals, VS Code bridge, screen, input and system control for the TermPocket phone/laptop app.",
+  "description": "TermPocket test tooling: the conformance suite, unit tests and the web app's vendored libraries (xterm.js, Monaco).",
   "license": "MIT",
   "author": "Ehab Mansour",
   "repository": {
@@ -15,15 +15,10 @@
   },
   "private": true,
   "type": "module",
-  "main": "src/index.js",
-  "bin": {
-    "termpocket-agent": "src/index.js"
-  },
   "engines": {
     "node": ">=20"
   },
   "scripts": {
-    "start": "node src/index.js",
     "vendor": "node scripts/vendor.js",
     "postinstall": "node scripts/vendor.js",
     "test": "node --test test/*.test.mjs",
@@ -33,7 +28,6 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "monaco-editor": "0.57.0",
-    "qrcode-terminal": "^0.12.0",
     "ws": "^8.23.0"
   },
   "devDependencies": {

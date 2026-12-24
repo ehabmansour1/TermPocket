@@ -1,9 +1,9 @@
 // Conformance 45: Get over the live path between two PCs, without a relay (m4-spec §14.4). Two full stacks
-// (engine + tp-svc, temp homes and data folders, port 0, unique pipes) with the same sync key in a
+// (the front door, temp homes and data folders, port 0, unique pipes) with the same sync key in a
 // --sync-key-file (never the keychain), and a third one without a key. A temp bare repository is cloned into
 // A.work and B.work (same root commit, so the same root tag). The test plays the part of B's engine: it asks
 // A for `sync.export` with B's tags and hands the pages to B's `sync.import`. Then merge, conflict markers,
-// Undo get, a stale `expect` and a workspace on a subfolder. Skipped without TERMPOCKET_TEST_SVC_BIN or git.
+// Undo get, a stale `expect` and a workspace on a subfolder. Skipped without TERMPOCKET_TEST_ENGINE_BIN or git.
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';

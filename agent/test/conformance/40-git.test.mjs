@@ -177,7 +177,7 @@ describe('40 git', { skip }, () => {
     await rejectsWith(a.call('git.init', { ws: info.ws }), 'E_EXISTS', /already a Git repository/);
   });
 
-  // Local only: conformance never calls git.github.* (no GitHub, no keychain in tp-svc).
+  // Local only: conformance never calls git.github.* (no GitHub, no keychain in the front door).
   test('createRepo: a new folder with its first commit, opened as a workspace; E_EXISTS, E_BADPARAM', async () => {
     const parent = path.join(stack.work, 'new-repos');
     fs.mkdirSync(parent, { recursive: true });

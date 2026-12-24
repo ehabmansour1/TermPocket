@@ -1,8 +1,8 @@
-//! tp-door: the engine parts that move from Node to Rust (m67), running in-process in the app
-//! host on their own tokio runtime. M6a: the relay client and its data sockets, the Upload/Get
-//! transport, relay admin, and the door pipe that the Node engine (still the front door) reaches
-//! them through. M6b: the windows helper supervisor and the system, screen and input methods.
-//! M7: the front door (HTTP, WebSocket, auth, devices, pairing, monitor) replaces Node.
+//! tp-door: the engine (m67), ported from Node to Rust, running in-process in the app host on its
+//! own tokio runtime. M6a: the relay client and its data sockets, the Upload/Get transport, relay
+//! admin. M6b: the windows helper supervisor and the system, screen and input methods. M7: the
+//! front door (HTTP, WebSocket, auth, devices, pairing, monitor); since WP7 Phase C it is the
+//! only mode (Node, its door pipe and the Proxy mode are gone).
 
 #![cfg_attr(
     not(test),
@@ -11,7 +11,6 @@
 
 mod demo;
 mod door;
-mod doorpipe;
 mod helper;
 #[cfg(windows)]
 mod helperjob;
@@ -26,7 +25,6 @@ mod power;
 mod relay;
 mod relayadmin;
 mod relaycfg;
-mod relaysplice;
 mod screen;
 mod syncnet;
 mod syncreq;
@@ -66,7 +64,7 @@ mod vscodehub;
 
 #[cfg(feature = "test-knobs")]
 pub use crate::door::Knobs;
-pub use crate::door::{start, Door, DoorConfig, DoorMode, LineFn, LogFn};
+pub use crate::door::{start, Door, DoorConfig, LineFn, LogFn};
 /// `tp-door --as-fake-helper`: the scripted windows helper of the tests (test-knobs only).
 #[cfg(feature = "test-knobs")]
 pub use crate::helper::run_fake_helper;

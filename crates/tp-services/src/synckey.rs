@@ -12,8 +12,7 @@ use base64::Engine as _;
 use hkdf::Hkdf;
 use sha2::Sha256;
 
-use crate::auth::hmac_sha256;
-use crate::util::{display, hex, random_bytes, sha256};
+use crate::util::{display, hex, hmac_sha256, random_bytes, sha256};
 
 /// The m3 code alphabet (no I, L, O, U).
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";

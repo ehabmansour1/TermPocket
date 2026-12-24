@@ -100,6 +100,18 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
   the matching app in `relay/web/`); [docs/relay.md](docs/relay.md) has the server download it directly,
   with no upload from home.
 
+### Removed
+
+- **The Node engine and what only served it** (M7 phase C). This branch no longer has the Node agent
+  (`agent/src`, and its dashboard copy in `agent/monitor`), `tp-svc` and the services pipe, or `tp-door`'s
+  Proxy mode (`--pipe`: the door behind a Node engine). The conformance suite checks the app's own front
+  door only (the `node` target and its CI cells are gone; `tp-door --launch-probe` replaces `tp-svc`'s
+  Task Scheduler probe), the Windows helper's files moved to `crates/tp-door/helper/`, and `agent/` keeps
+  only the tests, the demo desktop and the vendoring of xterm.js and Monaco (`qrcode-terminal` and the
+  `termpocket-agent` command are gone). **Nothing changes for installed apps:** since M7 they ran none of
+  it. The standalone 1.x agent (Node, the PowerShell install, the zip and scoop) continues on the
+  `release/1.x` branch (`v1.*` tags); desktop releases are not tagged `v1.*` from this branch.
+
 ### Fixed
 
 - **A terminal opened just before the PC lost power (or the terminal host was killed) is no longer lost.**

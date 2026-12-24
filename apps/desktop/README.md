@@ -258,7 +258,7 @@ runs from (`host.log`: `runtime: kept engine-<version> (a terminal host still ru
 ```
 TermPocket(.exe)                       the host: tray, autostart, windows, the front door's supervisor
  ├─ file services (crates/tp-services, in-process, threads "tp-svc")
- ├─ the front door (crates/tp-door in Serve mode, in-process, its own runtime, threads "tp-door…"):
+ ├─ the front door (crates/tp-door, in-process, its own runtime, threads "tp-door…"):
  │    127.0.0.1:<port> (8765): the phone app from <install>/web, /ws, /vscode, /pair, /healthz,
  │    /status, /monitor; devices and pairing; the relay client and the Upload/Get transport;
  │    the windows helper (powershell -File <install>/helper/winhelper.ps1)
@@ -266,8 +266,9 @@ TermPocket(.exe)                       the host: tray, autostart, windows, the f
  └─ terminal host (termpocket-ptyd): its own process, outlives the front door and the app
 ```
 
-From M7 no Node runs: the front door is the Rust port of the agent (`agent/`), checked against it by
-the conformance suite, and serves the same port, token, devices, relay and sync files. The host
+From M7 no Node runs: the front door is the Rust port of the 1.x Node agent (which left this branch
+in M7 phase C; the conformance suite in `agent/test/conformance` now checks the front door on its
+own), and serves the same port, token, devices, relay and sync files. The host
 (`src/frontdoor.rs`) starts it after the terminal host and reads its status lines (PROTOCOL.md §10.3:
 `ready`, `pair`, `relay`, `tailscale`, `pair.request`, `fatal`, …) through a callback; the tray, the
 Welcome page and `host_status` show them (`src/hoststatus.rs`). The front door reaches the file
@@ -304,7 +305,6 @@ apps/desktop/
     engine-manifest.mjs     MANIFEST.sha256 (written by stage-ptyd, checked by smoke-ptyd)
     smoke-door.mjs          black-box test of the built app's front door (its `engine` subcommand; CI)
     smoke-ptyd.mjs          black-box test of the staged terminal host (CI)
-    smoke-engine.mjs        the M6 Node engine's smoke test, no longer run for the app
   dist/                     the staged frontend (generated, git-ignored)
   resources/web/            the phone app the front door serves (generated, git-ignored), installed as web/
   resources/helper/         the windows helper (winhelper.ps1 + winhelper.cs; README.txt on macOS), installed as helper/

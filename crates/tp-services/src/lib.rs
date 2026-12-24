@@ -1,14 +1,10 @@
 //! TermPocket file services: workspaces, files, search, git, shared state and unsaved buffers.
 //!
-//! The desktop host runs them in-process ([`start`]) and hands the pipe name and secret to the
-//! engine ([`Services::handoff_line`]), which forwards its clients' `fs.*`, `git.*`,
-//! `workspace.*`, `state.*`, `buffer.*`, `sync.*` and `pty.*` calls over that pipe. The terminals
-//! run in termpocket-ptyd (or, as a fallback, the engine's Node host); the services find or start
-//! it ([`Services::set_ptyd`]) and serve the engine's `pty.*` calls. `tp-svc` runs them alone,
-//! for the conformance suite.
-//!
-//! From M6 the app host does not bind the pipe ([`Config::bind_pipe`] false): its door
-//! (tp-door) attaches in-process links ([`Services::attach_local`]) and serves the engine itself.
+//! The desktop host runs them in-process ([`start`]). Its front door (tp-door) attaches
+//! in-process links ([`Services::attach_local`]) and forwards its clients' `fs.*`, `git.*`,
+//! `workspace.*`, `state.*`, `buffer.*`, `sync.*` and `pty.*` calls over them. The terminals run
+//! in termpocket-ptyd; the services find or start it ([`Services::set_ptyd`]) and serve the
+//! `pty.*` calls. The `tp-door` binary runs them without the app, for the conformance suite.
 
 #![cfg_attr(
     not(test),
@@ -16,7 +12,6 @@
 )]
 
 mod applylog;
-mod auth;
 mod buffer;
 mod error;
 mod fs;
@@ -30,7 +25,6 @@ mod gitparse;
 mod link;
 mod params;
 mod pathsafe;
-mod pipe;
 mod ptyhost;
 mod ptylaunch;
 mod ptylinks;
@@ -66,10 +60,9 @@ use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 
 use crate::pathsafe::{resolve, Access};
-use crate::svccore::{spawn_tick, to_line, Core};
+use crate::svccore::{spawn_tick, Core};
 use crate::util::{lock, str_of};
 
-pub use crate::auth::default_pipe_name;
 pub use crate::link::{LinkOptions, LinkSender, LocalLink};
 pub use crate::ptyhost::{EndCfg, PtyStatus, PtydConfig};
 pub use crate::svccore::LogFn;
@@ -94,11 +87,6 @@ pub struct Config {
     pub config_dir: PathBuf,
     /// `<data>/workspaces/…` is created under it.
     pub data_dir: PathBuf,
-    /// The pipe name; `None` → the default one for this user and config folder.
-    pub pipe: Option<String>,
-    /// Bind the pipe and accept engines on it (`tp-svc`: true). The app host (M6) passes false:
-    /// its door binds the engine's pipe and attaches in-process links instead.
-    pub bind_pipe: bool,
     pub version: String,
     /// Where log lines go; `None` → stderr.
     pub log: Option<LogFn>,
@@ -113,10 +101,6 @@ pub struct Services {
 struct Inner {
     core: Arc<Core>,
     rt: Mutex<Option<Runtime>>,
-    pipe: String,
-    /// The pipe is bound (`Config::bind_pipe`).
-    bound: bool,
-    secret: String,
 }
 
 impl Drop for Inner {
@@ -126,9 +110,6 @@ impl Drop for Inner {
         if let Some(rt) = rt {
             self.core.stop();
             rt.shutdown_background();
-            if self.bound {
-                remove_socket(&self.pipe);
-            }
         }
     }
 }
@@ -141,21 +122,16 @@ pub struct OpenedFolder {
     pub root: PathBuf,
 }
 
-/// Creates the runtime (2 workers, threads "tp-svc"), binds the pipe (with `bind_pipe`), spawns
-/// the accept loop and the maintenance thread. Never blocks on the runtime (the host may be
-/// inside another one).
+/// Creates the runtime (2 workers, threads "tp-svc") and starts the maintenance thread and the
+/// automatic sync. Never blocks on the runtime (the host may be inside another one).
 pub fn start(cfg: Config) -> Result<Services, String> {
     let Config {
         config_dir,
         data_dir,
-        pipe,
-        bind_pipe,
         version,
         log,
     } = cfg;
-    let pipe = pipe.unwrap_or_else(|| auth::default_pipe_name(&config_dir));
     let log = log.unwrap_or_else(stderr_log);
-    let secret = auth::new_secret()?;
     let core = Arc::new(Core::new(config_dir, data_dir, version, log));
     let built = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -166,37 +142,14 @@ pub fn start(cfg: Config) -> Result<Services, String> {
         Ok(rt) => rt,
         Err(e) => return Err(format!("could not start the services runtime: {e}")),
     };
-    let listener = if bind_pipe {
-        let bound = {
-            let _entered = rt.enter();
-            pipe::bind(&pipe)
-        };
-        match bound {
-            Ok(listener) => Some(listener),
-            Err(e) => {
-                rt.shutdown_background();
-                return Err(e);
-            }
-        }
-    } else {
-        None
-    };
     if let Err(e) = spawn_tick(&core) {
         rt.shutdown_background();
         return Err(e);
     }
     syncauto::start(&core);
-    if let Some(listener) = listener {
-        let shared = Arc::new(secret.clone());
-        rt.spawn(pipe::accept_loop(Arc::clone(&core), listener, shared));
-        core.log(&format!("listening on {pipe}"));
-    }
     let inner = Inner {
         core,
         rt: Mutex::new(Some(rt)),
-        pipe,
-        bound: bind_pipe,
-        secret,
     };
     Ok(Services {
         inner: Arc::new(inner),
@@ -210,25 +163,9 @@ fn stderr_log() -> LogFn {
 }
 
 impl Services {
-    /// The pipe name (or socket path) the engine connects to.
-    pub fn pipe(&self) -> &str {
-        &self.inner.pipe
-    }
-
-    /// `{"t":"svc","pipe":…,"secret":…}\n`: contains the secret, so never log it. An error when
-    /// the pipe is not bound (`bind_pipe` false: the door hands its own pipe to the engine).
-    pub fn handoff_line(&self) -> Result<String, String> {
-        let inner = &self.inner;
-        if !inner.bound {
-            return Err("the services pipe is not bound (the door serves the engine)".to_string());
-        }
-        let frame = json!({"t": "svc", "pipe": inner.pipe, "secret": inner.secret});
-        to_line(&frame).ok_or_else(|| "could not encode the handoff line".to_string())
-    }
-
     /// An in-process engine link (M6, D5): the svc line protocol after `auth`, without a pipe.
-    /// Returns the link and the `ready` frame (as the pipe sends it). Dropping the link is a
-    /// pipe disconnect. An error once the services stopped.
+    /// Returns the link and its `ready` frame. Dropping the link is a disconnect. An error once
+    /// the services stopped.
     pub fn attach_local(&self, opts: LinkOptions) -> Result<(LocalLink, Value), String> {
         let handle = {
             let rt = lock(&self.inner.rt);
@@ -276,7 +213,7 @@ impl Services {
     }
 
     /// Where the GitHub token is kept (`git.github.setToken`): read on its first use, not now.
-    /// Without one (`tp-svc`), `setToken` gives E_GH_NOSTORE.
+    /// Without one (the `tp-door` binary), `setToken` gives E_GH_NOSTORE.
     pub fn set_secret_store(&self, store: Arc<dyn SecretStore>) {
         github::set_store(&self.inner.core, store);
     }
@@ -352,9 +289,6 @@ impl Services {
             watch::stop(&w);
         }
         rt.shutdown_background();
-        if self.inner.bound {
-            remove_socket(&self.inner.pipe);
-        }
         core.log("stopped");
     }
 }
@@ -366,7 +300,7 @@ pub fn end_all_terminals(cfg: &EndCfg) -> Result<String, String> {
     ptyhost::end_all(cfg)
 }
 
-/// `tp-svc --launch-probe`: starts `exe` the way the services start termpocket-ptyd (outside
+/// `tp-door --launch-probe`: starts `exe` the way the services start termpocket-ptyd (outside
 /// every job, §6.1), with its folders under `scratch` (never the real ones), and returns
 /// `{"inJob","method","pid"}`. The started process keeps running.
 pub fn launch_probe(exe: &Path, scratch: &Path) -> Result<Value, String> {
@@ -410,19 +344,10 @@ fn opened(info: &Value) -> OpenedFolder {
     }
 }
 
-/// The socket file goes with the services (a named pipe vanishes by itself).
-#[cfg(unix)]
-fn remove_socket(pipe: &str) {
-    let _ = std::fs::remove_file(pipe);
-}
-
-#[cfg(not(unix))]
-fn remove_socket(_pipe: &str) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::svccore::{test_pipe_name, TEST_MACHINE};
+    use crate::svccore::TEST_MACHINE;
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -437,8 +362,6 @@ mod tests {
         let cfg = Config {
             config_dir,
             data_dir: base.join("data"),
-            pipe: Some(test_pipe_name(name)),
-            bind_pipe: true,
             version: "0".to_string(),
             log: Some(log),
         };
@@ -482,24 +405,7 @@ mod tests {
     #[test]
     fn start_open_resolve_and_shutdown() {
         let (cfg, base) = config("lib-start");
-        let pipe = cfg.pipe.clone();
         let services = start(cfg).unwrap();
-        assert_eq!(Some(services.pipe().to_string()), pipe);
-        let line = services.handoff_line().unwrap();
-        assert!(line.ends_with('\n'));
-        let handoff: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(handoff["t"], "svc");
-        assert_eq!(handoff["pipe"], services.pipe());
-        assert_eq!(handoff["secret"].as_str().unwrap().len(), 43);
-        let again = Config {
-            config_dir: base.join("other"),
-            data_dir: base.join("other"),
-            pipe,
-            bind_pipe: true,
-            version: "0".to_string(),
-            log: None,
-        };
-        assert!(start(again).is_err());
         assert!(services.last_workspace().is_none());
         let proj = base.join("proj");
         std::fs::create_dir_all(proj.join("src")).unwrap();
@@ -545,18 +451,9 @@ mod tests {
     }
 
     #[test]
-    fn without_the_pipe_engines_attach_in_process() {
-        let (mut cfg, base) = config("lib-local");
-        cfg.bind_pipe = false;
-        let pipe = cfg.pipe.clone().unwrap();
+    fn engines_attach_in_process() {
+        let (cfg, base) = config("lib-local");
         let services = start(cfg).unwrap();
-        assert!(services.handoff_line().is_err());
-        // The name stays free for the door.
-        let (mut again, other_base) = config("lib-local-2");
-        again.pipe = Some(pipe);
-        let other = start(again).unwrap();
-        assert!(other.handoff_line().is_ok());
-        other.shutdown();
         let opts = LinkOptions { serves_net: false };
         let (mut link, ready) = services.attach_local(opts).unwrap();
         assert_eq!(ready["t"], "ready");
@@ -576,7 +473,6 @@ mod tests {
         assert!(services.attach_local(opts).is_err());
         drop(link);
         let _ = std::fs::remove_dir_all(&base);
-        let _ = std::fs::remove_dir_all(&other_base);
     }
 
     #[test]

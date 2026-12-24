@@ -26,7 +26,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 | **Relay key** (`RELAY_KEY`, only with the optional relay) | `relay/.env` on your server; `%APPDATA%\TermPocket\relay.json` on each PC that uses the relay; the answer to `relay.share` (this PC and paired computers only) | Registering as any PC on your relay (and so receiving the logins its devices send meanwhile) — not access to a PC |
 | **Terminal host secret** (32 random bytes, base64url; new on every start of the host) | termpocket-ptyd: `%LOCALAPPDATA%\TermPocketData\ptyd\ptyd-<version>.json`; the Node fallback host (and ptyd's pipe for old installs): `%APPDATA%\TermPocket\ptyhost.json`. Both readable only by your account (Windows: a protected ACL for you and SYSTEM; macOS: mode 0600) | Talking to the terminal host on its pipe: every terminal, its input and its output |
 | **Terminal history** (not a secret you choose, but it holds whatever your terminals printed: tokens, `.env` contents) | `%LOCALAPPDATA%\TermPocketData\sessions\` (macOS: `~/Library/Application Support/TermPocket/data/sessions/`), readable only by your account; excluded from Time Machine. Off with `"terminalHistoryOnDisk": false` in `config.json` | Reading the output of your terminals, also of ended ones |
-| **Services secret** (only the Node reference and the 0.8 app; 32 random bytes, base64url) | The desktop app from M7 has none: its front door calls the file services inside the same process. Where a services pipe exists (the Node agent behind `tp-svc` / `tp-door` in the tests, the 0.8 app): in memory only, handed to the engine on its stdin, new on every start, never on disk or in the environment | Talking to the file services (folders, files, git, unsaved buffers) on their pipe |
+| **Services secret** (only the 0.8 app; 32 random bytes, base64url) | The desktop app from M7 has none: its front door calls the file services inside the same process. In the 0.8 app (M6), which had a services pipe: in memory only, handed to the engine on its stdin, new on every start, never on disk or in the environment | Talking to the file services (folders, files, git, unsaved buffers) on their pipe |
 | **Sync key** (Upload/Get; 128 random bits, shown as a 28-character **sync code**) | The OS keychain of each of your computers (Windows Credential Manager, macOS login keychain) and the memory of the app's file services; you type it on your other computers. Never sent over the network, never given to a phone or the relay, never in a log or a plain file | Reading your uploads — together with a copy of the relay's Upload/Get data |
 | **Relay sync credential** (`s_…` id and secret, one per computer) | `%APPDATA%\TermPocket\sync.json` (mode 0600) on that computer, used only by the app's Upload/Get transport (part of its front door); on the relay only a hash | Storing and fetching **encrypted** objects and records on your relay as that computer, until it is removed — not reading them (that needs the sync key) |
 | **GitHub token** (optional; only when GitHub CLI is not signed in) | The OS keychain of the PC (Windows Credential Manager, macOS login keychain; user `github:token`) and the memory of the app's file services. Never returned by any method, never in a log, an error text, a command line, a file or `.git/config` | Creating repositories on your GitHub account and pushing to them (and whatever else that token's scopes allow on GitHub) |
@@ -138,7 +138,7 @@ the app's process).
   (`\\.\pipe\termpocket-ptyhost-<hash of your user name and config folder>`) and writes `ptyhost.json`.
 - **Local only, per user.** Every pipe gets an ACL for your account and SYSTEM only
   (`D:P(A;;GA;;;<your SID>)(A;;GA;;;SY)`), rejects remote clients and is created as the first instance of its
-  name. The same applies to the services pipe, where one exists (below).
+  name. The same applied to the 0.8 app's services pipe (below).
 - **Mutual proof, host first.** Client and host prove to each other that they know the secret (HMAC-SHA256
   challenge-response with labels of their own); the client checks the host's proof first, so an impostor on the
   pipe learns nothing. Before authentication a connection may send at most 4 KiB and must finish within 5 s.
@@ -158,10 +158,10 @@ In the desktop app, folders, files, git, editor state and unsaved buffers are se
 "file services", `crates/tp-services`). **From M7 the app's front door calls them inside the same process:**
 there is no services pipe, no pipe name another program could take, and no secret to hand over.
 
-The services pipe still exists where the file services and the front door are two processes: the Node agent
-behind `tp-svc` or `tp-door` in the tests, and the 0.8 app (M6), whose Node engine reached the app this way.
-It is `\\.\pipe\termpocket-svc-<hash of your user name and config folder>` on Windows, a socket
-`tp-svc-<hash>.sock` in your per-user `TMPDIR` on macOS:
+Up to the 0.8 app (M6) the file services and the front door were two processes: the app's Node engine reached
+the services over a services pipe, which M7 phase C removed from this repository (with `tp-svc`, the door's
+Proxy mode and the Node engine). For 0.8 installs it was `\\.\pipe\termpocket-svc-<hash of your user name
+and config folder>` on Windows, a socket `tp-svc-<hash>.sock` in your per-user `TMPDIR` on macOS:
 
 - **Local only.** The Windows pipe rejects remote clients and is created as the first instance of its name
   (if something else already holds the name, the services do not start rather than share it). The macOS
@@ -320,7 +320,7 @@ ciphertext.
   from M6, the whole front door from M7): the front door holds the relay key and `sync.json` (same format,
   same `0600` / user-only permissions, the same list of allowed requests), the file services still hold only
   the sync key and the files, and the two keep apart inside the process: neither part hands its secret to the
-  other. (In the Node agent the same split is between the agent and the services process.)
+  other. (In the 0.8 app the same split was between the Node engine and the services process.)
 - **Removing a computer** (Welcome › Upload/Get › Sync devices) revokes its relay credential at once. If it
   could have kept the sync code, also **Rotate sync key…**: it makes a new key, wipes the relay's Upload/Get
   data, and every other computer asks for the new sync code.

@@ -36,8 +36,7 @@ pub(crate) trait RelayHost: Send + Sync {
     fn http(&self) -> Result<reqwest::Client, String>;
     /// The `relay`-scoped logger.
     fn log(&self) -> Log;
-    /// M7: the device store (the door keeps devices.json); `None` in M6, where Node keeps it and
-    /// records the share itself.
+    /// M7: the device store (the door keeps devices.json); `None` records no share (the tests).
     fn devices(&self) -> Option<Arc<Devices>> {
         None
     }

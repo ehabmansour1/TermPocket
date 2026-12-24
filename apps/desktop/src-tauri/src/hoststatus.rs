@@ -1,7 +1,7 @@
 //! The host's view of its front door: the status model fed by the managed lines (PROTOCOL.md
 //! §10.3, m67 D10), the `host-status` payload the windows get, and the runtime copies of bundled
-//! programs. The kept half of engine.rs (m67 §2.7 M7; engine.rs, the Node supervisor, is no longer
-//! built and goes in Phase C).
+//! programs. The kept half of engine.rs (m67 §2.7 M7; engine.rs, the Node supervisor, went in WP7
+//! Phase C).
 //!
 //! - [`parse_line`] reads one managed line (`ready`, `pair`, `relay`, `tailscale`, `fatal`,
 //!   `pair.request`, `pair.done`, `device.connected`) into an [`EngineEvent`];

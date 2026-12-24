@@ -288,7 +288,7 @@ that the desktop app is the latest release. Details: [docs/user-guide.md](docs/u
 | Folder | What it is |
 |---|---|
 | `apps/desktop/` | The desktop app (Tauri): tray, autostart, the editor window, the front door's supervisor and the updater ([README](apps/desktop/README.md)) |
-| `agent/` | The standalone agent (Node.js) and the reference implementation the app's front door is tested against |
+| `agent/` | Test tooling (Node.js): the conformance suite that checks the app's front door, unit tests, the demo desktop and the vendoring of xterm.js / Monaco. The standalone Node agent stays on the `release/1.x` branch |
 | `crates/` | Rust: the front door (`tp-door`: the phone app, `/ws`, `/vscode`, pairing, relay, screen, input, system), the file / Git services (`tp-services`) and the terminal host (`termpocket-ptyd`) |
 | `web/` | The phone app and the editor's front end: vanilla JS, no build step, no CDN |
 | `vscode-extension/` | The optional VS Code extension, one connection per window |
@@ -376,7 +376,7 @@ Node.js 24, Rust stable and the platform build tools: see
 [apps/desktop/README.md](apps/desktop/README.md#local-development).
 
 ```powershell
-npm --prefix agent install;            npm --prefix agent test             # reference agent (node:test)
+npm --prefix agent install;            npm --prefix agent test             # unit tests (node:test)
 npm --prefix vscode-extension install; npm --prefix vscode-extension test  # extension against a VS Code mock
 node web\tools\check-refs.mjs --strict                                     # static check of the web app
 ```

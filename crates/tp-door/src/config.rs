@@ -790,7 +790,7 @@ mod tests {
         }
     }
 
-    /// agent/test/vectors/config.json (m67 §11.2; shared with core.test.mjs): every file the
+    /// agent/test/vectors/config.json (m67 §11.2): every file the
     /// user may have loads as config.js loads it, and is rewritten only when config.js would.
     #[test]
     fn the_shared_config_vectors() {

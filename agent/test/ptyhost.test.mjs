@@ -1,8 +1,9 @@
 // The Node PTY host (agent/test/legacy/ptyhost.js, PROTOCOL.md §7.1 "Terminal host pipe v1") and its client
 // (legacy/ptyhostClient.js). Since M5 the engine no longer uses them, and since M6b (m5 D3) they are no longer
 // shipped: the app's tp-services speaks this pipe only to termpocket-ptyd (which reproduces it). They stay in
-// agent/test/legacy/ as the v1 reference (conformance 71/72 and this file keep it honest). The engine side of
-// terminals is tested in ptyfacade.test.mjs and the stack in conformance/70-pty and 73-pty2.
+// agent/test/legacy/ as the v1 reference (conformance 71/72 and this file keep it honest). The front door's
+// side of terminals (crates/tp-door ptyfacade.rs) is tested in its Rust unit tests and the whole stack in
+// conformance/70-pty and 73-pty2; the hub's clipboard.info in conformance/16-vscode-hub.
 //
 // Every test uses its own temp config dir and a unique pipe name, so the user's real terminal host
 // (if one runs) is never contacted.
@@ -14,14 +15,10 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { WebSocket } from 'ws';
 
-import { createPtyFacade } from '../src/ptyFacade.js';
 import { createPtyCore } from './legacy/ptycore.js';
 import { startPtyHost, defaultPipeName, hostProof, clientProof } from './legacy/ptyhost.js';
 import { connectPtyHost, ensurePtyHost, shutdownPtyHost, readHostInfo, pidAlive, quoteWinArg } from './legacy/ptyhostClient.js';
-import { createVscodeHub } from '../src/vscodeHub.js';
-import { createAgentServer, createPhoneRegistry, VERSION, agentProof, extensionProof } from '../src/server.js';
 
 const quietLog = { info() {}, warn() {}, error() {}, debug() {} };
 const TEST_SHELL = process.platform === 'win32' ? 'cmd.exe' : 'sh';
@@ -405,113 +402,4 @@ describe('pty host', () => {
     const home = newHome();
     await assert.rejects(ensurePtyHost({ pipe: pipeName(), configDir: home, autoSpawn: false, startTimeoutMs: 300 }), (err) => err.code === 'ENOHOST');
   });
-});
-
-// ------------------------------------------------------------------------------------------------
-// Hub: clipboard.info for the extension's terminal snapshot (an engine without terminals is enough)
-// ------------------------------------------------------------------------------------------------
-
-class Peer {
-  constructor(ws) {
-    this.ws = ws;
-    this.nextId = 1;
-    this.pending = new Map();
-    this.events = [];
-    this.requestHandler = async () => null;
-    ws.on('message', (data) => {
-      const msg = JSON.parse(data.toString());
-      if (msg.t === 'res') {
-        const p = this.pending.get(msg.id);
-        if (p) {
-          this.pending.delete(msg.id);
-          msg.ok ? p.resolve(msg.r) : p.reject(new Error(msg.e));
-        }
-      } else if (msg.t === 'evt') this.events.push(msg);
-      else if (msg.t === 'req') {
-        this.events.push(msg);
-        Promise.resolve()
-          .then(() => this.requestHandler(msg.m, msg.p))
-          .then((r) => ws.send(JSON.stringify({ t: 'res', id: msg.id, ok: true, r })), (err) => ws.send(JSON.stringify({ t: 'res', id: msg.id, ok: false, e: err.message })));
-      }
-    });
-  }
-  static open(url) {
-    return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url);
-      const p = new Peer(ws);
-      ws.once('open', () => resolve(p));
-      ws.once('error', reject);
-    });
-  }
-  request(m, p) {
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ t: 'req', id, m, p }));
-    });
-  }
-  notify(ev, p) {
-    this.ws.send(JSON.stringify({ t: 'evt', ev, p }));
-  }
-  output(ev, id) {
-    return this.events.filter((e) => e.ev === ev && e.p.ptyId === id).map((e) => e.p.d).join('');
-  }
-  close() {
-    this.ws.close();
-  }
-}
-
-/** An engine without the app (D23): the hub with the terminals facade and no services pipe. */
-async function startAgent(home) {
-  const config = { token: 'tok-0123456789abcdef0123456789abcdef', port: 0, host: '127.0.0.1' };
-  Object.defineProperty(config, 'configDir', { value: home, enumerable: false });
-  const registry = createPhoneRegistry();
-  const pty = createPtyFacade({ svc: null, registry, log: quietLog });
-  const hub = createVscodeHub({ log: quietLog, registry, pty, version: VERSION, callTimeoutMs: 2000 });
-  const server = createAgentServer({ config, log: quietLog, registry, handlerSets: [pty, hub], webRoot: tmp, authTimeoutMs: 2000 });
-  const { port } = await server.listen(0, '127.0.0.1');
-  return {
-    config,
-    pty,
-    hub,
-    url: `ws://127.0.0.1:${port}/vscode`,
-    async stop() {
-      await server.close();
-      await hub.dispose();
-      await pty.dispose();
-    },
-  };
-}
-
-async function extensionHello(agent, windowId) {
-  const ext = await Peer.open(agent.url);
-  const cn = crypto.randomBytes(32).toString('base64url');
-  const ch = await ext.request('hello.challenge', { nonce: cn });
-  assert.equal(ch.proof, agentProof(agent.config.token, cn, ch.nonce));
-  await ext.request('hello', { proof: extensionProof(agent.config.token, cn, ch.nonce), windowId, name: 'w', folders: [], vscodeVersion: '1', pid: 1 });
-  return ext;
-}
-
-test('hub: clipboard.info tells the extension whether a text-only restore is faithful (never the text)', async () => {
-  const agent = await startAgent(newHome());
-  try {
-    const ext = await extensionHello(agent, 'win-C');
-    await assert.rejects(ext.request('clipboard.info', {}), /clipboard not available/);
-    let formats = ['UnicodeText', 'Text', 'Locale', 'OEMText'];
-    agent.hub.setClipboardFormats(async () => ({ formats, text: 'SECRET-CLIP' }));
-    assert.deepEqual(await ext.request('clipboard.info', {}), { formats, restorable: true });
-    formats = ['Bitmap', 'DeviceIndependentBitmap'];
-    assert.equal((await ext.request('clipboard.info', {})).restorable, false, 'an image');
-    formats = ['FileDrop', 'Shell IDList Array'];
-    assert.equal((await ext.request('clipboard.info', {})).restorable, false, 'copied files');
-    formats = ['HTML Format', 'UnicodeText', 'Text'];
-    const r = await ext.request('clipboard.info', {});
-    assert.equal(r.restorable, false, 'rich text');
-    assert.ok(!JSON.stringify(r).includes('SECRET-CLIP'), 'the text never leaves the agent');
-    formats = [];
-    assert.equal((await ext.request('clipboard.info', {})).restorable, true, 'empty clipboard');
-    ext.close();
-  } finally {
-    await agent.stop();
-  }
 });

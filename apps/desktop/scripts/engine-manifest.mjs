@@ -1,7 +1,7 @@
 // MANIFEST.sha256 of a bundled runtime folder: since M7 only the terminal host (apps/desktop/resources/ptyd/:
 // stage-ptyd.mjs writes it, smoke-ptyd.mjs checks it). Until M7 also the Node engine (resources/engine/,
-// gone; smoke-engine.mjs, kept until the deletion PR, still reads that layout). stage-resources.mjs uses
-// listFiles for its size log. The file keeps its name until the M7.1 tidy-up (m67-spec §9.2, §14).
+// gone, and its smoke test with it in m67 WP7 phase C). stage-resources.mjs uses listFiles for its size
+// log. The file keeps its name until the M7.1 tidy-up (m67-spec §9.2, §14).
 //
 // Format: one line per file, "<sha256 hex>  <relative path>\n", paths with forward slashes, sorted
 // by plain code-unit order, every file except MANIFEST.sha256 itself. The host compares the file

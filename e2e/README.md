@@ -17,6 +17,11 @@ The scripts start everything they need in a temporary folder and stop it again. 
 `TERMPOCKET_DRYRUN_INPUT=1`, so mouse, keyboard, power, process-kill, clipboard-write and open
 requests are only logged (`[dryrun] …`) and never act on your desktop.
 
+"The agent" is the app's front door, `tp-door --serve` (the Node agent was removed in m67 WP7 phase C).
+Every suite needs the built binaries: `TERMPOCKET_TEST_ENGINE_BIN` (`cargo build -p tp-door --bin tp-door
+--features tp-door/test-knobs`) and, for terminals, `TERMPOCKET_TEST_PTYD_BIN` (`cargo build -p
+termpocket-ptyd`). They are launched through `agent/test/conformance/lib.mjs` (`ManagedAgent`).
+
 ## Rules for every suite
 
 - **Temporary agent only:** each suite runs its own agent with a temporary `TERMPOCKET_HOME` (own token,

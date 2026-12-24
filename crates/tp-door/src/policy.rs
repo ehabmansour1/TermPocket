@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(url_hostname("not a url"), "");
     }
 
-    /// agent/test/vectors/host-policy.json (m67 §11.2; shared with core.test.mjs); `peers` is
+    /// agent/test/vectors/host-policy.json (m67 §11.2); `peers` is
     /// checked in peer.rs.
     #[test]
     fn the_shared_host_policy_vectors() {

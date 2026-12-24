@@ -3,9 +3,9 @@
 // §5.2 terminals.snapshot, §5.2.1 attach `snapshot`, §5.3 mirror.rebind). Protocol level only: no browser.
 //
 // Everything runs on this machine, localhost only:
-//   * the app's terminal stack the way the app wires it (M5): tp-svc with termpocket-ptyd and the engine
-//     (--managed) on 127.0.0.1:<free port>, in a temp TERMPOCKET_HOME and data folder, TERMPOCKET_DRYRUN_INPUT=1,
-//     pipes of their own (never the user's real terminal host). Needs TERMPOCKET_TEST_SVC_BIN and
+//   * the app's terminal stack the way the app wires it: the front door (tp-door --serve, --managed) with
+//     termpocket-ptyd on 127.0.0.1:<free port>, in a temp TERMPOCKET_HOME and data folder, TERMPOCKET_DRYRUN_INPUT=1,
+//     pipes of their own (never the user's real terminal host). Needs TERMPOCKET_TEST_ENGINE_BIN and
 //     TERMPOCKET_TEST_PTYD_BIN (built binaries; see agent/test/conformance/lib.mjs ManagedAgent);
 //   * ONE isolated VS Code (temp --user-data-dir / --extensions-dir / USERPROFILE, the extension from
 //     ../vscode-extension), its windows kept off-screen and un-activated by the harness.
@@ -16,7 +16,7 @@
 //      anyone attached: terminals.attach carries a `snapshot` with that output (capturing:false), and
 //      terminals.snapshot works on its own; the clipboard text is the same afterwards;
 //   3. an ordinary PowerShell terminal: output from before the attach is in snapshot / buffer;
-//   4. a mirrored terminal survives an engine restart (tp-svc and ptyd keep running): same id, same ptyd pid,
+//   4. a mirrored terminal survives a front door restart (ptyd keeps running): same id, same ptyd pid,
 //      scrollback kept, input works, and the VS Code window re-binds it (mirror.rebind) so its terminal shows
 //      old + new output.
 //
@@ -110,7 +110,7 @@ async function main() {
   console.log(`TermPocket durable-terminals e2e — port ${PORT}, temp ${dirs.tmpRoot}`);
   writeWorkspace(dirs);
 
-  await step('start tp-svc + ptyd + engine (temp TERMPOCKET_HOME and data, own pipes, dry-run input) → ptyd', async () => {
+  await step('start the front door + ptyd (temp TERMPOCKET_HOME and data, own pipes, dry-run input) → ptyd', async () => {
     const pid = await agent.start();
     await waitFor(async () => {
       const st = await status();
@@ -210,7 +210,7 @@ async function main() {
   });
 
   if (ok) {
-    await step('engine restart (tp-svc and ptyd kept): same session id, ptyd pid, scrollback; input works', async () => {
+    await step('front door restart (ptyd kept): same session id, ptyd pid, scrollback; input works', async () => {
       client.close();
       const stopped = await agent.stop({ keepTerminals: true });
       assert(isAlive(hostPid), 'ptyd survived the engine');
@@ -277,7 +277,7 @@ async function teardown() {
   }
   const hostPid = agent.ptydPid();
   if (client) client.close();
-  await step('stop the engine and tp-svc, shut its ptyd down', async () => {
+  await step('stop the front door, shut its ptyd down', async () => {
     const note = await agent.stop();
     if (hostPid) await waitFor(() => !isAlive(hostPid), { timeout: 10000, what: 'ptyd exit' });
     return note;

@@ -68,7 +68,7 @@ pub(crate) fn launch_detached(
     Err(why.to_string())
 }
 
-/// A plain child process (tp-svc with `TERMPOCKET_PTYD_SPAWN=child`: the tests clean up after
+/// A plain child process (tp-door with `TERMPOCKET_PTYD_SPAWN=child`: the tests clean up after
 /// themselves). Never used by the app.
 pub(crate) fn launch_child(exe: &Path, args: &[String], cwd: &Path) -> Result<Launched, String> {
     let mut cmd = Command::new(exe);

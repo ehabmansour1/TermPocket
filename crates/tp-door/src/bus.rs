@@ -1,8 +1,8 @@
 //! The bus to tp-services (m67 §6.12; svcClient.js): one in-process link (`serves_net: false`;
-//! the door link keeps the `net` requests) used as Node's svcClient used the svc pipe. Calls carry
-//! the caller (`client`), have per-client caps (16, plus 256 for the terminal input methods) and
-//! `timeoutFor` deadlines; events go to the listed clients or to everyone (the pty facade's tap
-//! first); `features` lines become `features.changed`.
+//! the door link keeps the `net` requests) used as the Node engine's svcClient used its pipe.
+//! Calls carry the caller (`client`), have per-client caps (16, plus 256 for the terminal input
+//! methods) and `timeoutFor` deadlines; events go to the listed clients or to everyone (the pty
+//! facade's tap first); `features` lines become `features.changed`.
 //!
 //! Ordering (m5 D21): the reader task handles the link's lines strictly in order and a call's
 //! completion (the `/ws` reply frame of a forwarded call) runs inside the step that handles its

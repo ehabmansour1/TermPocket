@@ -1,8 +1,8 @@
 // Conformance 84 (M7, m67-spec §11.4): the local monitor of the front door, black-box — /status (shape, no-store,
 // no secret), the loopback-only rules (no proxy header at all, a loopback Host, a same-origin Origin), 405s,
 // /monitor (CSP and CORP), the self-test (one shared run, the public steps through a recording stand-in for the
-// public endpoint with ?m=), and the byte equality of the dashboard files in agent/monitor with
-// crates/tp-door/assets/monitor while both exist.
+// public endpoint with ?m=). The dashboard files served are compared with crates/tp-door/assets/monitor (the
+// Node engine's copy in agent/monitor left in m67 WP7 Phase C).
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,7 +15,6 @@ import { authPeer, closeAll, delay, httpReq, localPeer, MACHINE_ID, pairDevice, 
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..', '..');
-const NODE_MONITOR = path.join(REPO, 'agent', 'monitor');
 const DOOR_MONITOR = path.join(REPO, 'crates', 'tp-door', 'assets', 'monitor');
 const MONITOR_CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; " +
@@ -265,7 +264,7 @@ describe('84 local monitor', { skip: SKIP }, () => {
       assert.equal(r.headers['cross-origin-resource-policy'], 'same-origin', `${url}: CORP`);
       assert.equal(Number(r.headers['content-length']), r.buf.length, `${url}: Content-Length`);
       assertBase(r.headers, url);
-      assert.ok(lf(r.buf).equals(lf(fs.readFileSync(path.join(NODE_MONITOR, file)))), `${url}: the dashboard file ${file}`);
+      assert.ok(lf(r.buf).equals(lf(fs.readFileSync(path.join(DOOR_MONITOR, file)))), `${url}: the dashboard file ${file}`);
       const head = await httpReq(port, url, { method: 'HEAD' });
       assert.equal(head.status, 200);
       assert.equal(head.body, '');
@@ -328,20 +327,5 @@ describe('84 local monitor: no public URL', { skip: SKIP }, () => {
       assert.equal(JSON.parse((await httpReq(stack.port, '/status')).body).publicUrl, null);
     }
     await stack.close();
-  });
-});
-
-describe('84 dashboard files: agent/monitor and crates/tp-door/assets/monitor', () => {
-  test('byte-equal (line endings aside) while both exist', (t) => {
-    const names = fs.readdirSync(NODE_MONITOR).sort();
-    assert.deepEqual(names, ['icon.svg', 'index.html', 'monitor.css', 'monitor.js']);
-    if (!fs.existsSync(DOOR_MONITOR)) {
-      t.diagnostic('crates/tp-door/assets/monitor does not exist yet');
-      return;
-    }
-    assert.deepEqual(fs.readdirSync(DOOR_MONITOR).sort(), names);
-    for (const f of names) {
-      assert.ok(lf(fs.readFileSync(path.join(NODE_MONITOR, f))).equals(lf(fs.readFileSync(path.join(DOOR_MONITOR, f)))), `${f} differs`);
-    }
   });
 });

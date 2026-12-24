@@ -473,16 +473,6 @@ pub fn test_core(name: &str) -> (Arc<Core>, PathBuf) {
     (Arc::new(core), base)
 }
 
-/// A pipe name for tests (never the real one): `termpocket-svc-test-<pid>-<tag>`.
-#[cfg(test)]
-pub fn test_pipe_name(tag: &str) -> String {
-    let pid = std::process::id();
-    if cfg!(windows) {
-        return format!(r"\\.\pipe\termpocket-svc-test-{pid}-{tag}");
-    }
-    format!("/tmp/termpocket-svc-test-{pid}-{tag}.sock")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

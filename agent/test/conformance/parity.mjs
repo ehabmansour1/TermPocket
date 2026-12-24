@@ -1,16 +1,19 @@
 // conformance-parity (m67-spec §11.3, §12.1): every test id ran in every cell, nothing failed, skips on the new
-// target ⊆ node-only.json, every part-owning file asserted its owner on the door cells, and no test file has a
-// silent `process.platform` early return. Usage: node parity.mjs <dir with conf-<target>-<os>.xml and
-// owners-<target>-<os>.txt> [newTarget=door]
+// target ⊆ node-only.json (or a platform skip, below), every part-owning file asserted its owner on the new
+// target's cells, and no test file has a silent `process.platform` early return. Usage: node parity.mjs <dir with
+// conf-<target>-<os>.xml and owners-<target>-<os>.txt> [newTarget=rust]
 //   M6 matrix [svc, door]: `node parity.mjs conf-results door`
 //   M7 matrix [node, rust] (WP7): `node parity.mjs conf-results rust` (the rust front door owns every part:
 //   requireOwner writes "door" as the owner, accepted for the new target as well as its own name).
+//   Phase C matrix [rust] (m67 WP7, the deletion PR): `node parity.mjs conf-results rust`. With one target there
+//   is no other target on the same OS to share a platform skip with, so a skip also counts as a platform skip
+//   when the same test passed in a cell of the same target on another OS ("macOS only", "no SIGTERM on Windows").
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const [dir = '.', newTarget = 'door'] = process.argv.slice(2);
+const [dir = '.', newTarget = 'rust'] = process.argv.slice(2);
 const nodeOnly = JSON.parse(fs.readFileSync(path.join(HERE, 'node-only.json'), 'utf8'));
 const OWNING = { '82-relay-client.test.mjs': 'relay', '88-syncnet.test.mjs': 'relay', '95-handover.test.mjs': 'relay', '86-screen-system.test.mjs': 'helper' };
 const problems = [];
@@ -51,11 +54,14 @@ for (const n of names) {
   // A skip the other targets on the same OS share (a platform skip such as "macOS only") is not a gap.
   const sameOs = names.filter((x) => x !== n && cells[x].os === os);
   const sharedSkip = (id) => sameOs.length > 0 && sameOs.every((x) => cells[x].tests.get(id) === 'skip');
+  // A skip that passed on another OS of the same target (one target since Phase C) is a platform skip, not a gap.
+  const otherOs = names.filter((x) => x !== n && cells[x].target === target && cells[x].os !== os);
+  const platformSkip = (id) => otherOs.some((x) => cells[x].tests.get(id) === 'pass');
   for (const id of ids) if (!tests.has(id)) problems.push(`${n}: ${id} did not run`);
   for (const [id, r] of tests) {
     if (r === 'fail') problems.push(`${n}: ${id} failed`);
     const [file, name] = [id.split('::')[0], id.split('::').slice(1).join('::')];
-    if (r === 'skip' && target === newTarget && !listed(file, name) && !sharedSkip(id)) problems.push(`${n}: ${id} skipped (not in node-only.json)`);
+    if (r === 'skip' && target === newTarget && !listed(file, name) && !sharedSkip(id) && !platformSkip(id)) problems.push(`${n}: ${id} skipped (not in node-only.json)`);
   }
   if (target === newTarget) {
     const ownersFile = path.join(dir, n.replace(/^conf-/, 'owners-').replace(/\.xml$/, '.txt'));

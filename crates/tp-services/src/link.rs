@@ -1,10 +1,9 @@
-//! One engine link: the svc line protocol after `auth` (PROTOCOL.md §10.12), whatever carries it.
+//! One engine link: the svc line protocol after `auth` (PROTOCOL.md §10.12), in-process.
 //!
-//! The pipe (pipe.rs) runs the handshake and feeds the lines of a named pipe or socket in here; a
-//! [`LocalLink`] (the app host's door, M6) feeds them in-process, without a pipe, handshake or
-//! secret. Both dispatch every engine line the same way: calls, `client.closed`, `engine`,
-//! `pty.mirror`, `net.res`, `sync.net`, `sync.push`; both get the services' lines (`t:"res"`,
-//! `t:"evt"`, `t:"net"`, `t:"features"`) through the link's channel, in emission order.
+//! A [`LocalLink`] (the front door's, tp-door) feeds the engine's lines in here without a pipe,
+//! handshake or secret: calls, `client.closed`, `engine`, `pty.mirror`, `net.res`, `sync.net`,
+//! `sync.push`. It gets the services' lines (`t:"res"`, `t:"evt"`, `t:"net"`, `t:"features"`)
+//! through the link's channel, in emission order.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -49,8 +48,8 @@ type ClientCalls = HashMap<String, (usize, bool)>;
 /// How a link is used.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LinkOptions {
-    /// The services' `{"t":"net"}` requests (Upload/Get, M4) go to this link. Pipe links: true
-    /// (as before M6); the door's own link: true; the links it proxies for Node: false.
+    /// The services' `{"t":"net"}` requests (Upload/Get, M4) go to this link: the door's own
+    /// link true, its bus link false.
     pub serves_net: bool,
 }
 
@@ -66,20 +65,15 @@ pub(crate) struct LinkCtx {
 }
 
 /// Registers a link (and, with `serves_net`, makes it the net link). Returns the context and
-/// the `ready` frame the engine gets first (with `ready_first` it is also queued on `tx`, ahead
-/// of every other line); a `features` line is queued on `tx` when the terminal host changed
-/// while the link was being registered.
+/// the `ready` frame the engine gets first; a `features` line is queued on `tx` when the
+/// terminal host changed while the link was being registered.
 pub(crate) fn open_link(
     core: &Arc<Core>,
     tx: UnboundedSender<String>,
     opts: LinkOptions,
-    ready_first: bool,
 ) -> (LinkCtx, Value) {
     let shown = host_view(core);
     let ready = ready_frame(core);
-    if let Some(line) = to_line(&ready).filter(|_| ready_first) {
-        let _ = tx.send(line);
-    }
     let link = core.add_link(tx.clone());
     // A terminal host that changed before the link was registered was announced without it.
     let changed = host_view(core) != shown;
@@ -100,7 +94,7 @@ pub(crate) fn open_link(
     (ctx, ready)
 }
 
-/// The link went away (a pipe disconnect, or a dropped [`LocalLink`]).
+/// The link went away (a dropped [`LocalLink`]).
 pub(crate) fn close_link(ctx: &LinkCtx) {
     if ctx.closed.swap(true, Ordering::SeqCst) {
         return;
@@ -396,7 +390,7 @@ fn device_name(core: &Core, client: &Value, via: &str, local: bool) -> String {
 // ---- the in-process link (M6, the app host's door) ----
 
 /// An in-process engine link (D5): the svc line protocol after `auth`, without a pipe. Dropping it
-/// is a pipe disconnect: its clients leave every room, its net requests fail.
+/// is a disconnect: its clients leave every room, its net requests fail.
 pub struct LocalLink {
     ctx: Arc<LinkCtx>,
     rx: UnboundedReceiver<String>,
@@ -420,7 +414,7 @@ impl LocalLink {
         let (tx, rx) = unbounded_channel::<String>();
         let (ctx, ready) = {
             let _entered = handle.enter();
-            open_link(core, tx, opts, false)
+            open_link(core, tx, opts)
         };
         core.log(&format!("engine link {} attached in-process", ctx.link));
         let link = LocalLink {

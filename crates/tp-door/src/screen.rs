@@ -425,11 +425,6 @@ impl Screen {
         screen
     }
 
-    /// Called (never with a lock held) when `status()` or `streaming()` may have changed.
-    pub(crate) fn set_hook(&self, hook: Option<Hook>) {
-        *lock(&self.hook) = hook;
-    }
-
     fn changed(&self) {
         let hook = lock(&self.hook).clone();
         if let Some(hook) = hook {
@@ -443,7 +438,7 @@ impl Screen {
         json!({"screen": {"streams": n}})
     }
 
-    /// The ids of a Node link's clients that stream (sorted).
+    /// The ids of a link's clients that stream (sorted).
     pub(crate) fn streaming(&self, link: u64) -> Vec<String> {
         let st = lock(&self.state);
         let mut ids: Vec<String> = st
@@ -454,13 +449,6 @@ impl Screen {
             .collect();
         ids.sort();
         ids
-    }
-
-    /// The clients of a Node link with a stream.
-    pub(crate) fn clients_of(&self, link: u64) -> Vec<Client> {
-        let mut out: Vec<Client> = lock(&self.state).streams.keys().cloned().collect();
-        out.retain(|c| c.link == link);
-        out
     }
 
     /// One screen method (`None`: not one). Stops and acks take effect now, in arrival order.
@@ -656,20 +644,6 @@ impl Screen {
     pub(crate) fn on_client_closed(&self, client: &Client) {
         self.stop_stream(client, "client closed");
         self.input.on_client_closed(client);
-    }
-
-    /// A Node link ended: its clients are closed, then forgotten.
-    pub(crate) fn forget_link(&self, link: u64) {
-        let mut clients = self.clients_of(link);
-        for c in self.input.clients_of(link) {
-            if !clients.contains(&c) {
-                clients.push(c);
-            }
-        }
-        for c in &clients {
-            self.on_client_closed(c);
-        }
-        lock(&self.state).stop_gens.retain(|c, _| c.link != link);
     }
 
     /// Stops every stream (the held input is released by [`Input::dispose`]).

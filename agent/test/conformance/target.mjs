@@ -1,26 +1,21 @@
-// The harness switch of the conformance suite (m67-spec §11.3): which engine and which services binary a stack
-// runs, what the target can do (caps), and who owns a part (requireOwner). Every test file goes through
-// lib.mjs, which reads this module; a test never spawns agent/src/index.js or a Rust binary itself.
+// The harness switch of the conformance suite (m67-spec §11.3): which front door a stack runs, what it can do
+// (caps), and who owns a part (requireOwner). Every test file goes through lib.mjs, which reads this module; a
+// test never spawns a Rust binary itself.
 //
-//   TERMPOCKET_TEST_ENGINE      = node (default) | rust      "rust" without ENGINE_BIN fails; never falls back
-//   TERMPOCKET_TEST_ENGINE_BIN  = tp-door(.exe) | TermPocket(.exe)                     (rust, M7)
+//   TERMPOCKET_TEST_ENGINE      = rust (or unset)      "node" is gone (m67 WP7 Phase C); anything else throws
+//   TERMPOCKET_TEST_ENGINE_BIN  = tp-door(.exe) | TermPocket(.exe)      (missing: lib.mjs SKIP reports it)
 //   TERMPOCKET_TEST_ENGINE_ARGS = JSON array; default ["--serve"]; release host ["engine","--managed","--test"]
-//   TERMPOCKET_TEST_SVC_BIN     = tp-svc (stack "svc") | tp-door (stack "door")        (node engine only)
-//   TERMPOCKET_TEST_PTYD_BIN    = termpocket-ptyd                                       (both, M5)
+//   TERMPOCKET_TEST_PTYD_BIN    = termpocket-ptyd
 //   TERMPOCKET_TEST_REQUIRE     = 1      a missing binary, relay node_modules, git, or any self-skip FAILS
 //   TERMPOCKET_TEST_OWNERS_FILE = a file requireOwner() appends "<file>\t<part>\t<owner>" to (parity.mjs reads it)
 //
-// M6 (this file's first form): the engine is always Node (agent/src/index.js --managed); the services binary is
-// tp-svc (stack "svc": Node owns the relay and the Upload/Get transport) or tp-door in its Proxy mode (stack
-// "door": the door runs them, PROTOCOL.md §10.19).
-//
-// M7 (WP7): two targets. "node" = Node (`index.js --managed --test` + the front-door knobs) behind the services
-// binary, as M6 ships; "rust" = ONE process, `ENGINE_BIN ENGINE_ARGS [--test] --home <home> --data <data>
-// [--sync-key-file f] [--ptyd <bin>] --helper-dir agent/src --demo-dir agent/demo --web-root web [knobs…]`
-// (§2.7, review RC11): tp-door --serve (tp-services, ptyd and the door in-process), or the release host's
-// `TermPocket engine --managed --test` (the release-binary gate: no test-knobs, RELEASE_BINARY). The rust stack
-// behaves like the door stack (STACK_KIND "door": the door owns relay and helper, knobs are honoured) but has no
-// separate services process and no services pipe (caps).
+// One target since the deletion PR (m67 WP7 Phase C; M6 ran stacks "svc" and "door", M7 targets "node" and
+// "rust"): ONE process, `ENGINE_BIN ENGINE_ARGS [--test] --home <home> --data <data> [--sync-key-file f]
+// [--ptyd <bin>] --helper-dir crates/tp-door/helper --demo-dir agent/demo --web-root web [knobs…]` (§2.7,
+// review RC11): tp-door --serve (tp-services, ptyd and the front door in-process), or the release host's
+// `TermPocket engine --managed --test` (the release-binary gate: no test-knobs, RELEASE_BINARY). The front
+// door owns every part (relay, helper) and honours the knobs (tp-door built with test-knobs). STACK_KIND stays
+// "door" for the tests that read it (82, 86, 88; the rename is M7.1 work).
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -30,28 +25,23 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const env = process.env;
 
-/** "node" (agent/src/index.js) or "rust" (M7: tp-door --serve / TermPocket engine). */
-export const ENGINE_KIND = env.TERMPOCKET_TEST_ENGINE === 'rust' ? 'rust' : 'node';
+if (env.TERMPOCKET_TEST_ENGINE === 'node') {
+  throw new Error('TERMPOCKET_TEST_ENGINE=node: the node target is gone (m67 WP7 Phase C); unset it or use rust');
+}
+if (env.TERMPOCKET_TEST_ENGINE && env.TERMPOCKET_TEST_ENGINE !== 'rust') {
+  throw new Error(`TERMPOCKET_TEST_ENGINE must be rust (or unset), not ${env.TERMPOCKET_TEST_ENGINE}`);
+}
+
+/** Always "rust": the front door is tp-door --serve or TermPocket engine (one process). */
+export const ENGINE_KIND = 'rust';
+/** The front door binary; '' when unset (lib.mjs SKIP / skipUnlessRequired report it, never a throw here). */
 export const ENGINE_BIN = env.TERMPOCKET_TEST_ENGINE_BIN || '';
 /** Every skip fails (CI sets this): a missing binary must never look like a green run. */
 export const REQUIRE = env.TERMPOCKET_TEST_REQUIRE === '1';
-const SVC_BIN_ENV = env.TERMPOCKET_TEST_SVC_BIN || '';
-/** "door" for a tp-door binary (its Proxy mode, M6), else "svc" (tp-svc). */
-export const stackKindOf = (bin) => (/(^|[\\/])tp-door(\.exe)?$/i.test(String(bin || '')) ? 'door' : 'svc');
-/**
- * The kind of this run's stack: the services binary's (TERMPOCKET_TEST_SVC_BIN) on the node target; "door" on
- * the rust target (the door runs everything in one process: the door-stack timings and owners apply).
- */
-export const STACK_KIND = ENGINE_KIND === 'rust' ? 'door' : stackKindOf(SVC_BIN_ENV);
-/** 95-handover runs both binaries on one home: tp-svc and tp-door (CI sets both in every cell). */
-export const HANDOVER_BINS = { svc: env.TERMPOCKET_TEST_HANDOVER_SVC_BIN || '', door: env.TERMPOCKET_TEST_HANDOVER_DOOR_BIN || '' };
+/** The stack kind the tests read: always "door" (the front door runs every part in one process). */
+export const STACK_KIND = 'door';
 
-if (env.TERMPOCKET_TEST_ENGINE && !['node', 'rust'].includes(env.TERMPOCKET_TEST_ENGINE)) {
-  throw new Error(`TERMPOCKET_TEST_ENGINE must be node or rust, not ${env.TERMPOCKET_TEST_ENGINE}`);
-}
-if (ENGINE_KIND === 'rust' && !ENGINE_BIN) throw new Error('TERMPOCKET_TEST_ENGINE=rust needs TERMPOCKET_TEST_ENGINE_BIN (never falls back to Node)');
-
-/** The engine arguments of the rust target: default ["--serve"] (tp-door); release host ["engine","--managed","--test"]. */
+/** The engine arguments: default ["--serve"] (tp-door); release host ["engine","--managed","--test"]. */
 export const ENGINE_ARGS = (() => {
   if (!env.TERMPOCKET_TEST_ENGINE_ARGS) return ['--serve'];
   const a = JSON.parse(env.TERMPOCKET_TEST_ENGINE_ARGS);
@@ -63,39 +53,18 @@ export const ENGINE_ARGS = (() => {
  * The release-binary gate (§12.2): the shipping `TermPocket engine --managed --test`, built without the cargo
  * feature test-knobs. It still reads `--test` (stdin `test.clock` is refused without the feature) but no knob.
  */
-export const RELEASE_BINARY = ENGINE_KIND === 'rust' && ENGINE_ARGS[0] === 'engine';
+export const RELEASE_BINARY = ENGINE_ARGS[0] === 'engine';
 
 const REPO = path.resolve(HERE, '..', '..', '..');
-/** The folders every front door is given (the same on both targets). */
+/** The folders every front door is given. */
 export const DIRS = {
-  helper: path.join(REPO, 'agent', 'src'),
+  helper: path.join(REPO, 'crates', 'tp-door', 'helper'),
   demo: path.join(REPO, 'agent', 'demo'),
   web: path.join(REPO, 'web'),
 };
 
 /**
- * Knobs of the FRONT door (§11.6), each with one value. On the node target they go to Node (index.js --test);
- * every other knob (relay/sync retry, --fake-helper, the helper start delay) goes to the services binary (tp-door
- * Proxy mode). On the rust target all of them go to the one process.
- */
-export const FRONT_KNOBS = new Set(['--test-auth-timeout-ms', '--test-rate-limit', '--test-web-root', '--test-vsc-call-timeout-ms', '--test-pair-approval-ms']);
-
-/** Split a knob list into {front, back} (see FRONT_KNOBS). */
-export function splitKnobs(knobs = []) {
-  const front = [];
-  const back = [];
-  for (let i = 0; i < knobs.length; i++) {
-    if (FRONT_KNOBS.has(knobs[i])) {
-      if (i + 1 >= knobs.length) throw new Error(`knob ${knobs[i]} needs a value`);
-      front.push(knobs[i], knobs[i + 1]);
-      i++;
-    } else back.push(knobs[i]);
-  }
-  return { front, back };
-}
-
-/**
- * The rust target's command line (§2.7, RC11): `ENGINE_ARGS [--test] --home --data [--sync-key-file] [--ptyd]
+ * The front door's command line (§2.7, RC11): `ENGINE_ARGS [--test] --home --data [--sync-key-file] [--ptyd]
  * --helper-dir --demo-dir --web-root [knobs…] [--test-extra-root]`. `--test` is added unless ENGINE_ARGS has it
  * (CI builds tp-door with test-knobs). Knobs on the release binary are a harness error: a test that needs one
  * calls requireCap(t, 'knobs', key) first (listed under node-only.json "release-binary").
@@ -115,56 +84,24 @@ export function rustArgs({ home, data, syncKeyFile = null, ptyd = null, knobs = 
   return a;
 }
 
-/** The node target's engine argv after `node`: `index.js --managed --test [front knobs…]`. */
-export function nodeEngineArgs(agentFile, frontKnobs = []) {
-  return [agentFile, '--managed', '--test', ...frontKnobs];
-}
-
-/** The door part names (PROTOCOL.md §10.19): relay (M6a), helper (M6b). */
+/** The part names the front door owns (PROTOCOL.md §10.14, §7): relay (M6a), helper (M6b). */
 export const PARTS = ['relay', 'helper'];
 
 /**
- * What this target can do. svcPipe: there is a services pipe a test can talk to (00-pipe); separateSvcProcess:
- * tp-svc / the door runs in its own process (kill it alone); nodeEngine: the engine is agent/src/index.js;
- * knobs: the binaries honour the --test knobs and stdin test.clock (§11.6; Node always, tp-door built with
- * test-knobs; not the release binary).
+ * What this front door can do. knobs: it honours the --test knobs and stdin test.clock (§11.6; tp-door built
+ * with test-knobs; not the release binary). (svcPipe, separateSvcProcess and nodeEngine left with the node
+ * target, m67 WP7 Phase C.)
  */
 export const ENGINE = {
   kind: ENGINE_KIND,
   stack: STACK_KIND,
   releaseBinary: RELEASE_BINARY,
   caps: {
-    svcPipe: ENGINE_KIND === 'node',
-    separateSvcProcess: ENGINE_KIND === 'node',
-    nodeEngine: ENGINE_KIND === 'node',
     knobs: !RELEASE_BINARY,
   },
 };
 
-/**
- * The services binary's arguments: tp-svc keeps its M5 form (`--config`); tp-door (Proxy mode) takes the same
- * flag names as `TermPocket engine` (§2.7, review RC11). `opts`: {home, data, pipe, syncKeyFile, ptyd, knobs
- * (tp-door only: ["--test-relay-retry-ms", "200", …], "--fake-helper", …), extraRoot (tp-door only: a PEM file
- * the relay client trusts, the TLS test relay)}. M6b: the Node fallback terminal host is gone (m5 D3), so no
- * `--node-fallback`; the door gets `--helper-dir agent/src` (winhelper.ps1/.cs) and `--demo-dir agent/demo`.
- */
-export function svcArgs({ home, data, pipe, syncKeyFile = null, ptyd = null, knobs = [], extraRoot = null }, kind = STACK_KIND) {
-  if (kind === 'svc') {
-    const a = ['--config', home, '--data', data, '--pipe', pipe];
-    if (syncKeyFile) a.push('--sync-key-file', syncKeyFile);
-    if (ptyd) a.push('--ptyd', ptyd);
-    return a;
-  }
-  const a = ['--home', home, '--data', data, '--pipe', pipe];
-  if (syncKeyFile) a.push('--sync-key-file', syncKeyFile);
-  if (ptyd) a.push('--ptyd', ptyd);
-  a.push('--helper-dir', path.resolve(HERE, '..', '..', 'src'), '--demo-dir', path.resolve(HERE, '..', '..', 'demo'));
-  if (knobs.length || extraRoot) a.push('--test', ...knobs);
-  if (extraRoot) a.push('--test-extra-root', extraRoot);
-  return a;
-}
-
-/** node-only.json: {"file::test name": "reason", "release-binary": {…}} (architecture, not behaviour). */
+/** node-only.json: {"release-binary": {"file::test name": "reason", …}} (knob tests the release binary skips). */
 export const NODE_ONLY = JSON.parse(fs.readFileSync(path.join(HERE, 'node-only.json'), 'utf8'));
 
 /** Is `key` ("file::test name") listed in `table` (exactly, or by its file's "file::*")? */
@@ -176,7 +113,7 @@ function listedIn(table, key) {
 
 /**
  * A self-skip of a test (`t` from node:test): under REQUIRE=1 it FAILS, unless node-only.json lists
- * `key` ("file::test name", or "file::*") for this target; a missing `knobs` capability on the release binary
+ * `key` ("file::test name", or "file::*") at its top level; a missing `knobs` capability on the release binary
  * may skip only when node-only.json["release-binary"] lists the key. Returns true when the caller must stop.
  */
 export function skipOrFail(t, reason, key = null, cap = null) {
@@ -212,45 +149,36 @@ export function knobTest(file, test) {
   };
 }
 
-/** Who runs `part` on this stack: "door" (tp-door with the part delegated, or the rust front door) or "engine" (Node). */
-export function expectedOwner(stack, part) {
-  // The rust target: one process owns everything; config.json nodeFallback is ignored from M7.
-  if (stack?.single ?? ENGINE_KIND === 'rust') return 'door';
-  if ((stack?.kind ?? STACK_KIND) !== 'door') return 'engine';
-  const fallback = Array.isArray(stack?.nodeFallback) ? stack.nodeFallback : [];
-  return fallback.includes(part) ? 'engine' : 'door';
+/**
+ * Who runs `part`: always "door", the front door (one process owns everything; config.json nodeFallback has
+ * no effect since M7). `stack` is accepted for the callers' sake.
+ */
+export function expectedOwner(_stack, _part) {
+  return 'door';
 }
 
 /**
- * Ownership is asserted, not assumed (§11.3, review RC8). `owner`: "door" | "engine". For `relay`:
- * (a) every `relay` line of the stack came from that process (`src` "svc" for the door, "engine" for Node),
- * (b) the relay's control sockets were (not) offered permessage-deflate (Node's `ws` always offers it on
- * `/agent`, the Rust client never does) — `opts.agentHeaders`: the headers of every `/agent` upgrade the
- * stand-in relay saw (skip (b) when the test uses the real relay). For `helper` (M6b): `[dryrun]` and
- * `[winhelper]` lines only in that process's stderr.
+ * Ownership is asserted, not assumed (§11.3, review RC8). `owner` must be "door" (the front door). For `relay`:
+ * (a) the stack wrote at least one `relay` line, every one from the front door process (`src` "engine": the
+ * one process of the stack), (b) the relay's control sockets were not offered permessage-deflate (Node's `ws`
+ * always offers it on `/agent`, the Rust client never does) — `opts.agentHeaders`: the headers of every
+ * `/agent` upgrade the stand-in relay saw (skip (b) when the test uses the real relay). For `helper` there is
+ * no other process to compare. Every call is recorded in TERMPOCKET_TEST_OWNERS_FILE (parity.mjs).
  */
 export function requireOwner(stack, part, owner, { agentHeaders = null, file = null } = {}) {
   assert.ok(PARTS.includes(part), `unknown part ${part}`);
-  assert.ok(owner === 'door' || owner === 'engine', `owner must be door or engine, not ${owner}`);
-  assert.equal(owner, expectedOwner(stack, part), `on the ${stack?.kind ?? STACK_KIND} stack ${part} belongs to ${expectedOwner(stack, part)}`);
-  // The rust target is one process: its lines are tagged "engine", and there is no other process to compare.
-  const single = stack?.single === true;
-  const src = single || owner !== 'door' ? 'engine' : 'svc';
+  assert.equal(owner, expectedOwner(stack, part), `${part} belongs to the front door ("door"), not ${owner}`);
   if (part === 'relay') {
     const lines = stack.allLines.filter((l) => l.t === 'relay');
     assert.ok(lines.length > 0, 'no relay line at all');
-    for (const l of lines) assert.equal(l.src, src, `a relay line from ${l.src}: ${JSON.stringify(l)}`);
+    for (const l of lines) assert.equal(l.src, 'engine', `a relay line from ${l.src}: ${JSON.stringify(l)}`);
     if (Array.isArray(agentHeaders)) {
       assert.ok(agentHeaders.length > 0, 'the relay saw no control socket');
       for (const h of agentHeaders) {
         const ext = h['sec-websocket-extensions'];
-        if (owner === 'door') assert.equal(ext, undefined, `the door's relay client offered extensions (${ext}): Node ran the relay`);
-        else assert.match(String(ext ?? ''), /permessage-deflate/, 'the control socket did not come from Node');
+        assert.equal(ext, undefined, `the relay client offered extensions (${ext}): not the front door's client`);
       }
     }
-  } else if (!single) {
-    const other = owner === 'door' ? stack.engineLog : stack.svcLog;
-    assert.ok(!/\[(dryrun|winhelper)\]/.test(other), `[dryrun]/[winhelper] lines in the ${owner === 'door' ? 'engine' : 'svc'} process`);
   }
   const out = env.TERMPOCKET_TEST_OWNERS_FILE;
   if (out) {

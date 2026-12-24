@@ -39,27 +39,28 @@ name: Desktop
 # must be built with release-ptyd, which keeps panic=unwind). `tauri build` builds only the desktop
 # package, and the ptyd steps use --profile release-ptyd.
 #
-# The `conformance` job (m67-spec §12.1; Windows x64 and macOS x64 x {node, rust}, independent of `build`)
-# builds the file services alone (crates/tp-services, debug `tp-svc`), the door (crates/tp-door, debug
-# `tp-door` with its test knobs) and the terminal host (debug termpocket-ptyd), runs their unit tests and
-# the Node conformance suite (agent/test/conformance, target.mjs). `node` = what the M6 app shipped, kept
-# as the reference until the deletion PR (m67 WP7 phase C): the Node engine is the front door and reaches
-# tp-door (Proxy mode: relay client, Upload/Get transport, windows helper) over the services pipe. `rust` =
-# the M7 front door, `tp-door --serve`: HTTP, WebSocket, auth, devices, pairing, monitor, the VS Code hub,
-# tp-services and ptyd in one process, no Node; the app runs the same door in its own process (the build
-# job's release-binary gate runs this suite on the app itself). TERMPOCKET_TEST_REQUIRE=1, so nothing may
-# skip itself; `conformance-parity` then checks that every test ran in every cell and that the rust cells
-# skipped only what node-only.json allows. `wscodec` runs the Autobahn fuzzing client against the rust
+# The `conformance` job (m67-spec §12.1; Windows x64 and macOS x64 x {rust}, independent of `build`) builds
+# the door (crates/tp-door, debug `tp-door` with its test knobs) and the terminal host (debug
+# termpocket-ptyd), runs their unit tests (and tp-services', tp-ipc's) and the Node conformance suite
+# (agent/test/conformance, target.mjs) on `tp-door --serve`: HTTP, WebSocket, auth, devices, pairing,
+# monitor, the VS Code hub, the relay client, Upload/Get, the windows helper, tp-services and ptyd in one
+# process, no Node; the app runs the same door in its own process (the build job's release-binary gate runs
+# this suite on the app itself). Until the deletion PR (m67 WP7 phase C) a `node` target ran the M6 app's
+# Node engine with tp-door in Proxy mode behind the services pipe as the reference; both left with it.
+# TERMPOCKET_TEST_REQUIRE=1, so nothing may skip itself; `conformance-parity` then checks that every test
+# ran in every cell and that the cells skipped only what node-only.json allows (or a platform skip: the
+# same test passed on the other OS). `wscodec` runs the Autobahn fuzzing client against the rust
 # front door's WebSocket codec (`/__echo`, a test-knobs endpoint) on Linux. On Windows the Task Scheduler breakaway
 # probe (does a ptyd launched from a scheduled task, as the app's logon task does, leave the task's job
 # object and survive /End; it reports the launch method), plus the agent unit tests,
 # the PWA static check and the extension tests on this branch. It also installs the relay's
 # dependencies: the relay tests (agent/test/relay*.test.mjs, relay-sync for its Upload/Get storage
 # /sync/v1) and the two-PC end-to-end tests start the real relay/server.js on 127.0.0.1:
-# conformance/80-remote (one relay + two engines with their tp-svc on the runner, a laptop pairing by
-# code through the relay) and conformance/90-sync (Upload -> Get between two stacks through the relay's
-# sync storage, each tp-svc with a --sync-key-file, never a keychain). npm test also runs the other sync
-# tests (syncnet, sync-vectors, wb-sync); conformance/45-sync-live covers Get directly from a PC.
+# conformance/80-remote (one relay + two front doors on the runner, a laptop pairing by code through the
+# relay) and conformance/90-sync (Upload -> Get between two front doors through the relay's sync storage,
+# each with a --sync-key-file, never a keychain). npm test also runs the other sync tests (sync-vectors,
+# wb-sync); conformance/88-syncnet covers the relay's sync API and conformance/45-sync-live Get directly
+# from a PC.
 #
 # The `ptyd-version` job (Linux, full history and tags) fails when crates/ptyd or crates/tp-ipc changed
 # since the last desktop-v* release while PTYD_VERSION did not grow (D28, tools/check-ptyd-version.mjs).
@@ -69,7 +70,7 @@ name: Desktop
 #
 # agent-lock (m67-spec §9.1): nobody regenerates agent/package-lock.json locally. Each conformance cell runs
 # `npm install --package-lock-only` in agent/ before `npm ci` (a warning when it changed anything), and the
-# Windows node cell uploads the result as the `agent-lock` artifact, to commit as is.
+# Windows cell uploads the result as the `agent-lock` artifact, to commit as is.
 #
 # cargo fmt is a gate and nobody on this project has a local Rust toolchain: when it fails, the Windows
 # job also uploads the diff `cargo fmt --all` would apply (artifact cargo-fmt-diff), to apply as is.
@@ -105,7 +106,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: 'Conformance cells to run: node | rust | all'
+        description: 'Conformance cells to run: rust | all (the node target left in m67 WP7 phase C)'
         required: false
         default: all
       files:
@@ -352,27 +353,20 @@ jobs:
           node scripts/smoke-door.mjs --exe "$exe" --web resources/web --helper resources/helper
 
       # The release-binary gate (m67-spec §12.2) runs every conformance file on the shipping binary. It needs the
-      # relay (80-remote, 82, 90-sync and 95-handover start relay/server.js) and, for 95-handover's M6 steps (the
-      # Node engine behind tp-svc or tp-door on one home), the same debug tp-svc and tp-door (test knobs) the
-      # conformance job builds. Allowed to fail on macOS x64 while that row is experimental (§11.4).
+      # relay (80-remote, 82, 90-sync and 95-handover start relay/server.js); 95-handover restarts the shipping
+      # binary itself on one home (its M6/M7 steps with tp-svc and Node left in m67 WP7 phase C). Allowed to fail
+      # on macOS x64 while that row is experimental (§11.4).
       - name: npm ci - relay (release-binary gate)
         if: ${{ !matrix.cross }}
         continue-on-error: ${{ matrix.experimental }}
         working-directory: relay
         run: npm ci --no-audit --no-fund
 
-      - name: Build tp-svc and tp-door (debug, test knobs) for 95-handover
-        if: ${{ !matrix.cross }}
-        continue-on-error: ${{ matrix.experimental }}
-        shell: bash
-        run: |
-          cargo build -p tp-services --bin tp-svc
-          cargo build -p tp-door --bin tp-door --features tp-door/test-knobs
-
       # TERMPOCKET_TEST_ENGINE=rust with ENGINE_ARGS ["engine","--managed","--test"]: target.mjs starts
       # `TermPocket(.exe) engine --managed --test --home … --data … [--sync-key-file …] [--ptyd …] --helper-dir
-      # agent/src --demo-dir agent/demo --web-root web` (RELEASE_BINARY: no knobs; the knob tests skip only as
-      # node-only.json "release-binary" allows). The terminal host is the release-ptyd build staged above.
+      # crates/tp-door/helper --demo-dir agent/demo --web-root web` (RELEASE_BINARY: no knobs; the knob tests
+      # skip only as node-only.json "release-binary" allows). The terminal host is the release-ptyd build staged
+      # above.
       # Never workflow_dispatch's `files`: a gated build always ran the whole suite.
       - name: Release-binary gate (the conformance suite on the shipping binary)
         if: ${{ !matrix.cross }}
@@ -384,10 +378,7 @@ jobs:
           TERMPOCKET_TEST_REQUIRE: '1'
           TERMPOCKET_TEST_ENGINE: rust
           TERMPOCKET_TEST_ENGINE_ARGS: '["engine","--managed","--test"]'
-          TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
           TERMPOCKET_TEST_PTYD_BIN: ${{ github.workspace }}/target/release-ptyd/termpocket-ptyd${{ runner.os == 'Windows' && '.exe' || '' }}
-          TERMPOCKET_TEST_HANDOVER_SVC_BIN: ${{ github.workspace }}/target/debug/tp-svc${{ runner.os == 'Windows' && '.exe' || '' }}
-          TERMPOCKET_TEST_HANDOVER_DOOR_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
           TERMPOCKET_TEST_OWNERS_FILE: ${{ github.workspace }}/owners-release-${{ runner.os }}.txt
         run: |
           exe=""
@@ -400,7 +391,7 @@ jobs:
           export TERMPOCKET_TEST_ENGINE_BIN
           echo "release binary: $TERMPOCKET_TEST_ENGINE_BIN"
           node -e 'const m = process.argv.slice(1).filter((f) => !require("fs").existsSync(f)); for (const f of m) console.log(`::error::missing ${f}`); process.exit(m.length ? 1 : 0)' \
-            "$TERMPOCKET_TEST_PTYD_BIN" "$TERMPOCKET_TEST_HANDOVER_SVC_BIN" "$TERMPOCKET_TEST_HANDOVER_DOOR_BIN"
+            "$TERMPOCKET_TEST_PTYD_BIN"
           : > "$TERMPOCKET_TEST_OWNERS_FILE"
           node --test --test-concurrency=1 \
             --test-reporter=spec --test-reporter-destination=stdout \
@@ -555,21 +546,18 @@ jobs:
           retention-days: 14
           compression-level: 0
 
-  # The file services (crates/tp-services) and the door (crates/tp-door) without Tauri (m67-spec §12.1, M7
-  # train): debug builds of tp-svc, tp-door (with its test knobs) and termpocket-ptyd, their unit tests, then
-  # the Node conformance suite on the front door of the cell (agent/test/conformance/target.mjs):
-  #   node = the Node engine (`agent/src/index.js --managed --test`) with tp-door (Proxy mode) as its services
-  #          binary: what the M6 app shipped, the reference until the deletion PR (m67 WP7 phase C);
-  #   rust = `tp-door --serve --test`: the Rust front door, tp-services and ptyd in one process, no Node (the
-  #          app runs the same door in-process since M7; the build job's release-binary gate runs this
-  #          suite on the app's own `engine` subcommand).
-  # TERMPOCKET_TEST_ENGINE_BIN is set in every cell (95-handover's M7 steps move one home node -> rust -> node),
-  # and tp-svc is built in every cell (95-handover's M6 steps, the Task Scheduler probe).
+  # The door (crates/tp-door, with tp-services in-process) without Tauri (m67-spec §12.1, M7 train): debug
+  # builds of tp-door (with its test knobs) and termpocket-ptyd, the Rust unit tests, then the Node
+  # conformance suite on `tp-door --serve --test` (agent/test/conformance/target.mjs): the Rust front door,
+  # tp-services and ptyd in one process, no Node (the app runs the same door in-process since M7; the build
+  # job's release-binary gate runs this suite on the app's own `engine` subcommand). One target since the
+  # deletion PR (m67 WP7 phase C): the `node` cells (the M6 Node engine with tp-door in Proxy mode) and
+  # tp-svc left with it.
   # TERMPOCKET_TEST_REQUIRE=1: a missing binary, relay/node_modules or git, or any self-skip FAILS (only
-  # node-only.json may excuse a test, and only on the rust cells: `conformance-parity`). The end-to-end run
-  # (e2e/integration.mjs) uses the same front door. The `node` cells also run the agent unit tests, the PWA
-  # static check and the extension tests, which ci.yml runs only on main and pull requests.
-  # Independent of `build`; not experimental.
+  # node-only.json, or a platform skip that passed on the other OS, may excuse a test: `conformance-parity`).
+  # The end-to-end run (e2e/integration.mjs) uses the same front door. Each cell also runs the agent unit
+  # tests; the Windows cell the PWA static check and the extension tests, which ci.yml runs only on main and
+  # pull requests. Independent of `build`; not experimental.
   conformance:
     name: Conformance (${{ matrix.target }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -578,7 +566,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-15-intel]   # arm64 runners do not schedule here; arm64 is cross-built only
-        target: [node, rust]                   # M6: [svc, door]; M7: [node, rust]; after the deletion PR: [rust]
+        target: [rust]                         # M6: [svc, door]; M7: [node, rust]; since the deletion PR: [rust]
     env:
       TERMPOCKET_TEST_REQUIRE: '1'
     steps:
@@ -595,7 +583,7 @@ jobs:
             vscode-extension/package-lock.json
 
       # agent-lock (m67-spec §9.1): the lock npm resolves from agent/package.json. A change is a warning here
-      # (the cell goes on with the resolved lock); the Windows node cell uploads it below to commit as is.
+      # (the cell goes on with the resolved lock); the Windows cell uploads it below to commit as is.
       - name: Agent lock (npm install --package-lock-only)
         id: agentlock
         working-directory: agent
@@ -612,7 +600,7 @@ jobs:
           fi
 
       - name: Upload agent-lock
-        if: steps.agentlock.outputs.changed == 'true' && runner.os == 'Windows' && matrix.target == 'node'
+        if: steps.agentlock.outputs.changed == 'true' && runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: agent-lock
@@ -634,11 +622,10 @@ jobs:
         with:
           key: conformance-${{ matrix.os }}
 
-      # Debug builds: no Tauri, no LTO. Three commands (a --bin filter would drop termpocket-ptyd's own bin).
-      - name: Build tp-svc, tp-door (test knobs) and termpocket-ptyd
+      # Debug builds: no Tauri, no LTO. Two commands (a --bin filter would drop termpocket-ptyd's own bin).
+      - name: Build tp-door (test knobs) and termpocket-ptyd
         shell: bash
         run: |
-          cargo build -p tp-services --bin tp-svc
           cargo build -p tp-door --bin tp-door --features tp-door/test-knobs
           cargo build -p termpocket-ptyd
 
@@ -652,14 +639,11 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == matrix.target }}
         working-directory: agent
         shell: bash
-        # node: Node + tp-door (Proxy) as services; rust: tp-door --serve (ENGINE_ARGS default ["--serve"]).
+        # tp-door --serve (ENGINE_ARGS default ["--serve"]).
         env:
           TERMPOCKET_TEST_ENGINE: ${{ matrix.target }}
-          TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
           TERMPOCKET_TEST_ENGINE_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
           TERMPOCKET_TEST_PTYD_BIN: ${{ github.workspace }}/target/debug/termpocket-ptyd${{ runner.os == 'Windows' && '.exe' || '' }}
-          TERMPOCKET_TEST_HANDOVER_SVC_BIN: ${{ github.workspace }}/target/debug/tp-svc${{ runner.os == 'Windows' && '.exe' || '' }}
-          TERMPOCKET_TEST_HANDOVER_DOOR_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
           TERMPOCKET_TEST_OWNERS_FILE: ${{ github.workspace }}/owners-${{ matrix.target }}-${{ runner.os }}.txt
           FILES: ${{ inputs.files || 'test/conformance/*.test.mjs' }}
         run: |
@@ -684,7 +668,6 @@ jobs:
         shell: bash
         env:
           TERMPOCKET_TEST_ENGINE: ${{ matrix.target }}
-          TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
           TERMPOCKET_TEST_ENGINE_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
           TERMPOCKET_TEST_PTYD_BIN: ${{ github.workspace }}/target/debug/termpocket-ptyd${{ runner.os == 'Windows' && '.exe' || '' }}
         run: node e2e/integration.mjs --no-vscode --no-browser
@@ -701,24 +684,26 @@ jobs:
           retention-days: 14
 
       # Windows only (rust-host map §10-1, m5 spec §12): the app starts at logon from a Task Scheduler task,
-      # whose job object would end every terminal when the task ends. tp-svc --launch-probe launches ptyd the
-      # way the app does and writes {"inJob","method","pid"}. Fails when the method is `child` or the ptyd
+      # whose job object would end every terminal when the task ends. tp-door --launch-probe (m5's probe, moved
+      # from tp-svc in m67 WP7 phase C, review RC10) launches ptyd the way the app does and writes
+      # {"inJob","method","pid"}. Fails when the method is `child` or the ptyd
       # did not survive /End; only warns when the task does not start (no interactive logon on the runner).
       - name: Task Scheduler breakaway probe
-        if: runner.os == 'Windows' && matrix.target == 'node'
+        if: runner.os == 'Windows'
         shell: pwsh
         timeout-minutes: 10
         run: |
           $dir = Join-Path $env:RUNNER_TEMP 'tp-launch-probe'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          $svc = Join-Path $env:GITHUB_WORKSPACE 'target\debug\tp-svc.exe'
+          $door = Join-Path $env:GITHUB_WORKSPACE 'target\debug\tp-door.exe'
+          if (-not (Test-Path $door)) { throw "no tp-door.exe at $door" }
           $ptyd = Join-Path $env:GITHUB_WORKSPACE 'target\debug\termpocket-ptyd.exe'
           if (-not (Test-Path $ptyd)) { cargo build -p termpocket-ptyd; if ($LASTEXITCODE -ne 0) { throw 'cargo build -p termpocket-ptyd failed' } }
           $out = Join-Path $dir 'out.json'
           $cmd = Join-Path $dir 'probe.cmd'
           $log = Join-Path $dir 'probe.log'
           Remove-Item -Force -ErrorAction SilentlyContinue $out, $log
-          Set-Content -Path $cmd -Encoding ascii -Value "@echo off`r`n`"$svc`" --launch-probe `"$ptyd`" `"$out`" > `"$log`" 2>&1"
+          Set-Content -Path $cmd -Encoding ascii -Value "@echo off`r`n`"$door`" --launch-probe `"$ptyd`" `"$out`" > `"$log`" 2>&1"
           $task = 'TermPocketCIProbe'
           $failed = $false
           $probePid = $null
@@ -765,7 +750,6 @@ jobs:
 
       # bash (-e) on both OSes: in pwsh only the last command's exit code would fail the step.
       - name: Relay syntax check
-        if: matrix.target == 'node'
         shell: bash
         run: |
           node --check relay/server.js
@@ -774,30 +758,29 @@ jobs:
       # ci.yml only runs these on main / pull requests; the desktop branch needs them too. From M6a they gate
       # on macOS as well (m67-spec §12.1, gap G7): a test that cannot pass there is fixed or skipped by name.
       - name: Agent unit tests
-        if: matrix.target == 'node'
         working-directory: agent
         timeout-minutes: 20
         run: npm test
 
       - name: PWA static check
-        if: runner.os == 'Windows' && matrix.target == 'node'
+        if: runner.os == 'Windows'
         run: node web/tools/check-refs.mjs --strict
 
       - name: npm ci - extension
-        if: runner.os == 'Windows' && matrix.target == 'node'
+        if: runner.os == 'Windows'
         working-directory: vscode-extension
         run: npm ci --no-audit --no-fund
 
       - name: Extension tests
-        if: runner.os == 'Windows' && matrix.target == 'node'
+        if: runner.os == 'Windows'
         working-directory: vscode-extension
         run: |
           npm test
           npm run check
 
-  # Every conformance test id ran in every cell, nothing failed, the rust cells skipped only what
-  # node-only.json allows, every part-owning file asserted its owner there, and no conformance file has a
-  # silent process.platform early return (agent/test/conformance/parity.mjs).
+  # Every conformance test id ran in every cell, nothing failed, the cells skipped only what node-only.json
+  # allows (or a platform skip that passed on the other OS), every part-owning file asserted its owner, and
+  # no conformance file has a silent process.platform early return (agent/test/conformance/parity.mjs).
   conformance-parity:
     name: Conformance parity
     needs: conformance

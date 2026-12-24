@@ -370,7 +370,6 @@ impl DoorControl {
             data_dir: setup.paths.data_dir.clone(),
             version: setup.version.clone(),
             services,
-            mode: tp_door::DoorMode::Serve,
             web_root: setup.web_root.clone(),
             helper_dir: setup.helper_dir.clone(),
             demo_dir: None,
@@ -640,21 +639,12 @@ mod tests {
         // `--test` alone is no knob (D19: accepted, changes nothing, no warning).
         assert!(!has_knobs(&o));
 
-        // `--managed` may come anywhere; `--config` is `--home`; `--serve`/`--pipe` are ignored.
+        // `--managed` may come anywhere; `--config` is `--home`; `--serve` is ignored.
         let raw = args(&["--config", &home, "--managed", "--data", &data]);
         let o = parse_engine_args(&raw).unwrap();
         assert_eq!(o.config_dir, PathBuf::from(&home));
         assert!(!has_knobs(&o));
-        let raw = args(&[
-            "--managed",
-            "--serve",
-            "--home",
-            &home,
-            "--data",
-            &data,
-            "--pipe",
-            "p1",
-        ]);
+        let raw = args(&["--managed", "--serve", "--home", &home, "--data", &data]);
         assert!(!has_knobs(&parse_engine_args(&raw).unwrap()));
 
         // Usage errors.
@@ -674,6 +664,19 @@ mod tests {
         assert!(
             parse_engine_args(&m6).is_none(),
             "--engine-dir is gone (M7)"
+        );
+        let pipe = args(&[
+            "--managed",
+            "--home",
+            &home,
+            "--data",
+            &data,
+            "--pipe",
+            "p1",
+        ]);
+        assert!(
+            parse_engine_args(&pipe).is_none(),
+            "--pipe is gone (WP7 Phase C)"
         );
         assert!(parse_engine_args(&args(&[])).is_none());
     }

@@ -1,35 +1,34 @@
-//! The `tp-door` binary's arguments (the conformance suite's svc binary on the `door` stack):
-//! `--config|--home <dir> --data <dir> [--pipe <name>] [--sync-key-file <path>] [--ptyd <exe>]
-//! [--helper-dir <dir>] [--demo-dir <dir>]`, plus the test knobs `--test`,
-//! `--test-extra-root <pem>`, `--test-relay-retry-ms <n>`, `--test-sync-retry-ms <n>`,
-//! `--fake-helper`, `--test-helper-start-delay-ms <n>` (honoured only in a build with the
-//! `test-knobs` feature). Paths must be absolute. (`--node-fallback` is gone since M6b: there is
-//! no Node terminal host to fall back to.)
+//! The `tp-door` binary's arguments (the conformance suite's engine binary, m67 §11.3, and the
+//! app's `engine` subcommand): `--config|--home <dir> --data <dir> [--sync-key-file <path>]
+//! [--ptyd <exe>] [--helper-dir <dir>] [--demo-dir <dir>] [--web-root <dir>] [--serve]`, plus the
+//! test knobs `--test`, `--test-extra-root <pem>`, `--test-relay-retry-ms <n>`,
+//! `--test-sync-retry-ms <n>`, `--fake-helper`, `--test-helper-start-delay-ms <n>` (honoured only
+//! in a build with the `test-knobs` feature). Paths must be absolute. The door is always the front
+//! door: `--serve` (M7) is accepted and changes nothing; `--pipe` went with the Proxy mode (WP7
+//! Phase C) and `--node-fallback` with the Node terminal host (M6b), both are refused.
 //!
-//! M7: `--serve` makes the door the front door (no door pipe) with `--web-root <dir>` (the PWA);
-//! its knobs (m67 §11.6, honoured only with `--test`) are `--test-auth-timeout-ms <n>`,
-//! `--test-rate-limit <max>,<windowMs>`, `--test-web-root <dir>`, `--test-vsc-call-timeout-ms <n>`,
-//! `--test-pair-approval-ms <n>` and `--test-echo`.
+//! The front door's knobs (m67 §11.6, honoured only with `--test`) are
+//! `--test-auth-timeout-ms <n>`, `--test-rate-limit <max>,<windowMs>`, `--test-web-root <dir>`,
+//! `--test-vsc-call-timeout-ms <n>`, `--test-pair-approval-ms <n>` and `--test-echo`.
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: tp-door --config <dir> --data <dir> [--pipe <name>] \
-                         [--sync-key-file <path>] [--ptyd <exe>] [--helper-dir <dir>] \
-                         [--demo-dir <dir>] [--test] [--test-extra-root <pem>] \
+pub const USAGE: &str = "usage: tp-door --config <dir> --data <dir> [--sync-key-file <path>] \
+                         [--ptyd <exe>] [--helper-dir <dir>] [--demo-dir <dir>] [--serve] \
+                         [--web-root <dir>] [--test] [--test-extra-root <pem>] \
                          [--test-relay-retry-ms <n>] [--test-sync-retry-ms <n>] \
-                         [--fake-helper] [--test-helper-start-delay-ms <n>] [--serve] \
-                         [--web-root <dir>] [--test-auth-timeout-ms <n>] \
-                         [--test-rate-limit <max>,<windowMs>] [--test-web-root <dir>] \
-                         [--test-vsc-call-timeout-ms <n>] [--test-pair-approval-ms <n>] \
-                         [--test-echo] (absolute paths)";
+                         [--fake-helper] [--test-helper-start-delay-ms <n>] \
+                         [--test-auth-timeout-ms <n>] [--test-rate-limit <max>,<windowMs>] \
+                         [--test-web-root <dir>] [--test-vsc-call-timeout-ms <n>] \
+                         [--test-pair-approval-ms <n>] [--test-echo] (absolute paths), \
+                         or tp-door --launch-probe <exe> <out.json> (absolute paths)";
 
 /// The parsed arguments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Opts {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
-    pub pipe: Option<String>,
     pub sync_key_file: Option<PathBuf>,
     pub ptyd: Option<PathBuf>,
     pub helper_dir: Option<PathBuf>,
@@ -41,7 +40,7 @@ pub struct Opts {
     /// `--fake-helper`: the scripted helper instead of winhelper.ps1.
     pub fake_helper: bool,
     pub helper_start_delay_ms: Option<u64>,
-    /// `--serve` (M7): the door is the front door.
+    /// `--serve` was given (M7). It changes nothing: the door is always the front door.
     pub serve: bool,
     pub web_root: Option<PathBuf>,
     pub auth_timeout_ms: Option<u64>,
@@ -123,7 +122,6 @@ pub fn parse(raw: &[OsString]) -> Option<Opts> {
                 match flag.to_str()? {
                     "--config" | "--home" => config_dir = Some(absolute(value)?),
                     "--data" => data_dir = Some(absolute(value)?),
-                    "--pipe" => o.pipe = Some(value.to_str()?.to_string()),
                     "--sync-key-file" => o.sync_key_file = Some(absolute(value)?),
                     "--ptyd" => o.ptyd = Some(absolute(value)?),
                     "--helper-dir" => o.helper_dir = Some(absolute(value)?),
@@ -173,8 +171,6 @@ mod tests {
             &home,
             "--data",
             &data,
-            "--pipe",
-            "p1",
             "--test",
             "--helper-dir",
             &helper,
@@ -187,7 +183,6 @@ mod tests {
         let o = parse(&raw).unwrap();
         assert_eq!(o.config_dir, PathBuf::from(&home));
         assert_eq!(o.data_dir, PathBuf::from(&data));
-        assert_eq!(o.pipe.as_deref(), Some("p1"));
         assert!(o.test);
         assert_eq!(o.helper_dir, Some(PathBuf::from(&helper)));
         assert!(o.fake_helper);
@@ -226,6 +221,8 @@ mod tests {
             &node,
         ];
         assert!(parse(&args(&gone)).is_none(), "--node-fallback is gone");
+        let pipe: [&str; 6] = ["--config", &home, "--data", &data, "--pipe", "p1"];
+        assert!(parse(&args(&pipe)).is_none(), "--pipe is gone");
     }
 
     #[test]

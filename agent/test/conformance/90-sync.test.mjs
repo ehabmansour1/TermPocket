@@ -1,10 +1,10 @@
 // Conformance 90: Upload → Get between two computers through the relay (m4-spec §14.5). One test relay 1.2
-// (relay/server.js on 127.0.0.1 with a temp RELAY_DATA, SYNC_QUOTA_MB=8) and two full stacks (engine + tp-svc,
+// (relay/server.js on 127.0.0.1 with a temp RELAY_DATA, SYNC_QUOTA_MB=8) and two full stacks (front doors,
 // temp homes and data folders, port 0, unique pipes), each with the same sync key in a --sync-key-file (never
 // the keychain). PC A uploads changes of a clone; PC B, a clone of the same bare repository, hears about it
 // through the relay push and gets them: one file, Get all, commits with a fast-forward, Undo get, retract.
 // Then a second repository opened late (no false "older upload"), a different key, and revoking B.
-// Skipped without TERMPOCKET_TEST_SVC_BIN, relay/node_modules (npm ci in relay/) or git. Never the user's
+// Skipped without TERMPOCKET_TEST_ENGINE_BIN, relay/node_modules (npm ci in relay/) or git. Never the user's
 // relay, install or keychain.
 
 import { test, describe, before, after } from 'node:test';
@@ -181,7 +181,7 @@ describe('90 Upload → Get between two PCs through the relay', { skip, timeout:
     wsA = (await localA.call('workspace.open', { path: dirA() })).ws;
     wsB = (await localB.call('workspace.open', { path: dirB() })).ws;
     wsA2 = (await localA.call('workspace.open', { path: dirA2() })).ws;
-    // Opening Source Control asks for the status once (this is also how tp-svc learns the repository).
+    // Opening Source Control asks for the status once (this is also how the front door learns the repository).
     for (const [c, ws, dir] of [[localA, wsA, dirA()], [localB, wsB, dirB()], [localA, wsA2, dirA2()]]) {
       const st = await status(c, ws);
       assert.equal(st.available, true);
@@ -213,13 +213,14 @@ describe('90 Upload → Get between two PCs through the relay', { skip, timeout:
     assert.equal(after.up, 1, 'only docs/new.md is left');
     const mine = Object.entries(after.uploaded).find(([p]) => relOf(p, dirA()) === 'src/app.js');
     assert.equal(mine?.[1].current, true, JSON.stringify(after.uploaded));
-    // syncnet.status reports the `used` of the last /usage answer, which tp-svc asks for at most once a minute
+    // syncnet.status reports the `used` of the last /usage answer, which the front door asks for at most once a minute
     // (§7.2), so it may still show the value from before this upload: ask the relay itself, as A.
     assert.equal((await localA.call('syncnet.status', {})).state, 'ok');
     const u = await relayUsage(A);
     assert.ok(u.used > 0, JSON.stringify(u));
   });
 
+  // The name keeps the M4 path (relay push → engine → tp-svc fetch): it is the test's id; today all one process.
   test('4 B hears about it without asking (relay push → engine → tp-svc fetch) and shows the file as clean', { timeout: 45_000 }, async (t) => {
     let pushed = true;
     try {
@@ -229,7 +230,7 @@ describe('90 Upload → Get between two PCs through the relay', { skip, timeout:
     }
     const { stream } = await waitStream(localB, wsB, dirB(), (s) => fileOf(s, 'src/app.js')?.state === 'clean');
     if (!pushed) {
-      const msg = 'the push did not arrive within 10 s, but sync.status {refresh:true} found the upload: the relay push → engine → tp-svc path is broken';
+      const msg = 'the push did not arrive within 10 s, but sync.status {refresh:true} found the upload: the relay push → fetch path of the front door is broken';
       if (process.platform === 'darwin') t.diagnostic(`informational on macOS (m4-spec R13): ${msg}`);
       else assert.fail(msg);
     }

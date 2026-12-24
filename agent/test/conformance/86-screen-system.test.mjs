@@ -1,10 +1,10 @@
-// Conformance 86: the `helper` part (m67-spec §5.3–5.8, §11.4; PROTOCOL.md §8, §10.19), target-neutral: on the
-// "svc" stack Node runs the windows helper (winhelper.js, system.js, screen.js), on the "door" stack tp-door does
-// (Node delegates `helper` and forwards sys.* proc.* power clip.* screen.* input.*); every stack asserts who
-// (requireOwner). Covers the demo desktop (sys.info demo values, monitors, snapshots, frames: header bytes,
-// meta-before-frame, seq and acks, monitor −1), one `[dryrun] <method> <json>` line per injecting call, held
-// input released on close / screen.stop, sys.info against Node's own `os` on this runner, the proc.kill
-// refusals (system pids, the engine, the services host, the terminal host, the helper), the real helper on
+// Conformance 86: the `helper` part (m67-spec §5.3–5.8, §11.4; PROTOCOL.md §8): the front door runs the windows
+// helper (crates/tp-door/helper) and answers sys.* proc.* power clip.* screen.* input.*; every stack asserts that
+// (requireOwner; up to M7 Node's winhelper.js ran it on the "svc" stack, §10.19). Covers the demo desktop
+// (sys.info demo values, monitors, snapshots, frames: header bytes, meta-before-frame, seq and acks, monitor
+// −1), one `[dryrun] <method> <json>` line per injecting call, held input released on close / screen.stop,
+// sys.info against Node's own `os` on this runner, the proc.kill refusals (system pids, the engine, the
+// services host — the same process since Phase C —, the terminal host, the helper), the real helper on
 // Windows (JPEG grab, stream + ack, restart after a crash), the missing helper on macOS (D14) and the budgets
 // of review RC4 (64 mouse moves in flight, a slow helper start).
 //
@@ -323,7 +323,7 @@ describe('86 this machine', { skip: SKIP, timeout: 600_000 }, () => {
   });
 
   test('9 proc.kill: bad params, system pids, the engine and the services host are refused', { timeout: 60_000 }, async () => {
-    // Parameter errors carry the `invalid params: ` prefix (winhelper.js invalid(), params.rs invalid()).
+    // Parameter errors carry the `invalid params: ` prefix (params.rs invalid(), as the 1.x winhelper.js did).
     await rejectsText(c.call('proc.kill', { pid: 0 }), 'invalid params: pid must be a positive integer');
     await rejectsText(c.call('proc.kill', { pid: 1.5 }), 'invalid params: pid must be a positive integer');
     await rejectsText(c.call('proc.kill', { pid: 999_999, force: 'yes' }), 'invalid params: force must be a boolean');
@@ -416,8 +416,7 @@ describe('86 a slow helper start', { skip: SKIP, timeout: 300_000 }, () => {
 
   ktest('13 with the helper start delayed 40 s (door knob) the first sys.info answers instead of E_TIMEOUT', { timeout: 200_000 }, async () => {
     // tp-door: --test --test-helper-start-delay-ms 40000 runs its scripted fake helper (`tp-door --fake-helper`),
-    // which answers `ready` 40 s late; Node's callDoor waits 70 s for helper methods (§4.8). tp-svc gets no
-    // knobs: there Node's own helper serves the call.
+    // which answers `ready` 40 s late; the call must wait for it (§4.8: 70 s for helper methods).
     S = await startStack({ knobs: ['--test-helper-start-delay-ms', '40000'] });
     const c = await rpc(S.port, S.token, { device: 'Phone 86s' });
     const t0 = Date.now();

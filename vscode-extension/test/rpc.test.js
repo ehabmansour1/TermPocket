@@ -920,8 +920,9 @@ test('impostor on the agent port: no token leak, no requests served, proofs matc
     await new Promise((r) => wss.close(r));
   }
 
-  // The extension's proof functions must match the agent's (same formula on both sides): the shared
-  // vectors in agent/test/vectors/vscode-handshake.json, which the Node agent and the Rust front door read too.
+  // The extension's proof functions must match the PC's (same formula on both sides): the shared
+  // vectors in agent/test/vectors/vscode-handshake.json, which the Rust front door and the conformance suite
+  // read too.
   const vectorsFile = path.join(__dirname, '..', '..', 'agent', 'test', 'vectors', 'vscode-handshake.json');
   if (fs.existsSync(vectorsFile)) {
     const { proofs } = JSON.parse(fs.readFileSync(vectorsFile, 'utf8')).cases;

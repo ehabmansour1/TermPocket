@@ -26,7 +26,7 @@ pub const FILE_NAME: &str = "machines.json";
 pub const M0_FILE_NAME: &str = "hosts.json";
 /// The id of this PC in `machines_list` and `machine_connect`; never saved.
 pub const LOCAL_ID: &str = "local";
-/// The engine's default port (DEFAULTS.port in agent/src/config.js).
+/// The engine's default port (tp-door config.rs; DEFAULTS.port of the 1.x agent).
 pub const DEFAULT_PORT: u16 = 8765;
 
 /// The version written; versions 1 and 2 are read.
@@ -37,7 +37,7 @@ const MAX_URL: usize = 2048;
 const MAX_TOKEN: usize = 1024;
 /// The agent's shortest acceptable token (config.js regenerates anything shorter).
 const MIN_LOCAL_TOKEN: usize = 16;
-/// Length limits of an engine's machine id (`MACHINE_RE` in agent/src/config.js).
+/// Length limits of an engine's machine id (tp-door config.rs; `MACHINE_RE` of the 1.x agent).
 const MIN_MACHINE_ID: usize = 8;
 const MAX_MACHINE_ID: usize = 64;
 /// A device id is `d_` and 26 characters of this alphabet (Crockford base32).
@@ -276,7 +276,7 @@ pub fn check_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// An engine's machine id: `^[0-9A-Za-z_-]{8,64}$` (`MACHINE_RE` in agent/src/config.js).
+/// An engine's machine id: `^[0-9A-Za-z_-]{8,64}$` (tp-door config.rs; `MACHINE_RE` of 1.x).
 pub fn check_machine_id(id: &str) -> Result<(), String> {
     let long_enough = (MIN_MACHINE_ID..=MAX_MACHINE_ID).contains(&id.len());
     if long_enough && id.bytes().all(id_char) {

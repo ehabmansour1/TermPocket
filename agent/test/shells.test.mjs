@@ -1,17 +1,14 @@
 // Shells for new terminals (PROTOCOL §4.1, §10.17): the menus built from pty.shells (web/js/termseq.js),
 // Git Bash in the Node terminal host (agent/test/legacy/ptycore.js: --login -i, CHERE_INVOKING, "Git Bash", its prompt
-// title) and pty.setDefaultShell (agent/src/shellSetting.js: defaultShell in config.json, nothing else touched).
+// title). pty.setDefaultShell (defaultShell in config.json, nothing else touched) is the front door's
+// (crates/tp-door config.rs, ptyfacade.rs) and tested there.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 
 import {
   FALLBACK_SHELLS, shellChoices, newTerminalItems, defaultShellPicks, shellChips,
 } from '../../web/js/termseq.js';
 import { defaultArgs, isGitBash, isShellTitle, shellEnv, shellTitle } from './legacy/ptycore.js';
-import { cleanShell, createShellSettingHandlers, SHELL_MAX_CHARS, writeDefaultShell } from '../src/shellSetting.js';
 
 const GIT_BASH = 'C:\\Program Files\\Git\\bin\\bash.exe';
 
@@ -120,63 +117,4 @@ test('ptycore: Git Bash\'s $MSYSTEM:$PWD prompt title is the shell\'s, not a pro
   assert.equal(isShellTitle('MINGW64:/c/Users/me', 'cmd.exe'), false);
   assert.equal(isShellTitle('MINGW64: build', GIT_BASH), false);
   assert.equal(isShellTitle('vim notes.txt', GIT_BASH), false);
-});
-
-function tempConfig(obj) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-shells-'));
-  const file = path.join(dir, 'config.json');
-  fs.writeFileSync(file, '\ufeff' + JSON.stringify(obj, null, 2) + '\n');
-  return { dir, file };
-}
-
-test('pty.setDefaultShell: cleanShell accepts paths, refuses junk, null = factory default', () => {
-  assert.equal(cleanShell(` ${GIT_BASH} `), GIT_BASH);
-  assert.equal(cleanShell(` "${GIT_BASH}" `), GIT_BASH, 'Explorer\'s "Copy as path" quotes are dropped');
-  assert.equal(cleanShell('""'), 'powershell.exe');
-  assert.equal(cleanShell('pwsh.exe'), 'pwsh.exe');
-  assert.equal(cleanShell(null), 'powershell.exe');
-  assert.equal(cleanShell(''), 'powershell.exe');
-  assert.equal(cleanShell(undefined), 'powershell.exe');
-  assert.equal(cleanShell(5), null);
-  assert.equal(cleanShell({}), null);
-  assert.equal(cleanShell('bash\nrm'), null);
-  assert.equal(cleanShell('x'.repeat(SHELL_MAX_CHARS + 1)), null);
-});
-
-test('pty.setDefaultShell: writes defaultShell into config.json and keeps every other key in order', async () => {
-  const stored = { port: 8765, host: '127.0.0.1', token: 't'.repeat(40), machineId: 'M', defaultShell: 'powershell.exe', custom: { a: 1 } };
-  const { dir, file } = tempConfig(stored);
-  try {
-    const config = { ...stored };
-    Object.defineProperty(config, 'configPath', { value: file, enumerable: false });
-    const set = createShellSettingHandlers({ config });
-    const r = await set.methods['pty.setDefaultShell']({ shell: GIT_BASH });
-    assert.deepEqual(r, { defaultShell: GIT_BASH });
-    assert.equal(config.defaultShell, GIT_BASH, 'the engine\'s own copy follows');
-    const after = JSON.parse(fs.readFileSync(file, 'utf8'));
-    assert.deepEqual(Object.keys(after), Object.keys(stored));
-    assert.deepEqual(after, { ...stored, defaultShell: GIT_BASH });
-    await assert.rejects(set.methods['pty.setDefaultShell']({ shell: 3 }), (e) => e.code === 'E_BADPARAM');
-    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).defaultShell, GIT_BASH, 'a refused call changes nothing');
-    await set.methods['pty.setDefaultShell']({ shell: null });
-    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).defaultShell, 'powershell.exe');
-    const none = createShellSettingHandlers({ config: {} });
-    await assert.rejects(none.methods['pty.setDefaultShell']({ shell: 'cmd.exe' }), (e) => e.code === 'E_UNSUPPORTED');
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('pty.setDefaultShell: a config file that is not a JSON object is left alone', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-shells-'));
-  try {
-    const file = path.join(dir, 'config.json');
-    fs.writeFileSync(file, '{nope');
-    assert.throws(() => writeDefaultShell(file, 'cmd.exe'), (e) => e.code === 'E_IO');
-    assert.equal(fs.readFileSync(file, 'utf8'), '{nope');
-    fs.writeFileSync(file, '[1]');
-    assert.throws(() => writeDefaultShell(file, 'cmd.exe'), (e) => e.code === 'E_IO');
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
 });

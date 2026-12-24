@@ -4,8 +4,8 @@
 //! the flag names of the `tp-door` bin and of the conformance harness (target.mjs): `--managed`
 //! may come anywhere, the rest is `tp_door::opts` (absolute paths; `--config` is `--home`).
 //!
-//! Runs what the tray runs, without a tray or windows: tp-services (no pipe), the terminal host
-//! (only with `--ptyd`), then the front door (tp-door Serve) in this process. stdout carries only
+//! Runs what the tray runs, without a tray or windows: tp-services, the terminal host (only with
+//! `--ptyd`), then the front door (tp-door) in this process. stdout carries only
 //! the managed lines (PROTOCOL.md §10.3: `ready`, `pair`, `devices.warning`, `relay`, `tailscale`,
 //! `pair.request`, `pair.done`, `device.connected`, `fatal`), one JSON object per line; logs go
 //! to stderr. stdin takes the control lines (`pair.decide`; at most 64 KiB each). Exit code 0 on
@@ -62,8 +62,6 @@ pub fn run(raw: &[OsString]) -> i32 {
     let config = tp_services::Config {
         config_dir: paths.config_dir.clone(),
         data_dir: paths.data_dir.clone(),
-        pipe: None,
-        bind_pipe: false,
         version: version.clone(),
         log: Some(Arc::clone(&log)),
     };
@@ -96,7 +94,6 @@ pub fn run(raw: &[OsString]) -> i32 {
         data_dir: paths.data_dir.clone(),
         version,
         services: services.clone(),
-        mode: tp_door::DoorMode::Serve,
         web_root,
         helper_dir,
         demo_dir: o.demo_dir.clone(),

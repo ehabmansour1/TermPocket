@@ -13,9 +13,12 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# The 1.x bundle / install smoke test and the optional e2e-headless job left in m67 WP7 phase C: the Node
+# agent they ran (agent/src) is gone; the 1.x line keeps them on release/1.x (D24). The end-to-end runs need
+# the Rust front door, which the Desktop workflow builds (conformance job: e2e/integration.mjs).
 jobs:
   test:
-    name: Tests, checks and install smoke test (Windows, Node 24)
+    name: Tests and checks (Windows, Node 24)
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -88,64 +91,3 @@ jobs:
         run: |
           $v = (Get-Content vscode-extension/package.json -Raw | ConvertFrom-Json).version
           node scripts/release/release-notes.mjs $v --repo "${{ github.repository }}"
-
-      - name: Build a test bundle (system Node, no portable node.exe)
-        shell: powershell
-        run: .\scripts\release\build-bundle.ps1 -UseInstalledModules -OutDir dist
-
-      - name: Install / upgrade / uninstall smoke test (temp folder, no tasks)
-        shell: powershell
-        run: .\scripts\release\test-install.ps1 -ZipPath (Get-ChildItem dist -Filter 'TermPocket-*-win-x64.zip').FullName
-
-  e2e-headless:
-    # The e2e suites start an isolated VS Code (a GUI) and headless Chrome. Only the "no VS Code"
-    # variants run here, and they are optional: a hosted runner's desktop session and Chrome are not
-    # guaranteed, so failures are reported but do not fail the workflow. Run the full suites locally.
-    name: E2E without VS Code (optional)
-    runs-on: windows-latest
-    timeout-minutes: 30
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: |
-            agent/package-lock.json
-            e2e/package-lock.json
-
-      - name: npm ci - agent
-        working-directory: agent
-        run: npm ci --no-audit --no-fund
-
-      - name: npm ci - e2e
-        working-directory: e2e
-        run: npm ci --no-audit --no-fund
-
-      - name: Protocol integration (agent only)
-        working-directory: e2e
-        continue-on-error: true
-        run: npm run test:agent
-
-      - name: PWA in headless Chrome (agent only)
-        working-directory: e2e
-        continue-on-error: true
-        run: npm run test:pwa:agent
-
-      - name: Desktop layout + Remote Desktop mode (agent only)
-        working-directory: e2e
-        continue-on-error: true
-        run: npm run test:desktop:agent
-
-      - name: Upload e2e results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: e2e-results
-          path: |
-            e2e/artifacts/*.json
-            e2e/artifacts/*.log
-          if-no-files-found: ignore
-          retention-days: 7

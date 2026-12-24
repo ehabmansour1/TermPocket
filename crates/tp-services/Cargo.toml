@@ -12,12 +12,6 @@ name = "tp_services"
 path = "src/lib.rs"
 doctest = false
 
-# The conformance suite (agent/test/conformance) drives this binary over the svc pipe.
-[[bin]]
-name = "tp-svc"
-path = "src/bin/tp-svc.rs"
-test = false
-
 [dependencies]
 # Already in Cargo.lock (tokio 1.55 via tauri/reqwest; sha2 0.10.9, hmac 0.12.1, dunce 1.0.5, walkdir 2.5.1,
 # getrandom 0.3.4, serde 1, serde_json 1). notify 8 is the one new crate family (fs watching).

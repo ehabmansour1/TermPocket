@@ -1,8 +1,4 @@
 {
-  "00-pipe.test.mjs::*": "architecture: the services pipe exists only while Node is the front door (runs against tp-svc and tp-door's door pipe)",
-  "10-engine.test.mjs::tp-svc goes away: features.changed without fs, then E_NOSVC": "architecture: no separate services process from M7 on",
-  "70-pty.test.mjs::after an engine restart (same tp-svc) the terminal and its link survive": "architecture: no separate services process from M7 on (WP7 adds the target-neutral twin)",
-  "73-pty2.test.mjs::pty.list answers from the engine cache (< 100 ms) while tp-svc is down": "architecture: no separate services process from M7 on (the engine's cache while tp-svc is down; the rust front door's terminal list lives in the same process)",
   "release-binary": {
     "12-http-auth.test.mjs::auth timeout (knob 400 ms): 4401 \"auth timeout\"; the /vscode challenge does not extend it": "needs a --test knob: the release binary is built without the test-knobs feature (the same check runs on tp-door --serve)",
     "12-http-auth.test.mjs::rate limit (knob 3 per minute): the 4th connection of that key is refused at once": "needs a --test knob: the release binary is built without the test-knobs feature (the same check runs on tp-door --serve)",
