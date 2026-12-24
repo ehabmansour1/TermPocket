@@ -36,6 +36,9 @@ const BACKOFF_MAX_MS: u64 = 30_000;
 const STABLE_RUN: Duration = Duration::from_secs(60);
 /// Then the helper is assumed hung and restarted.
 const MAX_TIMEOUTS: u32 = 3;
+/// Unused this long, the helper stops (PowerShell with the compiled C# holds about 60-100 MB); the
+/// next call starts it again, which is no crash (no backoff, not counted as a restart).
+const IDLE_STOP: Duration = Duration::from_secs(10 * 60);
 const MAX_LINE: usize = 64 * 1024 * 1024;
 const MAX_STDERR_LINE: usize = 64 * 1024;
 /// Ids wrap to 1 here (`Number.MAX_SAFE_INTEGER - 1`).
@@ -169,6 +172,10 @@ struct State {
     last_error: Option<String>,
     gen: u64,
     stderr_tail: VecDeque<String>,
+    /// The last call written or answered (the idle stop).
+    last_used: Option<Instant>,
+    /// Stops for being unused (not restarts in the status).
+    idle_stops: u64,
 }
 
 /// The times of a supervisor (shortened by the unit tests).
@@ -176,6 +183,7 @@ struct State {
 struct Timing {
     start_timeout: Duration,
     backoff_min_ms: u64,
+    idle_stop: Duration,
 }
 
 impl Default for Timing {
@@ -183,6 +191,7 @@ impl Default for Timing {
         Timing {
             start_timeout: START_TIMEOUT,
             backoff_min_ms: BACKOFF_MIN_MS,
+            idle_stop: IDLE_STOP,
         }
     }
 }
@@ -258,7 +267,8 @@ impl Helper {
                 let st = lock(&self.state);
                 let running = st.ready && st.child.is_some();
                 let pid = if running { st.pid } else { None };
-                json!({"running": running, "pid": pid, "restarts": st.starts.saturating_sub(1),
+                let restarts = st.starts.saturating_sub(1).saturating_sub(st.idle_stops);
+                json!({"running": running, "pid": pid, "restarts": restarts,
                     "lastError": st.last_error})
             }
         }
@@ -290,15 +300,22 @@ impl Helper {
         if op.is_empty() {
             return Err("helper op must be a non-empty string".to_string());
         }
-        self.ensure_started(launch).await?;
         let args = if args.is_null() { json!({}) } else { args };
-        let (id, mut rx) = {
+        // Twice at most: an idle stop between the start and the write is no failure.
+        let mut tries = 0;
+        let (id, mut rx) = loop {
+            tries += 1;
+            self.ensure_started(launch).await?;
             let mut st = lock(&self.state);
             let ready = st.ready;
             let sender = st.child.as_ref().and_then(|c| c.stdin.clone());
             let (true, Some(sender)) = (ready, sender) else {
+                if tries < 2 {
+                    continue;
+                }
                 return Err("windows helper is not running".to_string());
             };
+            st.last_used = Some(Instant::now());
             let id = st.next_id;
             st.next_id = if id >= MAX_ID { 1 } else { id + 1 };
             let (tx, rx) = oneshot::channel();
@@ -307,18 +324,20 @@ impl Helper {
                 tx,
             };
             st.pending.insert(id, pending);
-            let line = format!("{}\n", json!({"id": id, "op": op, "args": args}));
+            let line = format!("{}\n", json!({"id": id, "op": op, "args": &args}));
             if let Err(e) = sender.send(line) {
                 st.pending.remove(&id);
                 return Err(format!("cannot write to windows helper: {e}"));
             }
-            (id, rx)
+            break (id, rx);
         };
-        match tokio::time::timeout(timeout, &mut rx).await {
+        let answer = match tokio::time::timeout(timeout, &mut rx).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err(DISPOSED.to_string()),
             Err(_) => self.timed_out(id, op, rx),
-        }
+        };
+        lock(&self.state).last_used = Some(Instant::now());
+        answer
     }
 
     /// A call's timeout: a raced answer still wins; the third in a row kills the helper as hung.
@@ -468,17 +487,19 @@ impl Helper {
                 return Err(e);
             }
         };
-        let late = {
+        let (late, gen) = {
             let mut st = lock(&self.state);
+            let gen = st.child.as_ref().map_or(0, |c| c.gen);
             if st.disposed {
-                Some(st.child.take())
+                (Some(st.child.take()), gen)
             } else {
                 st.ready = true;
                 st.pid = pid;
                 st.started_at = Some(Instant::now());
+                st.last_used = Some(Instant::now());
                 st.starts += 1;
                 st.timeouts = 0;
-                None
+                (None, gen)
             }
         };
         if let Some(child) = late {
@@ -492,7 +513,48 @@ impl Helper {
         let text = format!("helper ready (pid {shown}, {ms} ms)");
         self.log.info(&text);
         self.changed();
+        tokio::spawn(Arc::clone(&self).idle_watch(gen));
         Ok(())
+    }
+
+    /// Stops the helper of start `gen` once nothing used it for `timing.idle_stop`: its stdin
+    /// closes (the helper exits on EOF; killed after 2 s). The next call starts it again.
+    async fn idle_watch(self: Arc<Self>, gen: u64) {
+        let idle = self.timing.idle_stop;
+        let step = (idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(30));
+        loop {
+            tokio::time::sleep(step).await;
+            let stop = {
+                let mut st = lock(&self.state);
+                let current = st.child.as_ref().is_some_and(|c| c.gen == gen);
+                if st.disposed || !current || !st.ready {
+                    return;
+                }
+                let quiet = st.last_used.is_none_or(|t| t.elapsed() >= idle);
+                if !quiet || !st.pending.is_empty() {
+                    continue;
+                }
+                st.ready = false;
+                st.pid = None;
+                st.idle_stops += 1;
+                st.child.as_mut().map(|c| {
+                    c.stdin = None;
+                    (c.exited.clone(), Arc::clone(&c.kill))
+                })
+            };
+            let Some((mut exited, kill)) = stop else {
+                return;
+            };
+            let secs = idle.as_secs();
+            let text = format!("helper stopped after {secs} s unused; the next request starts it");
+            self.log.info(&text);
+            self.changed();
+            let step = Duration::from_secs(2);
+            if tokio::time::timeout(step, exited.wait_for(|e| *e)).await.is_err() {
+                kill.notify_one();
+            }
+            return;
+        }
     }
 
     /// Spawns the process and its reader, stderr, stdin and wait tasks; the receiver gets the
@@ -1104,6 +1166,7 @@ mod tests {
         Timing {
             start_timeout: Duration::from_secs(30),
             backoff_min_ms: 50,
+            ..Timing::default()
         }
     }
 
@@ -1194,6 +1257,7 @@ mod tests {
         let timing = Timing {
             start_timeout: Duration::from_secs(30),
             backoff_min_ms: 400,
+            ..Timing::default()
         };
         let (h, lines) = fake(None, None, timing);
         rt().block_on(async {
@@ -1265,6 +1329,7 @@ mod tests {
         let slow = Timing {
             start_timeout: Duration::from_millis(300),
             backoff_min_ms: 50,
+            ..Timing::default()
         };
         let (h, _lines) = fake(Some(5000), None, slow);
         rt().block_on(async {
@@ -1334,6 +1399,32 @@ mod tests {
         assert!(ends(&lines, &format!("[dryrun] input.text {shown}")));
         dry.force(false);
         assert!(!dry.active());
+    }
+
+    /// Unused for `idle_stop`, the helper stops: no crash (no backoff, no restart in the status,
+    /// no lastError); the next call starts a new one.
+    #[test]
+    fn an_unused_helper_stops_and_starts_again() {
+        let timing = Timing {
+            idle_stop: Duration::from_millis(300),
+            ..quick()
+        };
+        let (h, lines) = fake(None, None, timing);
+        rt().block_on(async {
+            assert_eq!(ok(&h, "ping", json!({})).await, json!({"pong": true}));
+            let first = h.pid();
+            assert!(first.is_some());
+            stopped(&h).await;
+            let said = has(&lines.lock().unwrap(), "unused; the next request starts it");
+            assert!(said, "{:?}", lines.lock().unwrap());
+            assert_eq!(ok(&h, "ping", json!({})).await, json!({"pong": true}));
+            assert_ne!(h.pid(), first, "a new helper");
+            let status = h.status();
+            assert_eq!(status["running"], true);
+            assert_eq!(status["restarts"], 0, "an idle stop is no restart");
+            assert_eq!(status["lastError"], Value::Null);
+            h.dispose().await;
+        });
     }
 
     /// The script path PowerShell gets has no `\\?\` prefix (Tauri's resource folder has one).
