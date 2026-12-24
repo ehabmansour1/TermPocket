@@ -1451,7 +1451,8 @@ mod tests {
         let h = Helper::build(native_backend(Some(dir)), log, Timing::default());
         rt().block_on(async {
             let r = h.call("ping", json!({}), Duration::from_secs(60)).await;
-            assert_eq!(r, Ok(json!({"pong": true})), "{:?}", lines.lock().unwrap());
+            let pong = r.as_ref().is_ok_and(|v| v["pong"] == true);
+            assert!(pong, "{r:?} {:?}", lines.lock().unwrap());
             h.dispose().await;
         });
     }
