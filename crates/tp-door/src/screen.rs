@@ -625,8 +625,8 @@ impl Screen {
             return Err(plain("capture failed"));
         };
         let field = |k: &str| r.get(k).cloned().unwrap_or(Value::Null);
-        Ok(json!({"mime": "image/jpeg", "data": data, "width": field("width"),
-            "height": field("height")}))
+        let (width, height) = (field("width"), field("height"));
+        Ok(json!({"mime": "image/jpeg", "data": data, "width": width, "height": height}))
     }
 
     /// Stops a client's stream (and cancels a `screen.start` resolving its monitor).

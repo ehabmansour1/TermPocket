@@ -826,8 +826,9 @@ mod tests {
         });
         let release = sent(&calls, "release");
         assert_eq!(release.len(), 1);
-        let shift = json!({"vk": 0x10, "scan": 0x2a, "ext": false, "vkMode": false});
-        let ctrl = json!({"vk": 0x11, "scan": 0x1d, "ext": false, "vkMode": false});
+        // ShiftLeft / ControlLeft: VK_LSHIFT 0xa0, VK_LCONTROL 0xa2 (screen.js:102-106, keys.json).
+        let shift = json!({"vk": 0xa0, "scan": 0x2a, "ext": false, "vkMode": false});
+        let ctrl = json!({"vk": 0xa2, "scan": 0x1d, "ext": false, "vkMode": false});
         let want = json!([shift, ctrl]);
         assert_eq!(release[0]["keys"], want, "reverse press order");
         assert_eq!(release[0]["buttons"], json!(["left"]));

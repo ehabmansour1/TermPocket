@@ -136,7 +136,7 @@ fn demo_images(dir: &Path) -> Vec<Image> {
             height,
         });
     }
-    out.sort_by(|a, b| b.width.cmp(&a.width));
+    out.sort_by_key(|a| std::cmp::Reverse(a.width));
     out
 }
 
@@ -227,10 +227,10 @@ fn sha1(data: &[u8]) -> [u8; 20] {
         msg.push(0);
     }
     msg.extend_from_slice(&bits.to_be_bytes());
-    for block in msg.chunks_exact(64) {
+    for block in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (slot, word) in w.iter_mut().zip(block.chunks_exact(4)) {
-            *slot = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (slot, word) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word);
         }
         for i in 16..80 {
             let v = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
@@ -261,8 +261,8 @@ fn sha1(data: &[u8]) -> [u8; 20] {
         }
     }
     let mut out = [0u8; 20];
-    for (chunk, v) in out.chunks_exact_mut(4).zip(h) {
-        chunk.copy_from_slice(&v.to_be_bytes());
+    for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *chunk = v.to_be_bytes();
     }
     out
 }
@@ -293,7 +293,7 @@ mod tests {
         let procs = d.call("procs", &json!({})).unwrap();
         assert_eq!(procs.as_array().unwrap().len(), 17);
         assert_eq!(procs[1]["pid"], 4252);
-        assert_eq!(procs[0]["mem"], 642_149_990u64);
+        assert_eq!(procs[0]["mem"], 642_147_942u64); // Math.round(612.4 * 1024 * 1024), as demo.js
         let cursor = d.call("cursor", &json!({"monitor": -1})).unwrap();
         assert_eq!(cursor["monitor"], -1);
         let want = "demo mode: \"grab\" is not available (input and actions are dry-run)";

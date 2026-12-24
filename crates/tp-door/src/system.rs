@@ -518,23 +518,25 @@ mod tests {
         let (log, lines) = logger();
         let calls: Calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = Arc::clone(&calls);
-        let script: crate::helper::ScriptFn = Arc::new(move |op: String, args: Value| -> OpFuture {
-            seen.lock().unwrap().push((op.clone(), args));
-            Box::pin(async move {
-                match op.as_str() {
-                    "procs" => Ok(json!([
-                        {"pid": 9, "name": "beta", "mem": 3_145_728, "cpuSec": 2.25, "title": 5},
-                        {"pid": 7, "name": "Alpha", "mem": 3_145_728, "cpuSec": 9},
-                        {"pid": 8, "name": "alpha", "mem": "x", "cpuSec": null, "title": "T"},
-                        {"name": null, "mem": 104_857_600}
-                    ])),
-                    "clipGet" => Ok(json!({"text": "hi", "formats": ["Text", 3, "PNG"]})),
-                    "battery" => Err("no battery".to_string()),
-                    "monitors" => Ok(json!([{"index": 0}])),
-                    _ => Ok(Value::Bool(true)),
-                }
-            })
-        });
+        let script: crate::helper::ScriptFn = Arc::new(
+            move |op: String, args: Value| -> OpFuture {
+                seen.lock().unwrap().push((op.clone(), args));
+                Box::pin(async move {
+                    match op.as_str() {
+                        "procs" => Ok(json!([
+                            {"pid": 9, "name": "beta", "mem": 3_145_728, "cpuSec": 2.25, "title": 5},
+                            {"pid": 7, "name": "Alpha", "mem": 3_145_728, "cpuSec": 9},
+                            {"pid": 8, "name": "alpha", "mem": "x", "cpuSec": null, "title": "T"},
+                            {"name": null, "mem": 104_857_600}
+                        ])),
+                        "clipGet" => Ok(json!({"text": "hi", "formats": ["Text", 3, "PNG"]})),
+                        "battery" => Err("no battery".to_string()),
+                        "monitors" => Ok(json!([{"index": 0}])),
+                        _ => Ok(Value::Bool(true)),
+                    }
+                })
+            },
+        );
         let helper = Helper::scripted(script, log.clone());
         let dry_run = Arc::new(DryRun::new(&log));
         dry_run.force(dry);

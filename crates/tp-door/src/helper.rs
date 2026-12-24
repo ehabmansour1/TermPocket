@@ -143,6 +143,8 @@ struct Child {
 }
 
 type Handshake = oneshot::Sender<Result<Option<u32>, String>>;
+/// The handshake receiver and the spawned pid.
+type Spawned = (oneshot::Receiver<Result<Option<u32>, String>>, Option<u32>);
 type StartResult = Option<Result<(), String>>;
 
 #[derive(Default)]
@@ -501,7 +503,7 @@ impl Helper {
     fn spawn_process(
         self: &Arc<Self>,
         launch: &Launch,
-    ) -> Result<(oneshot::Receiver<Result<Option<u32>, String>>, Option<u32>), String> {
+    ) -> Result<Spawned, String> {
         let mut std_cmd = std::process::Command::new(&launch.program);
         std_cmd
             .args(&launch.args)
