@@ -11,8 +11,9 @@
 //   Recent     folders of this window's PC (workspace.recent), Remove (workspace.forget)
 //   This PC    engine state, phone access (relay: version, "Old phone links open another PC",
 //              Stop using the relay / Use the same relay as <PC>; Tailscale), Pair a device…,
-//              Start at sign-in, and the card that moves the previous TermPocket install into the
-//              app (Move / Not now / Revert)
+//              Start at sign-in, Check for updates, Mirror folder changes from other devices (per
+//              device), and the card that moves the previous TermPocket install into the app
+//              (Move / Not now / Revert)
 //   Devices    paired devices, legacy pairing, pending requests (devices.js; this PC's windows)
 //   Upload/Get the sync key (show / enter / rotate / forget the sync code), the server, Test upload
 //              size, the sync devices (M4 §12.7; this PC's windows, when its TermPocket has `sync`);
@@ -241,6 +242,8 @@ export function installMachineStatus(wb, bridge) {
  *   pairDevice(), migrationRun() → {ok, detail}, migrationDecline(), migrationRevert() → {ok, detail},
  *   autostartGet() → boolean, autostartSet(on),
  *   updatesAutoGet?() → boolean, updatesAutoSet?(on),   "Check for updates automatically" (desktop app)
+ *   mirrorFollowGet?() → boolean, mirrorFollowSet?(on), "Mirror folder changes from other devices"
+ *                                                       (desktop app, per device)
  *   machinesList() → Machine[] (machines.json v2), machineSave(input), machineDelete(id),
  *   machineConnect(id, {probe}), openWindow(machineId, ws?) (switches this window), hasFolder?(),
  *   openFolder?(), openThroughVscode?(),
@@ -280,7 +283,8 @@ export function installWelcome(wb, bridge) {
   let migrationNote = null; // {tone, text} after the last migration action
   let autostart = null;     // null = unknown
   let updatesAuto = null;   // "Check for updates automatically"; null = unknown
-  let recent = null;        // RecentEntry[] | null (not loaded)
+  let mirrorFollow = null;  // "Mirror folder changes from other devices"; null = unknown
+  let recent = null;       // RecentEntry[] | null (not loaded)
   let recentError = '';
   let recentSeq = 0;
   let relayBusy = false;    // a relay action of the This PC card is running
@@ -466,8 +470,23 @@ export function installWelcome(wb, bridge) {
         : null),
     computerCodeBox(),
     h('label', { class: 'tpw-check' }, autostartBox, h('span', null, 'Start TermPocket when I sign in (keeps phone access and terminals available)')),
-    updatesBox()]);
+    updatesBox(),
+    mirrorBox()]);
     return card;
+  }
+
+  /** "Mirror folder changes from other devices" (desktop app only: bridge.mirrorFollowSet; per device). */
+  function mirrorBox() {
+    if (typeof bridge.mirrorFollowSet !== 'function') return null;
+    const box = h('input', {
+      type: 'checkbox', checked: mirrorFollow !== false, disabled: mirrorFollow === null,
+      onChange: async (e) => {
+        const want = !!e.currentTarget.checked;
+        try { await bridge.mirrorFollowSet(want); mirrorFollow = want; } catch (err) { mirrorFollow = !want; wb.notify(`Could not change “Mirror folder changes”: ${errText(err)}`, { severity: 'error' }); }
+        render();
+      },
+    });
+    return h('label', { class: 'tpw-check' }, box, h('span', null, 'Mirror folder changes from other devices (open the folder your phone, Mac or PC switches to)'));
   }
 
   /** "Check for updates automatically" (desktop app only: bridge.updatesAutoSet). */
@@ -1088,6 +1107,9 @@ export function installWelcome(wb, bridge) {
   Promise.resolve().then(() => bridge.autostartGet()).then((v) => { autostart = !!v; render(); }, () => { autostart = null; render(); });
   if (typeof bridge.updatesAutoGet === 'function') {
     Promise.resolve().then(() => bridge.updatesAutoGet()).then((v) => { updatesAuto = v !== false; render(); }, () => { updatesAuto = null; render(); });
+  }
+  if (typeof bridge.mirrorFollowGet === 'function') {
+    Promise.resolve().then(() => bridge.mirrorFollowGet()).then((v) => { mirrorFollow = v !== false; render(); }, () => { mirrorFollow = null; render(); });
   }
   loadRecentList();
   render();

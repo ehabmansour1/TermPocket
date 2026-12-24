@@ -596,6 +596,15 @@ html.os-mac .wb {
 .wb-qi-sep { display: flex; justify-content: flex-end; align-items: center; height: 22px; margin-top: 4px; padding: 0 11px; border-top: 1px solid #3c3c3c; }
 .wb-qi-sep.first { border-top: 0; margin-top: 0; }
 .wb-qi-sep-label { font-size: 12px; color: #9d9d9d; }
+/* row buttons (quickPick item.buttons, like VS Code's "Remove from Recently Opened" X): on hover and
+   on the focused row only */
+.wb-qi-btns { display: none; align-items: center; gap: 2px; }
+.wb-qi-row:hover .wb-qi-btns, .wb-qi-row.focused .wb-qi-btns { display: flex; }
+.wb-qi-btn { width: 20px; height: 20px; border-radius: 4px; }
+.wb-qi-row.focused .wb-qi-btn { color: #ffffff; }
+.wb-qi-row.focused .wb-qi-btn:hover { background: rgba(255, 255, 255, 0.15); }
+/* a dialog that a row button opens (end its terminals?) comes above the quick pick */
+.wb-qi ~ .wb-dialog-shade { z-index: 3; }
 
 /* ---------------------------------------------------------------- editor notification (WP6) */
 /* Another device's unsaved changes for the active file: "Unsaved changes from <device>, <ago>". */
