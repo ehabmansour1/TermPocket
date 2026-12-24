@@ -80,3 +80,14 @@ Var TpVersionOrder
     SetShellVarContext current
   ${EndIf}
 !macroend
+
+!macro NSIS_HOOK_POSTINSTALL
+  ; From M7 the app bundles no Node. An update over 0.8 or older copies the new files over the old
+  ; ones and runs no old uninstaller (above), so that version's engine folder (node.exe and the
+  ; agent) would stay in the install folder for good. Remove it, only when it is ours (it holds
+  ; node.exe). Nothing runs from it: the engine ran from a copy in the data folder's runtime\
+  ; (engine-<version>), which the app itself removes (frontdoor.rs gc_engine_runtimes).
+  ${If} ${FileExists} "$INSTDIR\engine\node.exe"
+    RMDir /r "$INSTDIR\engine"
+  ${EndIf}
+!macroend

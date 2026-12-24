@@ -197,6 +197,21 @@ export function requireCap(t, cap, key) {
   return skipOrFail(t, `this target has no ${cap}`, key, cap);
 }
 
+/**
+ * node:test's `test` for a describe whose stack needs a front-door knob (it starts the stack with `knobs`, and
+ * the later tests use that stack): on the release binary every test skips through
+ * requireCap(t, 'knobs', "<file>::<name>"), which node-only.json "release-binary" must list; elsewhere it runs.
+ */
+export function knobTest(file, test) {
+  return (name, opts, fn) => {
+    if (typeof opts === 'function') [opts, fn] = [{}, opts];
+    return test(name, opts, async (t) => {
+      if (requireCap(t, 'knobs', `${file}::${name}`)) return;
+      return fn(t);
+    });
+  };
+}
+
 /** Who runs `part` on this stack: "door" (tp-door with the part delegated, or the rust front door) or "engine" (Node). */
 export function expectedOwner(stack, part) {
   // The rust target: one process owns everything; config.json nodeFallback is ignored from M7.

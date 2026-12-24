@@ -26,26 +26,29 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 | **Relay key** (`RELAY_KEY`, only with the optional relay) | `relay/.env` on your server; `%APPDATA%\TermPocket\relay.json` on each PC that uses the relay; the answer to `relay.share` (this PC and paired computers only) | Registering as any PC on your relay (and so receiving the logins its devices send meanwhile) — not access to a PC |
 | **Terminal host secret** (32 random bytes, base64url; new on every start of the host) | termpocket-ptyd: `%LOCALAPPDATA%\TermPocketData\ptyd\ptyd-<version>.json`; the Node fallback host (and ptyd's pipe for old installs): `%APPDATA%\TermPocket\ptyhost.json`. Both readable only by your account (Windows: a protected ACL for you and SYSTEM; macOS: mode 0600) | Talking to the terminal host on its pipe: every terminal, its input and its output |
 | **Terminal history** (not a secret you choose, but it holds whatever your terminals printed: tokens, `.env` contents) | `%LOCALAPPDATA%\TermPocketData\sessions\` (macOS: `~/Library/Application Support/TermPocket/data/sessions/`), readable only by your account; excluded from Time Machine. Off with `"terminalHistoryOnDisk": false` in `config.json` | Reading the output of your terminals, also of ended ones |
-| **Services secret** (desktop app; 32 random bytes, base64url) | In the app's memory only; handed to the engine on its stdin; new on every start; never on disk or in the environment | Talking to the app's file services (folders, files, git, unsaved buffers) on their pipe |
-| **Sync key** (Upload/Get; 128 random bits, shown as a 28-character **sync code**) | The OS keychain of each of your computers (Windows Credential Manager, macOS login keychain) and the memory of the app's file services; you type it on your other computers. Never sent over the network, never given to the engine, a phone or the relay, never in a log or a plain file | Reading your uploads — together with a copy of the relay's Upload/Get data |
-| **Relay sync credential** (`s_…` id and secret, one per computer) | `%APPDATA%\TermPocket\sync.json` (mode 0600) on that computer, used only by the engine; on the relay only a hash | Storing and fetching **encrypted** objects and records on your relay as that computer, until it is removed — not reading them (that needs the sync key) |
+| **Services secret** (only the Node reference and the 0.8 app; 32 random bytes, base64url) | The desktop app from M7 has none: its front door calls the file services inside the same process. Where a services pipe exists (the Node agent behind `tp-svc` / `tp-door` in the tests, the 0.8 app): in memory only, handed to the engine on its stdin, new on every start, never on disk or in the environment | Talking to the file services (folders, files, git, unsaved buffers) on their pipe |
+| **Sync key** (Upload/Get; 128 random bits, shown as a 28-character **sync code**) | The OS keychain of each of your computers (Windows Credential Manager, macOS login keychain) and the memory of the app's file services; you type it on your other computers. Never sent over the network, never given to a phone or the relay, never in a log or a plain file | Reading your uploads — together with a copy of the relay's Upload/Get data |
+| **Relay sync credential** (`s_…` id and secret, one per computer) | `%APPDATA%\TermPocket\sync.json` (mode 0600) on that computer, used only by the app's Upload/Get transport (part of its front door); on the relay only a hash | Storing and fetching **encrypted** objects and records on your relay as that computer, until it is removed — not reading them (that needs the sync key) |
 | **GitHub token** (optional; only when GitHub CLI is not signed in) | The OS keychain of the PC (Windows Credential Manager, macOS login keychain; user `github:token`) and the memory of the app's file services. Never returned by any method, never in a log, an error text, a command line, a file or `.git/config` | Creating repositories on your GitHub account and pushing to them (and whatever else that token's scopes allow on GitHub) |
 
 ## The pieces and who can talk to them
 
 ```
-  your phone ──(Tailscale: WireGuard + HTTPS from tailscale serve)──► 127.0.0.1:8765  agent
-  your phone ──(HTTPS to your relay)──► relay ◄──(outbound wss + relay key)── agent
-  VS Code extension ──ws://127.0.0.1:8765/vscode (HMAC challenge-response)──► agent
-  engine ⇄ \\.\pipe\termpocket-svc-<h> (HMAC challenge-response) ⇄ desktop app's services (files, terminals)
+  your phone ──(Tailscale: WireGuard + HTTPS from tailscale serve)──► 127.0.0.1:8765  TermPocket (front door)
+  your phone ──(HTTPS to your relay)──► relay ◄──(outbound wss + relay key)── TermPocket (front door)
+  VS Code extension ──ws://127.0.0.1:8765/vscode (HMAC challenge-response)──► TermPocket (front door)
+  front door ──(in-process calls, same app process)──► the app's file services (files, git, terminals)
   app services ──\\.\pipe\termpocket-ptyd-… (HMAC challenge-response)──► termpocket-ptyd (terminal host)
-  tray monitor / dashboard ──http://127.0.0.1:8765/status, /monitor (loopback only)──► agent
+  dashboard ──http://127.0.0.1:8765/status, /monitor (loopback only)──► TermPocket (front door)
 ```
 
-- The agent **binds to `127.0.0.1`** by default. Nothing outside the PC can connect to it directly.
+"TermPocket (front door)" is the desktop app's own process from M7; with the standalone agent it is the Node
+agent (with the PowerShell tray monitor reading `/status`).
+
+- The front door **binds to `127.0.0.1`** by default. Nothing outside the PC can connect to it directly.
 - **Tailscale** (`tailscale serve`, not `funnel`) proxies `https://<pc>.<tailnet>.ts.net` to it for
   devices on your tailnet only. Traffic between your devices is end-to-end encrypted by WireGuard.
-- The optional **relay** is reached by an outbound connection from the agent; see
+- The optional **relay** is reached by an outbound connection from the PC; see
   [relay.md](relay.md#security-notes) for its own threat model (the relay server can read what it carries).
 
 ## Defenses
@@ -115,17 +118,18 @@ check this with a decoy server.
   `Sec-Fetch-Site`), and the self-test needs a custom header (CSRF guard). The dashboard has a strict
   Content-Security-Policy (`default-src 'none'`, only its own scripts and styles).
 - Pairing codes, device tokens, `#pair=` links, the relay key and the services secret are **never logged**.
-  As a safety net, log lines are **redacted** both for the dashboard and on the engine's stderr (which the
-  desktop app copies into `engine.log`): the token, device tokens, pairing codes, the relay key, `#token=` and
-  `#pair=` links, `?token=` / `?key=` values, `Bearer` values, relay sync credentials (`TP-Sync` values), sync
-  codes after `sync code` / `#sk=`, and JSON `token` / `key` / `secret` fields become `[redacted]`. The logs name devices and routes, never their tokens.
+  As a safety net, log lines are **redacted** both for the dashboard and for the log file (the app's
+  `engine.log`, which its front door writes; the standalone agent's stderr and `agent.log`): the token,
+  device tokens, pairing codes, the relay key, `#token=` and `#pair=` links, `?token=` / `?key=` values,
+  `Bearer` values, relay sync credentials (`TP-Sync` values), sync codes after `sync code` / `#sk=`, and JSON
+  `token` / `key` / `secret` fields become `[redacted]`. The logs name devices and routes, never their tokens.
 - The tray monitor never reads the token or the relay key.
 
 ### Terminal host pipe
 
-Terminals run in a separate process of the desktop app, **termpocket-ptyd** (or, when it cannot start, the Node
-fallback host), reached over a pipe. Only the app's services connect to it; the engine never does (it forwards
-`pty.*` over the services pipe).
+Terminals run in a separate process of the desktop app, **termpocket-ptyd**, reached over a pipe. Only the
+app's file services connect to it; the front door never does (it forwards `pty.*` to the file services inside
+the app's process).
 
 - **Names and secret.** ptyd listens on `\\.\pipe\termpocket-ptyd-<version>-<hash of your user name and data
   folder>-<random>` (macOS: a socket in `~/Library/Application Support/TermPocket/data/ptyd/`, mode 0600) and
@@ -134,13 +138,13 @@ fallback host), reached over a pipe. Only the app's services connect to it; the 
   (`\\.\pipe\termpocket-ptyhost-<hash of your user name and config folder>`) and writes `ptyhost.json`.
 - **Local only, per user.** Every pipe gets an ACL for your account and SYSTEM only
   (`D:P(A;;GA;;;<your SID>)(A;;GA;;;SY)`), rejects remote clients and is created as the first instance of its
-  name. The same applies to the services pipe.
+  name. The same applies to the services pipe, where one exists (below).
 - **Mutual proof, host first.** Client and host prove to each other that they know the secret (HMAC-SHA256
   challenge-response with labels of their own); the client checks the host's proof first, so an impostor on the
   pipe learns nothing. Before authentication a connection may send at most 4 KiB and must finish within 5 s.
 - **A clean environment for your shells.** ptyd builds each shell's environment from your account's own
-  (`CreateEnvironmentBlock` on Windows) and removes every `TERMPOCKET_*` variable, so no secret of the app,
-  the engine or the services reaches a terminal.
+  (`CreateEnvironmentBlock` on Windows) and removes every `TERMPOCKET_*` variable, so no secret of the app
+  or its services reaches a terminal.
 - **Only shells come back after a reboot.** A terminal restored after a restart runs its shell (and, for a
   Claude Code tab, `claude --resume` with that conversation); a command a terminal was started with (a
   script, `ssh`, `npm run …`) is never run again by itself.
@@ -148,24 +152,32 @@ fallback host), reached over a pipe. Only the app's services connect to it; the 
   terminal and 1 GiB in total), readable only by you. Set `"terminalHistoryOnDisk": false` in `config.json` to
   keep only each terminal's shell, folder and Claude conversation on disk.
 
-### Services pipe (desktop app)
+### File services (desktop app)
 
 In the desktop app, folders, files, git, editor state and unsaved buffers are served by the app itself (its
-"file services"); the engine (the agent inside the app) forwards those requests to it over a local pipe:
-`\\.\pipe\termpocket-svc-<hash of your user name and config folder>` on Windows, a socket
-`tp-svc-<hash>.sock` in your per-user `TMPDIR` on macOS.
+"file services", `crates/tp-services`). **From M7 the app's front door calls them inside the same process:**
+there is no services pipe, no pipe name another program could take, and no secret to hand over.
+
+The services pipe still exists where the file services and the front door are two processes: the Node agent
+behind `tp-svc` or `tp-door` in the tests, and the 0.8 app (M6), whose Node engine reached the app this way.
+It is `\\.\pipe\termpocket-svc-<hash of your user name and config folder>` on Windows, a socket
+`tp-svc-<hash>.sock` in your per-user `TMPDIR` on macOS:
 
 - **Local only.** The Windows pipe rejects remote clients and is created as the first instance of its name
-  (if something else already holds the name, the app does not start its services rather than share it).
-  The macOS socket is created with mode `0600` inside the per-user temporary folder.
-- **A secret that never touches the disk.** The app makes a new random secret on every start, keeps it in
-  memory and hands it to the engine as one line on the engine's stdin. It is never put in an environment
+  (if something else already holds the name, the services do not start rather than share it). The macOS
+  socket is created with mode `0600` inside the per-user temporary folder.
+- **A secret that never touches the disk.** The services make a new random secret on every start, keep it in
+  memory and hand it to the engine as one line on the engine's stdin. It is never put in an environment
   variable (every terminal would inherit it), a file or a log line.
-- **Mutual proof, host first.** Engine and app prove to each other that they know the secret (HMAC-SHA256
-  challenge-response with labels of their own, as for the terminal host). The engine checks the app's
-  proof first and never sends its own to a process that failed it; after a wrong proof it stops trying.
+- **Mutual proof, host first.** Engine and services prove to each other that they know the secret
+  (HMAC-SHA256 challenge-response with labels of their own, as for the terminal host). The engine checks the
+  services' proof first and never sends its own to a process that failed it; after a wrong proof it stops
+  trying.
 - **Before authentication** a connection may send at most 4 KiB per line and must finish within 5 seconds;
   anything else is dropped without a reply.
+
+In every form:
+
 - **Paths are confined to the open folder.** Every file path is checked against the workspace's root
   folders: `..` is refused, and writing, renaming or deleting is also checked after resolving symbolic links
   (reading through a link that points elsewhere still works). The workspace id is validated before it is
@@ -177,15 +189,35 @@ In the desktop app, folders, files, git, editor state and unsaved buffers are se
 
 The relay requires `Authorization: Bearer <RELAY_KEY>` (≥ 32 characters, compared in constant time) for the
 PC's sockets, with 10 failures per address per 10 minutes. Phones don't need the relay key — they still log
-in to the agent with their own token, end to end. Details: [relay.md](relay.md#security-notes) and
+in to the PC with their own token, end to end. Details: [relay.md](relay.md#security-notes) and
 [Several PCs on one relay](#several-pcs-on-one-relay).
 
-**In the desktop app (from M6)** the app's own process (the "door", Rust) runs the relay client and the
-Upload/Get transport; the bundled engine then never reads the relay key or `sync.json` and never connects to
-the relay. The app's HTTPS and WSS use rustls (no OpenSSL, no second TLS library) with the public web roots;
-proxy environment variables are ignored, and the relay key is sent only to `relay.json`'s own origin. The app
-removes the relay key, the sync credential, the services secret and the tokens from every log line it writes
-or passes to the dashboard.
+**In the desktop app** the app's own process (Rust) runs the relay client and the Upload/Get transport (from
+M6; from M7 as part of its front door, with no Node at all). Its HTTPS and WSS use rustls with the *ring*
+crypto provider (no OpenSSL, no second TLS library; CI fails the build if one slips in) and the public web
+roots (webpki-roots, the Mozilla list Node also bundles); proxy environment variables are ignored, and the
+relay key is sent only to `relay.json`'s own origin. The app removes the relay key, the sync credential and the
+tokens from every log line it writes or passes to the dashboard.
+
+### The app's front door (desktop app, from M7)
+
+- **In the app's own process.** The server phones and VS Code talk to (`/ws`, `/vscode`, `/pair`, the
+  dashboard and the app's files) is Rust code inside `TermPocket.exe` (`TermPocket.app` on macOS), on its own
+  threads (`tp-door…`), with the same rules as the agent: everything on this page applies to it unchanged, and
+  the same conformance tests check both. The app ships no Node.js and starts no `node.exe`.
+- **Panics stay small.** Release builds unwind on panic: a bug that panics in one connection or task of the
+  front door ends that task (a supervised one is restarted), not the app. A panic on any other thread of the
+  app is logged and ends the app, which its logon task (launchd on macOS) starts again when it starts at login;
+  a half-working tray is never left behind. The terminal host is a separate process either way.
+- **Bounded input.** WebSocket messages are capped at 16 MiB on `/ws`, as with the agent (a larger one
+  closes the socket with code 1009), and every frame is parsed by the app's own WebSocket code, which CI runs
+  against the Autobahn WebSocket test suite.
+- **Antivirus and firewall.** `TermPocket.exe` itself now listens on `127.0.0.1:8765`, opens the outbound
+  connection to your relay and starts the PowerShell helper (Windows); up to M6 `node.exe` listened on the port.
+  Security software that watches unsigned programs may look at it more closely: if it quarantines the app,
+  allow the TermPocket install folder (`%LOCALAPPDATA%\TermPocket`). With `"host": "0.0.0.0"` (LAN; see
+  [Do and don't](#do-and-dont)) the Windows Firewall prompt now names **TermPocket**, not `node.exe`; a rule
+  you made for `node.exe` no longer applies.
 
 ### The app
 
@@ -282,12 +314,13 @@ ciphertext.
 - **Relay sync credentials.** A PC with the relay key registers itself; a laptop without the relay key is set
   up by a paired PC (this PC, or a paired device of kind computer: a label chosen at pairing, so pair only
   computers you trust). Each paired device is bound to one computer for this, and a credential can only change
-  or remove itself and the computers it set up. The engine sends only `/sync/v1` requests from a fixed list
-  and adds the credential itself; the file services never see it or the relay key, and the engine never sees
-  the sync key or your files' contents. **The split stays when the app runs the transport (M6):** the app's
-  door holds the relay key and `sync.json` (same format, same `0600` / user-only permissions, the same list of
-  allowed requests), the file services still hold only the sync key and the files, and the two keep apart
-  inside the one process: neither part hands its secret to the other.
+  or remove itself and the computers it set up. The transport sends only `/sync/v1` requests from a fixed list
+  and adds the credential itself; the file services never see it or the relay key, and the transport never
+  sees the sync key or your files' contents. **In the desktop app both are in the one process** (the transport
+  from M6, the whole front door from M7): the front door holds the relay key and `sync.json` (same format,
+  same `0600` / user-only permissions, the same list of allowed requests), the file services still hold only
+  the sync key and the files, and the two keep apart inside the process: neither part hands its secret to the
+  other. (In the Node agent the same split is between the agent and the services process.)
 - **Removing a computer** (Welcome › Upload/Get › Sync devices) revokes its relay credential at once. If it
   could have kept the sync code, also **Rotate sync key…**: it makes a new key, wipes the relay's Upload/Get
   data, and every other computer asks for the new sync code.
@@ -357,7 +390,8 @@ So: **the token is as sensitive as your Windows password while you are logged in
 - ✅ Treat pairing codes, the pairing link and its QR code like a password; don't post screenshots of them.
 - ✅ Press **Deny** when the PC asks about a device you are not pairing right now.
 - ✅ Once every device is paired with a code, turn **legacy pairing** off (Welcome › Devices).
-- ✅ Keep Windows, Node.js, VS Code, Tailscale and TermPocket updated.
+- ✅ Keep Windows (or macOS), VS Code, Tailscale and TermPocket updated, and Node.js wherever you run the
+  standalone agent or the relay (the desktop app needs no Node.js).
 - ✅ Watch the tray icon's **new device** and **failed pairing** notifications.
 - ✅ Turn Remote Desktop clipboard sync off if your laptop's clipboard holds secrets — and remember that
   Remote Desktop sends everything you type, passwords included, to the PC.
@@ -384,8 +418,9 @@ So: **the token is as sensitive as your Windows password while you are logged in
 The master token still opens TermPocket on this PC itself and, while legacy pairing is on, everywhere.
 
 1. Open `%APPDATA%\TermPocket\config.json` and delete the `"token"` line (keep the JSON valid).
-2. Restart the agent (tray icon → **Restart agent**, or `scripts\start-agent.cmd`). It writes a new random
-   token. Terminals keep running in the terminal host.
+2. Restart TermPocket (the desktop app: tray → **Quit**, then start it again; the standalone agent: tray icon
+   → **Restart agent**, or `scripts\start-agent.cmd`). It writes a new random token. Terminals keep running
+   in the terminal host.
 3. VS Code windows reconnect by themselves — the extension re-reads `config.json`.
 4. Pair your phones and laptops again from `http://127.0.0.1:8765/pair`. Every pairing that used the old
    master token is dead; devices paired with a code have their own tokens (revoke those on the Devices card).
@@ -402,5 +437,6 @@ To rotate the relay key, see [relay.md](relay.md#security-notes).
 2. Remove the device from your tailnet in the [Tailscale admin console](https://login.tailscale.com/admin/machines).
 3. If you use the relay and the phone could have seen `relay.json`'s key (it can't, normally — phones never
    get it), rotate the relay key too.
-4. Look at the dashboard's security card and `%APPDATA%\TermPocket\agent.log` for connections you don't
-   recognise.
+4. Look at the dashboard's security card and the log (the desktop app: `engine.log` in
+   `%LOCALAPPDATA%\TermPocketData\logs\`; the standalone agent: `%APPDATA%\TermPocket\agent.log`) for
+   connections you don't recognise.

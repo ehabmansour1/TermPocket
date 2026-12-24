@@ -9,7 +9,7 @@
 //! restarts until the user clicks.
 //!
 //! Installing quits like the tray's "Quit (terminals keep running)" (`crate::prepare_exit`): the
-//! windows back up their unsaved editors, the engine and the file services stop, and
+//! windows back up their unsaved editors, the front door and the file services stop, and
 //! termpocket-ptyd keeps running, so the new version adopts the same terminals.
 //! - Windows: the plugin runs the NSIS installer with `/P /UPDATE /R` (passive: a progress bar, no
 //!   pages, the old version is never uninstalled first) and this process exits right after

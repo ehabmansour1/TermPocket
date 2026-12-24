@@ -16,6 +16,7 @@ import {
   closeAll,
   delay,
   expectedOwner,
+  knobTest,
   gitAvailable,
   makeClones,
   REAL_TMP,
@@ -34,6 +35,9 @@ import {
   wsClient,
   writeSyncKeyFile,
 } from './lib.mjs';
+
+// Tests whose stack runs with a front-door knob: skipped on the release binary (node-only.json "release-binary").
+const ktest = knobTest('88-syncnet.test.mjs', test);
 import { startRecordingProxy, startStandIn } from './standin.mjs';
 
 const S_ID = '01SYNCNETCONF000000000000S';
@@ -85,7 +89,7 @@ describe('88 the Upload/Get transport against the real relay (recording proxy)',
     if (base) fs.rmSync(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
   });
 
-  test('1 registration with the relay key writes sync.json (key order, 0600 on macOS); owner asserted', { timeout: 90_000 }, async () => {
+  ktest('1 registration with the relay key writes sync.json (key order, 0600 on macOS); owner asserted', { timeout: 90_000 }, async () => {
     S = await startStack({
       machineId: S_ID,
       relay: { url: px.url, key: relay.key },
@@ -115,7 +119,7 @@ describe('88 the Upload/Get transport against the real relay (recording proxy)',
     requireOwner(S, 'relay', expectedOwner(S, 'relay'), { file: '88-syncnet.test.mjs', agentHeaders: px.upgrades.filter((u) => u.path.startsWith('/agent?')).map((u) => u.headers) });
   });
 
-  test('2 syncnet.* guards: this PC only; enroll for this PC or a paired computer (never a phone or the master token)', { timeout: 60_000 }, async () => {
+  ktest('2 syncnet.* guards: this PC only; enroll for this PC or a paired computer (never a phone or the master token)', { timeout: 60_000 }, async () => {
     phone = await wsClient(`${relay.url}/ws?m=${S_ID}`, { headers: { 'X-Forwarded-For': '203.0.113.40' } });
     await phone.call('auth', { token: S.token, client: 'conformance' });
     for (const [m, p] of [['syncnet.status', {}], ['syncnet.ensure', {}], ['syncnet.set', { url: px.http, id: 'x', secret: 'y' }], ['syncnet.forget', {}], ['syncnet.devices', {}], ['syncnet.remove', { id: 'x' }]]) {
@@ -130,7 +134,7 @@ describe('88 the Upload/Get transport against the real relay (recording proxy)',
     await rejectsWith(local.call('syncnet.enroll', { machineId: S_ID, name: 'Me' }), 'E_FORBIDDEN', /^that is this PC$/);
   });
 
-  test('3 a paired computer enrols itself; RV5: it stays bound to its machine id, overlapping calls cannot both pass', { timeout: 60_000 }, async () => {
+  ktest('3 a paired computer enrols itself; RV5: it stays bound to its machine id, overlapping calls cannot both pass', { timeout: 60_000 }, async () => {
     laptop = await wsClient(`${relay.url}/ws?m=${S_ID}`, { headers: { 'X-Forwarded-For': '203.0.113.42' } });
     await laptop.call('auth', { token: lap.token, client: 'conformance' });
     await rejectsWith(laptop.call('syncnet.status', {}), 'E_FORBIDDEN', LOCAL_ONLY);
@@ -155,7 +159,7 @@ describe('88 the Upload/Get transport against the real relay (recording proxy)',
     S.enrolledCred = e;
   });
 
-  test('4 the relay key never goes to another origin: syncnet.set to a second server, its requests carry only the credential', { timeout: 90_000 }, async () => {
+  ktest('4 the relay key never goes to another origin: syncnet.set to a second server, its requests carry only the credential', { timeout: 90_000 }, async () => {
     const px2 = await startRecordingProxy(relay);
     try {
       const cred = S.enrolledCred;
@@ -184,7 +188,7 @@ describe('88 the Upload/Get transport against the real relay (recording proxy)',
     }
   });
 
-  test('5 at most 4 requests to the relay in flight, the rest wait their turn', { timeout: 300_000 }, async (t) => {
+  ktest('5 at most 4 requests to the relay in flight, the rest wait their turn', { timeout: 300_000 }, async (t) => {
     if (!gitAvailable()) {
       skipOrFail(t, 'git is not installed');
       return;
@@ -206,7 +210,7 @@ describe('88 the Upload/Get transport against the real relay (recording proxy)',
     S.syncWs = { ws, dir: clones.dirs[0] };
   });
 
-  test('6 a request the relay never answers: "timeout" after the 60 s deadline (status 0), not a hang', { timeout: 240_000 }, async (t) => {
+  ktest('6 a request the relay never answers: "timeout" after the 60 s deadline (status 0), not a hang', { timeout: 240_000 }, async (t) => {
     if (!S.syncWs) {
       skipOrFail(t, 'needs step 5 (git)');
       return;
@@ -222,7 +226,7 @@ describe('88 the Upload/Get transport against the real relay (recording proxy)',
     assert.ok(Date.now() - t0 >= 55_000, `failed after ${Date.now() - t0} ms`);
   });
 
-  test('7 tp-services keeps the sync state across an engine restart (RC1: never "none" after the engine reconnects)', { timeout: 120_000 }, async () => {
+  ktest('7 tp-services keeps the sync state across an engine restart (RC1: never "none" after the engine reconnects)', { timeout: 120_000 }, async () => {
     const ws = (await local.call('workspace.open', { path: S.work })).ws;
     const server = async (c) => (await c.call('sync.status', { ws }, 70_000)).server;
     await waitFor(async () => (await server(local)).state === 'ok', 60_000, 'sync.status server ok');
@@ -263,7 +267,7 @@ describe('88 server states against the stand-in relay: old, off, revoked, unreac
     await sr?.close();
   });
 
-  test('old → off → ok → revoked', { timeout: 120_000 }, async () => {
+  ktest('old → off → ok → revoked', { timeout: 120_000 }, async () => {
     U = await startStack({ machineId: U_ID, relay: { url: sr.url, key: sr.key }, knobs: KNOBS });
     await U.nextLine((l) => l.t === 'relay' && l.state === 'connected', 'relay connected');
     local = await rpc(U.port, U.token, { device: 'DESKTOP-U' });
@@ -278,7 +282,7 @@ describe('88 server states against the stand-in relay: old, off, revoked, unreac
   });
 
   // A fixed name: parity.mjs matches test ids across the svc and door cells (RETRY_MS differs between them).
-  test('unreachable, then ok again without a user action (the background retry)', { timeout: 150_000 }, async () => {
+  ktest('unreachable, then ok again without a user action (the background retry)', { timeout: 150_000 }, async () => {
     assert.deepEqual(await local.call('syncnet.forget', {}), { forgot: true });
     assert.equal((await local.call('syncnet.ensure', {}, 60_000)).state, 'ok', 'registered again');
     sr.drop = true;

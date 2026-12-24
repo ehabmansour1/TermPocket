@@ -1,21 +1,38 @@
 name: Desktop
 
-# TermPocket (apps/desktop, Tauri 2): one program that hosts the TermPocket engine (the Node agent,
-# bundled with its own Node runtime) and opens VS Code-like editor windows.
+# TermPocket (apps/desktop, Tauri 2): one program that runs the TermPocket server in its own process and
+# opens VS Code-like editor windows. Since M7 (m67 WP7 phase B) the app bundles no Node: its front door is
+# crates/tp-door in Serve mode, in-process (the phone app, /ws, /vscode, pairing, devices, the monitor, the
+# relay client, Upload/Get, the windows helper), next to tp-services; terminals live in termpocket-ptyd.
 #
-# Per OS / architecture: cargo fmt, build termpocket-ptyd (the terminal host, crates/ptyd, profile
-# release-ptyd with panic=unwind), stage it (resources/ptyd/) and smoke-test it (v1 and v2 handshakes, a
-# shell, Ctrl+C, it outlives its launcher), stage the web workbench (dist/) and the bundled engine
-# (resources/engine/: node, agent + production node_modules, web/) with the windows helper (resources/helper/:
-# winhelper.ps1 + winhelper.cs on Windows, a README.txt on macOS; the app's door runs it, M6b), an engine smoke
-# test (the engine has no terminals of its own since M5: pty.list is [] and pty.create fails with E_NOSVC
-# without the app's services; since M6b no node-pty and no Node terminal host are staged, m5 D3), clippy
-# -D warnings, the Rust unit tests, then the installer as an artifact:
+# Per OS / architecture: cargo fmt, the TLS guard, build termpocket-ptyd (the terminal host, crates/ptyd,
+# profile release-ptyd with panic=unwind), stage it (resources/ptyd/) and smoke-test it (v1 and v2
+# handshakes, a shell, Ctrl+C, it outlives its launcher), stage the web workbench (dist/), the web app the
+# front door serves (resources/web/: all of web/ with web/vendor from `npm ci` in agent/) and the windows
+# helper (resources/helper/: winhelper.ps1 + winhelper.cs on Windows, a README.txt on macOS), clippy
+# -D warnings, the Rust unit tests and `tauri build`. Then, on Windows x64 and macOS x64 (not the cross job):
+#   - the door smoke test (scripts/smoke-door.mjs, replacing M6's engine and host smoke tests): the built
+#     app's hidden `engine` subcommand in its Serve form with temp --home/--data and port 0: the ready line,
+#     /healthz, /ws auth, the /vscode challenge, /pair only for a loopback Host, a static file and its
+#     ETag/304, pty.list, sys.info through resources/helper, JSON-only stdout, exit 0 on stdin EOF in 5 s;
+#   - the release-binary gate (m67-spec §12.2): the whole conformance suite (agent/test/conformance) on the
+#     shipping binary: TERMPOCKET_TEST_ENGINE=rust, `TermPocket(.exe) engine --managed --test`, the
+#     release-ptyd terminal host. The shipping exe is built without test-knobs (D19), so a test that needs a
+#     knob may skip only when node-only.json lists it under "release-binary"; any other skip fails
+#     (TERMPOCKET_TEST_REQUIRE=1). Results: artifact release-gate-<os> (junit + owners; not a conf-* cell,
+#     conformance-parity does not read it). Allowed to fail on macOS x64 while that row is experimental.
+# Only then is the installer uploaded as an artifact (desktop-release.yml publishes whatever a completed
+# run uploaded, so a Windows build that failed the smoke test or the gate has nothing to publish):
 #   Windows x64     NSIS installer (unsigned)
 #   macOS arm64     disk image (ad-hoc signed), cross-built on the Intel runner (see below)
 #   macOS x64       disk image (ad-hoc signed; Intel runner, allowed to fail)
-# One disk image per architecture: the bundled node binary is per-arch, so there is no universal build
-# while Node is bundled (until M7).
+# One disk image per architecture: each is smaller than a universal one (D23). With no Node bundled a
+# universal build is possible later.
+#
+# The `relay-bundle` job (Linux) packs termpocket-relay-<version>.tar.gz (m67-spec §9.2): relay/ (server.js,
+# sync.js, package.json, package-lock.json) with the vendored web app in relay/web/, the files a self-hosted
+# relay needs. desktop-release.yml attaches it to the release; docs/relay.md has the server download it
+# itself (never through a home connection, review RC22).
 #
 # No step builds the whole workspace with --release (no `cargo build --release --workspace`, no
 # `cargo test --release`): termpocket-ptyd has a compile_error! guard against the release profile (it
@@ -25,11 +42,12 @@ name: Desktop
 # The `conformance` job (m67-spec §12.1; Windows x64 and macOS x64 x {node, rust}, independent of `build`)
 # builds the file services alone (crates/tp-services, debug `tp-svc`), the door (crates/tp-door, debug
 # `tp-door` with its test knobs) and the terminal host (debug termpocket-ptyd), runs their unit tests and
-# the Node conformance suite (agent/test/conformance, target.mjs). `node` = what the app ships today (M6):
-# the Node engine is the front door and reaches tp-door (Proxy mode: relay client, Upload/Get transport,
-# windows helper) over the services pipe. `rust` = the M7 front door, `tp-door --serve`: HTTP, WebSocket,
-# auth, devices, pairing, monitor, the VS Code hub, tp-services and ptyd in one process, no Node. The app
-# itself still runs Node until the host switch (m67 WP7 phase B). TERMPOCKET_TEST_REQUIRE=1, so nothing may
+# the Node conformance suite (agent/test/conformance, target.mjs). `node` = what the M6 app shipped, kept
+# as the reference until the deletion PR (m67 WP7 phase C): the Node engine is the front door and reaches
+# tp-door (Proxy mode: relay client, Upload/Get transport, windows helper) over the services pipe. `rust` =
+# the M7 front door, `tp-door --serve`: HTTP, WebSocket, auth, devices, pairing, monitor, the VS Code hub,
+# tp-services and ptyd in one process, no Node; the app runs the same door in its own process (the build
+# job's release-binary gate runs this suite on the app itself). TERMPOCKET_TEST_REQUIRE=1, so nothing may
 # skip itself; `conformance-parity` then checks that every test ran in every cell and that the rust cells
 # skipped only what node-only.json allows. `wscodec` runs the Autobahn fuzzing client against the rust
 # front door's WebSocket codec (`/__echo`, a test-knobs endpoint) on Linux. On Windows the Task Scheduler breakaway
@@ -47,9 +65,7 @@ name: Desktop
 # since the last desktop-v* release while PTYD_VERSION did not grow (D28, tools/check-ptyd-version.mjs).
 #
 # TLS guard (M6a): the door's HTTPS/WSS stack is rustls with ring; `cargo tree -i aws-lc-sys` and
-# `-i openssl-sys` must find nothing. Host smoke (M6a, review RC7): after `tauri build` on Windows x64 and
-# macOS x64, smoke-engine.mjs --host runs the built app's `engine` subcommand against a stand-in relay (M6b:
-# and `sys.info` through the door's helper part: battery and monitors on Windows, battery null on macOS).
+# `-i openssl-sys` must find nothing.
 #
 # agent-lock (m67-spec §9.1): nobody regenerates agent/package-lock.json locally. Each conformance cell runs
 # `npm install --package-lock-only` in agent/ before `npm ci` (a warning when it changed anything), and the
@@ -60,9 +76,10 @@ name: Desktop
 #
 # Apple Silicon: GitHub's arm64 macOS runners (macos-latest) sat queued for hours or were cancelled
 # for capacity on this repo, so the arm64 app is cross-built on macos-15-intel: rustc targets
-# aarch64-apple-darwin, and stage-resources downloads the arm64 Node and checks its Mach-O header and
-# signature. Nothing arm64 can run there, so that job skips the engine smoke test and the
-# Rust tests (the x64 job runs them on the same code). Back to a native runner once they schedule.
+# aarch64-apple-darwin for ptyd and the app, and web/, the helper and ptyd are staged as on Intel (nothing
+# is downloaded: there is no Node to fetch since M7). Nothing arm64 can run there, so that job skips the
+# ptyd and door smoke tests, the release-binary gate and the Rust tests (the x64 job runs them on the same
+# code). Back to a native runner once they schedule.
 #
 # Updates (tauri-plugin-updater, apps/desktop/src-tauri/src/updater.rs): when the repository secret
 # TAURI_SIGNING_PRIVATE_KEY is set (with TAURI_SIGNING_PRIVATE_KEY_PASSWORD), `tauri build` also writes
@@ -131,7 +148,8 @@ jobs:
   build:
     name: Desktop (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    # The release-binary gate (the whole conformance suite on the built app) adds ~30 minutes.
+    timeout-minutes: 120
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
@@ -168,13 +186,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # This Node is also the runtime bundled into the app (stage-resources copies its binary), except
-      # in the cross-built arm64 job, where stage-resources downloads the same version for arm64.
+      # Node runs the build scripts, the smoke tests and the release-binary gate; the app bundles no Node (M7).
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: agent/package-lock.json
+          cache-dependency-path: |
+            agent/package-lock.json
+            relay/package-lock.json
 
       - name: npm ci - agent (postinstall vendors xterm.js and Monaco into web/vendor)
         working-directory: agent
@@ -236,7 +255,7 @@ jobs:
           done
 
       # tauri-build / generate_context! check the icons, the frontend (dist/) and the bundle resources
-      # (resources/engine/, ptyd/, helper/) at compile time, so all of them exist before clippy, the tests and
+      # (resources/web/, ptyd/, helper/) at compile time, so all of them exist before clippy, the tests and
       # the build.
       - name: Generate icons
         working-directory: apps/desktop
@@ -264,20 +283,12 @@ jobs:
         timeout-minutes: 5
         run: node scripts/smoke-ptyd.mjs
 
-      # Also stages resources/helper/ (winhelper.ps1 + winhelper.cs on Windows, README.txt on macOS, D14).
-      - name: Stage the bundled engine and the windows helper into apps/desktop/resources
+      # resources/web/ (all of web/ with web/vendor, vendored by `npm ci` in agent/ above) and resources/helper/
+      # (winhelper.ps1 + winhelper.cs on Windows, README.txt on macOS, D14). The same on the cross job: nothing
+      # here depends on the architecture and nothing is downloaded (no Node since M7).
+      - name: Stage the web app and the windows helper into apps/desktop/resources
         working-directory: apps/desktop
         run: npm run stage:resources -- --arch ${{ matrix.arch }}
-
-      # Runs the staged engine (--managed) twice with a temporary TERMPOCKET_HOME: ready line, /healthz,
-      # /ws auth + machineId, no terminals without the app's services (pty.list [], pty.create E_NOSVC, no
-      # terminal host started), exit on stdin EOF and SIGTERM; the layout has no node-pty and no Node
-      # terminal host (M6b, m5 D3: the PTY gate of the old fallback host is gone with it).
-      - name: Engine smoke test
-        if: ${{ !matrix.cross }}
-        working-directory: apps/desktop
-        timeout-minutes: 10
-        run: node scripts/smoke-engine.mjs
 
       # In the cross job clippy checks the arm64 target (it compiles, nothing runs); the tests are skipped.
       - name: cargo clippy
@@ -319,13 +330,15 @@ jobs:
             find ../../target -path '*/release/bundle/*' -type f -name '*.sig' -print
           fi
 
-      # M6a (review RC7): the built app's hidden `engine` subcommand (tp-services + the door + the staged Node
-      # engine) with temp --home/--data and a relay.json pointing at a stand-in relay on 127.0.0.1: ready,
-      # /healthz, /ws auth, exactly one /agent?m= connection without Sec-WebSocket-Extensions (the door's Rust
-      # client, not Node's), a relay line "connected", a phone through the stand-in reaches auth, sys.info
-      # through the door's helper (--helper-dir resources/helper; Windows: battery + monitors, macOS: battery
-      # null and no monitors), exit 0 on stdin EOF and no Node left. Not on the cross job (nothing arm64 runs there).
-      - name: Host smoke test (the engine subcommand with the door)
+      # M7 (m67-spec §9.2, §12.2): the built app's hidden `engine` subcommand in its Serve form (tp-services and
+      # the front door in the app's own binary, no Node) with temp --home/--data, port 0, --web-root
+      # resources/web and --helper-dir resources/helper: the ready line, /healthz, /ws auth, the /vscode
+      # challenge, /pair 404 for a non-loopback Host and 200 for 127.0.0.1, a static file with its ETag and 304,
+      # pty.list, sys.info through the helper (Windows: battery + monitors; macOS: battery null, no monitors),
+      # JSON-only stdout without the token, exit 0 on stdin EOF within 5 s, then a second run on the same home
+      # (same machineId; SIGTERM on macOS). The M6 form (--engine-dir) must be a usage error. Not on the cross
+      # job (nothing arm64 runs there).
+      - name: Door smoke test (the engine subcommand, Serve form)
         if: ${{ !matrix.cross }}
         working-directory: apps/desktop
         shell: bash
@@ -336,7 +349,75 @@ jobs:
             if [ -f "$c" ]; then exe="$c"; break; fi
           done
           [ -n "$exe" ] || { echo "::error::no TermPocket binary in target/release"; ls ../../target/release; exit 1; }
-          node scripts/smoke-engine.mjs --host "$exe" --engine resources/engine --helper resources/helper
+          node scripts/smoke-door.mjs --exe "$exe" --web resources/web --helper resources/helper
+
+      # The release-binary gate (m67-spec §12.2) runs every conformance file on the shipping binary. It needs the
+      # relay (80-remote, 82, 90-sync and 95-handover start relay/server.js) and, for 95-handover's M6 steps (the
+      # Node engine behind tp-svc or tp-door on one home), the same debug tp-svc and tp-door (test knobs) the
+      # conformance job builds. Allowed to fail on macOS x64 while that row is experimental (§11.4).
+      - name: npm ci - relay (release-binary gate)
+        if: ${{ !matrix.cross }}
+        continue-on-error: ${{ matrix.experimental }}
+        working-directory: relay
+        run: npm ci --no-audit --no-fund
+
+      - name: Build tp-svc and tp-door (debug, test knobs) for 95-handover
+        if: ${{ !matrix.cross }}
+        continue-on-error: ${{ matrix.experimental }}
+        shell: bash
+        run: |
+          cargo build -p tp-services --bin tp-svc
+          cargo build -p tp-door --bin tp-door --features tp-door/test-knobs
+
+      # TERMPOCKET_TEST_ENGINE=rust with ENGINE_ARGS ["engine","--managed","--test"]: target.mjs starts
+      # `TermPocket(.exe) engine --managed --test --home … --data … [--sync-key-file …] [--ptyd …] --helper-dir
+      # agent/src --demo-dir agent/demo --web-root web` (RELEASE_BINARY: no knobs; the knob tests skip only as
+      # node-only.json "release-binary" allows). The terminal host is the release-ptyd build staged above.
+      # Never workflow_dispatch's `files`: a gated build always ran the whole suite.
+      - name: Release-binary gate (the conformance suite on the shipping binary)
+        if: ${{ !matrix.cross }}
+        continue-on-error: ${{ matrix.experimental }}
+        working-directory: agent
+        shell: bash
+        timeout-minutes: 45
+        env:
+          TERMPOCKET_TEST_REQUIRE: '1'
+          TERMPOCKET_TEST_ENGINE: rust
+          TERMPOCKET_TEST_ENGINE_ARGS: '["engine","--managed","--test"]'
+          TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_PTYD_BIN: ${{ github.workspace }}/target/release-ptyd/termpocket-ptyd${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_HANDOVER_SVC_BIN: ${{ github.workspace }}/target/debug/tp-svc${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_HANDOVER_DOOR_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_OWNERS_FILE: ${{ github.workspace }}/owners-release-${{ runner.os }}.txt
+        run: |
+          exe=""
+          for c in ../target/release/TermPocket.exe ../target/release/termpocket-desktop.exe ../target/release/TermPocket ../target/release/termpocket-desktop; do
+            if [ -f "$c" ]; then exe="$c"; break; fi
+          done
+          [ -n "$exe" ] || { echo "::error::no TermPocket binary in target/release"; ls ../target/release; exit 1; }
+          # target.mjs passes the binary to spawn as is: an absolute native path.
+          TERMPOCKET_TEST_ENGINE_BIN=$(node -p 'require("path").resolve(process.argv[1])' "$exe")
+          export TERMPOCKET_TEST_ENGINE_BIN
+          echo "release binary: $TERMPOCKET_TEST_ENGINE_BIN"
+          node -e 'const m = process.argv.slice(1).filter((f) => !require("fs").existsSync(f)); for (const f of m) console.log(`::error::missing ${f}`); process.exit(m.length ? 1 : 0)' \
+            "$TERMPOCKET_TEST_PTYD_BIN" "$TERMPOCKET_TEST_HANDOVER_SVC_BIN" "$TERMPOCKET_TEST_HANDOVER_DOOR_BIN"
+          : > "$TERMPOCKET_TEST_OWNERS_FILE"
+          node --test --test-concurrency=1 \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination=../release-gate-${{ runner.os }}.xml \
+            test/conformance/*.test.mjs
+
+      # Not named conf-*: conformance-parity (the conformance matrix) does not read it.
+      - name: Upload the release-binary gate results
+        if: ${{ always() && !matrix.cross }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-gate-${{ runner.os }}
+          path: |
+            release-gate-${{ runner.os }}.xml
+            owners-release-${{ runner.os }}.txt
+          if-no-files-found: warn
+          retention-days: 14
 
       # `TermPocket migrate --dry-run` against a fabricated legacy install (old tasks, old folder): it
       # must exit 0, write the report and change nothing.
@@ -401,12 +482,87 @@ jobs:
           echo "fmt=${{ steps.fmt.outcome }} clippy=${{ steps.clippy.outcome }} test=${{ steps.test.outcome }}"
           exit 1
 
+  # termpocket-relay-<version>.tar.gz for self-hosted relays (m67-spec §9.2; until M7 the Windows zip carried
+  # relay/ and the vendored web/). desktop-release.yml attaches it to the release, and docs/relay.md has the
+  # server download it itself, never a home connection (review RC22). Archive root relay/: the tracked relay
+  # files (server.js, sync.js, package.json, package-lock.json; never node_modules, .env or data/), LICENSE, and
+  # relay/web/ = the web app with web/vendor (vendored by `npm ci` in agent/), without web/tools (developer
+  # checks) and source maps, as the zip had it, so WEB_ROOT keeps its default ./web. <version> = the app version
+  # (tauri.conf.json). Packed on Linux from a fresh checkout: LF line endings, root-owned entries. Independent
+  # of the other jobs.
+  relay-bundle:
+    name: Relay bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: agent/package-lock.json
+
+      - name: npm ci - agent (postinstall vendors xterm.js and Monaco into web/vendor)
+        working-directory: agent
+        run: npm ci --no-audit --no-fund
+
+      - name: Pack termpocket-relay-<version>.tar.gz
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || { echo "::error::no version in tauri.conf.json ($ver)"; exit 1; }
+          for f in relay/server.js relay/sync.js relay/package.json relay/package-lock.json web/index.html web/vendor/xterm.js web/vendor/monaco/vs/loader.js; do
+            [ -f "$f" ] || { echo "::error::$f is missing (web/vendor comes from npm ci in agent/)"; exit 1; }
+          done
+          tracked=$(git ls-files relay)
+          if grep -Eq '(^|/)(\.env[^/]*|node_modules/|data/)' <<<"$tracked"; then
+            echo "::error::a tracked relay file must not ship:"; echo "$tracked"; exit 1
+          fi
+          rm -rf out
+          mkdir -p out
+          git ls-files -z relay | xargs -0 cp --parents -t out
+          cp LICENSE out/relay/LICENSE
+          cp -RL web out/relay/web
+          rm -rf out/relay/web/tools
+          find out/relay/web -name '*.map' -type f -delete
+          file="termpocket-relay-$ver.tar.gz"
+          tar -C out --sort=name --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -czf "$file" relay
+          list=$(tar -tzf "$file")
+          for want in relay/server.js relay/sync.js relay/package.json relay/package-lock.json relay/LICENSE relay/web/index.html relay/web/vendor/xterm.js relay/web/vendor/monaco/vs/loader.js; do
+            grep -qx "$want" <<<"$list" || { echo "::error::$file has no $want"; exit 1; }
+          done
+          if grep -Eq '(^|/)(node_modules|data)/|(^|/)\.env' <<<"$list"; then echo "::error::$file holds node_modules, data/ or .env"; exit 1; fi
+          size=$(stat -c %s "$file")
+          echo "$file: $(wc -l <<<"$list") entries, $size bytes"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Relay bundle"
+            echo ""
+            echo "\`$file\`: $(wc -l <<<"$list") entries, $((size / 1024)) KiB (relay/ + relay/web/ with vendor/)"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Already gzip: stored as is.
+      - name: Upload the relay bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: termpocket-relay
+          path: ${{ steps.pack.outputs.file }}
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
   # The file services (crates/tp-services) and the door (crates/tp-door) without Tauri (m67-spec §12.1, M7
   # train): debug builds of tp-svc, tp-door (with its test knobs) and termpocket-ptyd, their unit tests, then
   # the Node conformance suite on the front door of the cell (agent/test/conformance/target.mjs):
   #   node = the Node engine (`agent/src/index.js --managed --test`) with tp-door (Proxy mode) as its services
-  #          binary: what the app ships today (M6);
-  #   rust = `tp-door --serve --test`: the Rust front door, tp-services and ptyd in one process, no Node.
+  #          binary: what the M6 app shipped, the reference until the deletion PR (m67 WP7 phase C);
+  #   rust = `tp-door --serve --test`: the Rust front door, tp-services and ptyd in one process, no Node (the
+  #          app runs the same door in-process since M7; the build job's release-binary gate runs this
+  #          suite on the app's own `engine` subcommand).
   # TERMPOCKET_TEST_ENGINE_BIN is set in every cell (95-handover's M7 steps move one home node -> rust -> node),
   # and tp-svc is built in every cell (95-handover's M6 steps, the Task Scheduler probe).
   # TERMPOCKET_TEST_REQUIRE=1: a missing binary, relay/node_modules or git, or any self-skip FAILS (only

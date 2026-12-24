@@ -31,7 +31,7 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../resources/engine/": "engine/",
+      "../resources/web/": "web/",
       "../resources/ptyd/": "ptyd/",
       "../resources/helper/": "helper/"
     },

@@ -62,7 +62,8 @@ jobs:
       - name: PWA static check (references, service worker list, manifest, imports)
         run: node web/tools/check-refs.mjs --strict
 
-      - name: Relay and e2e syntax check
+      # apps/desktop/scripts: the desktop build's staging and smoke scripts (the Desktop workflow runs them).
+      - name: Relay, e2e and desktop script syntax check
         shell: pwsh
         run: |
           node --check relay/server.js
@@ -70,6 +71,10 @@ jobs:
           node --check relay/sync.js
           if ($LASTEXITCODE) { exit 1 }
           foreach ($f in Get-ChildItem e2e -Filter *.mjs -Recurse -File | Where-Object FullName -notmatch 'node_modules') {
+            node --check $f.FullName
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          foreach ($f in Get-ChildItem apps/desktop/scripts -Filter *.mjs -File) {
             node --check $f.FullName
             if ($LASTEXITCODE) { exit 1 }
           }

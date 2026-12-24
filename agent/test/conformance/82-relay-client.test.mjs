@@ -18,6 +18,7 @@ import {
   closeAll,
   delay,
   expectedOwner,
+  knobTest,
   gitAvailable,
   makeClones,
   REAL_TMP,
@@ -35,6 +36,9 @@ import {
   waitFor,
   writeSyncKeyFile,
 } from './lib.mjs';
+
+// Tests whose stack runs with a front-door knob: skipped on the release binary (node-only.json "release-binary").
+const ktest = knobTest('82-relay-client.test.mjs', test);
 import { startStandIn } from './standin.mjs';
 import { CA_PEM, startTlsFront } from './tlsfront.mjs';
 
@@ -80,7 +84,7 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
     await sr?.close();
   });
 
-  test('1 one control socket: /agent?m=<id>&default=0 with the key; hello → connected; owner asserted', STEP, async () => {
+  ktest('1 one control socket: /agent?m=<id>&default=0 with the key; hello → connected; owner asserted', STEP, async () => {
     A = await startStack({ machineId: A_ID, relay: { url: sr.url, key: sr.key, mayDefault: false }, knobs: KNOBS });
     const line = await A.nextLine(relayLine('connected', (l) => l.multi === true), 'relay connected');
     assert.equal(line.url, sr.http, 'the relay line carries the http(s) origin');
@@ -93,13 +97,13 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
     local = await rpc(A.port, A.token, { device: 'DESKTOP-A' });
   });
 
-  test('2 exactly one agent connection per machine id (no second client in the other process)', STEP, async () => {
+  ktest('2 exactly one agent connection per machine id (no second client in the other process)', STEP, async () => {
     await delay(3000);
     assert.equal(ctl().length, 1, `control sockets: ${ctl().length}`);
     assert.equal(sr.live().length, 1);
   });
 
-  test('3 pairing tags: at most 3, sent again after a reconnect', STEP, async () => {
+  ktest('3 pairing tags: at most 3, sent again after a reconnect', STEP, async () => {
     for (let i = 0; i < 4; i++) await local.call('pair.begin', {});
     const a = sr.live()[0];
     const tags = await waitFor(() => {
@@ -113,7 +117,7 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
     assert.deepEqual([...again.tags].sort(), [...tags].sort());
   });
 
-  test('4 a phone through the relay: data socket with &m= and the key; the local leg says relay + the phone address', STEP, async () => {
+  ktest('4 a phone through the relay: data socket with &m= and the key; the local leg says relay + the phone address', STEP, async () => {
     const a = await sr.waitAgent((x) => x.query.get('m') === A_ID);
     const phone = await sr.openPhone(a, { ip: '203.0.113.5' });
     assert.equal(phone.data.query.get('m'), A_ID);
@@ -127,7 +131,7 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
     phone.close();
   });
 
-  test('5 relayed close codes and reasons reach the phone: 4401 legacy pairing turned off, 4429 too many failed auth attempts', { timeout: 90_000 }, async () => {
+  ktest('5 relayed close codes and reasons reach the phone: 4401 legacy pairing turned off, 4429 too many failed auth attempts', { timeout: 90_000 }, async () => {
     const a = await sr.waitAgent((x) => x.query.get('m') === A_ID);
     await within(local.call('devices.legacy', { enabled: false }), 15_000, 'devices.legacy off');
     try {
@@ -146,7 +150,7 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
     assert.deepEqual(await within(blocked.closed, 15_000, 'the blocked phone closed (4429)'), { code: 4429, reason: 'too many failed auth attempts' });
   });
 
-  test('6 HTTP 401, then HTTP 502 from the relay: an error line each, then a retry connects', { timeout: 90_000 }, async () => {
+  ktest('6 HTTP 401, then HTTP 502 from the relay: an error line each, then a retry connects', { timeout: 90_000 }, async () => {
     for (const status of [401, 502]) {
       const mark = A.lines.length;
       let refused = 0;
@@ -159,7 +163,7 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
     }
   });
 
-  test('7 close 4000 (replaced): an error line, and the next attempt waits at least the replaced delay', { timeout: REPLACED_MS + 60_000 }, async () => {
+  ktest('7 close 4000 (replaced): an error line, and the next attempt waits at least the replaced delay', { timeout: REPLACED_MS + 60_000 }, async () => {
     const before = sr.agents.length;
     const mark = A.lines.length;
     const t0 = Date.now();
@@ -170,7 +174,7 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
     await lineAfter(A, mark, relayLine('connected'), 'connected again');
   });
 
-  test('8 a relay 1.0 hello (no multi): connected with multi false', STEP, async () => {
+  ktest('8 a relay 1.0 hello (no multi): connected with multi false', STEP, async () => {
     const mark = A.lines.length;
     const normal = sr.hello;
     sr.hello = () => ({ t: 'hello', relay: '1.0.3' });
@@ -187,7 +191,7 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
     await lineAfter(A, mark2, relayLine('connected', (x) => x.multi === true), 'connected to a 1.2 hello again');
   });
 
-  test('9 a silent relay (no pongs): error "relay not answering", then connected once it answers again', { timeout: 200_000 }, async () => {
+  ktest('9 a silent relay (no pongs): error "relay not answering", then connected once it answers again', { timeout: 200_000 }, async () => {
     const mark = A.lines.length;
     sr.pong = false;
     try {
@@ -198,7 +202,7 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
     await lineAfter(A, A.lines.length - 1, relayLine('connected'), 'connected again', 120_000);
   });
 
-  test('10 relay.set / relay.makeDefault / relay.share: guards and texts', { timeout: 60_000 }, async () => {
+  ktest('10 relay.set / relay.makeDefault / relay.share: guards and texts', { timeout: 60_000 }, async () => {
     const a = await sr.waitAgent((x) => x.query.get('m') === A_ID);
     const phone = await sr.openPhone(a, { ip: '203.0.113.30' });
     await phone.call('auth', { token: A.token, client: 'conformance' });
@@ -230,7 +234,7 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
     }
   });
 
-  test('11 relay.set writes relay.json (app:true, the hand-made file kept as .bak); relay.set null renames it .removed', { timeout: 90_000 }, async () => {
+  ktest('11 relay.set writes relay.json (app:true, the hand-made file kept as .bak); relay.set null renames it .removed', { timeout: 90_000 }, async () => {
     const sr2 = await startStandIn();
     try {
       const mark = A.lines.length;
@@ -253,7 +257,7 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
     }
   });
 
-  test('12 the relay key never reaches stack.log or a stdout line', () => {
+  ktest('12 the relay key never reaches stack.log or a stdout line', () => {
     assert.ok(!A.log.includes(sr.key), 'stack.log');
     assert.ok(!JSON.stringify(A.allLines).includes(sr.key), 'stdout lines');
   });
@@ -268,7 +272,7 @@ describe('82 the relay client over TLS (test CA)', { skip, timeout: 120_000 }, (
     await sr?.close();
   });
 
-  test('wss:// through a TLS front: connected, the certificate checked against the test CA only', { timeout: 90_000 }, async () => {
+  ktest('wss:// through a TLS front: connected, the certificate checked against the test CA only', { timeout: 90_000 }, async () => {
     sr = await startStandIn();
     front = await startTlsFront(sr);
     const T = await startStack({ machineId: T_ID, relay: { url: front.url, key: sr.key }, extraRoot: CA_PEM, engineEnv: { NODE_EXTRA_CA_CERTS: CA_PEM } });

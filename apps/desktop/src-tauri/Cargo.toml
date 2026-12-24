@@ -7,9 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-# The window-free logic (folders, machines.json, the engine supervisor, start at login, migration)
-# is a library with the unit tests; the app binary has no tests of its own, so `cargo test` never
-# links (and starts) the webview runtime.
+# The window-free logic (folders, machines.json, the front door supervisor, start at login,
+# migration) is a library with the unit tests; the app binary has no tests of its own, so
+# `cargo test` never links (and starts) the webview runtime.
 [lib]
 name = "termpocket_desktop_core"
 path = "src/lib.rs"
@@ -38,7 +38,9 @@ uuid = { version = "1", features = ["v4"] }
 tp-services = { path = "../../../crates/tp-services" }
 # M5: the terminal host's info files and process checks (ptyd.rs staging and gc).
 tp-ipc = { path = "../../../crates/tp-ipc" }
-# M6: the door (relay client, sync transport, relay admin; m67), in-process on its own runtime.
+# The front door (m67): M6 the relay client, sync transport and relay admin; M7 the whole front door
+# (Serve mode: the phone app, /ws, /vscode, pairing, devices, the monitor), in-process on its own
+# runtime. Never with the test-knobs feature (D19).
 tp-door = { path = "../../../crates/tp-door" }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
@@ -49,7 +51,8 @@ tauri-plugin-updater = "2.14"
 
 # Pairing tokens live in the OS keychain. keyring 3 falls back to an in-memory mock store when no
 # platform feature is enabled, so each desktop OS must name its native store.
-# windows: the engine's job object (KILL_ON_JOB_CLOSE) and the console for `migrate` output.
+# windows: the console for `migrate` output (JobObjects and Threading served the Node engine's job
+# object in engine.rs, no longer built since M7; they go with it in Phase C).
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.62", features = [
@@ -62,7 +65,8 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
-# M5 (ptyd.rs): removexattr of the quarantine flag on the staged termpocket-ptyd.
+# M5 (ptyd.rs): removexattr of the quarantine flag on the staged termpocket-ptyd. M7: the signal
+# mask of the `engine` subcommand (headless.rs).
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]

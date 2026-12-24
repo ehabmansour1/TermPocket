@@ -13,7 +13,7 @@ the optional **VS Code extension** and the optional **self-hosted relay**.
 | [Security model](security.md) | What protects your PC, what an attacker with a token could do, how to revoke devices and rotate the token |
 | [Self-hosted relay](relay.md) | Reach your PC without Tailscale through your own server, for example `pc.example.com` (Docker, systemd, pm2, Caddy, nginx), and Upload / Get storage |
 | [VS Code extension](../vscode-extension/README.md) | Your open VS Code windows and their terminals on the phone and in a laptop browser |
-| [Architecture](architecture.md) | How the app, engine, terminal host, VS Code extension, phone app and relay fit together |
+| [Architecture](architecture.md) | How the app and its front door, the terminal host, the VS Code extension, the phone app, the relay and the reference agent fit together |
 | [Wire protocol](../PROTOCOL.md) | The exact messages between all parts |
 
 Start with the [README](../README.md) to download TermPocket and connect your phone.

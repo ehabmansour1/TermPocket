@@ -1,9 +1,10 @@
-// TermPocket: one program. `--background` (autostart) is the host: tray, the engine (the Node
-// agent, hidden), the file services (tp-services, in-process, which also keep the terminal host
-// termpocket-ptyd running), migration of a legacy install. A
-// normal launch shows the editor window (there is one, switched in place) in the running host, or
-// becomes the host and opens it; `open <folder>` switches it to that folder.
-// `migrate --dry-run` / `--revert` run and exit.
+// TermPocket: one program. `--background` (autostart) is the host: tray, the front door (tp-door
+// in its Serve mode, in-process: the phone app, /ws, /vscode, pairing, the relay client; m67 M7),
+// the file services (tp-services, in-process, which also keep the terminal host termpocket-ptyd
+// running), migration of a legacy install. A normal launch shows the editor window (there is one,
+// switched in place) in the running host, or becomes the host and opens it; `open <folder>`
+// switches it to that folder. `migrate --dry-run` / `--revert` run and exit; `engine --managed …`
+// (hidden, headless.rs) runs the services and the front door without a tray or windows.
 // See apps/desktop/README.md.
 
 // No console window next to the app in release builds on Windows.
@@ -18,18 +19,20 @@ mod wins;
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_window_state::StateFlags;
-use termpocket_desktop_core::engine::{self, EngineSetup, HostMode, HostStatus, Supervisor};
+use termpocket_desktop_core::frontdoor::{self, DoorControl, DoorSetup};
 use termpocket_desktop_core::ghtoken;
+use termpocket_desktop_core::hoststatus::{self, HostMode, HostStatus};
 use termpocket_desktop_core::machines::{self, Machine, LOCAL_ID};
 use termpocket_desktop_core::paths::{self, Paths};
 use termpocket_desktop_core::ptyd;
@@ -39,8 +42,8 @@ use tp_services::OpenedFolder;
 
 /// The event every window gets when host-status changes.
 pub const STATUS_EVENT: &str = "host-status";
-/// Sent to every window before Quit stops the engine: the folder windows back up their unsaved
-/// files (hot exit) and flush their state while the engine can still carry them to the services.
+/// Sent to every window before Quit stops the front door: the folder windows back up their unsaved
+/// files (hot exit) and flush their state while the door can still carry them to the services.
 pub const BEFORE_QUIT_EVENT: &str = "tp-before-quit";
 /// How long Quit waits for those backups when a folder window is open.
 const BACKUP_GRACE: Duration = Duration::from_millis(1500);
@@ -48,12 +51,12 @@ const BACKUP_GRACE: Duration = Duration::from_millis(1500);
 pub const NO_SERVICES: &str = "File services are not running. Restart TermPocket from the tray.";
 const NOT_MOVED: &str = "Move TermPocket into the app first (Welcome page) to open folders.";
 const STARTING: &str = "TermPocket is still starting: try again in a moment";
-/// The services' error while the engine has not written config.json's machineId yet.
+/// The services' error while the front door has not written config.json's machineId yet.
 const MACHINE_UNKNOWN: &str = "the machine id is not known yet";
 /// Added to the result of "Revert to previous agent": the old agent knows only the master token.
 const REVERT_NOTE: &str = "Computers and phones paired with a code cannot connect until \
-                           TermPocket runs its own engine again; phones paired with the old QR \
-                           link keep working.";
+                           TermPocket runs its own front door again; phones paired with the old \
+                           QR link keep working.";
 /// `open <folder>` at the first launch waits this long for the host to finish starting.
 const OPEN_WAIT: Duration = Duration::from_secs(20);
 const OPEN_POLL: Duration = Duration::from_millis(250);
@@ -61,12 +64,11 @@ const OPEN_POLL: Duration = Duration::from_millis(250);
 /// The host's state, managed by Tauri.
 pub struct Host {
     pub paths: Paths,
-    pub engine: Supervisor,
-    /// The file services (None when they could not start: folders cannot be opened then).
+    /// The front door (tp-door Serve, in-process): its status, start, stop, pairing answers.
+    pub door: DoorControl,
+    /// The file services (None when they could not start: folders cannot be opened then, and the
+    /// front door cannot start).
     pub services: Option<tp_services::Services>,
-    /// The door (tp-door, M6: relay client, sync transport, relay admin), the engine's pipe.
-    /// None when it could not start (then neither can the engine reach the services).
-    pub door: Option<tp_door::Door>,
     mode: Mutex<HostMode>,
     machines_gate: Mutex<()>,
     /// The editor window (`wb-main`) and what it shows (wins.rs).
@@ -85,17 +87,11 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Host {
-    fn new(
-        paths: Paths,
-        engine: Supervisor,
-        services: Option<tp_services::Services>,
-        door: Option<tp_door::Door>,
-    ) -> Host {
+    fn new(paths: Paths, door: DoorControl, services: Option<tp_services::Services>) -> Host {
         Host {
             paths,
-            engine,
-            services,
             door,
+            services,
             mode: Mutex::new(HostMode::Deciding),
             machines_gate: Mutex::new(()),
             windows: Mutex::new(Vec::new()),
@@ -128,15 +124,15 @@ impl Host {
     pub fn status(&self) -> HostStatus {
         let migration = migration_info(&self.paths);
         let legacy_port = machines::local_config(&self.paths.config_dir).port;
-        let mut current = self.engine.status();
-        // A request the engine has already timed out is no longer offered.
+        let mut current = self.door.status();
+        // A request the front door has already timed out is no longer offered.
         current.prune_requests(machines::now_ms());
-        engine::compose(&current, self.mode(), migration, legacy_port)
+        hoststatus::compose(&current, self.mode(), migration, legacy_port)
     }
 
-    /// This PC in the machines list: the engine (or the legacy agent) on loopback.
+    /// This PC in the machines list: the front door (or the legacy agent) on loopback.
     pub fn local_machine(&self) -> Machine {
-        let engine = self.engine.status();
+        let engine = self.door.status();
         let mut config = machines::local_config(&self.paths.config_dir);
         if let Some(port) = engine.port {
             config.port = port;
@@ -170,7 +166,7 @@ fn host_log(paths: &Paths, line: &str) {
     append_log(&paths.logs_dir.join("host.log"), line);
 }
 
-/// The door logs to `<logs>/engine.log`, next to the Node engine it serves (m67 §2.7).
+/// The front door's log lines go to `<logs>/engine.log` (the file the Node engine wrote; D22).
 fn door_logger(paths: &Paths) -> tp_door::LogFn {
     let file = paths.logs_dir.join("engine.log");
     Arc::new(move |line: &str| append_log(&file, line))
@@ -223,7 +219,7 @@ fn enable_here() -> Result<(), String> {
     autostart::enable(&exe)
 }
 
-/// The first host run that owns the engine turns start at login on (release builds only).
+/// The first host run that owns this PC turns start at login on (release builds only).
 fn first_run_autostart(host: &Host) {
     if cfg!(debug_assertions) || autostart::first_run_done(&host.paths) {
         return;
@@ -239,20 +235,20 @@ fn first_run_autostart(host: &Host) {
 /// Moves the legacy install into the app (migrate.rs does the work and the health check).
 pub fn run_migration(app: &AppHandle) -> Result<String, String> {
     let host = app.state::<Host>();
-    let result = migrate::run(&host.paths, &host.engine);
+    let result = migrate::run(&host.paths, &host.door);
     match &result {
         Ok(detail) => {
             host.log(&format!("migration done: {detail}"));
             host.set_mode(HostMode::Managed);
             start_terminals(app, &host);
-            if !host.engine.is_wanted() {
-                let _ = host.engine.start();
+            if !host.door.is_wanted() {
+                let _ = host.door.start();
             }
             first_run_autostart(&host);
         }
         Err(e) => {
-            // migrate.rs already stopped the engine it started and rolled back to the legacy
-            // agent. Nothing to stop here: on a refusal (busy, nothing to move) the engine may be
+            // migrate.rs already stopped the front door it started and rolled back to the legacy
+            // agent. Nothing to stop here: on a refusal (busy, nothing to move) the door may be
             // one that runs on purpose, or the one a move in progress just started.
             host.log(&format!("migration failed: {e}"));
         }
@@ -261,20 +257,20 @@ pub fn run_migration(app: &AppHandle) -> Result<String, String> {
     result
 }
 
-/// Goes back to the legacy agent: the engine stops first (the legacy agent needs the port).
+/// Goes back to the legacy agent: the front door stops first (the legacy agent needs the port).
 pub fn run_revert(app: &AppHandle) -> Result<String, String> {
     let host = app.state::<Host>();
-    // Never stop the engine that a move in progress has just started.
+    // Never stop the front door that a move in progress has just started.
     if migrate::busy() {
         return Err(migrate::BUSY.to_string());
     }
     let declined = |paths: &Paths| migrate::state(paths).state == migrate::Phase::Declined;
     let was_declined = declined(&host.paths);
-    host.engine.stop();
+    host.door.stop();
     let outcome = migrate::revert(&host.paths);
     let result = outcome.map(|detail| format!("{detail} {REVERT_NOTE}"));
     // A revert that got half way (problems restoring a task) still started the legacy agent and
-    // left the state "declined": the engine must stay off, it would take the agent's port.
+    // left the state "declined": the front door must stay off, it would take the agent's port.
     let reverted = result.is_ok() || (!was_declined && declined(&host.paths));
     match &result {
         Ok(detail) => host.log(&format!("reverted: {detail}")),
@@ -285,14 +281,14 @@ pub fn run_revert(app: &AppHandle) -> Result<String, String> {
         let _ = autostart::disable();
         *lock(&host.autostart_on) = None;
     } else if host.mode() == HostMode::Managed {
-        // Nothing was reverted (busy, nothing to revert): the engine that ran runs again.
-        let _ = host.engine.start();
+        // Nothing was reverted (busy, nothing to revert): the front door that ran runs again.
+        let _ = host.door.start();
     }
     notify(app);
     result
 }
 
-/// "Not now": the engine stays off; this app is a client of the legacy agent.
+/// "Not now": the front door stays off; this app is a client of the legacy agent.
 pub fn decline_migration(app: &AppHandle) {
     let host = app.state::<Host>();
     migrate::decline(&host.paths);
@@ -302,7 +298,7 @@ pub fn decline_migration(app: &AppHandle) {
 /// Quits the host. Terminals keep running unless `end_terminals`.
 ///
 /// Runs off the main thread (the tray's background action, the `app_quit` command): it waits for
-/// the windows' backups, then for the engine.
+/// the windows' backups, then for the front door.
 pub fn quit(app: &AppHandle, end_terminals: bool) -> Result<(), String> {
     prepare_exit(app, end_terminals);
     app.exit(0);
@@ -310,24 +306,23 @@ pub fn quit(app: &AppHandle, end_terminals: bool) -> Result<(), String> {
 }
 
 /// Everything Quit does before the process exits: the windows back up their unsaved files, the
-/// engine and the file services stop; the terminal host (and its terminals) keeps running unless
-/// `end_terminals`. Also run before an update installs (updater.rs). Off the main thread.
+/// front door and the file services stop; the terminal host (and its terminals) keeps running
+/// unless `end_terminals`. Also run before an update installs (updater.rs). Off the main thread.
 pub fn prepare_exit(app: &AppHandle, end_terminals: bool) {
     let host = app.state::<Host>();
     // `app.exit` never fires the windows' close handlers: ask them to back up first, while the
-    // engine still carries the backups to the file services.
+    // front door still carries the backups to the file services.
     let _ = app.emit(BEFORE_QUIT_EVENT, ());
     let editors = app.webview_windows();
     if editors.keys().any(|label| label.starts_with("wb-")) {
         thread::sleep(BACKUP_GRACE);
     }
     host.exiting.store(true, Ordering::Relaxed);
-    host.engine.stop();
-    // Then the door (the engine's pipe, the relay client), then the services.
-    if let Some(door) = &host.door {
-        door.stop();
-    }
-    // The services stop first: they would otherwise start the terminal host again.
+    // The front door first (its sockets close with 1001, the relay client and the helper stop;
+    // at most 5 s), then the services.
+    host.door.stop();
+    // The services stop before the terminals end: they would otherwise start the terminal host
+    // again.
     if let Some(services) = &host.services {
         services.shutdown();
     }
@@ -397,7 +392,7 @@ fn try_open_folder(host: &Host, dir: &Path) -> Result<OpenedFolder, OpenError> {
         HostMode::Legacy => return Err(OpenError::Legacy),
         HostMode::Managed => {}
     }
-    // On a fresh install config.json gets its machineId only when the engine first starts.
+    // On a fresh install config.json gets its machineId only when the front door first starts.
     match services.open_folder(dir) {
         Ok(folder) => Ok(folder),
         Err(e) if e.contains(MACHINE_UNKNOWN) => Err(OpenError::Starting(e)),
@@ -467,15 +462,6 @@ fn tell_error(app: &AppHandle, text: String) {
 // Startup
 // ------------------------------------------------------------------------------------------------
 
-/// `<resources>/engine`, or `TERMPOCKET_ENGINE_DIR` (development), or None.
-fn engine_source(app: &App) -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("TERMPOCKET_ENGINE_DIR") {
-        return Some(PathBuf::from(dir));
-    }
-    let dir = app.path().resource_dir().ok()?.join("engine");
-    dir.join(engine::MANIFEST).is_file().then_some(dir)
-}
-
 /// Copies the M0 app's saved PCs once.
 fn import_m0_machines(host: &Host) {
     let Some(old) = paths::m0_config_dir() else {
@@ -495,33 +481,30 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = paths.ensure() {
         eprintln!("TermPocket: cannot create its folders: {e}");
     }
-    let source = engine_source(app);
     let app_version = app.package_info().version.to_string();
+    let resources = app.path().resource_dir().ok();
     let services = start_services(&paths, app_version.clone());
-    // The door's lines reach the supervisor once the host state exists (the engine, whose
-    // delegation makes the door emit, starts after that).
-    let supervisor_slot: Arc<OnceLock<Supervisor>> = Arc::new(OnceLock::new());
+    // The phone app (`<resources>/web`; TERMPOCKET_WEB_DIR in development).
+    let env_web = std::env::var_os(frontdoor::WEB_DIR_ENV);
+    let web_root = frontdoor::web_root(env_web, resources.as_deref());
+    if web_root.is_none() {
+        host_log(&paths, frontdoor::NO_WEB);
+    }
     // The windows helper (winhelper.ps1 + winhelper.cs) ships in `<resources>/helper` (M6b).
-    let helper_dir = app.path().resource_dir().ok().map(|d| d.join("helper"));
-    let door = services.as_ref().and_then(|s| {
-        let version = app_version.clone();
-        start_door(&paths, s, version, helper_dir, &supervisor_slot)
-    });
-    let version = match &source {
-        Some(dir) => engine::bundled_version(dir, &app_version),
-        None => app_version,
-    };
+    let helper_dir = resources.map(|d| d.join(frontdoor::HELPER_DIR));
     let handle = app.handle().clone();
-    let listener: engine::Listener = Box::new(move |_| notify(&handle));
-    let setup = EngineSetup {
+    let listener: frontdoor::Listener = Box::new(move |_| notify(&handle));
+    // Not started here: start_host starts it once the terminal host is there (m67 §2.7).
+    let setup = DoorSetup {
         paths: paths.clone(),
-        source,
-        version,
-        services_line: door.as_ref().and_then(|d| d.handoff_line().ok()),
+        version: app_version,
+        services: services.clone(),
+        web_root,
+        helper_dir,
+        log: door_logger(&paths),
     };
-    let supervisor = Supervisor::new(setup, listener);
-    app.manage(Host::new(paths, supervisor.clone(), services, door));
-    let _ = supervisor_slot.set(supervisor);
+    let door = DoorControl::new(setup, listener);
+    app.manage(Host::new(paths, door, services));
     let host = app.state::<Host>();
     host.log(&format!("host started ({mode:?})"));
     import_m0_machines(&host);
@@ -548,13 +531,13 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Starts the file services (in this process, on their own runtime). Without them the app works
-/// as in M1: terminals and VS Code windows, no folders.
+/// as in M1: VS Code windows of other PCs, no folders, no front door.
 fn start_services(paths: &Paths, version: String) -> Option<tp_services::Services> {
     let config = tp_services::Config {
         config_dir: paths.config_dir.clone(),
         data_dir: paths.data_dir.clone(),
         pipe: None,
-        // The door binds the engine's pipe and attaches in-process links (m67 §2.5).
+        // No pipe: the front door attaches in-process links (m67 §2.5).
         bind_pipe: false,
         version,
         log: Some(services_logger(paths)),
@@ -577,67 +560,31 @@ fn start_services(paths: &Paths, version: String) -> Option<tp_services::Service
     }
 }
 
-/// Starts the door (tp-door, in this process, on its own runtime) in its Proxy mode: the Node
-/// engine reaches the services through it, and it runs the relay client, the sync transport and
-/// relay admin when the engine delegates them, and (M6b) the windows helper with the screen,
-/// input and system methods from `<resources>/helper`. Its `relay` lines go to the host status.
-fn start_door(
-    paths: &Paths,
-    services: &tp_services::Services,
-    version: String,
-    helper_dir: Option<PathBuf>,
-    supervisor: &Arc<OnceLock<Supervisor>>,
-) -> Option<tp_door::Door> {
-    let slot = Arc::clone(supervisor);
-    let on_line: tp_door::LineFn = Arc::new(move |line: &str| {
-        if let Some(supervisor) = slot.get() {
-            supervisor.external_line(line);
-        }
-    });
-    let config = tp_door::DoorConfig {
-        config_dir: paths.config_dir.clone(),
-        data_dir: paths.data_dir.clone(),
-        version,
-        services: services.clone(),
-        mode: tp_door::DoorMode::Proxy { pipe: None },
-        web_root: None,
-        helper_dir,
-        demo_dir: None,
-        on_line,
-        log: door_logger(paths),
-        host_pid: std::process::id(),
-    };
-    match tp_door::start(config) {
-        Ok(door) => Some(door),
-        Err(e) => {
-            eprintln!("TermPocket: the door did not start: {e}");
-            host_log(paths, &format!("the door did not start: {e}"));
-            None
-        }
-    }
-}
-
-/// Decides who owns this PC: the engine, or a legacy agent install that is not moved yet (or that
-/// the user kept with "Not now" or a revert).
+/// Decides who owns this PC: the front door, or a legacy agent install that is not moved yet (or
+/// that the user kept with "Not now" or a revert).
 fn start_host(app: &AppHandle) {
     let host = app.state::<Host>();
     // First: it also rolls back a migration that a crash interrupted.
     migrate::deferred_cleanup(&host.paths);
+    // The Node engine copies of older builds go (both OSes, m67 D13), unless a terminal host
+    // still runs from one (review RC6). At every start: a kept copy goes once it is unused.
+    let p = &host.paths;
+    for line in frontdoor::gc_engine_runtimes(&p.runtime_dir, &p.data_dir, &p.config_dir) {
+        host.log(&line);
+    }
     let moved = migration_info(&host.paths).state == "done";
     let legacy = !moved && termpocket_desktop_core::legacy_present(&host.paths);
     if legacy {
-        host.log("legacy agent found: the engine stays off");
+        // Nothing starts until "Move" (run_migration): the legacy agent keeps its port.
+        host.log("legacy agent found: the front door stays off");
         host.set_mode(HostMode::Legacy);
         notify(app);
-        // Copy the engine files now, so "Move" only has to start it.
-        if let Err(e) = host.engine.prepare() {
-            host.log(&format!("engine: {e}"));
-        }
     } else {
         host.set_mode(HostMode::Managed);
+        // The terminal host first (m67 §2.7): the door's first terminal call finds it.
         start_terminals(app, &host);
-        if let Err(e) = host.engine.start() {
-            host.log(&format!("engine: {e}"));
+        if let Err(e) = host.door.start() {
+            host.log(&format!("front door: {e}"));
         }
         first_run_autostart(&host);
         notify(app);
@@ -646,8 +593,8 @@ fn start_host(app: &AppHandle) {
 }
 
 /// Stages termpocket-ptyd and hands it to the file services, which find (or start) the terminal
-/// host (M6b: no Node fallback host any more). Before the engine starts, so its first terminal
-/// call finds the host. Without staged files a running ptyd is still used.
+/// host (M6b: no Node fallback host any more). Before the front door starts, so its first
+/// terminal call finds the host. Without staged files a running ptyd is still used.
 fn start_terminals(app: &AppHandle, host: &Host) {
     let Some(services) = &host.services else {
         return;
@@ -659,7 +606,7 @@ fn start_terminals(app: &AppHandle, host: &Host) {
     let mut exe = None;
     match &source {
         Some(source) => {
-            version = engine::bundled_version(source, ANY_PTYD);
+            version = hoststatus::bundled_version(source, ANY_PTYD);
             match ptyd::stage_ptyd(source, &paths.runtime_dir, &paths.data_dir) {
                 Ok(staged) => exe = Some(staged_ptyd(host, staged)),
                 Err(e) => host.log(&format!("ptyd: could not copy the terminal host: {e}")),
@@ -775,15 +722,12 @@ fn run_host(mode: Mode) {
 
 fn on_event(app: &AppHandle, event: RunEvent) {
     match event {
-        // Closing the last window keeps the host (tray, engine) running; Quit passes a code.
+        // Closing the last window keeps the host (tray, front door) running; Quit passes a code.
         RunEvent::ExitRequested { api, code, .. } if code.is_none() => api.prevent_exit(),
         RunEvent::Exit => {
             if let Some(host) = app.try_state::<Host>() {
                 host.exiting.store(true, Ordering::Relaxed);
-                host.engine.stop();
-                if let Some(door) = &host.door {
-                    door.stop();
-                }
+                host.door.stop();
                 if let Some(services) = &host.services {
                     services.shutdown();
                 }
@@ -858,9 +802,10 @@ fn cli_revert() -> i32 {
 /// m67 D4: the release profile unwinds (so a panic in a door task ends only that task, which is
 /// restarted). Every other thread keeps the old crash-and-restart behaviour: the panic is logged
 /// (location and message, redacted) to engine.log, then the process aborts, unless the panicking
-/// thread is one of the door runtime's (`tp-door*`).
-fn install_panic_hook() {
-    let log_file = Paths::detect().logs_dir.join("engine.log");
+/// thread is one of the door runtime's (`tp-door*`). `log_file` None (the `engine` subcommand,
+/// which may run on temporary folders): the redacted line goes to stderr only, never into this
+/// user's engine.log.
+fn install_panic_hook(log_file: Option<PathBuf>) {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let current = thread::current();
@@ -877,9 +822,17 @@ fn install_panic_hook() {
             .location()
             .map(|l| format!("{}:{}", l.file(), l.line()))
             .unwrap_or_default();
-        let line = format!("panic in thread {name} at {place}: {message}");
-        append_log(&log_file, &tp_door::redact(&line));
-        default_hook(info);
+        let line = tp_door::redact(&format!("panic in thread {name} at {place}: {message}"));
+        match &log_file {
+            Some(file) => {
+                append_log(file, &line);
+                default_hook(info);
+            }
+            // The default hook would print the message unredacted.
+            None => {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
+        }
         if !name.starts_with("tp-door") {
             std::process::abort();
         }
@@ -887,10 +840,13 @@ fn install_panic_hook() {
 }
 
 fn main() {
-    install_panic_hook();
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let engine_cmd = raw.first().is_some_and(|a| a == "engine");
+    // First, before any thread starts (D4).
+    let log_file = (!engine_cmd).then(|| Paths::detect().logs_dir.join("engine.log"));
+    install_panic_hook(log_file);
     // The hidden `engine` subcommand (m67 D3), before Tauri: no tray, no windows.
-    if raw.first().is_some_and(|a| a == "engine") {
+    if engine_cmd {
         std::process::exit(headless::run(&raw[1..]));
     }
     let args: Vec<String> = raw

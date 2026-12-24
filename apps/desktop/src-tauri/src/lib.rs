@@ -1,13 +1,16 @@
 //! TermPocket's logic that needs no window.
 //!
-//! Folders, saved PCs, the engine (staging, supervision, status lines), the terminal host's
+//! Folders, saved PCs, the front door (tp-door Serve, in-process: supervision, status lines,
+//! the `engine` subcommand's flags, the gc of the old Node engine copies), the terminal host's
 //! staging (ptyd), start at login, the legacy-agent migration, the Upload/Get sync key and the
 //! GitHub token in the keychain, and the command line. Kept apart from main.rs so `cargo test`
 //! never links the webview.
 
 pub mod autostart;
-pub mod engine;
+// engine.rs (the Node supervisor) is no longer built; Phase C deletes it (m67 WP7).
+pub mod frontdoor;
 pub mod ghtoken;
+pub mod hoststatus;
 pub mod machines;
 pub mod migrate;
 pub mod paths;
@@ -19,7 +22,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::engine::MigrationInfo;
+use crate::hoststatus::MigrationInfo;
 use crate::paths::Paths;
 
 /// Log files are rotated (to `<name>.1`) past this size.

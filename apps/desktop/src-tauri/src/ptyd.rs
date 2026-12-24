@@ -1,6 +1,6 @@
 //! The terminal host, termpocket-ptyd: staged from the bundle (`<resources>/ptyd`) into
-//! `<runtime>/ptyd-<V>/` like the engine (engine.rs), keyed by ptyd's own version, and collected
-//! once nothing runs from an old copy. The file services find, start and connect to it
+//! `<runtime>/ptyd-<V>/` (the runtime copies of hoststatus.rs), keyed by ptyd's own version, and
+//! collected once nothing runs from an old copy. The file services find, start and connect to it
 //! (tp-services `set_ptyd`).
 //!
 //! A copy is in use while a live `<data>/ptyd/ptyd-*.json` names an exe inside it, or while a
@@ -16,7 +16,7 @@ use serde_json::Value;
 use tp_ipc::info::list_ptyd;
 use tp_ipc::util::{pid_alive, process_image};
 
-use crate::engine::{self, Kind, MANIFEST, VERSION_FILE};
+use crate::hoststatus::{self, Kind, MANIFEST, VERSION_FILE};
 
 /// The bundled folder (`<resources>/ptyd`).
 pub const PTYD_DIR: &str = "ptyd";
@@ -59,13 +59,13 @@ pub fn ptyd_source(resource_dir: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Copies the bundled ptyd to `<runtime_dir>/ptyd-<VERSION>` unless an identical copy is there
-/// (engine.rs [`engine::stage_runtime`]); a copy of this version that is in use is kept.
+/// (hoststatus.rs [`hoststatus::stage_runtime`]); a copy of this version that is in use is kept.
 pub fn stage_ptyd(source: &Path, runtime_dir: &Path, data_dir: &Path) -> io::Result<StagedPtyd> {
     let version = fs::read_to_string(source.join(VERSION_FILE))?;
     let version = version.trim().to_string();
     let manifest = fs::read(source.join(MANIFEST))?;
     let target = runtime_dir.join(format!("{}{version}", PTYD.prefix));
-    let staged = engine::is_staged(&PTYD, &target, &manifest);
+    let staged = hoststatus::is_staged(&PTYD, &target, &manifest);
     if !staged && target.is_dir() && in_use(&target, data_dir) {
         return Ok(StagedPtyd {
             exe: target.join(PTYD_BIN),
@@ -73,7 +73,7 @@ pub fn stage_ptyd(source: &Path, runtime_dir: &Path, data_dir: &Path) -> io::Res
             kept: true,
         });
     }
-    let dir = engine::stage_runtime(&PTYD, source, runtime_dir, &version)?;
+    let dir = hoststatus::stage_runtime(&PTYD, source, runtime_dir, &version)?;
     let exe = dir.join(PTYD_BIN);
     #[cfg(target_os = "macos")]
     unquarantine(&exe)?;
@@ -135,7 +135,7 @@ pub fn gc_ptyd(runtime_dir: &Path, data_dir: &Path, keep: &Path) {
 
 #[cfg(windows)]
 fn remove(dir: &Path) {
-    let trash = engine::trash_name(dir);
+    let trash = hoststatus::trash_name(dir);
     if fs::rename(dir, &trash).is_ok() {
         let _ = fs::remove_dir_all(trash);
     }
@@ -156,8 +156,8 @@ fn in_use(dir: &Path, data_dir: &Path) -> bool {
 
 /// The executables ptyd copies run from: those the live info files name, and those of live
 /// session holders. None when a live holder's executable cannot be read (everything counts as
-/// in use then).
-fn busy_exes(data_dir: &Path) -> Option<Vec<PathBuf>> {
+/// in use then). Also the live-image rule of the engine copies' gc (frontdoor.rs).
+pub(crate) fn busy_exes(data_dir: &Path) -> Option<Vec<PathBuf>> {
     let mut busy = Vec::new();
     for (_, info) in list_ptyd(data_dir) {
         if pid_alive(info.pid) {
@@ -188,7 +188,7 @@ fn holder_pid(dir: &Path) -> Option<u32> {
 }
 
 /// `path` lies inside `dir` (case-insensitive on Windows, where `\\?\` is ignored too).
-fn inside(path: &Path, dir: &Path) -> bool {
+pub(crate) fn inside(path: &Path, dir: &Path) -> bool {
     let (path, dir) = (key(path), key(dir));
     let sep = if cfg!(windows) { '\\' } else { '/' };
     let rest = path.strip_prefix(dir.as_str());
@@ -211,7 +211,6 @@ fn key(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::ENGINE;
 
     fn temp_dir(name: &str) -> PathBuf {
         let pid = std::process::id();
@@ -329,6 +328,6 @@ mod tests {
             let long = PathBuf::from(r"\\?\c:\data\RUNTIME\ptyd-2.0.0\termpocket-ptyd.exe");
             assert!(inside(&long, &dir));
         }
-        assert_eq!(ENGINE.prefix, "engine-");
+        assert_eq!(PTYD.prefix, "ptyd-");
     }
 }

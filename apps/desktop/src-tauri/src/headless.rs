@@ -1,54 +1,64 @@
-//! The hidden `engine` subcommand, M6 form (m67 D3, §2.7, review RC7):
-//! `TermPocket engine --managed --home <config> --data <data> --engine-dir <dir> [--ptyd <exe>]
-//! [--sync-key-file <path>] [--helper-dir <dir>]`.
+//! The hidden `engine` subcommand, M7 Serve form (m67 D3, §2.7, review RC11):
+//! `TermPocket engine --managed --home <config> --data <data> [--ptyd <exe>]
+//! [--sync-key-file <path>] [--web-root <dir>] [--helper-dir <dir>] [--demo-dir <dir>] [--test]`,
+//! the flag names of the `tp-door` bin and of the conformance harness (target.mjs): `--managed`
+//! may come anywhere, the rest is `tp_door::opts` (absolute paths; `--config` is `--home`).
 //!
-//! Runs the host glue that ships in the M6 build without a tray or windows: tp-services (its pipe
-//! not bound), the terminal host (only with `--ptyd`), the door in its Proxy mode, then the Node
-//! engine through the same `Supervisor` the tray uses, handed the door's pipe. Prints the
-//! supervisor's status (as `engine`, `ready`, `relay` and `fatal` lines) and the door's own lines
-//! on stdout, one JSON object per line; logs go to stderr (the engine's own log to
-//! `<data>/logs/engine.log`). Exits 0 on stdin EOF after the quit order: engine, door, services.
-//! No tray, autostart, migration or keychain: the sync key comes only from `--sync-key-file`.
+//! Runs what the tray runs, without a tray or windows: tp-services (no pipe), the terminal host
+//! (only with `--ptyd`), then the front door (tp-door Serve) in this process. stdout carries only
+//! the managed lines (PROTOCOL.md §10.3: `ready`, `pair`, `devices.warning`, `relay`, `tailscale`,
+//! `pair.request`, `pair.done`, `device.connected`, `fatal`), one JSON object per line; logs go
+//! to stderr. stdin takes the control lines (`pair.decide`; at most 64 KiB each). Exit code 0 on
+//! stdin EOF (macOS: also SIGINT, SIGTERM, SIGHUP), 1 after `fatal` or when the listener does not
+//! bind within 60 s, 2 on a usage error. No tray, autostart, migration or keychain: the sync key
+//! comes only from `--sync-key-file`, so a run on temporary folders never reads or replaces the
+//! user's key. Without `--web-root` the pages come from `TERMPOCKET_WEB_DIR` (absolute) or the
+//! installed `web/` folder, the helper from the installed `helper/` folder. This build has no test
+//! knobs (cargo feature `test-knobs`, D19): `--test` alone is accepted and changes nothing; any
+//! other knob is ignored with one warning on stderr.
 
-use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::ffi::OsString;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::Arc;
+use std::time::Duration;
 
-use serde_json::{json, Value};
-use termpocket_desktop_core::engine::{
-    self, EngineSetup, EngineState, EngineStatus, Listener, Supervisor,
-};
+use serde_json::json;
+use termpocket_desktop_core::frontdoor;
 use termpocket_desktop_core::paths::Paths;
 
 const USAGE: &str = "usage: TermPocket engine --managed --home <config> --data <data> \
-                     --engine-dir <dir> [--ptyd <exe>] [--sync-key-file <path>] \
-                     [--helper-dir <dir>] (absolute paths)";
+                     [--ptyd <exe>] [--sync-key-file <path>] [--web-root <dir>] \
+                     [--helper-dir <dir>] [--demo-dir <dir>] [--test] (absolute paths)";
+/// Said once when test knobs are given to this build (D19).
+const KNOBS_IGNORED: &str =
+    "TermPocket engine: test knobs need a build with the test-knobs feature; ignored";
 
 /// The ptyd a test names is used whatever its version.
 const ANY_PTYD: &str = "0.0.0";
-
-struct Args {
-    home: PathBuf,
-    data: PathBuf,
-    engine_dir: PathBuf,
-    ptyd: Option<PathBuf>,
-    sync_key_file: Option<PathBuf>,
-    helper_dir: Option<PathBuf>,
-}
+/// A control line longer than this is dropped (as the `tp-door` bin does).
+const MAX_CONTROL: usize = 64 * 1024;
+/// How long the listener may take to bind before the start counts as failed.
+const READY_WAIT: Duration = Duration::from_secs(60);
 
 /// The arguments after `engine`; returns the exit code.
 pub fn run(raw: &[OsString]) -> i32 {
-    let Some(args) = parse(raw) else {
+    let Some(o) = frontdoor::parse_engine_args(raw) else {
         err_line(USAGE);
         return 2;
     };
-    let paths = Paths::from_dirs(args.home.clone(), args.data.clone());
+    // Before any thread starts: every later thread inherits the blocked signals.
+    #[cfg(target_os = "macos")]
+    let signals = signals::block();
+    let paths = Paths::from_dirs(o.config_dir.clone(), o.data_dir.clone());
     if let Err(e) = paths.ensure() {
         return fatal(&format!("cannot create the folders: {e}"));
     }
+    if frontdoor::has_knobs(&o) {
+        err_line(KNOBS_IGNORED);
+    }
     let version = env!("CARGO_PKG_VERSION").to_string();
-    let log: tp_services::LogFn = Arc::new(|line: &str| err_line(line));
+    let log: tp_services::LogFn = Arc::new(err_line);
     let config = tp_services::Config {
         config_dir: paths.config_dir.clone(),
         data_dir: paths.data_dir.clone(),
@@ -61,73 +71,71 @@ pub fn run(raw: &[OsString]) -> i32 {
         Ok(services) => services,
         Err(e) => return fatal(&e),
     };
-    if let Some(file) = args.sync_key_file.clone() {
+    // Never the keychain: no file, no key.
+    if let Some(file) = o.sync_key_file.clone() {
         services.set_key_provider(Arc::new(move || read_key(&file)));
     }
-    // The door's lines reach the supervisor once it exists (the engine, which makes the door
-    // emit, starts after that).
-    let slot: Arc<OnceLock<Supervisor>> = Arc::new(OnceLock::new());
-    let door_slot = Arc::clone(&slot);
-    let on_line: tp_door::LineFn = Arc::new(move |line: &str| {
-        out_line(line);
-        if let Some(supervisor) = door_slot.get() {
-            supervisor.external_line(line);
+    if let Some(exe) = o.ptyd.clone() {
+        if let Err(e) = start_terminals(&services, &paths, exe) {
+            services.shutdown();
+            return fatal(&e);
         }
-    });
+    }
+    // The installed folders, unless the command line names others.
+    let resources = frontdoor::exe_resource_dir();
+    let env_web = std::env::var_os(frontdoor::WEB_DIR_ENV);
+    let installed_web = frontdoor::web_root(env_web, resources.as_deref());
+    let installed_helper = frontdoor::helper_dir(resources.as_deref());
+    let web_root = o.web_root.clone().or(installed_web);
+    if web_root.is_none() {
+        err_line(frontdoor::NO_WEB);
+    }
+    let helper_dir = o.helper_dir.clone().or(installed_helper);
     let door_cfg = tp_door::DoorConfig {
         config_dir: paths.config_dir.clone(),
         data_dir: paths.data_dir.clone(),
-        version: version.clone(),
+        version,
         services: services.clone(),
-        mode: tp_door::DoorMode::Proxy { pipe: None },
-        web_root: None,
-        helper_dir: args.helper_dir.clone(),
-        demo_dir: None,
-        on_line,
+        mode: tp_door::DoorMode::Serve,
+        web_root,
+        helper_dir,
+        demo_dir: o.demo_dir.clone(),
+        on_line: Arc::new(out_line),
         log,
         host_pid: std::process::id(),
     };
     let door = match tp_door::start(door_cfg) {
         Ok(door) => door,
-        Err(e) => {
+        Err(_) => {
+            // The door sent its own `fatal` line.
             services.shutdown();
-            return fatal(&e);
+            return 1;
         }
     };
-    let handoff = match door.handoff_line() {
-        Ok(line) => line,
-        Err(e) => {
-            door.stop();
-            services.shutdown();
-            return fatal(&e);
-        }
-    };
-    let setup = EngineSetup {
-        paths: paths.clone(),
-        source: Some(args.engine_dir.clone()),
-        version: engine::bundled_version(&args.engine_dir, &version),
-        services_line: Some(handoff),
-    };
-    let supervisor = Supervisor::new(setup, status_printer());
-    let _ = slot.set(supervisor.clone());
-    if let Some(exe) = args.ptyd.clone() {
-        start_terminals(&services, &paths, exe);
+    #[cfg(target_os = "macos")]
+    if let Some(set) = signals {
+        signals::watch(set, door.clone(), services.clone());
     }
-    if let Err(e) = supervisor.start() {
+    // `ready` once bound, or `fatal` (the port is in use).
+    if door.wait_ready(READY_WAIT).is_err() {
         door.stop();
         services.shutdown();
-        return fatal(&e);
+        return 1;
     }
-    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
-    supervisor.stop();
+    read_control(&door);
+    // The quit order of the tray: the front door, then the services; terminals keep running.
     door.stop();
     services.shutdown();
     0
 }
 
-/// `--ptyd`: tp-services finds or starts that terminal host (as the tray does; M6b: no Node
-/// fallback host any more).
-fn start_terminals(services: &tp_services::Services, paths: &Paths, exe: PathBuf) {
+/// `--ptyd`: tp-services finds or starts that terminal host (as the tray does).
+/// `TERMPOCKET_PTYD_SPAWN=child`: terminal hosts are plain child processes (the tests).
+fn start_terminals(
+    services: &tp_services::Services,
+    paths: &Paths,
+    exe: PathBuf,
+) -> Result<(), String> {
     let plain_child = std::env::var_os("TERMPOCKET_PTYD_SPAWN").is_some_and(|v| v == "child");
     let cfg = tp_services::PtydConfig {
         exe: Some(exe),
@@ -135,70 +143,29 @@ fn start_terminals(services: &tp_services::Services, paths: &Paths, exe: PathBuf
         config_dir: paths.config_dir.clone(),
         plain_child,
     };
-    if let Err(e) = services.set_ptyd(cfg) {
-        err_line(&format!("ptyd: {e}"));
-    }
+    services.set_ptyd(cfg)
 }
 
-/// Prints what changed in the supervisor's status.
-fn status_printer() -> Listener {
-    let last: Mutex<Option<EngineStatus>> = Mutex::new(None);
-    Box::new(move |status: &EngineStatus| {
-        let lines = {
-            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
-            let lines = changes(last.as_ref(), status);
-            *last = Some(status.clone());
-            lines
-        };
-        for line in lines {
-            out_line(&line.to_string());
+/// Control lines until stdin closes (a trailing `\r` is stripped).
+fn read_control(door: &tp_door::Door) {
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
         }
-    })
-}
-
-/// The status lines for a change from `before` to `now`.
-fn changes(before: Option<&EngineStatus>, now: &EngineStatus) -> Vec<Value> {
-    let mut out = Vec::new();
-    let state_changed = match before {
-        Some(b) => b.state != now.state,
-        None => true,
-    };
-    if state_changed {
-        out.push(json!({"t": "engine", "state": now.state.as_str()}));
-    }
-    let running = now.state == EngineState::Running;
-    let was_ready = match before {
-        Some(b) => b.state == EngineState::Running && b.port == now.port,
-        None => false,
-    };
-    if running && !was_ready {
-        out.push(json!({
-            "t": "ready",
-            "port": now.port,
-            "host": now.host,
-            "machineId": now.machine_id,
-            "version": now.version,
-        }));
-    }
-    let detail_changed = match before {
-        Some(b) => b.detail != now.detail,
-        None => true,
-    };
-    if let (true, Some(detail)) = (detail_changed, &now.detail) {
-        out.push(json!({"t": "fatal", "message": detail}));
-    }
-    let relay_changed = match before {
-        Some(b) => b.relay != now.relay,
-        None => true,
-    };
-    if relay_changed {
-        let mut relay = serde_json::to_value(&now.relay).unwrap_or(Value::Null);
-        if let Value::Object(map) = &mut relay {
-            map.insert("t".to_string(), Value::from("relay"));
-            out.push(relay);
+        if buf.len() > MAX_CONTROL {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let line = text.trim_end_matches('\n').trim_end_matches('\r');
+        if !line.is_empty() {
+            door.control(line);
         }
     }
-    out
 }
 
 /// One line on stdout (never panics on a closed pipe).
@@ -228,48 +195,41 @@ fn read_key(file: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn absolute(value: &OsStr) -> Option<PathBuf> {
-    let path = PathBuf::from(value);
-    path.is_absolute().then_some(path)
-}
-
-/// `--managed`, `--home`, `--data` and `--engine-dir` are required.
-fn parse(raw: &[OsString]) -> Option<Args> {
-    let mut managed = false;
-    let (mut home, mut data, mut engine_dir) = (None, None, None);
-    let (mut ptyd, mut sync_key_file, mut helper_dir) = (None, None, None);
-    let mut rest = raw;
-    loop {
-        match rest {
-            [] => break,
-            [flag, tail @ ..] if flag == "--managed" => {
-                managed = true;
-                rest = tail;
-            }
-            [flag, value, tail @ ..] => {
-                match flag.to_str()? {
-                    "--home" => home = Some(absolute(value)?),
-                    "--data" => data = Some(absolute(value)?),
-                    "--engine-dir" => engine_dir = Some(absolute(value)?),
-                    "--ptyd" => ptyd = Some(absolute(value)?),
-                    "--sync-key-file" => sync_key_file = Some(absolute(value)?),
-                    "--helper-dir" => helper_dir = Some(absolute(value)?),
-                    _ => return None,
-                }
-                rest = tail;
-            }
-            [_] => return None,
+/// macOS: SIGINT, SIGTERM and SIGHUP end the front door cleanly (exit 0): they are blocked in
+/// every thread and taken by one waiting thread (`sigwait`), which stops the door and the services
+/// and exits (as the `tp-door` bin does). Windows has no such signals (stdin EOF ends it).
+#[cfg(target_os = "macos")]
+mod signals {
+    /// Blocks the three signals in this thread (and so in every thread it starts later).
+    pub(crate) fn block() -> Option<libc::sigset_t> {
+        // SAFETY: `set` is a plain C value that sigemptyset initialises before any other use;
+        // pthread_sigmask only reads it (the old mask is not wanted: null).
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigaddset(&mut set, libc::SIGHUP);
+            let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) == 0;
+            blocked.then_some(set)
         }
     }
-    if !managed {
-        return None;
+
+    /// The waiting thread: the first of the signals stops the door and exits 0.
+    pub(crate) fn watch(set: libc::sigset_t, door: tp_door::Door, services: tp_services::Services) {
+        let spawned = std::thread::Builder::new()
+            .name("signals".to_string())
+            .spawn(move || {
+                let mut sig: libc::c_int = 0;
+                // SAFETY: `set` was initialised by block(); `sig` is a valid out pointer.
+                let waited = unsafe { libc::sigwait(&set, &mut sig) };
+                if waited != 0 {
+                    return;
+                }
+                door.stop();
+                services.shutdown();
+                std::process::exit(0);
+            });
+        drop(spawned);
     }
-    Some(Args {
-        home: home?,
-        data: data?,
-        engine_dir: engine_dir?,
-        ptyd,
-        sync_key_file,
-        helper_dir,
-    })
 }

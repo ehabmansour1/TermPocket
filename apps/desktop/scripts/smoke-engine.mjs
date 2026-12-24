@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+// M7: NOT RUN ANY MORE. The app bundles no Node engine (stage-resources.mjs no longer stages resources/engine/)
+// and the `engine` subcommand takes the Serve flags (--engine-dir is a usage error): CI runs smoke-door.mjs
+// instead. This file stays until the deletion PR (m67 WP7 phase C) and describes the M6 layout below.
+//
 // Black-box smoke test of the staged engine (apps/desktop/resources/engine/, see
 // stage-resources.mjs), run in CI on each OS before the app is built:
 //

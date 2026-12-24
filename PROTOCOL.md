@@ -31,6 +31,11 @@ something is ambiguous, pick the simplest behaviour consistent with it and note 
   Since M5 the engine never loads node-pty itself: terminals live in the desktop app's termpocket-ptyd (§4.1).
   Since desktop app M6b node-pty is a devDependency: it serves only the v1 reference host the tests keep in
   `test/legacy/ptyhost.js` (§7.1); the app ships no Node terminal host (the cold fallback is gone).
+  Since desktop app M7 the app does not run `agent/` at all: `agent/` is the standalone (1.x) agent and the
+  reference implementation the conformance suite checks the app's front door against.
+* `crates/tp-door` (desktop app M7) — the app's own front door: Rust, inside the app's process. It serves this
+  protocol exactly as the agent does (`web/`, `/healthz`, `/ws`, `/vscode`, `/pair`, devices, the monitor), on
+  the same port, token and files, so the app ships no Node (§7, §10.3).
 * `vscode-extension/` — plain CommonJS JavaScript (no TypeScript, no bundler), `engines.vscode: ^1.93.0`.
   Uses only the stable VS Code API. Uses Node's global `WebSocket` if present, otherwise the bundled `ws` dep.
   Packaged with `npx @vscode/vsce package` into `vscode-extension/termpocket.vsix`.
@@ -154,6 +159,11 @@ code on this PC, which could read `config.json` anyway, and it still needs the t
 * `GET /healthz` → `{"ok":true,"version":"…"}` (no auth).
 * `GET /status`, `POST /status/selftest`, `GET /monitor` — the local monitor, see §2.1.
 * Everything else is over WebSocket.
+* **WebSocket compression.** `/ws` accepts permessage-deflate (RFC 7692) when the client offers it (messages
+  of 1024 bytes or more are compressed, level 3, with context takeover); binary screen frames are always sent
+  uncompressed, and `/vscode` never negotiates compression. This is unchanged in desktop app M7, where the
+  app's own Rust front door (`crates/tp-door`, its own WebSocket codec) serves these routes instead of Node's
+  `ws`.
 
 ### 2.1 Local monitor (`/status`, `/status/selftest`, `/monitor`)
 
@@ -195,7 +205,8 @@ site (an `Origin` that is not this same `http://<loopback host>:<port>`, or `Sec
 * `helper.lastError` is `"windows helper not available"` when the helper module could not load, and on macOS
   (there is no helper: `{running:false, pid:null, restarts:0, lastError:"windows helper not available"}`).
   In the desktop app (M6b, §10.19) the host's door runs the helper and `helper` is the door's status block
-  (from its `{"t":"door"}` line); `screen.streams` and `phones[].streaming` come from the same line.
+  (from its `{"t":"door"}` line); `screen.streams` and `phones[].streaming` come from the same line. From M7
+  the app's front door serves `/status` itself, with the same shape.
 * `ptyHost` = where the terminals live (M5, §10.17–10.18). The engine has no terminals of its own: the app's
   services (tp-services) hold them in a terminal host, and the engine reports what they told it. `mode:"ptyd"`:
   termpocket-ptyd (feature `pty2`); `mode:"node"`: the Node fallback host of M5 (terminals v1; gone since M6b,
@@ -230,7 +241,8 @@ sockets authenticate with a one-time marker as `client` (issued and recognised b
 so they are left out of `/status` `phones` and logged as `client=selftest` / `(self-test)`.
 
 **`GET /monitor`** (and `/monitor/`, `/monitor/monitor.css`, `/monitor/monitor.js`, `/monitor/icon.svg`)
-— the dashboard, served from `agent/monitor/` (a fixed file list, re-read per request) with
+— the dashboard, served from `agent/monitor/` (a fixed file list, re-read per request; the app's front door,
+M7, serves the same four files built into it from `crates/tp-door/assets/monitor/`) with
 `Cache-Control: no-store` and a strict CSP (`default-src 'none'`; scripts, styles and fetches to
 `'self'` only). It is not part of the PWA: `web/sw.js` bypasses `/status` and `/monitor` and never
 caches them. It polls `/status` every 2 s.
@@ -318,9 +330,11 @@ folder link (`ws`). §10.17 also adds snapshots and deltas on attach (`since`, `
 **Durable sessions (M5: the app's terminal host).** Terminals do not live in the engine (`agent/src/index.js`).
 In the desktop app the services process (tp-services) owns the `pty.*` methods and runs the terminals in
 **termpocket-ptyd**, a long-lived terminal host (§10.18). The engine forwards every `pty.*` call over the
-services pipe (§10.12) and keeps only a cache of the session list (`agent/src/ptyFacade.js`). So a terminal
-— e.g. a long Claude Code session — keeps running when the engine or the services exit, crash, are updated or
-restarted; the table above is unchanged:
+services pipe (§10.12) and keeps only a cache of the session list (`agent/src/ptyFacade.js`). From desktop app
+M7 the app's front door (`crates/tp-door`, §7) plays the engine's part in-process: it reaches the services over
+an in-process link instead of the pipe, with the same cache, the same rules and the same error texts. So a
+terminal — e.g. a long Claude Code session — keeps running when the engine (the front door) or the services
+exit, crash, are updated or restarted; the table above is unchanged:
 * `pty.list` is answered from the engine's cache, also while the services are down.
 * While the services pipe is down (managed engine, §10.3) every other call fails with `E_NOSVC`
   "terminal host is reconnecting; try again in a moment"; while tp-services runs but its terminal host is
@@ -673,7 +687,64 @@ The PTY lives in the agent; VS Code shows it through a `vscode.Pseudoterminal`.
   display `standalone`, `start_url` "./", theme/background colours, the icons above (incl. a
   `purpose:"maskable"` one).
 
-## 7. Agent internal module layout (so several people can build it in parallel)
+## 7. Module layout: the app's front door (`crates/tp-door`) and the agent (`agent/`)
+
+**In the desktop app from M7 the front door is `crates/tp-door`** (lib `tp_door`, bin `tp-door`), in the app's
+own process on its own tokio runtime (threads named `tp-door…`; a panic there ends only that task, D4 of the
+M6–M7 plan). The app starts it with `tp_door::start(DoorConfig { mode: Serve, web_root: <resources>/web, … })`,
+reads the managed lines of §10.3 through a callback instead of a stdout pipe, and passes `pair.decide` to
+`Door::control`. Modules, by area:
+
+```
+crates/tp-door/
+  src/lib.rs, door.rs     the API the host calls (start, Door::control / wait_ready / stop), runtime, supervision
+  src/managed.rs          Serve mode: starts and stops the front door and the parts below in order (§10.3)
+  src/lines.rs            the managed lines (`ready`, `pair`, `relay`, `fatal`, …) and other JSON lines
+  src/opts.rs             argv of the `tp-door` binary, also used by `TermPocket engine --managed` (§10.3)
+  src/config.rs           config.json (env overrides, token, machineId, allowedHosts, publicUrl; §1, §10.1)
+  src/jsonfile.rs         order-preserving JSON for config.json and the other files, atomic writes
+  src/log.rs, util.rs     the log line format and redaction (§2.1); small shared helpers
+  src/http.rs             the listener (hyper, HTTP/1.1): routes, /healthz, upgrades of /ws and /vscode (§2)
+  src/statics.rs          the PWA from the web root (`web/`): types, caching, ETag, traversal rules (§2)
+  src/policy.rs, peer.rs  Host and Origin checks (§1.1); who the peer is (loopback, relay, Tailscale, proxy headers)
+  src/wscodec.rs          the WebSocket server codec (RFC 6455)
+  src/wsdeflate.rs        permessage-deflate for /ws (RFC 7692, §2)
+  src/conn.rs             the envelope of §3 on one socket (requests, responses, events, binary frames)
+  src/gate.rs, limiter.rs first message and auth of /ws and /vscode (§4, §5.1, §10.2); the failed-auth rate limit
+  src/clients.rs          connected phones, browsers and VS Code windows; event routing
+  src/methods.rs          the method table (§4, §10)
+  src/devices.rs          devices.json and the devices.* methods (§10.13)
+  src/pairing.rs, pairpage.rs  pairing codes and requests; the loopback /pair page with its QR code (§10.13)
+  src/vscodehub.rs        the VS Code hub on /vscode (§4.2, §5)
+  src/bus.rs              the in-process link to the file services (tp-services): calls, events (no services pipe)
+  src/ptyfacade.rs        terminals as phones see them: forwards pty.* to the services, the session list cache (§4.1)
+  src/monitor.rs, selftest.rs  /status, /status/selftest and /monitor (§2.1)
+  src/routes.rs, tailscale.rs  where this PC can be reached (`routes`, the pairing link); tailscale serve detection
+  src/relay.rs, relaycfg.rs    the relay client (§10.14) and relay.json
+  src/relaybridge.rs      a relayed socket handed in-process to the /ws handler (same Host / Origin / limit rules)
+  src/relayadmin.rs       relay.share, relay.set, relay.makeDefault
+  src/syncnet.rs, syncreq.rs   the Upload/Get transport to the relay's /sync/v1 and sync.json (§10.15–10.16)
+  src/tls.rs              rustls with ring and the webpki roots, for WSS and HTTPS
+  src/helper.rs, helperjob.rs, params.rs  the Windows helper supervisor (protocol below), its job object,
+                          the parameter checks of its methods
+  src/system.rs, sysinfo.rs, power.rs     sys.*, proc.*, power, clip.* (§4.3)
+  src/screen.rs, input.rs, keys.rs        screen.* streaming and input.* (§4.4, §8)
+  src/demo.rs             demo mode (§9)
+  src/doorpipe.rs, relaysplice.rs  Proxy mode only (desktop app M6, §10.19): the pipe the Node engine connects to,
+                          and a relayed socket spliced onto the Node engine's local /ws; not used by the app from M7
+  src/bin/tp-door.rs      tp-services + the door without the app (the conformance suite's binary; `--serve` = front door)
+  assets/monitor/         the dashboard's four files, built into the binary (byte-identical to agent/monitor/)
+```
+
+The app's side of it is in `apps/desktop/src-tauri/src/`: `frontdoor.rs` (starts the front door after the
+terminal host, tries again after 1, 2 and 5 s and then every 30 s when a start fails, e.g. while another
+program holds the port, and removes old `runtime/engine-*` copies), `hoststatus.rs` (the status model the
+managed lines feed: tray, Welcome page, `host_status`) and `headless.rs` (`TermPocket engine --managed`, §10.3).
+
+**`agent/`** is the standalone agent (the 1.x line, which runs on Node) and the reference implementation:
+the conformance suite (`agent/test/conformance`, target `node`) runs it behind the services binary and checks
+`tp-door --serve` and the shipping `TermPocket engine` (target `rust`) against the same tests. Its layout
+(so several people can build it in parallel):
 
 ```
 agent/
@@ -742,14 +813,20 @@ Binary payloads (JPEG) travel as base64 inside the JSON line (local pipe — fin
 interactive user session (the agent is started at logon, not as a service).
 
 **Who spawns the helper (desktop app M6b).** The helper protocol above is unchanged. In the desktop app the
-host's door (`crates/tp-door`, §10.19) spawns it, with the same command line, from `<resources>/helper/`
+host's door (`crates/tp-door`) spawns it, with the same command line, from `<resources>/helper/`
 (`winhelper.ps1` next to `winhelper.cs`) inside a job object of its own, and serves
-`sys.* proc.* power clip.* screen.* input.*` itself; the engine forwards those methods and never starts a
-helper. The standalone agent (`node agent/src/index.js` without the app) still runs `winhelper.js` as before.
-There is no helper on macOS (D14): the methods that need it fail with "the windows helper is only available on
-Windows"; `sys.info` answers with `battery:null` and `monitors:[]`.
+`sys.* proc.* power clip.* screen.* input.*` itself: in M6 for the Node engine, which forwards those methods
+and never starts a helper (§10.19); from M7 directly, as the front door. The standalone agent
+(`node agent/src/index.js` without the app) still runs `winhelper.js` as before. There is no helper on macOS
+(D14): the methods that need it fail with "the windows helper is only available on Windows"; `sys.info`
+answers with `battery:null` and `monitors:[]`.
 
 ### 7.1 Terminal host pipe v1
+
+> **Legacy (kept for compatibility).** The desktop app's services speak v2 to termpocket-ptyd (§10.18). v1 stays
+> because termpocket-ptyd still serves it (to v1 clients on its own pipe, and on the legacy pipe below for old
+> installs such as the 1.x agent), and because the app's services fall back to it only to reach a Node terminal
+> host of an older install that still runs (`ptyhost.json`) when ptyd cannot start. Nothing new is built on it.
 
 Both terminal hosts speak this protocol: the Node host (`agent/test/legacy/ptyhost.js`, the reference; since
 desktop app M6b only the tests run it) and
@@ -903,16 +980,28 @@ For screenshots, videos and docs. The wire protocol is unchanged; only what the 
   `clip.set`, `sys.open`, `proc.kill` are only recorded.
 * `TERMPOCKET_DEMO_CWD`: default working directory of new terminals (instead of the user's home), so
   prompts show a sample project. Terminals, files and VS Code otherwise stay real.
+* **Where the demo desktop comes from (desktop app M7).** The agent reads it from `agent/demo/`. The Rust front
+  door (`tp-door --serve`, `TermPocket engine --managed`) needs `TERMPOCKET_DEMO=1` **and** `--demo-dir <dir>`
+  (e.g. the repository's `agent/demo`). The desktop app passes no demo folder: with `TERMPOCKET_DEMO=1` it shows
+  the demo identity and sample values and stays dry-run, but the screen calls fail (there is no demo desktop
+  to send).
 
 ---------------------------------------------------------------------------------------------------
 
 ## 10. Protocol 2 (TermPocket Desktop)
 
-Added for the TermPocket desktop app (one program: the agent runs inside it as the hidden "engine").
+Added for the TermPocket desktop app (one program: up to M6 the agent ran inside it as the hidden "engine").
 Everything here is **additive**: protocol-1 clients (phone PWA, VS Code extension) keep working unchanged.
 M2 ("Edit local folders") adds the file services of §10.5–10.12 (`features` `fs git workspace state
 buffer`, only while they are connected); M3 adds `devices` (§10.13, relay 1.1 in §10.14); M4 adds `sync`
 (§10.15, relay 1.2 in §10.16); a later milestone adds `pty2` (M5).
+
+**From desktop app M7 the app runs no Node:** its own front door (`crates/tp-door`, §7) serves everything in
+this section in the app's process, with the same lines, methods, texts and files. Where a rule below says "the
+engine", it applies to whichever front door serves `/ws`: the app's, or the agent (`agent/src/index.js
+--managed`), which stays the reference. The services pipe (§10.12) and the door's lines on it (§10.19) exist
+only between the agent and a services binary (`tp-svc`, `tp-door` in Proxy mode): the app's front door reaches
+the services in-process.
 
 ### 10.1 machineId
 
@@ -951,13 +1040,62 @@ M3 handshake rules:
   `bad pairing request`, `busy` or `pairing timeout`); 4403 `denied` (a pairing request was denied or not
   answered); 4429 (rate limited, unchanged).
 
-### 10.3 Managed mode: `node agent/src/index.js --managed`
+### 10.3 Managed mode: `TermPocket engine --managed` / `tp-door --serve` (reference: `node agent/src/index.js --managed`)
 
-How the desktop app runs the agent. The app starts it with `cwd` = the `agent/` folder, env
-`TERMPOCKET_HOME` = the app's config folder, and **stdin, stdout and stderr as pipes**.
+The managed lines are how a front door reports to the program that runs it. The same lines and control lines
+come from four forms:
+
+* **The desktop app (from M7)** runs the front door in its own process (`crates/tp-door`, Serve mode, §7) and
+  gets these lines through a callback, not a pipe; it hands `pair.decide` to the front door the same way. They
+  drive the tray, the Welcome page and `host_status`. Nothing is printed.
+* **`TermPocket(.exe) engine --managed`**: the app's own front door with no tray, windows, autostart, migration
+  or keychain, for CI (the release-binary gate, `apps/desktop/scripts/smoke-door.mjs`) and for diagnostics. A
+  hidden subcommand, parsed before anything else.
+* **`tp-door --serve`**: the same front door as a debug binary without the app, built with the cargo feature
+  `test-knobs` for the conformance suite (target `rust`) and the Autobahn job.
+* **`node agent/src/index.js --managed`**: the reference (conformance target `node`). It is started with
+  `cwd` = the `agent/` folder, env `TERMPOCKET_HOME` = the config folder, and stdin, stdout and stderr as pipes,
+  behind a services binary (`tp-svc`, or `tp-door` in Proxy mode) whose handoff line it reads on stdin
+  (§10.12). The desktop app ran the agent this way up to M6.
+
+**Command line of the Rust forms.** Every path must be absolute. An unknown flag (the M6 `--engine-dir` is
+one), a relative path, a flag without its value, or a missing `--home` / `--data` is a usage error: the usage
+text on stderr, exit code 2.
+
+```
+TermPocket engine --managed --home <config> --data <data> [--ptyd <exe>] [--sync-key-file <file>]
+                  [--web-root <dir>] [--helper-dir <dir>] [--demo-dir <dir>] [--test]
+tp-door --serve --home <config> --data <data> [the same flags] [--test and the knobs below]
+```
+
+* `--managed` may stand anywhere after `engine`. `--config` is another name for `--home`. `--serve` and
+  `--pipe <name>` are accepted by `TermPocket engine` and change nothing.
+* `--home`: the config folder (`config.json`, `devices.json`, `relay.json`, `sync.json`). `--data`: the data
+  folder of the file services and the terminal host. Both are created when missing.
+* `--ptyd <exe>`: the terminal host to start or adopt (any version). Without it no terminal host is started.
+* `--sync-key-file <file>`: the Upload/Get sync key, the file's text (trimmed; an empty or missing file means no
+  key). **The keychain is never read:** without this flag sync reports no key, so a run with a temporary
+  `--home` can never read or overwrite the key stored for the app.
+* `--web-root <dir>`: the PWA to serve (`web/`). `TermPocket engine` without it uses `TERMPOCKET_WEB_DIR` when
+  that is an absolute path, else the app's own `web` folder (next to `TermPocket.exe` on Windows,
+  `TermPocket.app/Contents/Resources/web` on macOS) when its `index.html` exists; with none of them the app
+  pages are not served (logged as `no --web-root: the app pages are not served`).
+* `--helper-dir <dir>`: the folder with `winhelper.ps1` and `winhelper.cs` (§7). `TermPocket engine` without
+  it uses the app's own `helper` folder when it exists.
+* `--demo-dir <dir>`: the demo desktop for demo mode (§9).
+* `--test`: accepted. `TermPocket engine` (built without `test-knobs`) ignores it silently; any test knob given
+  to it (`--test-…`, `--fake-helper`, `--test-echo`) is ignored with the warning `TermPocket engine: test knobs
+  need a build with the test-knobs feature; ignored` on stderr, and stdin `test.clock` does nothing.
+* Environment: `TERMPOCKET_PORT` (`0` = any free port; the `ready` line says which), `TERMPOCKET_HOST`,
+  `TERMPOCKET_PUBLIC_URL`, `TERMPOCKET_DEBUG`, `TERMPOCKET_DEMO` (with `--demo-dir`), `TERMPOCKET_DRYRUN_INPUT`,
+  `TERMPOCKET_PTYD_SPAWN=child` (tests: the terminal host as a plain child process) and, for `TermPocket
+  engine` only, `TERMPOCKET_WEB_DIR`. `TERMPOCKET_HOME` is not read: the folder is `--home`.
+
+The rules for every form:
 
 * No banner, no QR code. **stdout carries only JSON lines** (one object per line, field `t`); every log line
-  goes to stderr. Parsers must ignore unknown `t` values and unknown fields.
+  goes to stderr (the app writes them to `engine.log`). Parsers must ignore unknown `t` values and unknown
+  fields.
 * Lines:
 
   | line | when |
@@ -967,37 +1105,45 @@ How the desktop app runs the agent. The app starts it with `cwd` = the `agent/` 
   | `{"t":"relay","state":"off"\|"connecting"\|"connected"\|"error","detail":"…"?}` | after `ready`, then on every change. `off` = no `relay.json`; `error` + `detail` = unusable `relay.json`, refused or dropped connection, or no reply for 45 s; while retrying after an error the state stays `error` until connected again. Never contains the relay key |
   | `{"t":"tailscale","state":"off"\|"on","url":"https://…"?}` | once, after `ready` (detection takes up to a few seconds): `on` when `tailscale serve` proxies to this port. Checked even when a relay or `publicUrl` is set; it only becomes the pairing URL when neither is |
   | `{"t":"relay",…,"url":"https://pc.example.com","version":"1.1.0","multi":true,"isDefault":true,"app":true?}` | M3: the `relay` line names the relay (`url`: its https origin, never the key) and, once the relay said so, its `version`, `multi` (relay 1.1+) and `isDefault` (old phone links open this PC); `app: true` when `relay.json` was written by `relay.set` |
-  | `{"t":"pair.request","req":"r_…","name":"LAPTOP-B","kind":"computer","via":"relay","ip":"203.0.113.5","expires":1766400120000}` | a device sent a matching pairing code; the app asks its user and answers on stdin (below) |
+  | `{"t":"pair.request","req":"r_…","name":"LAPTOP-B","kind":"computer","via":"relay","ip":"203.0.113.5","expires":1766400120000}` | a device sent a matching pairing code; the app asks its user and answers with `pair.decide` (below) |
   | `{"t":"pair.done","req":"r_…","result":"allowed"\|"denied"\|"expired"\|"cancelled","deviceId":"d_…"?}` | the request ended (any answer, also one given in a window) |
   | `{"t":"device.connected","id":"d_…","name":"LAPTOP-B","kind":"computer"?,"via":"relay","at":1766400000000}` | a paired device (or an old master-token phone, `id` `legacy`) connected; at most once per device per 10 min, never this PC or the self-test |
   | `{"t":"devices.warning","detail":"…"}` | once, after `ready`, when a damaged `devices.json` was reset (legacy pairing is on again) |
-  | `{"t":"fatal","message":"…","code":"EADDRINUSE"?,"port":8765?}` | only before `ready`, when the start fails (port in use: `code` `EADDRINUSE`; unreadable config: `ECONFIG`); the process then exits non-zero |
+  | `{"t":"fatal","message":"…","code":"EADDRINUSE"?,"port":8765?}` | only before `ready`, when the start fails (port in use: `code` `EADDRINUSE`, message `port 8765 on 127.0.0.1 is already in use` from the Rust forms; unreadable config: `ECONFIG`, `cannot load config: …`); the process then exits non-zero. The app instead shows "Phone access: restarting…" and starts the front door again after 1, 2 and 5 s, then every 30 s |
 
-* **Who writes the `relay` line (desktop app M6, §10.19):** when the host's door runs the relay client (the
-  engine delegated `relay`), the **host** emits the `relay` lines itself, with the same fields, and the engine
-  emits none; the engine only reads the door's copy (`{"t":"relay",…}` on the services pipe) to keep its routes,
-  pairing link base and Host policy current. With `"relay"` in `config.json` `nodeFallback`, or with a host
-  that has no door, the engine runs the relay and writes the lines as before.
-* **stdin** (app → engine, one JSON object per line): `{"t":"svc",…}` (§10.12) and
-  `{"t":"pair.decide","req":"r_…","allow":true|false}` (the user's answer to a `pair.request`; an unknown or
-  already decided `req` is ignored). The engine redacts tokens, codes, `#pair=` links and the relay key from
-  every stderr line (the app copies stderr into its log).
+* **Who writes the `relay` line.** The Rust front door always writes its own `relay` lines (it runs the relay
+  client). For the Node reference behind a door (desktop app M6, §10.19): when the door runs the relay client
+  (the engine delegated `relay`), the **host** emits the `relay` lines itself, with the same fields, and the
+  engine emits none; the engine only reads the door's copy (`{"t":"relay",…}` on the services pipe) to keep its
+  routes, pairing link base and Host policy current. With `"relay"` in `config.json` `nodeFallback` (M6 only),
+  or with a host that has no door, the engine runs the relay and writes the lines as before.
+* **stdin** (one JSON object per line): `{"t":"pair.decide","req":"r_…","allow":true|false}` (the user's
+  answer to a `pair.request`; an unknown or already decided `req` is ignored), and for the Node reference also
+  the services handoff `{"t":"svc",…}` (§10.12). The Rust forms drop a line longer than 64 KiB and strip a
+  trailing `\r`. Every form redacts tokens, codes, `#pair=` links and the relay key from every stderr line (the
+  app's log gets the same redacted lines).
 * **Tests only (`--test` in argv, never passed by the app):** the conformance suite's knobs
   `--test-auth-timeout-ms N`, `--test-rate-limit max,windowMs`, `--test-web-root DIR`,
   `--test-vsc-call-timeout-ms N`, `--test-pair-approval-ms N` (each N a whole number from 1 to 3600000; a bad
   value fails the start), and the stdin line `{"t":"test.clock","advanceMs":N}`, which moves the clock of
   pairing-code and request expiry, the approval window, the `device.connected` throttle and device `lastSeen`.
-  Without `--test` they are ignored like any unknown argument or line.
-* **The Rust front door (M7, not used by the app yet):** `tp-door --serve` (`crates/tp-door`) serves the same
-  HTTP routes, sockets and managed lines as this section, with the same stdin lines (`--test`, the knobs above
-  and `test.clock` only in a build with the `test-knobs` feature). The app keeps running the Node engine until
-  it switches to it.
-* **Exit:** on stdin EOF (the app closed the pipe or died), on SIGTERM/SIGINT, and when stdout breaks. Exit
-  code 0 after a clean shutdown.
+  Without `--test` they are ignored like any unknown argument or line. The Rust forms honour them only in a
+  build with the cargo feature `test-knobs` (`tp-door` in CI; never the shipping `TermPocket`), which also has
+  `--test-relay-retry-ms N`, `--test-sync-retry-ms N`, `--test-extra-root <pem>`, `--fake-helper`,
+  `--test-helper-start-delay-ms N` and `--test-echo` (a `/__echo` WebSocket for the Autobahn suite). The
+  release-binary gate runs the conformance suite against `TermPocket engine --managed --test` and skips only the
+  tests that need a knob.
+* **Exit.** The Rust forms exit 0 on stdin EOF and, on macOS (`tp-door`: any unix), on SIGINT, SIGTERM or
+  SIGHUP, after stopping the front door (at most 5 s: sockets closed with 1001, the relay and the helper
+  stopped); 1 after a `fatal` line, or when the listener is not bound within 60 s; 2 for a usage error. They do
+  **not** exit when stdout breaks (close stdin instead). The Node reference exits on stdin EOF, on
+  SIGTERM/SIGINT, and when stdout breaks, with exit code 0 after a clean shutdown. In the app the front door
+  stops when the app quits (before the file services) and never makes the app exit.
 * **Terminals survive the exit:** since M5 they live in termpocket-ptyd (§10.18), which the app's services
-  start outside the app's job object (Windows) or in a session of their own (macOS); the engine has no
-  terminals of its own and forwards `pty.*` over the services pipe (§4.1, §10.12). Neither the engine nor the
-  services shut the terminal host down when they exit.
+  start outside the app's job object (Windows) or in a session of their own (macOS); the front door has no
+  terminals of its own and forwards `pty.*` to the services (in-process in the app and the Rust forms, over the
+  services pipe for the Node reference: §4.1, §10.12). Neither the front door nor the services shut the
+  terminal host down when they exit.
 
 ### 10.4 Folders
 
@@ -1010,6 +1156,10 @@ How the desktop app runs the agent. The app starts it with `cwd` = the `agent/` 
   `<agent>/monitor`, the Windows helper = `<agent>/src/winhelper.ps1` (in the desktop app the door runs its copy
   in `<resources>/helper/`, §7). A copied layout `<dir>/{node(.exe), agent/, web/}` therefore
   runs as is; `scripts/` is not needed.
+* The app's front door (M7) is given its folders: the config and data folders, `web_root` = the app's
+  `<resources>/web` (Windows: the `web` folder next to `TermPocket.exe`; macOS:
+  `TermPocket.app/Contents/Resources/web`; a development build may point it elsewhere with the absolute
+  `TERMPOCKET_WEB_DIR`), `helper_dir` = `<resources>/helper`; the monitor page is built in (§2.1).
 
 ### 10.5 Errors with a code
 
@@ -1184,7 +1334,11 @@ M3: every Session gains `attention` (boolean): the terminal printed a BEL outsid
 sets a title and does not count) since the last `pty.input` to it; `pty.input` clears it. A heuristic (a BEL
 split across two output chunks counts).
 
-### 10.12 The services pipe (desktop app only)
+### 10.12 The services pipe (desktop app up to M6; the Node reference)
+
+> **Not used by the desktop app from M7** (it has no services pipe: its front door reaches the file services
+> in-process). Kept for the Node reference, i.e. the conformance target `node` (`agent/src/index.js --managed`
+> behind `tp-svc` or `tp-door` in Proxy mode), until it is removed.
 
 The app's host runs the file services and listens on `\\.\pipe\termpocket-svc-<h>` (Windows) or
 `$TMPDIR/tp-svc-<h>.sock` (macOS, mode 0600), `h` = first 16 hex of `sha256(lower(user) + "\n" +
@@ -1599,6 +1753,10 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
 - **Collision on adopt:** if an upstream id is already taken by a different `uid`/`createdAt`, the proxied session gets a fresh local `pN`. The mapping local id ↔ upstream sid lives in the proxy. This can only happen when something spawned on the old host after ptyd took over (for example, a reverted old agent).
 
 ### 10.19 The door (desktop app M6)
+
+> **Not used by the desktop app from M7** (it has no services pipe and no Node engine: the door is the front
+> door, §7, and `nodeFallback` has no effect). Kept for the Node reference, i.e. the conformance target `node`
+> (`agent/src/index.js --managed` behind `tp-door` in Proxy mode), until it is removed.
 
 From desktop app M6 the host's services process may also be **the door**: Rust code in the host
 (`crates/tp-door`) that runs parts of the engine itself. The engine (Node) is still the front door (`/ws`,

@@ -15,8 +15,8 @@ dist/
 relay/data/
 
 # TermPocket Desktop (apps/desktop): staged frontend (dist/ above), Rust build output, and files
-# generated at build time (icons by `npm run icons` / CI, ACL schemas by tauri-build, the bundled engine by
-# scripts/stage-resources.mjs).
+# generated at build time (icons by `npm run icons` / CI, ACL schemas by tauri-build, resources/web/ and
+# resources/helper/ by scripts/stage-resources.mjs, resources/ptyd/ by scripts/stage-ptyd.mjs).
 /target/
 apps/desktop/src-tauri/icons/
 apps/desktop/src-tauri/gen/

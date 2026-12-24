@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
-use termpocket_desktop_core::engine::HostStatus;
+use termpocket_desktop_core::hoststatus::HostStatus;
 use termpocket_desktop_core::machines::{
     self, Machine, MachineInput, RouteUrl, TokenChange, LOCAL_ID,
 };
@@ -114,7 +114,7 @@ pub async fn machines_list(host: HostState<'_>) -> Result<Vec<Machine>, String> 
 #[tauri::command]
 pub async fn machine_save(host: HostState<'_>, machine: MachineInput) -> Result<Machine, String> {
     let change = machines::token_change(machine.token.as_deref())?;
-    let own = host.engine.status().machine_id;
+    let own = host.door.status().machine_id;
     let _gate = host.machines_gate();
     let file = host.machines_file();
     let before = machines::list(&file)?;
@@ -185,9 +185,9 @@ pub async fn machine_connect(
     })
 }
 
-/// This PC: the engine (or the legacy agent) on loopback, with the token from its config.json.
+/// This PC: the front door (or the legacy agent) on loopback, with the token from its config.json.
 fn local_connection(host: &Host) -> Result<Connection, String> {
-    let engine = host.engine.status();
+    let engine = host.door.status();
     let mut config = machines::local_config(&host.paths.config_dir);
     if let Some(port) = engine.port {
         config.port = port;
@@ -266,7 +266,7 @@ pub async fn window_boot(
     crate::wins::boot(&app, window.label())
 }
 
-/// "Pair a device…": the engine's loopback pairing page (QR code) in its own window.
+/// "Pair a device…": the front door's loopback pairing page (QR code) in its own window.
 #[tauri::command]
 pub async fn pair_open(app: AppHandle) -> Result<(), String> {
     crate::wins::open_pair(&app)

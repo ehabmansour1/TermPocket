@@ -666,7 +666,9 @@ The TermPocket app for Windows and macOS updates itself, and an update never end
   command palette (Ctrl+Shift+P / ⇧⌘P). To stop the automatic checks, clear **Check for updates
   automatically** on the Welcome page (This PC).
 - **A new version downloads in the background.** TermPocket only installs packages signed with the
-  project's key.
+  project's key. From app milestone M7 the app needs no Node.js and bundles none, so a download is small:
+  the installer is about 9–12 MB on Windows and 15–20 MB on a Mac (about 33 MB and 50 MB while the app
+  carried its own Node).
 - **You choose when to restart.** When the download is done, the tray menu shows **Restart to Update
   (x.y.z)** and the editor window shows **Restart to Update** in the status bar (and a notice once).
   TermPocket never restarts while you work. When you click it, open editors back up their unsaved

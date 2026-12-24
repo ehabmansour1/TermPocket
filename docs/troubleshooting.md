@@ -53,7 +53,7 @@ Start with the **tray icon** (green / amber / red, hover for the reason) and the
 | Live view of a VS Code terminal says "typing only" or stays empty | Its output can't be read: no shell integration in that terminal (next row), or the program was started before the extension was watching (e.g. a terminal restored after a VS Code reload). Start the program again, or make new terminals phone-visible (mirrored). In many full-screen apps **Ctrl+L** (button in the note) or resizing the VS Code terminal panel makes them redraw. |
 | No command history / exec falls back to "sent as text" | Shell integration isn't active. Windows PowerShell 5.1 blocks VS Code's (signed) shell-integration script under the default **Restricted** policy: run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, or use PowerShell 7 (`pwsh`), or a mirrored terminal. cmd.exe has no shell integration. |
 | The terminal panel flashes on the PC when I open a terminal | That is the snapshot (VS Code's *Select All* + *Copy*, clipboard restored). Turn it off with `termpocket.terminalSnapshot: false`. |
-| "terminal host is reconnecting; try again in a moment" | The engine is reconnecting to the app's services, or the services to the terminal host (termpocket-ptyd); it takes a second or two. Your terminals keep running meanwhile. If it stays, look at the terminal host's log (below) and the dashboard's *Terminals host* card. |
+| "terminal host is reconnecting; try again in a moment" | The app's services are reconnecting to the terminal host (termpocket-ptyd) (with the standalone agent or the 0.8 app: also the agent to the services); it takes a second or two. Your terminals keep running meanwhile. If it stays, look at the terminal host's log (below) and the dashboard's *Terminals host* card. |
 | "terminals need the TermPocket app" | Terminals live in the desktop app's terminal host. An agent started on its own (`npm start`, the old autostart) has no terminals: start the TermPocket app instead. |
 | No terminals at all; the dashboard (`/status` → `ptyHost.mode`) says "none" with an error | termpocket-ptyd could not start (antivirus quarantine, blocked process creation). Since desktop app M6b there is no Node terminal host to fall back to, so terminals need ptyd. See the ptyd log below; allow `%LOCALAPPDATA%\TermPocketData\runtime\ptyd-<version>\termpocket-ptyd.exe` in your antivirus if it was quarantined, then restart the app. (An older app showed "node" here and ran terminals that did not survive a reboot.) |
 | Terminals came back after a restart, but did not run my program again | By design: only the shell (in its last folder) and a Claude Code conversation are started again, never the command a terminal was running (a dev server, `ssh`, a script). The old output is kept above the "Ended by restart" line. |
@@ -91,7 +91,12 @@ Start with the **tray icon** (green / amber / red, hover for the reason) and the
 
 | Symptom | Fix |
 |---|---|
-| "port 8765 is already in use" | Another agent is running (maybe the autostart one). Stop it (tray → *Stop agent*), or set `TERMPOCKET_PORT`. |
+| Tray says *Phone access: restarting…* (desktop app) | The app's front door could not start. `engine.log` (`%LOCALAPPDATA%\TermPocketData\logs\`, macOS `~/Library/Application Support/TermPocket/data/logs/`) says why in a `front door stopped: …` line, e.g. `port 8765 on 127.0.0.1 is already in use` (next row) or `cannot load config: …` (a damaged `config.json`: fix the JSON). The app tries again after 1, 2 and 5 seconds, then every 30 seconds, so fixing the cause is enough; terminals keep running meanwhile. |
+| "port 8765 is already in use" | Something else listens on the port: another agent (maybe the old autostart one: tray → *Stop agent*), a second TermPocket app (another user's session, a portable copy), or another program. In the desktop app this is the `front door stopped: port 8765 on 127.0.0.1 is already in use` line in `engine.log` and the tray's *Phone access: restarting…*; once the port is free the app takes it by itself. `netstat -ano \| findstr :8765` (macOS: `lsof -nP -iTCP:8765`) shows who holds it. Or set `TERMPOCKET_PORT` to use another port. |
+| Tray says *Phone access: by the previous TermPocket agent* (desktop app) | The PowerShell install's agent still serves your phones (you have not moved to the app yet, or chose **Revert**). The app leaves the port to it. **Move** on the Welcome page moves everything to the app. |
+| Is the app's server running? I see no `node.exe` (desktop app) | From M7 the app runs no Node.js: `TermPocket.exe` (`TermPocket` on macOS) itself serves port 8765, so Task Manager shows no `node.exe` for it, and a firewall prompt (only with `"host": "0.0.0.0"`) names TermPocket. Check `http://127.0.0.1:8765/healthz` and the dashboard. A `node.exe` that is still there belongs to something else (VS Code, the standalone agent). |
+| An `engine-<version>` folder stays in `%LOCALAPPDATA%\TermPocketData\runtime\` (desktop app) | Up to 0.8 the app ran its Node engine from there; from M7 the app removes those folders at every start. It keeps one while a terminal host of an older install still runs from it (`host.log`: `runtime: kept engine-<version> (a terminal host still runs from it)`); it goes at the next start after that host's last terminal has ended. `runtime: kept engine-<version> (…)` with another reason means a file in it was in use: it is tried again at the next start. |
+| Run the app's server by hand, to see its messages (desktop app) | The running app can stay open: this uses temporary folders and a free port. Windows, in a new PowerShell window: `$d = "$env:TEMP\tp-diag"; $env:TERMPOCKET_PORT = "0"; '' \| & "$env:LOCALAPPDATA\TermPocket\TermPocket.exe" engine --managed --home "$d\home" --data "$d\data" 2>&1 \| ForEach-Object { "$_" }` (Windows PowerShell 5.1 starts a program only after the input piped into it is complete, so this run gets one empty line, starts, prints its first lines and stops by itself within seconds). macOS: `d=$(mktemp -d); TERMPOCKET_PORT=0 /Applications/TermPocket.app/Contents/MacOS/TermPocket engine --managed --home "$d/home" --data "$d/data"` (stop it with Ctrl+D). It prints the status lines of PROTOCOL.md §10.3 (`ready` with the port or `fatal` with the reason; on macOS, while it runs, also `relay` and `tailscale`) and its log lines; it never reads your sync key, starts no terminal host (that needs `--ptyd`) and does not touch your real settings or terminals. Delete the folder afterwards. |
 | "Node.js was not found on PATH" / "Node.js 20+ is required" | Install Node.js 20 or newer from nodejs.org (or use the release zip), then run the script again. |
 | The scheduled task can't be created | `install-autostart.ps1` falls back to a Startup-folder shortcut by itself; `-StartupFolder` forces it. |
 | Tray icon is amber: "helper" | The screen / input helper (PowerShell) crashed; it restarts on the next request. If it keeps failing, check the log; some security software blocks `Add-Type`. |
@@ -105,22 +110,23 @@ See [relay.md → Troubleshooting](relay.md#troubleshooting-the-relay).
 - **Where the relay lines are (desktop app).** From M6 the app runs the relay client itself: its `[relay]`
   and `[sync]` lines are in the app's `engine.log` (`%LOCALAPPDATA%\TermPocketData\logs\`, macOS
   `~/Library/Application Support/TermPocket/data/logs/`), and the dashboard's log shows them too, as before.
-- **`nodeFallback` (desktop app 1.x only).** If the app's relay client misbehaves and the old one worked, add
-  `"nodeFallback": ["relay"]` to `config.json` (`%APPDATA%\TermPocket\config.json`, macOS
-  `~/Library/Application Support/TermPocket/config.json`) and restart the app: the bundled Node engine then
-  connects to the relay and runs Upload/Get, as before M6. In the same way `"helper"` (e.g.
-  `"nodeFallback": ["helper"]`, or both: `["relay", "helper"]`) makes the Node engine run the screen / input
-  helper again, as before M6b, if the app's screen, input or system features misbehave. The app never writes
-  this setting; remove it again after the diagnosis and report what you saw. It does not bring back the Node
-  terminal host. Desktop app 2.x (M7) ignores it.
+- **`nodeFallback` has no effect any more (desktop app from M7).** The 0.8 app (M6) bundled a Node engine,
+  and `"nodeFallback": ["relay"]` / `["helper"]` in `config.json` made that engine run the relay client or
+  the screen / input helper again for a diagnosis. From M7 the app has no Node engine: it ignores the setting
+  and logs `config.json nodeFallback has no effect any more: the app runs every part` in `engine.log` at
+  start. Remove it from `config.json` (`%APPDATA%\TermPocket\config.json`, macOS
+  `~/Library/Application Support/TermPocket/config.json`) at any time. If the app's relay client or helper
+  misbehaves, report it with the `[relay]`, `[sync]` or `[winhelper]` lines of `engine.log`.
 
 ## Logs and reporting a bug
 
 - Agent: `%APPDATA%\TermPocket\agent.log` (autostart) or its console; `TERMPOCKET_DEBUG=1` for verbose logs.
 - Terminal host (termpocket-ptyd): `%LOCALAPPDATA%\TermPocketData\logs\ptyd-<version>.log` (macOS:
   `~/Library/Application Support/TermPocket/data/logs/`); the Node terminal host of older versions:
-  `%APPDATA%\TermPocket\ptyhost.log`. The desktop app's engine, relay client and screen / input helper:
-  `engine.log` in the same `logs` folder.
+  `%APPDATA%\TermPocket\ptyhost.log`. The desktop app's front door (the server phones and VS Code talk to,
+  with its relay client, Upload/Get and screen / input helper): `engine.log` in the same `logs` folder (the
+  name is kept from the Node engine of 0.8); the app itself (start, stop, moves, runtime clean-up):
+  `host.log`; its file services: `services.log`.
   Tray monitor: `%APPDATA%\TermPocket\monitor.log`.
 - VS Code: the **TermPocket** output channel.
 - The dashboard shows the last 200 log lines with secrets removed.

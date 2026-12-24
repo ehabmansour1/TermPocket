@@ -20,6 +20,7 @@ import {
   closeAll,
   delay,
   expectedOwner,
+  knobTest,
   IS_WIN,
   requireOwner,
   rpc,
@@ -29,6 +30,9 @@ import {
   startStack,
   waitFor,
 } from './lib.mjs';
+
+// Tests whose stack runs with a front-door knob: skipped on the release binary (node-only.json "release-binary").
+const ktest = knobTest('86-screen-system.test.mjs', test);
 
 const FILE = '86-screen-system.test.mjs';
 /** D14: what every helper-backed call answers on macOS (both owners). */
@@ -410,7 +414,7 @@ describe('86 a slow helper start', { skip: SKIP, timeout: 300_000 }, () => {
   let S;
   after(closeAll);
 
-  test('13 with the helper start delayed 40 s (door knob) the first sys.info answers instead of E_TIMEOUT', { timeout: 200_000 }, async () => {
+  ktest('13 with the helper start delayed 40 s (door knob) the first sys.info answers instead of E_TIMEOUT', { timeout: 200_000 }, async () => {
     // tp-door: --test --test-helper-start-delay-ms 40000 runs its scripted fake helper (`tp-door --fake-helper`),
     // which answers `ready` 40 s late; Node's callDoor waits 70 s for helper methods (§4.8). tp-svc gets no
     // knobs: there Node's own helper serves the call.

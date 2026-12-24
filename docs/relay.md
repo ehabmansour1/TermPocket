@@ -43,15 +43,16 @@ TermPocket service: you run the relay yourself, on your own server and your own 
 - Since relay **1.2** it also keeps your computers' **Upload/Get** uploads (`/sync/v1`): changed files a
   computer uploads for your other computers, **encrypted on the computer** with a sync key the relay never
   sees. See [Upload/Get storage](#uploadget-storage-relay-12).
-- **Who on the PC talks to the relay.** In the desktop app (from M6) the app itself runs the relay client
-  and the Upload/Get transport (Rust, in the app's own process, not the bundled Node engine); without the app
-  (the scripts install) the agent does. Both open the same sockets with the same headers, read the same
-  `relay.json` and `sync.json`, and log the same `[relay]` / `[sync]` lines. The app's client checks the
-  relay's certificate against the public web root certificates (it does not use the operating system's
-  certificate store, so a company TLS-inspecting proxy with its own root is not trusted), and it does **not**
-  read `HTTPS_PROXY` / `HTTP_PROXY`: the PC must reach the relay directly. It does not offer WebSocket
-  compression either. To run the relay client in the bundled Node engine instead (for one diagnosis), add
-  `"nodeFallback": ["relay"]` to `config.json` and restart the app; remove it again afterwards.
+- **Who on the PC talks to the relay.** In the desktop app the app itself runs the relay client and the
+  Upload/Get transport (Rust, in the app's own process: from M6, and from M7 as part of its front door, with
+  no Node at all); without the app (the scripts install) the agent does. Both open the same sockets with
+  the same headers, read the same `relay.json` and `sync.json`, and log the same `[relay]` / `[sync]` lines.
+  The app's client checks the relay's certificate against the public web root certificates (it does not
+  use the operating system's certificate store, so a company TLS-inspecting proxy with its own root is not
+  trusted), and it does **not** read `HTTPS_PROXY` / `HTTP_PROXY`: the PC must reach the relay directly.
+  It does not offer WebSocket compression on the relay sockets either. (`"nodeFallback": ["relay"]` in
+  `config.json` moved the client into the bundled Node engine of the 0.8 app; from M7 there is no such
+  engine and the setting has no effect.)
 - TLS ends at your server's reverse proxy. That server can therefore see the traffic it carries, including
   the pairing token in each connection's first message. **Run the relay only on a server you control and
   trust.** (With Tailscale, no server sits in between.)
@@ -70,6 +71,23 @@ TermPocket service: you run the relay yourself, on your own server and your own 
 
 ## 1. Get the relay and the app files
 
+**From a desktop release (simplest).** Desktop releases (from app milestone M7) carry
+`termpocket-relay-<version>.tar.gz`: the relay (`server.js`, `sync.js`, `package.json`, `package-lock.json`)
+and, in `relay/web/`, the matching app files with their vendored libraries. Download it **on the server
+itself**, not at home to upload it again; use the version of the TermPocket app on your PCs:
+
+```sh
+ver=x.y.z        # the version of the TermPocket app on your PCs
+curl -fLO "https://github.com/ehabmansour1/TermPocket/releases/download/desktop-v$ver/termpocket-relay-$ver.tar.gz"
+tar -xzf "termpocket-relay-$ver.tar.gz"     # makes relay/, with the app in relay/web/
+cd relay && npm ci --omit=dev --no-fund --no-audit
+```
+
+A preview release's tag ends in `-preview` (`…/download/desktop-v$ver-preview/termpocket-relay-$ver.tar.gz`).
+`WEB_ROOT` keeps its default (`./web`). The archive never contains `.env`, `data/` or `node_modules/`.
+
+**From git** (any version, or a relay without a desktop release):
+
 ```sh
 git clone https://github.com/ehabmansour1/TermPocket.git
 cd TermPocket
@@ -82,10 +100,8 @@ cd relay && npm install --omit=dev --no-fund --no-audit
 cp -r ../web ./web                # or set WEB_ROOT to ../web
 ```
 
-`web/vendor/` is not in git, which is why the `agent` step is needed. Simpler: the Windows release zip
-(`TermPocket-<version>-win-x64.zip`) already contains `relay\` and a complete `web\` (with `vendor\`) —
-upload both to the server, move `web` into `relay/`, and run `npm install --omit=dev` in `relay/`. Use the
-same version as the agent on your PC.
+`web/vendor/` is not in git, which is why the `agent` step is needed. Use the same version as the app (or
+the agent) on your PC.
 
 ## 2. Configure it
 
@@ -414,6 +430,18 @@ With Upload/Get, a computer **uploads** changed files of a repository and your o
 
 ## Updating
 
+From a desktop release, on the server, in the folder that holds `relay/` (your `.env` and `data/` are not
+in the archive, so they stay):
+
+```sh
+ver=x.y.z
+curl -fLO "https://github.com/ehabmansour1/TermPocket/releases/download/desktop-v$ver/termpocket-relay-$ver.tar.gz"
+rm -rf relay/web && tar -xzf "termpocket-relay-$ver.tar.gz"
+cd relay && npm ci --omit=dev && sudo systemctl restart termpocket-relay   # or pm2 restart / docker build + run
+```
+
+From git:
+
 ```sh
 cd TermPocket && git pull
 cd agent && npm install --ignore-scripts && node scripts/vendor.js && cd ..
@@ -421,7 +449,7 @@ rm -rf relay/web && cp -r web relay/web
 cd relay && npm install --omit=dev && sudo systemctl restart termpocket-relay   # or pm2 restart / docker build + run
 ```
 
-Keep `relay/web` at the same version as the agent on your PC.
+Keep `relay/web` at the same version as the app (or the agent) on your PC.
 
 ### Updating to relay 1.1 (several PCs)
 
@@ -430,8 +458,9 @@ app on your PCs:
 
 1. Back up `relay/.env` and the current `relay/server.js` (rolling back = copying it back and restarting).
 2. Upload the new `relay/server.js`, `relay/package.json`, `relay/package-lock.json`, and the new `web/`
-   (with `vendor/`) into the relay's `WEB_ROOT` (the new app understands pairing codes). From the release
-   zip: `relay\` and `web\`.
+   (with `vendor/`) into the relay's `WEB_ROOT` (the new app understands pairing codes). From a desktop
+   release: all of them are in `termpocket-relay-<version>.tar.gz` (`relay/`, with `relay/web/`); download
+   it on the server as in [Updating](#updating).
 3. In `relay/`: `npm ci --omit=dev` (`ws` is unchanged).
 4. Create the state folder: `mkdir -p relay/data && chmod 700 relay/data`, owned by the relay's user.
    systemd: add `ReadWritePaths=<relay dir>/data` (the unit has `ProtectSystem=strict`). Docker: mount
@@ -555,4 +584,4 @@ More: [security.md](security.md).
 | Relay log: `sync: bad credential from …` | A removed computer, or an old credential. After 10 in 10 minutes that address waits (`429`). In the app: Welcome › Upload/Get › "this computer was removed: Set up again". |
 | Connections drop after about a minute | The proxy's idle timeout is too short; set `proxy_read_timeout 3600s` (nginx) or the panel's equivalent. |
 | Desktop app: `relay refused the connection` | Same causes as with the agent: the key (`401`), the address waiting after bad keys (`429`), or the proxy (`502`). The app's log (`engine.log`) has the `[relay]` lines. |
-| Desktop app: the relay works from a browser on the PC but the app cannot connect | The app checks certificates against the public web roots only and does not use a proxy from `HTTPS_PROXY`: a network that requires a proxy, or a relay with a self-signed or private-CA certificate, does not work with the app's relay client. Use a public certificate (Let's Encrypt), or for a diagnosis set `"nodeFallback": ["relay"]` in `config.json` (the bundled Node engine then runs the client, as before M6). |
+| Desktop app: the relay works from a browser on the PC but the app cannot connect | The app checks certificates against the public web roots only and does not use a proxy from `HTTPS_PROXY`: a network that requires a proxy, or a relay with a self-signed or private-CA certificate, does not work with the app's relay client. Use a public certificate (Let's Encrypt) and a network that reaches the relay directly. |

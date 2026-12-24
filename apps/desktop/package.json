@@ -14,7 +14,7 @@
     "stage": "node scripts/stage-web.mjs",
     "stage:resources": "node scripts/stage-resources.mjs",
     "stage:all": "npm run stage && npm run stage:resources",
-    "smoke": "node scripts/smoke-engine.mjs",
+    "smoke": "node scripts/smoke-door.mjs",
     "icons": "tauri icon ../../docs/images/logo.svg",
     "dev": "npm run stage:all && tauri dev",
     "build": "npm run stage:all && tauri build",

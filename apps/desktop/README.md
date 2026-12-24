@@ -5,10 +5,10 @@
 TermPocket for Windows and macOS is **one program** with two jobs:
 
 1. **It hosts TermPocket on this computer.** It starts at logon, sits in the tray (menu bar on
-   macOS) and runs the TermPocket engine in the background: it keeps your terminals alive, serves the
-   phone app, reaches you through your relay (for example `https://pc.example.com`) or Tailscale, and
-   shows the **Pair a device** QR code. There is no separate agent to install, no PowerShell tray and
-   no second autostart entry.
+   macOS) and runs TermPocket's server (the "front door", built into the app) in the background: it
+   keeps your terminals alive, serves the phone app, reaches you through your relay (for example
+   `https://pc.example.com`) or Tailscale, and shows the **Pair a device** QR code. There is no
+   separate agent to install, no PowerShell tray and no second autostart entry.
 2. **It opens a VS Code-like editor window** (no TermPocket sidebar). In M1 that window has a
    Welcome page and a terminal panel; folders, the editor and Source Control arrive in M2.
 
@@ -19,7 +19,8 @@ terminals are still there, still running.
 
 - **The engine inside the app.** The TermPocket agent (`agent/`) runs as a hidden child process on
   its own bundled Node.js runtime. It uses the same settings folder, pairing token, port (8765) and
-  `relay.json` as before, so phones that are already paired keep working.
+  `relay.json` as before, so phones that are already paired keep working. (From M7 the app's own Rust
+  front door replaces it and the app carries no Node.js: see [How it fits together](#how-it-fits-together).)
 - **Tray / menu bar**: Open TermPocket, Restart to Update (x.y.z) (once an update is downloaded),
   Pair a device…, phone access status (relay / Tailscale), Start at login, Check for Updates…,
   Revert to previous agent (for 14 days after a move), Quit (terminals keep running) and Quit and
@@ -64,8 +65,8 @@ install in.
 ### macOS
 
 1. Pick the disk image for your Mac: `..._aarch64.dmg` for Apple silicon (M1 and later), `..._x64.dmg`
-   for Intel. (The app bundles a Node.js runtime, which is built per architecture, so there is no
-   universal build for now.)
+   for Intel. (From M7 the app bundles no Node.js, so a universal build would be possible; for now
+   there is one per architecture.)
 2. Open the `.dmg` and drag **TermPocket** to Applications.
 3. The app is only ad-hoc signed. macOS 15 no longer lets you bypass Gatekeeper with right-click →
    Open, so clear the download quarantine flag once, in Terminal:
@@ -101,7 +102,7 @@ TermPocket updates itself; an update never ends a terminal.
   **Restart to Update (x.y.z)**, and the editor window a **Restart to Update** item in the status bar
   and a notice (once per version). Click one of them (or *TermPocket: Restart to Update*) when it
   suits you. TermPocket then quits like **Quit (terminals keep running)**: open editors back up their
-  unsaved changes, the engine stops, and the terminal host (`termpocket-ptyd`) keeps running. The
+  unsaved changes, the front door stops, and the terminal host (`termpocket-ptyd`) keeps running. The
   new version starts, adopts the same terminals and reopens the editor window if it was open.
   - Windows: the installer runs in passive mode (a progress bar, no questions, `/P /UPDATE`) over
     the installed version; nothing is uninstalled first.
@@ -119,15 +120,15 @@ How a release reaches installed apps: [Builds (CI)](#builds-ci).
 
 ## How phones connect
 
-Exactly as before: the engine serves the phone app and its WebSocket on `127.0.0.1:8765`, and you
-reach it from outside through one of:
+Exactly as before: the app's front door serves the phone app and its WebSocket on `127.0.0.1:8765`,
+and you reach it from outside through one of:
 
 - **Tailscale Serve**: `https://<pc>.<tailnet>.ts.net` (see the main [README](../../README.md#option-a--tailscale-recommended));
 - **your own relay** ([docs/relay.md](../../docs/relay.md)), for example `https://pc.example.com`;
 - the LAN, if you enabled it.
 
 To pair a new phone, choose **Pair a device…** in the tray (or on the Welcome page). It opens the
-engine's local pairing page with the QR code. Phones that were paired with the old install keep
+local pairing page with the QR code. Phones that were paired with the old install keep
 working after the move: the token, the port and `relay.json` do not change.
 
 ## Moving from the old TermPocket install
@@ -136,10 +137,10 @@ working after the move: the token, the port and `relay.json` do not change.
 
 Before the app, TermPocket ran as a Node.js agent that a scheduled task (or a Startup shortcut)
 started at logon, plus a PowerShell tray monitor. On Windows the app detects that install and
-offers to **move** it in, so that the app's engine takes over. On macOS there is nothing to move:
+offers to **move** it in, so that the app's front door takes over. On macOS there is nothing to move:
 the app always starts fresh there.
 
-The move changes **who runs TermPocket**, not your settings. The engine uses the same settings
+The move changes **who runs TermPocket**, not your settings. The app uses the same settings
 folder, so the pairing token, the port and `relay.json` stay the same, and paired phones keep
 working.
 
@@ -172,8 +173,8 @@ move would do:
 
 Processes are listed with `Get-CimInstance Win32_Process`. Only processes that belong to the
 detected install count: the launchers above and their children, or a command line inside a
-detected install folder. The app's own engine (under `TermPocketData\runtime`, or started with
-`--managed`) is never listed.
+detected install folder. The app itself, and the Node engine of an older app (under
+`TermPocketData\runtime`, or started with `--managed`), are never listed.
 
 ### 2. The move
 
@@ -186,9 +187,10 @@ Choose **Move** on the Welcome page (or in the tray). The app:
    `taskkill /F /PID <pid>`, only those, in that order, and checks once more that the old agent is
    gone. The terminals host is never stopped, so your terminals keep running;
 4. waits up to 15 s until the agent's port (8765 unless `config.json` says otherwise) is free;
-5. starts the engine and waits up to 60 s until it reports that it is ready.
+5. starts its front door and waits up to 60 s until it reports that it is ready (listening on the
+   port).
 
-If any step fails, the move is **rolled back**: the app stops the engine, re-enables the tasks that
+If any step fails, the move is **rolled back**: the app stops its front door, re-enables the tasks that
 were enabled, starts them again (`schtasks /Run`, or the `.vbs` launcher for a shortcut-only
 install), puts the shortcuts back, and shows what went wrong. If the app is killed in the middle
 of a move, the app rolls it back the same way the next time it starts (once five minutes have
@@ -200,8 +202,8 @@ any install folder. Running it again after a successful move does nothing.
 ### 3. Revert (14 days)
 
 For 14 days after a move, **Revert to previous agent** in the tray (or
-`TermPocket migrate --revert` while the app is not running) goes back. The app stops its engine
-and turns off its own start at login. It then re-enables the old tasks, starts them, and puts the
+`TermPocket migrate --revert` while the app is not running) goes back. The app stops its front
+door and turns off its own start at login. It then re-enables the old tasks, starts them, and puts the
 Startup shortcuts back. After a revert, or after **Not now** on the move card, the old agent stays
 in charge and the app works as its client. You can still move later.
 
@@ -240,73 +242,94 @@ The same `TermPocket` program has a few modes, chosen before any window opens:
 | | Windows | macOS |
 |---|---|---|
 | Settings (`config.json` with the pairing token, `relay.json`, `devices.json`, saved PCs) | `%APPDATA%\TermPocket` (or the folder in `TERMPOCKET_HOME`) | `~/Library/Application Support/TermPocket` |
-| Data: engine runtime copies, logs (`host.log`, `services.log` of the file services, `engine.log` with the engine's and the door's `[relay]` / `[sync]` lines), workspaces, move state, updates (`updates.json`, the downloaded update in `updates/`) | `%LOCALAPPDATA%\TermPocketData` (`runtime\`, `logs\`, `workspaces\`, `migration.json`) | `~/Library/Application Support/TermPocket/data` |
+| Data: the terminal host's runtime copies, logs (`host.log` of the app, `services.log` of the file services, `engine.log` of the front door with its `[relay]` / `[sync]` / `[winhelper]` lines), workspaces, move state, updates (`updates.json`, the downloaded update in `updates/`) | `%LOCALAPPDATA%\TermPocketData` (`runtime\`, `logs\`, `workspaces\`, `migration.json`) | `~/Library/Application Support/TermPocket/data` |
 | The app | `%LOCALAPPDATA%\TermPocket` (installer default) | `/Applications/TermPocket.app` |
 
 The settings folder is the one the old install used, so pairings carry over. The data folder is
 outside the install folder, so uninstalling or repairing the app never deletes it. The app starts
-the engine from a versioned copy, `<data>/runtime/engine-<version>/`, so an update never has to
-replace a `node.exe` that is in use, and terminals keep running across updates.
+the terminal host from a versioned copy, `<data>/runtime/ptyd-<version>/`, so an update never has
+to replace a program that is in use, and terminals keep running across updates. Up to M6 the Node
+engine ran from `<data>/runtime/engine-<version>/` the same way; from M7 the app removes those
+folders at every start (on macOS too), except one that a terminal host of an older install still
+runs from (`host.log`: `runtime: kept engine-<version> (a terminal host still runs from it)`).
 
 ## How it fits together
 
 ```
-TermPocket(.exe)                       the host: tray, autostart, windows, engine supervisor
+TermPocket(.exe)                       the host: tray, autostart, windows, the front door's supervisor
  ├─ file services (crates/tp-services, in-process, threads "tp-svc")
- ├─ the door (crates/tp-door, in-process, threads "tp-door"): the engine's services pipe, the relay
- │    client and the Upload/Get transport (M6)
+ ├─ the front door (crates/tp-door in Serve mode, in-process, its own runtime, threads "tp-door…"):
+ │    127.0.0.1:<port> (8765): the phone app from <install>/web, /ws, /vscode, /pair, /healthz,
+ │    /status, /monitor; devices and pairing; the relay client and the Upload/Get transport;
+ │    the windows helper (powershell -File <install>/helper/winhelper.ps1)
  ├─ editor windows (WebView2 / WKWebView), each with its own WebSocket to ws://127.0.0.1:<port>/ws
- ├─ engine: <data>/runtime/engine-<ver>/node agent/src/index.js --managed   (TERMPOCKET_HOME = settings)
- └─ terminal host (termpocket-ptyd): its own process, outlives the engine and the app
+ └─ terminal host (termpocket-ptyd): its own process, outlives the front door and the app
 ```
 
-The engine reports its state on stdout as JSON lines (`{"t":"ready", ...}`, `relay`, `tailscale`,
-`pair`, `fatal`), writes its log to stderr, and exits when the app closes its stdin or sends
-SIGTERM. It never stops the terminal host. See [PROTOCOL.md](../../PROTOCOL.md) §10.
+From M7 no Node runs: the front door is the Rust port of the agent (`agent/`), checked against it by
+the conformance suite, and serves the same port, token, devices, relay and sync files. The host
+(`src/frontdoor.rs`) starts it after the terminal host and reads its status lines (PROTOCOL.md §10.3:
+`ready`, `pair`, `relay`, `tailscale`, `pair.request`, `fatal`, …) through a callback; the tray, the
+Welcome page and `host_status` show them (`src/hoststatus.rs`). The front door reaches the file
+services in-process (no services pipe, no secret), and its relay client uses rustls with the webpki
+roots and no proxy environment variables. When a start fails (`fatal`: the port is in use, a damaged
+`config.json`), `engine.log` says `front door stopped: <why>`, the tray shows *Phone access: restarting…*,
+and the host tries again after 1, 2 and 5 s, then every 30 s. While the old install's agent is in
+charge (before a move, after a revert) the front door stays off. `config.json` `nodeFallback` has no
+effect any more (it is logged once). Quit stops the front door (sockets closed with 1001, at most
+5 s), then the file services; it never stops the terminal host.
 
-From M6 the engine reaches the file services through the door, and delegates the relay to it: the
-door connects to the relay (rustls, the webpki roots, no proxy environment variables), runs
-Upload/Get and answers `relay.*` / `syncnet.*`, and the host writes the `relay` status itself
-(PROTOCOL.md §10.19). `"nodeFallback": ["relay"]` in `config.json` keeps the relay in the engine,
-for diagnosing the door. Quit stops the engine, then the door, then the file services. A panic in a
-door task ends only that task, which is restarted; a panic anywhere else is logged to `engine.log`
-and ends the app, as before.
+Release builds unwind on panic (D4): a panic in a front-door task (threads `tp-door…`) ends only that
+task (a long-lived one, such as the relay client or the listener, is restarted); a panic on any other
+thread is logged to `engine.log` and ends the app, as before.
 
-`TermPocket engine --managed --home <config> --data <data> --engine-dir <dir> [--ptyd <exe>]
-[--sync-key-file <path>] [--helper-dir <dir>]` (hidden, for CI and diagnostics) runs the same
-services, door and engine without a tray or windows, prints the status lines on stdout and exits
-when stdin closes (`scripts/smoke-engine.mjs --host`).
+`TermPocket engine --managed --home <config> --data <data> [--ptyd <exe>] [--sync-key-file <path>]
+[--web-root <dir>] [--helper-dir <dir>] [--demo-dir <dir>] [--test]` (hidden, absolute paths, for CI
+and diagnostics) runs the same file services and front door without a tray or windows: the terminal
+host only with `--ptyd`, the sync key only from `--sync-key-file` (it never reads the keychain), the
+pages from `--web-root`, else `TERMPOCKET_WEB_DIR`, else the installed `web/`. It prints the status
+lines on stdout and its log on stderr, and exits 0 when stdin closes (macOS: also on SIGINT, SIGTERM,
+SIGHUP), 1 after `fatal` or when it does not listen within 60 s, 2 on a usage error (the M6
+`--engine-dir` is one). The shipping build has no test knobs: `--test` changes nothing, other test
+flags are ignored with one warning. `scripts/smoke-door.mjs` and the release-binary gate run it;
+[troubleshooting](../../docs/troubleshooting.md#agent-and-autostart) shows it on temporary folders.
 
 ```
 apps/desktop/
   ui/                       workbench.html / workbench.js: the editor window's entry (copied into dist/)
   scripts/
     stage-web.mjs           dist/ = web/ (with web/vendor) + ui/, minus the phone app's own files
-    stage-resources.mjs     resources/engine/ = Node runtime + agent + production node_modules + web/
-    engine-manifest.mjs     MANIFEST.sha256 of resources/engine/ (written and checked)
-    smoke-engine.mjs        black-box test of the staged engine (CI), and of the built app's engine subcommand (--host)
+    stage-resources.mjs     resources/web/ (all of web/, with web/vendor) and resources/helper/
+    stage-ptyd.mjs          resources/ptyd/ = the terminal host built with the release-ptyd profile
+    engine-manifest.mjs     MANIFEST.sha256 (written by stage-ptyd, checked by smoke-ptyd)
+    smoke-door.mjs          black-box test of the built app's front door (its `engine` subcommand; CI)
+    smoke-ptyd.mjs          black-box test of the staged terminal host (CI)
+    smoke-engine.mjs        the M6 Node engine's smoke test, no longer run for the app
   dist/                     the staged frontend (generated, git-ignored)
-  resources/engine/         the bundled engine (generated, git-ignored), installed as engine/
+  resources/web/            the phone app the front door serves (generated, git-ignored), installed as web/
   resources/helper/         the windows helper (winhelper.ps1 + winhelper.cs; README.txt on macOS), installed as helper/
-  src-tauri/                the Rust app (Cargo workspace member): host, engine supervisor, tray,
+  resources/ptyd/           the terminal host (generated, git-ignored), installed as ptyd/
+  src-tauri/                the Rust app (Cargo workspace member): host, front door supervisor, tray,
                             autostart, migration, windows, Tauri commands; pure logic is in the
                             library part (src/lib.rs) with unit tests
 ```
 
-The bundled engine (`resources/engine/`, see `scripts/stage-resources.mjs`):
+The installed resources (`tauri.conf.json` `bundle.resources`; next to `TermPocket.exe` on Windows,
+in `TermPocket.app/Contents/Resources/` on macOS):
 
 ```
-node(.exe)          Node.js 24, the runtime CI builds with (per OS and architecture)
-agent/              src/, monitor/, package.json, package-lock.json, production node_modules
-                    (npm ci --omit=dev; monaco-editor and xterm only feed web/vendor and are left out)
-web/                the phone app the engine serves, with web/vendor
-VERSION             the app version
-BUILD.json          Node version, platform, architecture, agent version
-MANIFEST.sha256     "<sha256>  <path>" for every other file, sorted
+web/                the phone app the front door serves in place (index.html, the app, web/vendor)
+helper/             winhelper.ps1 + winhelper.cs, run in place (Windows); README.txt (macOS)
+ptyd/               termpocket-ptyd(.exe), VERSION, MANIFEST.sha256 (Windows: also the ConPTY files),
+                    copied to <data>/runtime/ptyd-<version>/ and run from there
 ```
 
-The host copies it to `<data>/runtime/engine-<version>/` (copy to a temporary folder, then rename),
-and skips the copy when one exists whose `MANIFEST.sha256` is identical.
+The front door serves `web/` and starts the helper from the install folder; nothing of them is copied
+at run time. `TERMPOCKET_WEB_DIR` (an absolute folder with `index.html`) overrides `web/` for
+development; a build without a web folder logs `the app pages are not served: no web folder in this
+build (set TERMPOCKET_WEB_DIR)` to `host.log` and serves no app pages (the rest works). Up to M6 a
+`resources/engine/` (Node, the agent and its production `node_modules`) was bundled too; it and
+`TERMPOCKET_ENGINE_DIR` are gone.
 
 ### Commands the windows call
 
@@ -326,7 +349,7 @@ bar, `overlay` on macOS, where the traffic lights sit in that title bar, else `n
 | `window_open` | `{machineId, ws?}` | `null` (shows that place in the one editor window, `wb-main`: focuses it, switches it in place with a `tp-switch` event `{machineId, ws}`, or opens it) |
 | `window_switch` | `{machineId, ws?}` | `null` (the calling window shows that place from its next page load; the page reloads itself next) |
 | `window_boot` | none | `{machineId, ws, device, titleBar, os}` (asked once per page load; `__TP_BOOT__` is the fallback) |
-| `pair_open` | none | `null` (opens the engine's loopback `/pair` page in its own window) |
+| `pair_open` | none | `null` (opens the front door's loopback `/pair` page in its own window) |
 | `pick_folder` | none | a path or `null` |
 | `folder_open` | `{path}` | `{ws, name}` (opens that folder in the file services; the page then switches the window to it; this PC only) |
 | `reveal` | `{ws, path}` | `null` (shows the file of that workspace in File Explorer / Finder) |
@@ -340,7 +363,7 @@ bar, `overlay` on macOS, where the traffic lights sit in that title bar, else `n
 
 Windows also receive a `host-status` event (the `host_status` payload) whenever it changes,
 `tp-update` (the `update_status` payload) whenever the updater's state changes, and
-`tp-before-quit` right before Quit, or Restart to Update, stops the engine (folder windows back up
+`tp-before-quit` right before Quit, or Restart to Update, stops the front door (folder windows back up
 their unsaved files).
 
 ## Builds (CI)
@@ -352,20 +375,33 @@ workspace. Each job builds natively on its own runner:
 | Job | Runner | Artifact |
 |---|---|---|
 | Windows x64 | `windows-latest` | `termpocket-windows-x64`: NSIS installer, unsigned |
-| macOS arm64 | `macos-latest` | `termpocket-macos-arm64`: disk image, ad-hoc signed |
+| macOS arm64 | `macos-15-intel` (cross-built for `aarch64-apple-darwin`) | `termpocket-macos-arm64`: disk image, ad-hoc signed |
 | macOS x64 | `macos-15-intel` | `termpocket-macos-x64`: disk image, ad-hoc signed (allowed to fail) |
+| Relay bundle | `ubuntu-latest` | `termpocket-relay`: `termpocket-relay-<version>.tar.gz` (`relay/` with the vendored app in `relay/web/`) |
 
-Steps: `cargo fmt --check`; stage `dist/` and `resources/engine/`; the **engine smoke test**
-(`scripts/smoke-engine.mjs`: the engine is started twice in `--managed` mode with a temporary
-settings folder; it must print its ready line, answer `/healthz`, accept the token on `/ws` with
-the same `machineId`, list terminals, keep a terminal alive across its own restart, and exit on
-stdin EOF and on SIGTERM); `clippy -D warnings`; the Rust unit tests; `tauri build`; and on Windows
+Steps of the app jobs: `cargo fmt --check`; the TLS guard (no OpenSSL, no aws-lc); build, stage and
+smoke-test the terminal host (`resources/ptyd/`); stage `dist/`, `resources/web/` and
+`resources/helper/` (no Node is downloaded or bundled, so the arm64 job cross-builds like the
+others); `clippy -D warnings`; the Rust unit tests; `tauri build`; and on Windows
 `TermPocket migrate --dry-run` against a fabricated old install, which must write its report and
-change nothing.
+change nothing. Then, on Windows x64 and macOS x64 (nothing arm64 runs on the cross job):
 
-The smoke test's results are in each job's summary. Since M6b the bundle has no node-pty and no
-Node terminal host (terminals live in termpocket-ptyd only), so there is no PTY gate any more; the
-smoke test checks that neither is staged. The job also keeps the resolved `Cargo.lock` as an artifact.
+- the **door smoke test** (`scripts/smoke-door.mjs`): the built app's `engine --managed` subcommand on
+  temporary folders and a free port must print its ready line, answer `/healthz`, accept the token on
+  `/ws`, prove itself on `/vscode`, serve `/pair` only to a loopback Host, serve the app with an
+  ETag / 304, answer `pty.list` and `sys.info`, print nothing but status lines on stdout, never print
+  the token, refuse the M6 `--engine-dir` form, and exit 0 within 5 s of stdin EOF;
+- the **release-binary gate**: the whole conformance suite (`agent/test/conformance`) against the
+  shipping binary (`TERMPOCKET_TEST_ENGINE=rust`, `TermPocket(.exe) engine --managed --test`). The
+  shipping build has no test knobs, so only the tests `node-only.json` lists under `"release-binary"`
+  may skip; any other skip fails.
+
+The installer is uploaded only after both, so `desktop-release.yml` cannot publish a Windows build that
+failed them (the macOS x64 row may fail the gate while it is experimental, and the arm64 cross build runs
+neither: nothing arm64 runs there). The results are in each job's summary; the job also keeps the resolved `Cargo.lock` as
+an artifact. The `conformance` job runs the same suite on `node` (the agent, the reference) and
+`rust` (`tp-door --serve`) on Windows and macOS, and `wscodec` runs the Autobahn WebSocket suite
+against the front door.
 
 **Update signing.** With the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and
 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (the project's minisign key; its public half is
@@ -381,7 +417,8 @@ are unsigned the same way; to sign one, set the two variables and pass the same 
 `desktop-v*` tag from the Desktop run of its commit: `desktop-vX.Y.Z-preview` as a pre-release,
 `desktop-vX.Y.Z` as a full release that becomes the repository's Latest (run it by hand to choose
 pre-release / Latest for an existing tag). It uploads the installers and the update packages (the
-Mac ones renamed `TermPocket_<version>_aarch64.app.tar.gz` / `_x64.app.tar.gz`), then writes
+Mac ones renamed `TermPocket_<version>_aarch64.app.tar.gz` / `_x64.app.tar.gz`) and the relay bundle
+`termpocket-relay-<version>.tar.gz` (for self-hosted relays: [docs/relay.md](../../docs/relay.md)), then writes
 `latest.json` and uploads it to the rolling pre-release `desktop-updates` (see [Updates](#updates)).
 
 ## Trying an M1 build on your PC
@@ -403,17 +440,21 @@ MSVC build tools and WebView2. On macOS you need the Xcode command line tools.
 cd agent && npm ci                 # agent deps; also vendors xterm.js + Monaco into web/vendor
 cd ../apps/desktop && npm install  # the Tauri CLI (no lockfile yet)
 npm run icons                      # src-tauri/icons/ from docs/images/logo.svg (once)
-npm run stage:all                  # dist/ (stage-web) and resources/engine/ (stage-resources)
-npm run smoke                      # optional: the engine smoke test against resources/engine/
+npm run stage:all                  # dist/ (stage-web), resources/web/ and resources/helper/ (stage-resources)
 npm run dev                        # stage again, run the app
 npm run build                      # stage again, release build + installer for this OS/arch
 ```
 
-`stage-resources.mjs` bundles the Node binary that runs it (or `--node <file>` /
-`TERMPOCKET_ENGINE_NODE`), so run it with the Node you want to ship, on the OS and architecture you
-build for. `--no-install` copies `agent/node_modules` from your checkout instead of running
-`npm ci` (offline). `cargo test --workspace` (from the repository root) needs the icons, `dist/` and
-`resources/engine/`, because `tauri-build` checks them at compile time.
+`stage-resources.mjs` copies `web/` (with `web/vendor` from `npm ci` in `agent/`) and the helper;
+it bundles no Node any more (`--node` and `TERMPOCKET_ENGINE_NODE` are gone, `--no-install` is
+ignored), and removes a `resources/engine/` left by an older checkout. The terminal host is staged
+by `stage-ptyd.mjs` from a `cargo build -p termpocket-ptyd --profile release-ptyd`. `cargo test
+--workspace` (from the repository root) needs the icons, `dist/`, `resources/web/`,
+`resources/helper/` and `resources/ptyd/`, because `tauri-build` checks the bundled resources at
+compile time. In `tauri dev` the front door serves the app pages from `TERMPOCKET_WEB_DIR` when you
+set it to an absolute folder (for example your checkout's `web/`, to see edits without staging
+again), else from the `web/` resource Tauri copies from `resources/web/`. To try the built front door by hand:
+`node scripts/smoke-door.mjs --exe <TermPocket(.exe)>` (temporary folders only).
 
 On a PC that runs the old TermPocket install, a development build detects it and offers to move it
 in. Answer **Not now**, and never run `migrate` without `--dry-run` from a development build on the

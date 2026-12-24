@@ -36,7 +36,7 @@ TermPocket is **one product family** for working on your own computers from anyw
 
 | Part | What it is |
 |---|---|
-| **TermPocket desktop app** (Windows, macOS) | A light, VS Code-like editor: Explorer, Monaco editor, Source Control with Graph, Search, Command Palette and a terminal panel. It also runs the TermPocket engine in the tray / menu bar, so your terminals keep running when you close the window or quit the app. |
+| **TermPocket desktop app** (Windows, macOS) | A light, VS Code-like editor: Explorer, Monaco editor, Source Control with Graph, Search, Command Palette and a terminal panel. It also runs, in the tray / menu bar, the server your phone and VS Code connect to (built in: no Node.js needed), so your terminals keep running when you close the window or quit the app. |
 | **Phone app** (Android, any modern browser) | An installable web app (PWA) served by your own PC. Terminals, files, Claude Code, the PC's screen and system controls on your phone. No app store. |
 | **VS Code extension** | Optional. Lets the phone and the desktop app see and drive the VS Code windows already open on your PC, including their terminals. |
 | **Self-hosted relay** | Optional. A small Node.js server you run on your own domain (for example `pc.example.com`) so a phone or laptop can reach your PC without Tailscale. |
@@ -196,7 +196,7 @@ Full details of every feature: **[docs/user-guide.md](docs/user-guide.md)**.
 
 ## Connect your phone
 
-The engine inside the app listens on `127.0.0.1:8765` only, so nothing on your PC is reachable until you
+The server inside the app listens on `127.0.0.1:8765` only, so nothing on your PC is reachable until you
 choose how your phone gets there. **Never port-forward 8765 on your router.**
 
 **Pairing:** on the PC choose **Pair a device…** (tray, or Welcome › This PC). It shows a one-time code
@@ -278,23 +278,23 @@ that the desktop app is the latest release. Details: [docs/user-guide.md](docs/u
  ┌──────────────────────┐                ┌──────────────────────────┐        ┌───────────────────────────────────────────┐
  │ Terminals · Code ·   │ ── HTTPS/WSS ─►│ relay: only forwards;    │◄─ out ─│ TermPocket app (tray / menu bar)          │
  │ Screen · System      │                │ the PC dials out to it   │        │  ├─ editor window (VS Code-like)          │
- └──────────────────────┘                └──────────────────────────┘        │  ├─ engine (127.0.0.1:8765)               │
-                                                                             │  │   ├─ file and Git services             │
+ └──────────────────────┘                └──────────────────────────┘        │  ├─ front door (127.0.0.1:8765, Rust)     │
+                                                                             │  │   ├─ file and Git services (in-app)    │
  Another computer with the TermPocket app ── same routes ──────────────────► │  │   └─ /vscode ◄─ VS Code extension      │
-                                                                             │  └─ terminal host: outlives app & engine  │
+                                                                             │  └─ terminal host: outlives the app       │
                                                                              └───────────────────────────────────────────┘
 ```
 
 | Folder | What it is |
 |---|---|
-| `apps/desktop/` | The desktop app (Tauri): tray, autostart, the editor window, the engine supervisor and the updater ([README](apps/desktop/README.md)) |
-| `agent/` | The engine (Node.js): serves the phone app, terminals, files, Git, screen, input and system |
-| `crates/` | Rust services: the terminal host (`termpocket-ptyd`) and file / Git services |
+| `apps/desktop/` | The desktop app (Tauri): tray, autostart, the editor window, the front door's supervisor and the updater ([README](apps/desktop/README.md)) |
+| `agent/` | The standalone agent (Node.js) and the reference implementation the app's front door is tested against |
+| `crates/` | Rust: the front door (`tp-door`: the phone app, `/ws`, `/vscode`, pairing, relay, screen, input, system), the file / Git services (`tp-services`) and the terminal host (`termpocket-ptyd`) |
 | `web/` | The phone app and the editor's front end: vanilla JS, no build step, no CDN |
 | `vscode-extension/` | The optional VS Code extension, one connection per window |
 | `relay/` | The optional relay you self-host ([docs/relay.md](docs/relay.md)) |
 | `scripts/` | The classic agent's autostart, tray monitor and Tailscale setup |
-| `e2e/` | End-to-end tests: real engine, isolated VS Code, headless Chrome |
+| `e2e/` | End-to-end tests: the real stack, isolated VS Code, headless Chrome |
 | `docs/` | [User guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [Security](docs/security.md) · [Relay](docs/relay.md) · [FAQ](docs/faq.md) · [Troubleshooting](docs/troubleshooting.md) |
 | `PROTOCOL.md` | The wire protocol between all parts |
 
@@ -323,7 +323,7 @@ No. With Tailscale the phone reaches the PC over your private tailnet; with the 
 connects *out* to your server. Never forward port 8765.
 
 **Is TermPocket safe?**
-The engine listens on localhost only, every device is paired with a one-time code that you approve on the
+TermPocket listens on localhost only, every device is paired with a one-time code that you approve on the
 PC, every connection needs that device's token, failed attempts are rate-limited, and there is no cloud
 service in between. A paired device has full control of the PC, so only pair your own devices. See
 [Security](docs/security.md).
@@ -356,7 +356,7 @@ storage on phones; the PC keeps only their hashes. Logs never contain tokens or 
 
 - **A paired device has full control of your PC** — shells, files, keyboard and mouse. Pair only your own
   devices, and revoke lost ones in **Welcome › Devices**.
-- The engine binds to `127.0.0.1`; `tailscale serve` (never `funnel`) or your relay are the only ways in.
+- TermPocket binds to `127.0.0.1`; `tailscale serve` (never `funnel`) or your relay are the only ways in.
   **Never port-forward 8765.**
 - Pairing codes work once, expire after 10 minutes and need your **Allow** on the PC.
 - Constant-time token checks; **10 failed attempts in 10 minutes** lock out that address.
@@ -376,7 +376,7 @@ Node.js 24, Rust stable and the platform build tools: see
 [apps/desktop/README.md](apps/desktop/README.md#local-development).
 
 ```powershell
-npm --prefix agent install;            npm --prefix agent test             # engine (node:test)
+npm --prefix agent install;            npm --prefix agent test             # reference agent (node:test)
 npm --prefix vscode-extension install; npm --prefix vscode-extension test  # extension against a VS Code mock
 node web\tools\check-refs.mjs --strict                                     # static check of the web app
 ```

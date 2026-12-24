@@ -84,8 +84,21 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
   lines are in the app's `engine.log`. `"nodeFallback": ["helper"]` in `config.json` keeps the old Node
   helper, for diagnosis. `proc.kill` now also refuses the terminal host (termpocket-ptyd). The app no
   longer ships node-pty or the Node terminal host: terminals always run in termpocket-ptyd.
-- **The front door also exists in Rust** (M7, `tp-door --serve`: HTTP, WebSocket, auth, devices, pairing,
-  monitor, the VS Code hub); the app does not use it yet and still runs the Node engine.
+- **The desktop app no longer runs Node.js** (M7). Its own front door (Rust, `crates/tp-door`, in the
+  app's process) now serves the phone app, `/ws`, `/vscode`, pairing, devices, `/status` and the
+  monitor, on the same port and with the same token, devices, `relay.json` and `sync.json`, so paired
+  phones, computers and VS Code windows keep working. Nothing to do on upgrade; terminals keep running.
+  Task Manager / Activity Monitor show no `node` for the app, and a firewall prompt (only with
+  `"host": "0.0.0.0"`) names TermPocket. The installers are much smaller (about 9–12 MB on Windows,
+  15–20 MB on a Mac). Old `runtime/engine-<version>` folders are removed at start (on macOS too), except
+  one a terminal of an older install still runs from. `"nodeFallback"` in `config.json` no longer has
+  an effect (`engine.log` says so once). The hidden `TermPocket engine --managed` subcommand takes the
+  front door's flags (`--web-root`, `--demo-dir`, `--test`; `--engine-dir` is gone) and never reads the
+  keychain. If the port is taken the tray shows *Phone access: restarting…* and the app tries again by
+  itself.
+- **Desktop releases carry the self-hosted relay** as `termpocket-relay-<version>.tar.gz` (`relay/` with
+  the matching app in `relay/web/`); [docs/relay.md](docs/relay.md) has the server download it directly,
+  with no upload from home.
 
 ### Fixed
 

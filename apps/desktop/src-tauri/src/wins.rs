@@ -6,8 +6,8 @@
 //! else, the host sends it `tp-switch {machineId, ws}`, and the page backs up its unsaved editors,
 //! retargets itself (`window_switch`) and reloads. A page asks `window_boot` for its target once
 //! per load; `window.__TP_BOOT__ = {machineId, ws, device, titleBar, os, dynamic}` (set before its
-//! scripts run) is the fallback. The pairing window ("pair") loads the engine's loopback `/pair`
-//! page; no capability names it, so it can call no command.
+//! scripts run) is the fallback. The pairing window ("pair") loads the front door's loopback
+//! `/pair` page; no capability names it, so it can call no command.
 //!
 //! Title bar (`titleBar`, like VS Code's single title row): on Windows the editor window has no
 //! native frame ("custom": the page draws minimize / maximize / close at the right end of its own
@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-use termpocket_desktop_core::engine::HostMode;
+use termpocket_desktop_core::hoststatus::HostMode;
 use termpocket_desktop_core::machines::LOCAL_ID;
 
 use crate::{lock, Host};
@@ -333,13 +333,13 @@ fn managed_after_start(host: &Host) -> bool {
     host.mode() == HostMode::Managed
 }
 
-/// "Pair a device…": the engine's pairing page (QR code) in its own window.
+/// "Pair a device…": the front door's pairing page (QR code) in its own window.
 pub fn open_pair(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(PAIR_LABEL) {
         focus(&window);
         return Ok(());
     }
-    // The engine's pairing page, or the legacy agent's while it owns this PC.
+    // The front door's pairing page, or the legacy agent's while it owns this PC.
     let status = app.state::<Host>().status();
     let fallback = status.port.map(|p| format!("http://127.0.0.1:{p}/pair"));
     let Some(text) = status.pair_url.or(fallback) else {

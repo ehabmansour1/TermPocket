@@ -13,7 +13,7 @@ use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, Predefin
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use termpocket_desktop_core::engine::{self, DeviceSeen, HostStatus, PairRequest};
+use termpocket_desktop_core::hoststatus::{self, DeviceSeen, HostStatus, PairRequest};
 use termpocket_desktop_core::machines::now_ms;
 use tp_services::PtyStatus;
 
@@ -59,7 +59,7 @@ impl Model {
         let requests = status.pair_requests.iter().map(request_item);
         let pty = host.services.as_ref().map(|s| s.pty_status());
         Model {
-            status: engine::status_line(status),
+            status: hoststatus::status_line(status),
             terminals: pty.as_ref().and_then(terminals_line),
             pair: matches!(status.engine.as_str(), "running" | "legacy"),
             requests: requests.collect(),
@@ -255,7 +255,7 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
     }
 }
 
-/// Long actions (stopping the engine, schtasks) run off the main thread.
+/// Long actions (stopping the front door, schtasks) run off the main thread.
 fn in_background(app: &AppHandle, job: impl FnOnce(&AppHandle) + Send + 'static) {
     let app = app.clone();
     let spawned = thread::Builder::new()

@@ -44,6 +44,7 @@ export {
   REQUIRE,
   STACK_KIND,
   expectedOwner,
+  knobTest,
   requireCap,
   requireOwner,
   skipOrFail,

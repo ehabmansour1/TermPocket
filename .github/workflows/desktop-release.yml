@@ -16,9 +16,13 @@ name: Desktop release
 # version in apps/desktop/src-tauri/tauri.conf.json at the tagged commit (the tag's "-preview" is not
 # part of them).
 #
-# The job waits for the Desktop run of that commit (up to 90 minutes), downloads its installer
-# artifacts (Windows x64 NSIS, macOS arm64 and x64 disk images: any that exist) and creates the
-# release. When that run had the update signing key, the artifacts also hold the signed updater
+# The job waits for the Desktop run of that commit (up to 150 minutes: the build job may take 120 since
+# the release-binary gate), downloads its installer
+# artifacts (Windows x64 NSIS, macOS arm64 and x64 disk images: any that exist; the Desktop workflow
+# uploads the Windows installer only after its door smoke test and release-binary gate passed) and the relay
+# bundle termpocket-relay-<version>.tar.gz (relay/ with the vendored web app, for self-hosted relays;
+# docs/relay.md has the server download it from the release), and creates the release. When that run
+# had the update signing key, the artifacts also hold the signed updater
 # packages: the installer's .exe.sig, and TermPocket.app.tar.gz (+ .sig) per Mac architecture, which
 # are renamed TermPocket_<version>_<arch>.app.tar.gz here. They are uploaded to the release, and
 # latest.json (version, notes, pub_date, and per platform the package's URL on this release and the
@@ -61,7 +65,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 165
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -117,7 +121,7 @@ jobs:
         env:
           SHA: ${{ steps.kind.outputs.sha }}
         run: |
-          for i in $(seq 1 180); do
+          for i in $(seq 1 300); do
             id=$(gh run list -R "$REPO" --workflow desktop.yml --commit "$SHA" --limit 1 \
                    --json databaseId,status --jq '.[0] | select(.status == "completed") | .databaseId')
             if [ -n "$id" ]; then echo "id=$id" >> "$GITHUB_OUTPUT"; echo "Desktop run $id"; exit 0; fi
@@ -126,13 +130,13 @@ jobs:
           echo "::error::no completed Desktop run for $SHA"; exit 1
 
       # out/: what the release gets. The installers as built; the Mac updater packages renamed per
-      # architecture (both are called TermPocket.app.tar.gz).
-      - name: Download the installers and updater packages
+      # architecture (both are called TermPocket.app.tar.gz); the relay bundle as built.
+      - name: Download the installers, updater packages and the relay bundle
         env:
           APPVER: ${{ steps.kind.outputs.appver }}
         run: |
           mkdir -p out
-          for a in termpocket-windows-x64 termpocket-macos-arm64 termpocket-macos-x64; do
+          for a in termpocket-windows-x64 termpocket-macos-arm64 termpocket-macos-x64 termpocket-relay; do
             gh run download "${{ steps.run.outputs.id }}" -R "$REPO" -n "$a" -D "dl/$a" \
               || echo "::warning::$a was not built"
           done
@@ -149,8 +153,18 @@ jobs:
               if [ -f "$tgz.sig" ]; then cp "$tgz.sig" "out/TermPocket_${APPVER}_${arch}.app.tar.gz.sig"; fi
             fi
           done
-          ls -la out
           [ -n "$(ls out)" ] || { echo "::error::no installers"; exit 1; }
+          # The relay bundle carries the app version in its name (Desktop workflow, relay-bundle job).
+          if [ -d dl/termpocket-relay ]; then
+            relay=$(find dl/termpocket-relay -type f -name "termpocket-relay-${APPVER}.tar.gz" | head -n 1)
+            if [ -n "$relay" ]; then
+              cp "$relay" out/
+            else
+              echo "::warning::the termpocket-relay artifact has no termpocket-relay-${APPVER}.tar.gz:"
+              find dl/termpocket-relay -type f
+            fi
+          fi
+          ls -la out
 
       - name: Create the release
         env:
@@ -178,6 +192,16 @@ jobs:
           Installed apps update themselves: TermPocket finds this version, downloads it in the background
           and shows **Restart to Update** (tray menu and the editor window). Your terminals keep running.
           The \`.sig\` and \`.app.tar.gz\` files are those update packages.
+          EOF
+          if [ -f "out/termpocket-relay-${ver}.tar.gz" ]; then
+            cat >> notes.md <<EOF
+
+          - **Your own relay server (optional):** \`termpocket-relay-${ver}.tar.gz\` (the relay and the matching
+            web app). Download it on the server itself, not on your PC: see
+            [docs/relay.md](https://github.com/${REPO}/blob/${TAG}/docs/relay.md).
+          EOF
+          fi
+          cat >> notes.md <<EOF
 
           Built by the Desktop workflow, run ${RUN_ID}.
           EOF

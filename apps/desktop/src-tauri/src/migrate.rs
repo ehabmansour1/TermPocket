@@ -456,7 +456,8 @@ impl LegacyReport {
     }
 }
 
-/// The engine, as a move drives it (the app's engine supervisor implements this).
+/// The engine, as a move drives it (the host's front door, frontdoor.rs `DoorControl`, implements
+/// this since M7).
 pub trait EngineControl {
     /// Starts the engine (returns once it is spawned).
     fn start(&self) -> Result<(), String>;
