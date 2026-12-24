@@ -28,8 +28,9 @@ const strArray = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string
  * @param {object} opts.pty            the terminals facade (createPtyFacade, ptyFacade.js)
  * @param {string} opts.version        agent version (hello result)
  * @param {number} [opts.callTimeoutMs]
- * @param {() => Promise<{formats: string[]}>} [opts.clipboardFormats]  Windows clipboard formats (or set it
- *        later with setClipboardFormats, once the windows helper exists)
+ * @param {() => Promise<{formats: string[], restorable?: boolean}>} [opts.clipboardFormats]  Windows clipboard
+ *        formats (or set it later with setClipboardFormats, once the windows helper exists). The door's
+ *        `door.clipFormats` (desktop app M6b) also says `restorable`; a false there always wins.
  */
 export function createVscodeHub({ log, registry, pty, version, callTimeoutMs = CALL_TIMEOUT_MS, clipboardFormats = null }) {
   const logger = log ?? { info() {}, warn() {}, error() {}, debug() {} };
@@ -164,7 +165,8 @@ export function createVscodeHub({ log, registry, pty, version, callTimeoutMs = C
       if (!clipFormats) throw new Error('clipboard not available');
       const r = await clipFormats();
       const formats = Array.isArray(r && r.formats) ? r.formats.filter((x) => typeof x === 'string').slice(0, 200) : [];
-      return { formats, restorable: formats.every((f) => RESTORABLE_CLIP_FORMATS.test(f)) };
+      const restorable = formats.every((f) => RESTORABLE_CLIP_FORMATS.test(f)) && r?.restorable !== false;
+      return { formats, restorable };
     }
     throw new Error(`unknown method: ${m}`);
   }
@@ -239,7 +241,7 @@ export function createVscodeHub({ log, registry, pty, version, callTimeoutMs = C
   return {
     methods,
     handleVscodeConnection,
-    /** Late wiring (index.js): the windows helper's clipboard formats, for `clipboard.info`. */
+    /** Late wiring (index.js): the windows helper's (or the door's) clipboard formats, for `clipboard.info`. */
     setClipboardFormats(fn) {
       clipFormats = typeof fn === 'function' ? fn : null;
     },

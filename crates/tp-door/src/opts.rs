@@ -1,17 +1,19 @@
 //! The `tp-door` binary's arguments (the conformance suite's svc binary on the `door` stack):
 //! `--config|--home <dir> --data <dir> [--pipe <name>] [--sync-key-file <path>] [--ptyd <exe>]
-//! [--node-fallback <node> <script>] [--helper-dir <dir>] [--demo-dir <dir>]`, plus the test
-//! knobs `--test`, `--test-extra-root <pem>`, `--test-relay-retry-ms <n>`, `--test-sync-retry-ms
-//! <n>` (honoured only in a build with the `test-knobs` feature). Paths must be absolute.
+//! [--helper-dir <dir>] [--demo-dir <dir>]`, plus the test knobs `--test`,
+//! `--test-extra-root <pem>`, `--test-relay-retry-ms <n>`, `--test-sync-retry-ms <n>`,
+//! `--fake-helper`, `--test-helper-start-delay-ms <n>` (honoured only in a build with the
+//! `test-knobs` feature). Paths must be absolute. (`--node-fallback` is gone since M6b: there is
+//! no Node terminal host to fall back to.)
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 pub const USAGE: &str = "usage: tp-door --config <dir> --data <dir> [--pipe <name>] \
-                         [--sync-key-file <path>] [--ptyd <exe>] \
-                         [--node-fallback <node> <script>] [--helper-dir <dir>] \
+                         [--sync-key-file <path>] [--ptyd <exe>] [--helper-dir <dir>] \
                          [--demo-dir <dir>] [--test] [--test-extra-root <pem>] \
-                         [--test-relay-retry-ms <n>] [--test-sync-retry-ms <n>] (absolute paths)";
+                         [--test-relay-retry-ms <n>] [--test-sync-retry-ms <n>] \
+                         [--fake-helper] [--test-helper-start-delay-ms <n>] (absolute paths)";
 
 /// The parsed arguments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -21,13 +23,15 @@ pub struct Opts {
     pub pipe: Option<String>,
     pub sync_key_file: Option<PathBuf>,
     pub ptyd: Option<PathBuf>,
-    pub node_fallback: Option<(PathBuf, PathBuf)>,
     pub helper_dir: Option<PathBuf>,
     pub demo_dir: Option<PathBuf>,
     pub test: bool,
     pub extra_root: Option<PathBuf>,
     pub relay_retry_ms: Option<u64>,
     pub sync_retry_ms: Option<u64>,
+    /// `--fake-helper`: the scripted helper instead of winhelper.ps1.
+    pub fake_helper: bool,
+    pub helper_start_delay_ms: Option<u64>,
 }
 
 fn absolute(value: &OsStr) -> Option<PathBuf> {
@@ -52,8 +56,8 @@ pub fn parse(raw: &[OsString]) -> Option<Opts> {
                 o.test = true;
                 rest = tail;
             }
-            [flag, node, script, tail @ ..] if flag == "--node-fallback" => {
-                o.node_fallback = Some((absolute(node)?, absolute(script)?));
+            [flag, tail @ ..] if flag == "--fake-helper" => {
+                o.fake_helper = true;
                 rest = tail;
             }
             [flag, value, tail @ ..] => {
@@ -68,6 +72,9 @@ pub fn parse(raw: &[OsString]) -> Option<Opts> {
                     "--test-extra-root" => o.extra_root = Some(absolute(value)?),
                     "--test-relay-retry-ms" => o.relay_retry_ms = Some(millis(value)?),
                     "--test-sync-retry-ms" => o.sync_retry_ms = Some(millis(value)?),
+                    "--test-helper-start-delay-ms" => {
+                        o.helper_start_delay_ms = Some(millis(value)?);
+                    }
                     _ => return None,
                 }
                 rest = tail;
@@ -95,7 +102,7 @@ mod tests {
 
     #[test]
     fn parses_the_conformance_arguments() {
-        let (home, data, node, script) = (abs("home"), abs("data"), abs("node"), abs("a.js"));
+        let (home, data, helper) = (abs("home"), abs("data"), abs("helper"));
         let raw = args(&[
             "--home",
             &home,
@@ -104,9 +111,11 @@ mod tests {
             "--pipe",
             "p1",
             "--test",
-            "--node-fallback",
-            &node,
-            &script,
+            "--helper-dir",
+            &helper,
+            "--fake-helper",
+            "--test-helper-start-delay-ms",
+            "300",
             "--test-relay-retry-ms",
             "200",
         ]);
@@ -115,10 +124,9 @@ mod tests {
         assert_eq!(o.data_dir, PathBuf::from(&data));
         assert_eq!(o.pipe.as_deref(), Some("p1"));
         assert!(o.test);
-        assert_eq!(
-            o.node_fallback,
-            Some((PathBuf::from(&node), PathBuf::from(&script)))
-        );
+        assert_eq!(o.helper_dir, Some(PathBuf::from(&helper)));
+        assert!(o.fake_helper);
+        assert_eq!(o.helper_start_delay_ms, Some(300));
         assert_eq!(o.relay_retry_ms, Some(200));
         assert_eq!(o.sync_retry_ms, None);
     }
@@ -142,5 +150,16 @@ mod tests {
         ];
         assert!(parse(&args(&zero)).is_none());
         assert!(parse(&args(&["--config", &home, "--data"])).is_none());
+        let node = abs("node");
+        let gone: [&str; 7] = [
+            "--config",
+            &home,
+            "--data",
+            &data,
+            "--node-fallback",
+            &node,
+            &node,
+        ];
+        assert!(parse(&args(&gone)).is_none(), "--node-fallback is gone");
     }
 }

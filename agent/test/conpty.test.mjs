@@ -1,4 +1,4 @@
-// The bundled ConPTY of the Node terminal host (agent/src/ptycore.js, ptyhost.js): its start-up DA1 query
+// The bundled ConPTY of the Node terminal host (agent/test/legacy/ptycore.js, ptyhost.js): its start-up DA1 query
 // answered by the host (and replaced by CSI ? 25 h, so a replay states the cursor), one terminal reply per
 // query (createReplyGate, as crates/ptyd/src/replygate.rs), and (Windows) a real terminal on node-pty's
 // conpty.dll.
@@ -6,8 +6,8 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createConptyHandshake, createPtyCore, createReplyGate, CURSOR_SHOWN, DA1_REPLY, HANDSHAKE_SCAN, KILLED_EXIT_CODE_WIN, Scrollback } from '../src/ptycore.js';
-import { bundledConptyAvailable } from '../src/ptyhost.js';
+import { createConptyHandshake, createPtyCore, createReplyGate, CURSOR_SHOWN, DA1_REPLY, HANDSHAKE_SCAN, KILLED_EXIT_CODE_WIN, Scrollback } from './legacy/ptycore.js';
+import { bundledConptyAvailable } from './legacy/ptyhost.js';
 import { prepareReplay } from '../../web/js/termfix.js';
 
 const IS_WIN = process.platform === 'win32';

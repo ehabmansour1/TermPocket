@@ -2,7 +2,7 @@
 // of Claude Code showed a block cursor hopping after the last cell ConPTY painted):
 //   * web/js/termfix.js: ConPTY's `CSI 25 l` → `CSI ? 25 l` (live stream, split chunks), the head of a
 //     wrapped ring, and the hidden cursor of a Windows ring without any DECTCEM;
-//   * agent/src/ptycore.js: the modes of the output the ring dropped (ModeTracker) and a ring that never
+//   * agent/test/legacy/ptycore.js: the modes of the output the ring dropped (ModeTracker) and a ring that never
 //     starts inside an escape sequence (Scrollback.replay, the `buffer` op).
 // Checked against a real @xterm/headless terminal.
 import test from 'node:test';
@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 import { createDectcemFix, fixDectcem, prepareReplay, cleanHead, hasDectcem } from '../../web/js/termfix.js';
-import { ModeTracker, Scrollback, createPtyCore } from '../src/ptycore.js';
+import { ModeTracker, Scrollback, createPtyCore } from './legacy/ptycore.js';
 
 const require = createRequire(import.meta.url);
 const { Terminal } = require('@xterm/headless');

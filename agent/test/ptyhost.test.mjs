@@ -1,8 +1,8 @@
-// The Node PTY host (agent/src/ptyhost.js, PROTOCOL.md §7.1 "Terminal host pipe v1") and its client
-// (ptyhostClient.js). Since M5 the engine no longer uses them: the app's tp-services speaks this pipe to
-// termpocket-ptyd (which reproduces it) or, as a cold fallback (D3), to this Node host; these tests keep the
-// Node host and the reference client honest until both are removed in M6. The engine side of terminals is
-// tested in ptyfacade.test.mjs and the stack in conformance/70-pty and 73-pty2.
+// The Node PTY host (agent/test/legacy/ptyhost.js, PROTOCOL.md §7.1 "Terminal host pipe v1") and its client
+// (legacy/ptyhostClient.js). Since M5 the engine no longer uses them, and since M6b (m5 D3) they are no longer
+// shipped: the app's tp-services speaks this pipe only to termpocket-ptyd (which reproduces it). They stay in
+// agent/test/legacy/ as the v1 reference (conformance 71/72 and this file keep it honest). The engine side of
+// terminals is tested in ptyfacade.test.mjs and the stack in conformance/70-pty and 73-pty2.
 //
 // Every test uses its own temp config dir and a unique pipe name, so the user's real terminal host
 // (if one runs) is never contacted.
@@ -17,9 +17,9 @@ import path from 'node:path';
 import { WebSocket } from 'ws';
 
 import { createPtyFacade } from '../src/ptyFacade.js';
-import { createPtyCore } from '../src/ptycore.js';
-import { startPtyHost, defaultPipeName, hostProof, clientProof } from '../src/ptyhost.js';
-import { connectPtyHost, ensurePtyHost, shutdownPtyHost, readHostInfo, pidAlive, quoteWinArg } from '../src/ptyhostClient.js';
+import { createPtyCore } from './legacy/ptycore.js';
+import { startPtyHost, defaultPipeName, hostProof, clientProof } from './legacy/ptyhost.js';
+import { connectPtyHost, ensurePtyHost, shutdownPtyHost, readHostInfo, pidAlive, quoteWinArg } from './legacy/ptyhostClient.js';
 import { createVscodeHub } from '../src/vscodeHub.js';
 import { createAgentServer, createPhoneRegistry, VERSION, agentProof, extensionProof } from '../src/server.js';
 

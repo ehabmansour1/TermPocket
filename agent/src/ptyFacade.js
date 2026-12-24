@@ -1,5 +1,5 @@
 // Engine side of the terminals (PROTOCOL.md §4.1, §5.3, §10.17). Since M5 the terminals live in the desktop
-// app's terminal host (termpocket-ptyd, or the Node ptyhost as a fallback), and the app's services
+// app's terminal host (termpocket-ptyd; since M6b there is no Node ptyhost fallback), and the app's services
 // (crates/tp-services) own everything the phones see: sessions, attachments, visibility, the size owner,
 // workspace links and attention. This module is what is left in the engine:
 //

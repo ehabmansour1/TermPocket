@@ -5,14 +5,18 @@
 // Everything is skipped unless TERMPOCKET_TEST_SVC_BIN points at a built `tp-svc` binary
 // (cargo build -p tp-services --bin tp-svc). Terminals (M5) live in termpocket-ptyd, which tp-svc launches when
 // TERMPOCKET_TEST_PTYD_BIN points at a built binary (cargo build -p termpocket-ptyd), as a plain child
-// (TERMPOCKET_PTYD_SPAWN=child); a stack can also run the Node fallback host (agent/src/ptyhost.js) instead.
+// (TERMPOCKET_PTYD_SPAWN=child). The Node fallback host (agent/test/legacy/ptyhost.js since M6b) is no longer
+// a stack option: 71/72 start it directly (ptylib.mjs) as the v1 reference.
 // Every stack gets its own temp config and data folders (so its own ptyd, info files, sessions and pipes),
 // port 0 and a unique services pipe, and close() shuts down every terminal host it started, so the user's
 // real install (port 8765, %APPDATA%\TermPocket, %LOCALAPPDATA%\TermPocketData, its terminal host) is never
 // touched.
 //
 // Desktop app M6 (m67-spec §11.3, target.mjs): TERMPOCKET_TEST_SVC_BIN may also be tp-door (the "door" stack:
-// the door runs the relay client and the Upload/Get transport in-process with tp-services, Node delegates them).
+// the door runs the relay client and the Upload/Get transport in-process with tp-services, Node delegates them;
+// M6b: also the windows helper with sys.* proc.* power clip.* screen.* input.*).
+// Safety (M6b): every process of a stack runs with TERMPOCKET_DRYRUN_INPUT=1, so neither Node nor the door
+// ever injects input, runs a power action, kills a process or opens a target on the runner.
 // Observation is target-neutral: `stack.lines` / `stack.allLines` merge the JSON stdout lines of every process
 // of the stack and `stack.log` their stderr; each line carries a non-enumerable `src` ("engine" | "svc").
 
@@ -27,8 +31,8 @@ import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 
 import { generateMachineId, generateToken } from '../../src/config.js';
-import { shutdownPtyHost, readHostInfo } from '../../src/ptyhostClient.js';
-import { hostProof, clientProof, PTYHOST_ENTRY } from '../../src/ptyhost.js';
+import { shutdownPtyHost, readHostInfo } from '../legacy/ptyhostClient.js';
+import { hostProof, clientProof } from '../legacy/ptyhost.js';
 import { REQUIRE, STACK_KIND, stackKindOf, svcArgs } from './target.mjs';
 
 export { ENGINE, HANDOVER_BINS, REQUIRE, STACK_KIND, expectedOwner, requireCap, requireOwner, skipOrFail } from './target.mjs';
@@ -59,8 +63,8 @@ export const RELAY_SERVER = path.resolve(path.dirname(fileURLToPath(import.meta.
 export const RELAY_AVAILABLE = fs.existsSync(path.join(path.dirname(RELAY_SERVER), 'node_modules', 'ws'));
 export const MACHINE_ID = '01CONFORMANCE000000000000A';
 export const SVC_FEATURES = ['fs', 'git', 'workspace', 'state', 'buffer', 'sync', 'syncAuto', 'gitClone'];
-/** What the door offers the engine (ready.door, M6a; M6b adds "helper"), before config.json nodeFallback. */
-export const DOOR_PARTS = ['relay'];
+/** What the door offers the engine (ready.door: M6a "relay", M6b "helper"), before config.json nodeFallback. */
+export const DOOR_PARTS = ['relay', 'helper'];
 export const IS_WIN = process.platform === 'win32';
 /** Case-insensitive file systems (Windows, and macOS by default). */
 export const CASE_INSENSITIVE = IS_WIN || process.platform === 'darwin';
@@ -280,13 +284,13 @@ async function stopChild(c, { graceful = true, timeoutMs = 8000 } = {}) {
  * Spawn the services binary (`tp-svc --config home --data data --pipe <unique>`, or tp-door with the same flag
  * names as `TermPocket engine`, target.mjs svcArgs) and read its handoff line `{"t":"svc","pipe","secret"}`.
  * `onChild(child)` gets the process wrapper before the line is read. `opts`: svcArgs options (syncKeyFile, ptyd,
- * nodeFallback, knobs, extraRoot). `tap`: see startChild.
+ * knobs, extraRoot). `tap`: see startChild. The process always runs dry-run (TERMPOCKET_DRYRUN_INPUT=1).
  */
 async function spawnSvc(home, data, gitEnv, onChild = () => {}, opts = {}, extraEnv = {}, tap = null, bin = SVC_BIN) {
   const kind = stackKindOf(bin);
   const label = kind === 'door' ? 'tp-door' : 'tp-svc';
   const args = svcArgs({ home, data, pipe: testPipeName(), ...opts }, kind);
-  const s = startChild(bin, args, { ...cleanEnv(), ...gitEnv, ...extraEnv }, label, tap);
+  const s = startChild(bin, args, { ...cleanEnv(), TERMPOCKET_DRYRUN_INPUT: '1', ...gitEnv, ...extraEnv }, label, tap);
   onChild(s);
   const line = await s.next((l) => l.t === 'svc' || l.t === 'fatal', 'the svc handoff line');
   if (line.t === 'fatal') throw new Error(`${label} failed to start: ${line.message}\n${s.stderr()}`);
@@ -504,13 +508,13 @@ export async function closeAll() {
 
 /**
  * Start tp-svc and the engine on fresh temp folders.
- * @param {{ptyd?: boolean, ptyHost?: boolean|'node', machineId?: string,
+ * @param {{ptyd?: boolean, ptyHost?: boolean, machineId?: string, demo?: boolean,
  *          relay?: {url: string, key: string, mayDefault?: boolean}, syncKeyFile?: string|null}} [opts]
  *   ptyd: tp-svc runs termpocket-ptyd (`--ptyd $TERMPOCKET_TEST_PTYD_BIN`, launched as a plain child) and the stack
  *   waits for `pty2`; it throws when the binary is not set. Default: on when TERMPOCKET_TEST_PTYD_BIN is set (then
- *   a missing `pty2` only logs), else no terminal host at all. ptyHost: true is ptyd:true (older callers);
- *   'node' runs only the Node fallback host (`--node-fallback <node> agent/src/ptyhost.js`, terminals v1, no
- *   `pty2`). Every terminal host is shut down by close(). machineId: this stack's id in config.json (default MACHINE_ID). relay: write
+ *   a missing `pty2` only logs), else no terminal host at all. ptyHost: true is ptyd:true (older callers;
+ *   the Node fallback host left the stack in M6b). Every terminal host is shut down by close(). demo: both
+ *   processes run with TERMPOCKET_DEMO=1 (the demo identity and desktop; agent/demo via --demo-dir on the door). machineId: this stack's id in config.json (default MACHINE_ID). relay: write
  *   relay.json so the engine registers with that relay (a test relay from startRelay(), never a real one).
  *   syncKeyFile: an absolute path passed to tp-svc as `--sync-key-file` (the Upload/Get key in its stored
  *   form, see syncStoredForm / writeSyncKeyFile; never the keychain). tp-svc reads it when it first needs the
@@ -525,6 +529,7 @@ export async function closeAll() {
 export async function startStack({
   ptyd = undefined,
   ptyHost = false,
+  demo = false,
   machineId = MACHINE_ID,
   relay = null,
   syncKeyFile = null,
@@ -541,20 +546,20 @@ export async function startStack({
   if (!fs.existsSync(svcBin)) throw new Error(`the services binary does not exist: ${svcBin}`);
   const kind = stackKindOf(svcBin);
   if (syncKeyFile !== null && !path.isAbsolute(syncKeyFile)) throw new Error(`syncKeyFile must be an absolute path: ${syncKeyFile}`);
-  // Which terminal host: 'ptyd', 'node' (the fallback) or 'none'; `explicit` makes a missing pty2 fatal.
+  if (ptyHost === 'node') throw new Error('the Node fallback terminal host left the stack in M6b (m5 D3)');
+  // Which terminal host: 'ptyd' or 'none'; `explicit` makes a missing pty2 fatal.
   const explicit = ptyd === true || ptyHost === true;
-  const ptyMode = ptyHost === 'node' ? 'node' : explicit || (ptyd === undefined && PTYD_BIN) ? 'ptyd' : 'none';
+  const ptyMode = explicit || (ptyd === undefined && PTYD_BIN) ? 'ptyd' : 'none';
   if (ptyMode === 'ptyd' && !PTYD_BIN) throw new Error('TERMPOCKET_TEST_PTYD_BIN is not set');
   if (ptyMode === 'ptyd' && !fs.existsSync(PTYD_BIN)) throw new Error(`TERMPOCKET_TEST_PTYD_BIN does not exist: ${PTYD_BIN}`);
   const svcOpts = {
     syncKeyFile,
     ptyd: ptyMode === 'ptyd' ? PTYD_BIN : null,
-    nodeFallback: ptyMode === 'node' ? [process.execPath, PTYHOST_ENTRY] : null,
     knobs,
     extraRoot,
   };
   // A plain child of tp-svc (no WMI / Task Scheduler process on CI runners); close() ends it.
-  const svcEnv = ptyMode === 'ptyd' ? { TERMPOCKET_PTYD_SPAWN: 'child' } : {};
+  const svcEnv = { ...(ptyMode === 'ptyd' ? { TERMPOCKET_PTYD_SPAWN: 'child' } : {}), ...(demo ? { TERMPOCKET_DEMO: '1' } : {}) };
   const base = fs.mkdtempSync(path.join(REAL_TMP, 'tp-conf-'));
   // `home`: reuse a config folder (95-handover: one home across stacks); it is never removed by close().
   const home = givenHome ?? path.join(base, 'home');
@@ -572,7 +577,7 @@ export async function startStack({
   // `files`: more config-folder files written before the start ({"devices.json": "…"}).
   for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(home, name), text);
   const gitEnv = makeGitEnv(base);
-  const engineExtra = { ...gitEnv, ...engineEnv };
+  const engineExtra = { ...gitEnv, ...(demo ? { TERMPOCKET_DEMO: '1' } : {}), ...engineEnv };
   /** Merged stdout lines (each with a non-enumerable src) and stderr of every process of the stack. */
   const merged = { all: [], run: [], log: '' };
   const tapOf = (src) => ({
@@ -599,8 +604,10 @@ export async function startStack({
     gitEnv,
     /** The --sync-key-file of tp-svc, or null. */
     syncKeyFile,
-    /** The terminal host tp-svc runs: 'ptyd', 'node' (the fallback) or 'none'. */
+    /** The terminal host tp-svc runs: 'ptyd' or 'none'. */
     ptyMode,
+    /** Both processes run in demo mode (TERMPOCKET_DEMO=1). */
+    demo,
     /** "svc" (tp-svc) or "door" (tp-door, M6). */
     kind,
     /** config.json `nodeFallback` of this stack (the parts Node keeps on the door stack), or null. */
@@ -694,7 +701,6 @@ export async function startStack({
         console.log(`# the stack runs without pty2 (termpocket-ptyd did not connect): ${err.message.split('\n')[0]}`);
       }
     }
-    if (ptyMode === 'node') await waitNodeHost(stack, 60_000);
   }
 
   stack.startSvc = startSvc;
@@ -897,29 +903,6 @@ export class ManagedAgent {
   }
 }
 
-/**
- * Wait until tp-svc is connected to the Node fallback host. Until then every `pty.*` call is E_PTYHOST
- * ("reconnecting", PROTOCOL §6.7); once connected, a pipe-v2-only call is E_UNSUPPORTED.
- */
-export async function waitNodeHost(stack, timeoutMs = 30_000) {
-  await waitFor(
-    async () => {
-      let c = null;
-      try {
-        c = await rpc(stack.port, stack.token, { track: false });
-        await c.call('pty.claimSize', { id: 'p0', cols: 80, rows: 24 });
-        return false;
-      } catch (err) {
-        return err?.code === 'E_UNSUPPORTED';
-      } finally {
-        c?.close();
-      }
-    },
-    timeoutMs,
-    `the Node terminal host\n--- tp-svc ---\n${stack.svcLog.slice(-3000)}`,
-  );
-}
-
 /** Wait until a fresh auth on the engine lists `feature` (e.g. `pty2`: tp-svc's terminal host is ptyd). */
 export async function waitFeature(stack, feature, timeoutMs = 30_000) {
   await waitFor(
@@ -965,9 +948,10 @@ export async function waitConnected(stack, timeoutMs = 30_000) {
 /**
  * Connect and authenticate. Returns {info, clientId, device, events, frame(m,p), call(m,p), waitEvent(ev,
  * pred, ms), eventsOf(ev), close()}. `call` resolves `r` or rejects with an Error carrying `code`, `data`
- * and the whole `frame`.
+ * and the whole `frame`. `screen: true` (86) also keeps `screen`: every `screen.meta` event and binary
+ * message in arrival order, `{kind:"meta", p}` / `{kind:"frame", buf}`.
  */
-export async function rpc(port, token, { device, track = true } = {}) {
+export async function rpc(port, token, { device, track = true, screen = false } = {}) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
   await new Promise((resolve, reject) => {
     ws.once('open', resolve);
@@ -977,9 +961,14 @@ export async function rpc(port, token, { device, track = true } = {}) {
   let nextId = 1;
   const pending = new Map();
   const events = [];
+  /** screen: true — screen.meta events and binary frames, in arrival order. */
+  const screenLog = [];
   const closed = new Promise((r) => ws.once('close', () => r()));
   ws.on('message', (data, isBinary) => {
-    if (isBinary) return;
+    if (isBinary) {
+      if (screen) screenLog.push({ kind: 'frame', buf: Buffer.isBuffer(data) ? data : Buffer.from(data) });
+      return;
+    }
     let msg;
     try {
       msg = JSON.parse(String(data));
@@ -994,6 +983,7 @@ export async function rpc(port, token, { device, track = true } = {}) {
       }
     } else if (msg.t === 'evt') {
       events.push(msg);
+      if (screen && msg.ev === 'screen.meta') screenLog.push({ kind: 'meta', p: msg.p });
     }
   });
   ws.once('close', () => {
@@ -1004,6 +994,7 @@ export async function rpc(port, token, { device, track = true } = {}) {
   const client = {
     ws,
     events,
+    screen: screenLog,
     device: device ?? '',
     frame(m, p = {}, timeoutMs = 90_000) {
       const id = nextId++;

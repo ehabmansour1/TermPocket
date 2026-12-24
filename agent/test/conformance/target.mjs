@@ -66,22 +66,21 @@ export const ENGINE = {
 
 /**
  * The services binary's arguments: tp-svc keeps its M5 form (`--config`); tp-door (Proxy mode) takes the same
- * flag names as `TermPocket engine` (§2.7, review RC11). `opts`: {home, data, pipe, syncKeyFile, ptyd,
- * nodeFallback ([node, ptyhost.js]: the Node fallback terminal host, M5), knobs (tp-door only: ["--test-relay-retry-ms", "200", …]),
- * extraRoot (tp-door only: a PEM file the relay client trusts, the TLS test relay)}.
+ * flag names as `TermPocket engine` (§2.7, review RC11). `opts`: {home, data, pipe, syncKeyFile, ptyd, knobs
+ * (tp-door only: ["--test-relay-retry-ms", "200", …], "--fake-helper", …), extraRoot (tp-door only: a PEM file
+ * the relay client trusts, the TLS test relay)}. M6b: the Node fallback terminal host is gone (m5 D3), so no
+ * `--node-fallback`; the door gets `--helper-dir agent/src` (winhelper.ps1/.cs) and `--demo-dir agent/demo`.
  */
-export function svcArgs({ home, data, pipe, syncKeyFile = null, ptyd = null, nodeFallback = null, knobs = [], extraRoot = null }, kind = STACK_KIND) {
+export function svcArgs({ home, data, pipe, syncKeyFile = null, ptyd = null, knobs = [], extraRoot = null }, kind = STACK_KIND) {
   if (kind === 'svc') {
     const a = ['--config', home, '--data', data, '--pipe', pipe];
     if (syncKeyFile) a.push('--sync-key-file', syncKeyFile);
     if (ptyd) a.push('--ptyd', ptyd);
-    if (nodeFallback) a.push('--node-fallback', ...nodeFallback);
     return a;
   }
   const a = ['--home', home, '--data', data, '--pipe', pipe];
   if (syncKeyFile) a.push('--sync-key-file', syncKeyFile);
   if (ptyd) a.push('--ptyd', ptyd);
-  if (nodeFallback) a.push('--node-fallback', ...nodeFallback);
   a.push('--helper-dir', path.resolve(HERE, '..', '..', 'src'), '--demo-dir', path.resolve(HERE, '..', '..', 'demo'));
   if (knobs.length || extraRoot) a.push('--test', ...knobs);
   if (extraRoot) a.push('--test-extra-root', extraRoot);

@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 // Builds apps/desktop/resources/engine/, the engine Tauri bundles as a resource (tauri.conf.json
 // bundle.resources -> "engine/"). The app copies it to <data>/runtime/engine-<version>/ and runs
-// `node agent/src/index.js --managed` from there.
+// `node agent/src/index.js --managed` from there. Also stages apps/desktop/resources/helper/
+// (bundle.resources -> "helper/", desktop app M6b): the windows helper the app's door runs in place
+// (powershell reads winhelper.ps1 once and compiles winhelper.cs in memory, so nothing is locked or copied
+// at runtime). On macOS there is no helper (D14): the folder only holds README.txt, so one tauri.conf.json
+// serves every OS.
 //
 //   node apps/desktop/scripts/stage-resources.mjs            (or: npm run stage:resources)
 //
@@ -16,22 +20,26 @@
 //     BUILD.json        node version, platform, arch, agent version (information only)
 //     MANIFEST.sha256   "<sha256>  <path>" for every other file, sorted (engine-manifest.mjs)
 //
+//   resources/helper/
+//     winhelper.ps1, winhelper.cs   (Windows) copies of agent/src/winhelper.ps1 and winhelper.cs
+//     README.txt                    (macOS) "Windows only"
+//
 // Options:
 //   --out <dir>       output folder (default apps/desktop/resources/engine)
+//   --helper-out <dir>  the helper folder (default apps/desktop/resources/helper)
 //   --node <file>     Node binary to bundle (default: env TERMPOCKET_ENGINE_NODE, else this Node)
 //   --arch <x64|arm64>  the target architecture (CI passes it); default: this machine's
 //   --no-install      copy agent/node_modules from this checkout instead of running npm ci
 //                     (offline local builds; the checkout's modules must match this OS/arch)
 //
-// node-pty: @lydell/node-pty ships its native code as per-platform optionalDependencies with no
-// install script, so `npm ci --ignore-scripts` on the target OS/arch picks the right prebuild.
+// No native modules (M6b): node-pty left the bundle with the Node fallback terminal host (m5 D3; it is a
+// devDependency now, for the legacy pipe-v1 tests), so the staged agent is plain JavaScript.
 //
 // Cross-architecture (macOS only): `--arch arm64` on an Intel Mac (or `--arch x64` on Apple
 // Silicon) stages the other architecture. GitHub's Apple Silicon runners are often unavailable, so
 // CI builds the arm64 app on the Intel runner. The Node runtime is then downloaded from nodejs.org
-// (the version running this script, checked against SHASUMS256.txt), `npm ci` gets --os/--cpu so it
-// installs the target's node-pty prebuild, and the Mach-O headers of node, pty.node and
-// spawn-helper are checked. Nothing of the other architecture can run here, so the load probe is
+// (the version running this script, checked against SHASUMS256.txt) and its Mach-O header and
+// signature are checked. Nothing of the other architecture can run here, so the load probe is
 // skipped (and CI skips the engine smoke test for that job). Other OSes cannot be staged.
 //
 // Node built-ins only.
@@ -59,7 +67,13 @@ const log = (message) => console.log(`stage-resources: ${message}`);
 const warn = (message) => console.log(process.env.GITHUB_ACTIONS ? `::warning::stage-resources: ${message}` : `stage-resources: WARNING: ${message}`);
 
 function parseArgs(argv) {
-  const opts = { out: join(DESKTOP, 'resources', 'engine'), node: process.env.TERMPOCKET_ENGINE_NODE || process.execPath, arch: null, install: true };
+  const opts = {
+    out: join(DESKTOP, 'resources', 'engine'),
+    helperOut: join(DESKTOP, 'resources', 'helper'),
+    node: process.env.TERMPOCKET_ENGINE_NODE || process.execPath,
+    arch: null,
+    install: true,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const value = () => {
@@ -67,11 +81,12 @@ function parseArgs(argv) {
       return argv[++i];
     };
     if (a === '--out') opts.out = resolve(value());
+    else if (a === '--helper-out') opts.helperOut = resolve(value());
     else if (a === '--node') opts.node = resolve(value());
     else if (a === '--arch') opts.arch = value();
     else if (a === '--no-install') opts.install = false;
     else if (a === '-h' || a === '--help') {
-      console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 30).join('\n'));
+      console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 44).join('\n'));
       process.exit(0);
     } else fail(`unknown option ${a}`);
   }
@@ -112,7 +127,7 @@ const VENDOR_ONLY = new Set(['monaco-editor', '@xterm/xterm', '@xterm/addon-fit'
 /**
  * Top-level package names the engine needs at runtime: the closure of agent/package.json's
  * dependencies minus VENDOR_ONLY, following installed packages' dependencies and the optional
- * dependencies that are installed (the node-pty prebuild for this platform).
+ * dependencies that are installed. devDependencies (@lydell/node-pty, @xterm/headless) never ship.
  */
 function runtimePackages(agentDir) {
   const nodeModules = join(agentDir, 'node_modules');
@@ -130,7 +145,7 @@ function runtimePackages(agentDir) {
   return keep;
 }
 
-function prune(agentDir, target) {
+function prune(agentDir) {
   const nodeModules = join(agentDir, 'node_modules');
   const keep = runtimePackages(agentDir);
   for (const d of readdirSync(nodeModules, { withFileTypes: true })) {
@@ -142,7 +157,7 @@ function prune(agentDir, target) {
       rmSync(join(nodeModules, d.name), { recursive: true, force: true }); // also .bin (symlinks / shims) and .cache
     }
   }
-  // Debug symbols of the Windows prebuilds (several MB, never loaded).
+  // Debug symbols (never loaded).
   const walk = (dir) => {
     for (const d of readdirSync(dir, { withFileTypes: true })) {
       const p = join(dir, d.name);
@@ -151,23 +166,42 @@ function prune(agentDir, target) {
     }
   };
   walk(nodeModules);
-  // Prebuilds for other platforms (only when node_modules was copied from a checkout).
-  const lydell = join(nodeModules, '@lydell');
-  if (existsSync(lydell)) {
-    const keep = `node-pty-${target}`;
-    for (const name of readdirSync(lydell)) {
-      if (name.startsWith('node-pty-') && name !== keep) rmSync(join(lydell, name), { recursive: true, force: true });
-    }
-  }
 }
 
-/** node-pty prebuild of this OS/arch; returns problems (empty = fine). Makes helpers executable. */
-function checkPtyPrebuild(nodeModules, id) {
-  const dir = join(nodeModules, '@lydell', `node-pty-${id}`, 'prebuilds', id);
-  const want = IS_WIN ? ['conpty.node', 'conpty_console_list.node', 'conpty/conpty.dll', 'conpty/OpenConsole.exe'] : ['pty.node', 'spawn-helper'];
-  const missing = want.filter((f) => !existsSync(join(dir, ...f.split('/'))));
-  if (!IS_WIN && existsSync(join(dir, 'spawn-helper'))) chmodSync(join(dir, 'spawn-helper'), 0o755);
-  return missing.map((f) => `@lydell/node-pty-${id}/prebuilds/${id}/${f} is missing`);
+/** The windows helper's files (agent/src): staged to resources/helper/ on Windows. */
+const HELPER_FILES = ['winhelper.ps1', 'winhelper.cs'];
+const HELPER_README = [
+  'TermPocket windows helper',
+  '',
+  'Windows only. On Windows this folder holds winhelper.ps1 and winhelper.cs, which the app runs in place',
+  'for the screen, input and system features. macOS has no helper: the app reports those features as',
+  'unavailable on this PC (sys.info still works).',
+  '',
+].join('\n');
+
+/** resources/helper/: the helper's two files (Windows) or README.txt (macOS); built next to it, then swapped in. */
+function stageHelper(dir) {
+  const tmp = join(dirname(dir), `.${basename(dir)}.staging-${process.pid}`);
+  rmSync(tmp, { recursive: true, force: true });
+  mkdirSync(tmp, { recursive: true });
+  try {
+    if (IS_WIN) {
+      for (const f of HELPER_FILES) {
+        const src = join(AGENT, 'src', f);
+        if (!existsSync(src) || !statSync(src).size) fail(`the windows helper file ${rel(ROOT, src)} is missing or empty`);
+        cpSync(src, join(tmp, f));
+      }
+    } else {
+      writeFileSync(join(tmp, 'README.txt'), HELPER_README);
+    }
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dirname(dir), { recursive: true });
+    renameSync(tmp, dir);
+  } catch (err) {
+    rmSync(tmp, { recursive: true, force: true });
+    throw err;
+  }
+  log(`helper: ${listFiles(dir).join(', ')} in ${rel(ROOT, dir) || dir}/`);
 }
 
 /** CPU of a thin 64-bit Mach-O file: 'arm64', 'x64', or null (anything else). */
@@ -221,7 +255,7 @@ async function main() {
   const cross = targetArch !== process.arch;
   if (cross && process.platform !== 'darwin') fail(`cannot stage ${targetArch} on ${process.platform}-${process.arch}: cross-architecture staging is macOS only`);
   if (cross && opts.node !== process.execPath) fail('--node / TERMPOCKET_ENGINE_NODE cannot be combined with a cross-architecture --arch (the runtime is downloaded)');
-  if (cross && !opts.install) fail("--no-install cannot be combined with a cross-architecture --arch (the checkout holds this machine's prebuild)");
+  if (cross && !opts.install) fail('--no-install cannot be combined with a cross-architecture --arch (the checkout was installed for this machine)');
   const target = `${process.platform}-${targetArch}`;
 
   let node;
@@ -235,7 +269,7 @@ async function main() {
     if (!existsSync(opts.node)) fail(`Node binary not found: ${opts.node}`);
     node = nodeInfo(opts.node);
     if (node.platform !== process.platform) fail(`${opts.node} is for ${node.platform}, this is ${process.platform}`);
-    if (node.arch !== process.arch) fail(`${opts.node} is ${node.arch} but this Node is ${process.arch}: node-pty would get the wrong prebuild`);
+    if (node.arch !== process.arch) fail(`${opts.node} is ${node.arch} but this Node is ${process.arch}: pass --arch for a cross-architecture build`);
   }
   if (Number(node.version.slice(1).split('.')[0]) < 20) fail(`Node ${node.version} is too old (the agent needs >= 20)`);
 
@@ -258,7 +292,7 @@ async function main() {
     for (const f of ['package.json', 'package-lock.json']) cpSync(join(AGENT, f), join(agent, f));
     const nodeModules = join(agent, 'node_modules');
     if (opts.install) {
-      // --os/--cpu make npm install the target's optional dependencies (the node-pty prebuild).
+      // --os/--cpu: the target's optional dependencies, should a production dependency ever have any.
       const platformArgs = cross ? [`--os=${process.platform}`, `--cpu=${targetArch}`] : [];
       log(['npm ci --omit=dev --ignore-scripts', ...platformArgs, 'in the staged agent'].join(' '));
       run(IS_WIN ? 'npm.cmd' : 'npm', ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', ...platformArgs], agent);
@@ -273,39 +307,17 @@ async function main() {
         filter: (src) => !skip.has(rel(join(AGENT, 'node_modules'), src).split('/')[0]),
       });
     }
-    prune(agent, target);
+    prune(agent);
+    if (existsSync(join(nodeModules, '@lydell'))) fail('@lydell/node-pty is staged: it is a devDependency since M6b and must not ship');
 
-    const problems = checkPtyPrebuild(nodeModules, target);
     if (cross) {
-      // Nothing of the other architecture runs here: check the prebuild's binaries instead.
-      if (problems.length) fail(`${problems.join('; ')} (did npm honour --cpu=${targetArch}?)`);
-      const dir = join(nodeModules, '@lydell', `node-pty-${target}`, 'prebuilds', target);
-      for (const f of ['pty.node', 'spawn-helper']) {
-        const arch = machoArch(join(dir, f));
-        if (arch !== targetArch) fail(`@lydell/node-pty-${target}/prebuilds/${target}/${f} is ${arch ?? 'not a thin Mach-O 64 binary'}, expected ${targetArch}`);
-        // Apple Silicon kills arm64 code without a valid signature: ad-hoc sign it unless it has one.
-        if (spawnSync('codesign', ['--verify', join(dir, f)]).status !== 0) {
-          run('codesign', ['--force', '--sign', '-', join(dir, f)], dir);
-          log(`ad-hoc signed ${f}`);
-        }
-      }
       if (spawnSync('codesign', ['--verify', opts.node]).status !== 0) fail(`the downloaded Node has no valid signature (${opts.node})`);
-      warn(`cross-architecture build: the node-pty ${target} prebuild is staged and is ${targetArch}, but it was not loaded (no ${targetArch} CPU here)`);
+      warn(`cross-architecture build: the ${target} engine is staged but was not run (no ${targetArch} CPU here)`);
+    } else {
+      // The bundled Node loads the agent's runtime dependencies from the staged folder.
+      const probe = spawnSync(join(tmp, nodeName), ['-e', "require('ws');require('qrcode-terminal');"], { cwd: agent, encoding: 'utf8' });
+      if (probe.status !== 0) fail(`the bundled Node cannot load the agent's dependencies: ${(probe.stderr || probe.error?.message || '').trim().split('\n').slice(-3).join(' | ')}`);
     }
-    // Load the native module with the bundled Node, from the staged folder (not possible cross-arch).
-    const probe = cross
-      ? { status: 0 }
-      : spawnSync(
-      join(tmp, nodeName),
-      ['-e', "const p=require('@lydell/node-pty');require('ws');require('qrcode-terminal');if(typeof p.spawn!=='function')throw new Error('node-pty has no spawn');"],
-      { cwd: agent, encoding: 'utf8' },
-    );
-    if (probe.status !== 0) problems.push(`the bundled Node cannot load the agent's dependencies: ${(probe.stderr || probe.error?.message || '').trim().split('\n').slice(-3).join(' | ')}`);
-    if (problems.length) {
-      // macOS hosting is gated separately (smoke-engine.mjs): the app still ships as editor + client.
-      if (process.platform === 'darwin') problems.forEach(warn);
-      else fail(problems.join('; '));
-    } else if (!cross) log(`node-pty ${target} prebuild loads`);
 
     // 3. The web app the engine serves to phones and browsers (all of it, with vendor/).
     cpSync(WEB, join(tmp, 'web'), { recursive: true, dereference: true });
@@ -326,6 +338,8 @@ async function main() {
     rmSync(tmp, { recursive: true, force: true });
     throw err;
   }
+
+  stageHelper(opts.helperOut);
 
   const files = listFiles(out);
   const bytes = files.reduce((n, f) => n + statSync(join(out, ...f.split('/'))).size, 0);

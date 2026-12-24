@@ -1,0 +1,55 @@
+{
+  "source": "agent/src/screen.js:282-289 (encodeFrame), :584-585 (seq wraps 0xFFFFFFFF -> 1)",
+  "headerBytes": 7,
+  "type": 1,
+  "cases": [
+    {
+      "seq": 1,
+      "monitor": 0,
+      "jpeg": "ffd8ff",
+      "frame": "01000000010000ffd8ff"
+    },
+    {
+      "seq": 16909060,
+      "monitor": 3,
+      "jpeg": "ffd8ff",
+      "frame": "01010203040003ffd8ff"
+    },
+    {
+      "seq": 9,
+      "monitor": -1,
+      "jpeg": "ffd8",
+      "frame": "0100000009ffffffd8"
+    },
+    {
+      "seq": 4294967295,
+      "monitor": 64,
+      "jpeg": "ff",
+      "frame": "01ffffffff0040ff"
+    },
+    {
+      "seq": 7,
+      "monitor": 1,
+      "jpeg": "",
+      "frame": "01000000070001"
+    }
+  ],
+  "seqNext": [
+    [
+      0,
+      1
+    ],
+    [
+      1,
+      2
+    ],
+    [
+      4294967294,
+      4294967295
+    ],
+    [
+      4294967295,
+      1
+    ]
+  ]
+}

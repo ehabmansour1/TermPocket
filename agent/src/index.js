@@ -28,7 +28,7 @@ import { createVscodeHub } from './vscodeHub.js';
 import { loadRelayConfig, startRelayClient } from './relayClient.js';
 import { createLogRing, redactSecrets } from './monitor.js';
 import { createDemoHelper, DEMO_IDENTITY, isDemo } from './demo.js';
-import { createSvcForwarder, DOOR_PARTS } from './svcClient.js';
+import { createDoorHelperPart, createSvcForwarder, DOOR_PARTS } from './svcClient.js';
 import { createSyncNet } from './syncNet.js';
 
 // ------------------------------------------------------------------------------------------------
@@ -304,19 +304,63 @@ async function main() {
   // Demo mode: a stand-in helper that streams the bundled demo desktop (never the real screen).
   const demo = isDemo();
   if (demo) log.warn(`DEMO MODE (TERMPOCKET_DEMO=1): this PC is shown as "${DEMO_IDENTITY.hostname}", the screen as the bundled demo desktop; input and power actions are dry-run`);
-  const helper = demo ? tryCreate('demo helper', createDemoHelper, {}) : tryCreate('winhelper', createWinHelper, { log });
+  // The windows helper is created on its first call (lazyWinHelper), so an engine whose host runs the helper
+  // part (the door, M6b) never creates it.
+  /** The `helper` part (winhelper, sys.* proc.* power clip.* screen.* input.*) runs in the host's door. */
+  let helperDelegated = false;
+  const helper = demo ? tryCreate('demo helper', createDemoHelper, {}) : createWinHelper ? lazyWinHelper() : null;
+  function lazyWinHelper() {
+    let real = null;
+    let failed = null;
+    const get = () => {
+      if (real) return real;
+      if (failed) throw failed;
+      try {
+        real = createWinHelper({ log });
+      } catch (err) {
+        failed = err;
+        log.error(`winhelper failed to initialise: ${err.message}`);
+        throw err;
+      }
+      return real;
+    };
+    return {
+      call: (op, args, opts) => (helperDelegated ? Promise.reject(new Error('the windows helper runs in the desktop app')) : get().call(op, args, opts)),
+      get pid() {
+        return real?.pid ?? null;
+      },
+      get running() {
+        return !!real?.running;
+      },
+      status: () => (real ? real.status() : { running: false, pid: null, restarts: 0, lastError: failed ? failed.message : null }),
+      dispose: async () => real?.dispose?.(),
+    };
+  }
   // The extension's terminal snapshot borrows the clipboard: it asks first (clipboard.info) whether the
   // clipboard holds only text. Only the format names are handed out, never the text. (The hub is created
-  // below, after the services forwarder; this runs once it exists.)
+  // below, after the services forwarder; this runs once it exists.) While the door runs the helper it
+  // answers `door.clipFormats` with the same data (and its own `restorable`).
   const wireClipboard = (hub) => {
-    if (!helper) return;
+    if (!helper && !svc) return;
     hub.setClipboardFormats(async () => {
+      if (svc) await helperDecided;
+      if (helperDelegated) {
+        const r = await svc.callDoor('door.clipFormats', {}, null);
+        return {
+          formats: Array.isArray(r && r.formats) ? r.formats : [],
+          ...(typeof r?.restorable === 'boolean' ? { restorable: r.restorable } : {}),
+        };
+      }
+      if (!helper) throw new Error('clipboard not available');
       const r = await helper.call('clipGet', {}, { timeoutMs: 3000 });
       return { formats: Array.isArray(r && r.formats) ? r.formats : [] };
     });
   };
-  const system = tryCreate('system', createSystemHandlers, { config, log, helper });
-  const screen = tryCreate('screen', createScreenHandlers, { config, log, helper });
+  const system = helper ? tryCreate('system', createSystemHandlers, { config, log, helper }) : null;
+  const screen = helper ? tryCreate('screen', createScreenHandlers, { config, log, helper }) : null;
+  /** Settles once this engine knows who runs the helper (applyDelegation's first call). */
+  let settleHelper = () => {};
+  const helperDecided = new Promise((resolve) => (settleHelper = resolve));
 
   // Managed mode: the desktop host's services (workspace / fs / git / state / buffer / sync / pty), reached
   // over its services pipe once the host writes the endpoint to our stdin (PROTOCOL.md §10.12).
@@ -328,6 +372,8 @@ async function main() {
   // `nodeFallback` does not keep it here, the host runs the relay client and the Upload/Get transport; this
   // engine then never starts relayClient or syncNet (it never touches relay.json's connection or sync.json) and
   // forwards relay.* / syncnet.* to the host. The delegation is settled at the first `ready` (applyDelegation).
+  // The same for `helper` (M6b): the door then runs the windows helper and answers sys.* proc.* power clip.*
+  // screen.* input.* (createDoorHelperPart); this engine never creates its own winhelper.
   const nodeFallback = Array.isArray(config.nodeFallback) ? config.nodeFallback.filter((x) => typeof x === 'string') : [];
   if (nodeFallback.length) log.info(`nodeFallback: this engine keeps ${nodeFallback.join(', ')} (config.json)`);
   /** The relay transport when this engine runs it (not delegated), created by startNodeSync(). */
@@ -558,14 +604,22 @@ async function main() {
 
   // pty.setDefaultShell: `defaultShell` in config.json (the engine owns the file; the services read it).
   const shellSetting = createShellSettingHandlers({ config, log: log.child('pty') });
-  const handlerSets = [pty, shellSetting, hub, system, screen, svc, relayAdmin].filter(Boolean);
+  // Managed mode: the helper methods go through one set that forwards them to the door while it runs the
+  // helper part (M6b), else to system.js / screen.js here (PROTOCOL.md §10.19).
+  const helperSets = svc
+    ? [createDoorHelperPart({ svc, sets: [system, screen], decided: () => helperDecided, delegated: () => helperDelegated })]
+    : [system, screen];
+  const handlerSets = [pty, shellSetting, hub, ...helperSets, svc, relayAdmin].filter(Boolean);
   disposables.push(...handlerSets, { dispose: () => stopRelay() }, pairing, devices);
 
   // Local monitor (/status, /monitor): log tail, windows helper and (once started) the relay bridge.
   const monitor = {
     startedAt,
     log: () => logRing.entries(),
-    helper: helper && typeof helper.status === 'function' ? () => helper.status() : null,
+    // While the door runs the helper: its `t:"door"` helper block (null → "windows helper not available").
+    helper: svc || (helper && typeof helper.status === 'function')
+      ? () => (helperDelegated ? (svc.doorStatus()?.helper ?? null) : (helper?.status?.() ?? null))
+      : null,
     relay: null,
     relayConfigured: false,
     secrets: () => logRing.secrets,
@@ -705,6 +759,7 @@ async function main() {
 
   /** The delegated door parts, at the first `ready` and when a later host no longer offers one. */
   function applyDelegation(parts) {
+    applyHelperDelegation(Array.isArray(parts) && parts.includes('helper'));
     const want = Array.isArray(parts) && parts.includes('relay');
     const first = !relayDecided;
     relayDecided = true;
@@ -726,6 +781,26 @@ async function main() {
     server?.invalidateHosts();
     recomputePublicUrl();
     if (listening) startOwnRelay();
+  }
+
+  /**
+   * The `helper` part: settled once at the first decision (then helper calls stop waiting), and only ever
+   * taken back (a later host no longer offers it: this engine's lazy winhelper serves the next call).
+   */
+  let helperSettled = false;
+  function applyHelperDelegation(want) {
+    const first = !helperSettled;
+    helperSettled = true;
+    if (first) {
+      helperDelegated = want;
+      if (want) log.info('helper: run by the desktop app (this engine forwards sys.*, proc.*, power, clip.*, screen.*, input.*)');
+      settleHelper();
+      return;
+    }
+    if (!want && helperDelegated) {
+      helperDelegated = false;
+      log.warn('helper: the desktop app no longer runs it; this engine takes it over');
+    }
   }
 
   /** `{"t":"relay",…}` from the door (the managed line it emitted itself): routes, link base, Host policy. */

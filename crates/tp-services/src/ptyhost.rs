@@ -3,8 +3,9 @@
 //! **Ensure** (at start and when a connection is lost for good): the highest live
 //! termpocket-ptyd whose version is at least the bundled one is used; otherwise the bundled one
 //! is launched outside every job (ptylaunch.rs) and polled for up to 30 s. When ptyd cannot run
-//! (launch error, exit code 1, no ready, or 3 unexpected disconnects within 10 minutes), the
-//! Node ptyhost of the bundled engine is used instead, over pipe v1 (D3). A lost connection is
+//! (launch error, exit code 1, no ready, or 3 unexpected disconnects within 10 minutes), a Node
+//! ptyhost that already runs (`ptyhost.json`) is used instead, over pipe v1 (D3; since M6b none
+//! is launched: the engine's ptyhost.js left the app). A lost connection is
 //! retried with a 250 ms → 5 s backoff; after 30 s the ensure runs again. While no host is
 //! connected every `pty.*` call fails with E_PTYHOST.
 //!
@@ -37,8 +38,6 @@ use crate::util::{display, lock, read_json, same_path};
 pub const RECONNECTING: &str = "terminal host is reconnecting; try again in a moment";
 /// A connect (handshake included) may take this long.
 const CONNECT_MS: u64 = 3000;
-/// A launched host must be ready within this time.
-const LAUNCH_WAIT: Duration = Duration::from_secs(20);
 /// A launched ptyd writes its info file only after its first adoption scan, which may take up to
 /// 20 s (ptyd adopt.rs `FIRST_SCAN_WAIT`, an upgrade that adopts the running older ptyd): wait
 /// longer than that, or a slow adoption falls back to the Node host.
@@ -55,8 +54,6 @@ const MAX_LOSSES: usize = 3;
 const LOSS_WINDOW: Duration = Duration::from_secs(600);
 /// With no host at all, the ensure runs again after this time.
 const RETRY_NONE: Duration = Duration::from_secs(30);
-/// The Node host keeps this many bytes per terminal (as the engine always did).
-const NODE_SCROLLBACK: &str = "262144";
 /// `end_all_terminals` waits this long for each host to answer `shutdown` and to exit.
 const END_WAIT: Duration = Duration::from_secs(5);
 
@@ -70,8 +67,6 @@ pub struct PtydConfig {
     pub version: String,
     /// `<config>`: the Node host's `ptyhost.json` lives there.
     pub config_dir: PathBuf,
-    /// `(node(.exe), agent/src/ptyhost.js)` of the staged engine: the fallback (D3).
-    pub node_fallback: Option<(PathBuf, PathBuf)>,
     /// Start hosts as plain child processes (tp-svc with `TERMPOCKET_PTYD_SPAWN=child`, for
     /// tests that clean up after themselves). The app leaves it false.
     pub plain_child: bool,
@@ -701,42 +696,13 @@ impl Supervisor {
         }
     }
 
-    /// §6.7: a live Node host (`ptyhost.json`), else the engine's one, launched.
+    /// §6.7: a live Node host (`ptyhost.json`); none is launched any more (M6b: the engine's
+    /// ptyhost.js left the app).
     async fn ensure_node(&mut self, core: &Arc<Core>) -> Result<(), String> {
         if self.connect_node(core).await {
             return Ok(());
         }
-        let Some((node, script)) = self.cfg.node_fallback.clone() else {
-            return Err("no Node terminal host to start".to_string());
-        };
-        let config = display(&self.cfg.config_dir);
-        let mut args = vec![display(&script), "--pipe".to_string()];
-        args.push(tp_ipc::names::node_legacy_pipe(&config));
-        args.extend(["--home".to_string(), config]);
-        args.extend(["--scrollback".to_string(), NODE_SCROLLBACK.to_string()]);
-        if let Some(n) = next_id(&core.data_dir) {
-            args.extend(["--first-id".to_string(), n.to_string()]);
-        }
-        let what = "the Node terminal host";
-        let launched = Self::launch(self.cfg.plain_child, core, node, args, what).await?;
-        let deadline = Instant::now() + LAUNCH_WAIT;
-        let mut step = 0;
-        loop {
-            let delay = POLL_STEPS_MS.get(step).copied().unwrap_or(500);
-            step += 1;
-            if !nap(core, Duration::from_millis(delay)).await {
-                return Err("the services are stopping".to_string());
-            }
-            if let Some(code) = launched.exit.code() {
-                return Err(format!("{what} exited with code {code}"));
-            }
-            if self.connect_node(core).await {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(format!("{what} was not ready within 20 s"));
-            }
-        }
+        Err("no Node terminal host to start".to_string())
     }
 
     /// Connects (v1) to the Node host `ptyhost.json` names, when its pid lives.
@@ -864,12 +830,6 @@ pub(crate) fn config_text(core: &Core, key: &str) -> Option<String> {
     let config = read_json(&core.config_dir.join("config.json"))?;
     let text = config.get(key).and_then(Value::as_str)?.trim();
     (!text.is_empty()).then(|| text.to_string())
-}
-
-/// `nextId` of `<data>/ptyd/state.json`, so the Node host never reuses a ptyd id.
-fn next_id(data_dir: &Path) -> Option<u64> {
-    let state = read_json(&data_dir.join("ptyd").join("state.json"))?;
-    state.get("nextId").and_then(Value::as_u64)
 }
 
 /// The user's home folder (a launched host starts there), else the temp folder.

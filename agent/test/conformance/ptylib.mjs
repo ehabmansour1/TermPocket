@@ -1,5 +1,5 @@
 // Terminal-host harness for the pipe suites (71-ptyhost-v1, 72-ptyd-v2): start the Node ptyhost
-// (agent/src/ptyhost.js) or termpocket-ptyd as child processes, talk to them with raw v1/v2 clients, and lay
+// (agent/test/legacy/ptyhost.js) or termpocket-ptyd as child processes, talk to them with raw v1/v2 clients, and lay
 // out the fake Claude CLI.
 //
 // Safety (the user's live terminals run on this machine): every host gets its own temp config and data
@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { hostProof, clientProof, PTYHOST_ENTRY } from '../../src/ptyhost.js';
+import { hostProof, clientProof, PTYHOST_ENTRY } from '../legacy/ptyhost.js';
 
 export const IS_WIN = process.platform === 'win32';
 export const IS_MAC = process.platform === 'darwin';
@@ -215,7 +215,7 @@ async function waitStarted(host, ready, timeoutMs) {
 }
 
 /**
- * `node agent/src/ptyhost.js --pipe P --home H [...]`. Resolves once its ptyhost.json names it, or (when it
+ * `node agent/test/legacy/ptyhost.js --pipe P --home H [...]`. Resolves once its ptyhost.json names it, or (when it
  * exits instead, e.g. exit codes 3/4) with the exited handle.
  */
 export async function startNodeHost({ pipe = pipeName('ptyhost'), home = newDir('home'), args = [], timeoutMs = 20_000 } = {}) {

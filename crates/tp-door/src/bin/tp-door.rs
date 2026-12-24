@@ -2,7 +2,9 @@
 //! svc binary on the `door` stack, m67 §11.3). Prints the door pipe's handoff line, then the
 //! door's managed lines, on stdout; logs on stderr; reads control lines on stdin and exits 0 when
 //! stdin closes (terminals keep running in termpocket-ptyd). A start failure prints
-//! `{"t":"fatal","message"}` and exits 1.
+//! `{"t":"fatal","message"}` and exits 1. With the `test-knobs` feature, `tp-door
+//! --as-fake-helper [--test-helper-start-delay-ms <n>]` is the scripted windows helper the door
+//! starts for `--fake-helper`.
 
 #![cfg_attr(
     not(test),
@@ -27,6 +29,9 @@ const MAX_CONTROL: usize = 64 * 1024;
 
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = fake_helper_mode(&raw) {
+        return code;
+    }
     let Some(o) = opts::parse(&raw) else {
         let _ = writeln!(std::io::stderr(), "{}", opts::USAGE);
         return ExitCode::from(2);
@@ -50,12 +55,11 @@ fn main() -> ExitCode {
     if let Some(file) = o.sync_key_file.clone() {
         services.set_key_provider(Arc::new(move || read_key(&file)));
     }
-    if o.ptyd.is_some() || o.node_fallback.is_some() {
+    if o.ptyd.is_some() {
         let ptyd = PtydConfig {
             exe: o.ptyd.clone(),
             version: ANY_PTYD.to_string(),
             config_dir: o.config_dir.clone(),
-            node_fallback: o.node_fallback.clone(),
             plain_child: plain_child(),
         };
         if let Err(message) = services.set_ptyd(ptyd) {
@@ -120,15 +124,40 @@ fn door_config(
             extra_root: o.extra_root.clone(),
             relay_retry_ms: o.relay_retry_ms,
             sync_retry_ms: o.sync_retry_ms,
+            fake_helper: o.fake_helper,
+            helper_start_delay_ms: o.helper_start_delay_ms,
         },
     }
+}
+
+/// `--as-fake-helper [--test-helper-start-delay-ms <n>]`: this process is the scripted helper.
+#[cfg(feature = "test-knobs")]
+fn fake_helper_mode(raw: &[OsString]) -> Option<ExitCode> {
+    let (first, rest) = raw.split_first()?;
+    if first != "--as-fake-helper" {
+        return None;
+    }
+    let delay = match rest {
+        [flag, ms] if flag == "--test-helper-start-delay-ms" => {
+            ms.to_str().and_then(|s| s.parse::<u64>().ok())
+        }
+        _ => None,
+    };
+    let code = tp_door::run_fake_helper(delay, None);
+    Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+}
+
+#[cfg(not(feature = "test-knobs"))]
+fn fake_helper_mode(_raw: &[OsString]) -> Option<ExitCode> {
+    None
 }
 
 /// Knobs given to a build without the feature are ignored (said once on stderr).
 #[cfg(not(feature = "test-knobs"))]
 fn warn_knobs(o: &Opts) {
     let knobs = o.extra_root.is_some() || o.relay_retry_ms.is_some() || o.sync_retry_ms.is_some();
-    if o.test || knobs {
+    let helper = o.fake_helper || o.helper_start_delay_ms.is_some();
+    if o.test || knobs || helper {
         let _ = writeln!(
             std::io::stderr(),
             "tp-door: test knobs need a build with the test-knobs feature; ignored"

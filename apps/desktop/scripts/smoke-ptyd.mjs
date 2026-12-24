@@ -8,7 +8,7 @@
 //   2. start: a launcher Node process starts ptyd detached with a temporary --home and --data (never
 //      the user's folders; --no-adopt --no-legacy, so it cannot touch any other terminal host) and
 //      exits; ptyd writes its info file and must still be running after its launcher is gone;
-//   3. v1 (pipe protocol of agent/src/ptyhost.js): handshake, spawn a shell, a marker echoes, Ctrl+C
+//   3. v1 (pipe protocol of agent/test/legacy/ptyhost.js): handshake, spawn a shell, a marker echoes, Ctrl+C
 //      interrupts a running `ping` (Windows) / `sleep` (macOS) so the next command runs at once,
 //      kill (`exit` follows, the session leaves the list);
 //   4. v2: handshake with want 2 (ready.host.kind "ptyd"), spawn, `snapshot` (mode snapshot or raw),
@@ -89,7 +89,7 @@ async function removeDir(dir) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Pipe client (agent/src/ptyhost.js handshake: HMAC-SHA256, base64url, labels below)
+// Pipe client (agent/test/legacy/ptyhost.js handshake: HMAC-SHA256, base64url, labels below)
 // ------------------------------------------------------------------------------------------------
 
 const proof = (secret, label, a, b) => createHmac('sha256', secret).update(`${label}\n${a}\n${b}`).digest('base64url');

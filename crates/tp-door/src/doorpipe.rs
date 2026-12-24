@@ -2,7 +2,7 @@
 //! pipe. Same handshake as tp-services (`hello`/`auth`, 5 s, 4 KiB before auth, 24 MiB after);
 //! then one in-process services link per connection. Lines from Node are forwarded to that link,
 //! except the door's own ops and calls; lines from the link go back to Node in order, interleaved
-//! with the door's lines (`relay`, `door`, `log`, door `res`).
+//! with the door's lines (`relay`, `door`, `log`, `evt`, `bin`, door `res`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tp_ipc::frame::{read_line, ReadErr};
 use tp_ipc::pipe::Listener;
 
-use crate::door::{caller_from, Core, DoorError};
+use crate::door::{caller_from, is_helper_method, Core, DoorError};
 use crate::lines;
 use crate::util::{ct_eq, hmac_b64url};
 
@@ -209,12 +209,21 @@ impl Conn<'_> {
                 let m = str_of(&msg, "m");
                 let relay_part = m.starts_with("relay.") || m.starts_with("syncnet.");
                 let delegated = relay_part && self.core.link_delegates_relay(self.id);
-                if m.starts_with("door.") || delegated {
+                let helper_part = self.core.offers("helper") && is_helper_method(m);
+                if m.starts_with("door.") || delegated || helper_part {
                     self.door_call(&msg, m);
                 } else {
                     self.sender.send(text);
                 }
             }
+            "client.closed" => {
+                let id = msg.pointer("/client/id").and_then(Value::as_str);
+                if let Some(id) = id.filter(|id| !id.is_empty()) {
+                    self.core.on_client_closed(self.id, id);
+                }
+                self.sender.send(text);
+            }
+            "client.buffered" => self.core.on_client_buffered(self.id, &msg),
             "sync.net" | "sync.push" | "net.res" => {
                 if self.core.link_delegates_relay(self.id) {
                     let note = format!("door: dropped {op} from the engine (sync is delegated)");
@@ -249,12 +258,12 @@ impl Conn<'_> {
             _ => json!({}),
         };
         let caller = caller_from(msg.get("client").unwrap_or(&Value::Null));
-        let core = Arc::clone(self.core);
+        // Started here, in line order: one client's input keeps its order.
+        let call = self.core.dispatch(self.id, m, p, caller);
         let out = self.out.clone();
         let inflight = Arc::clone(self.inflight);
-        let m = m.to_string();
         tokio::spawn(async move {
-            let reply = core.door_call(&m, p, &caller).await;
+            let reply = call.await;
             inflight.fetch_sub(1, Ordering::SeqCst);
             let _ = out.send(lines::to_line(&lines::res_frame(&id, reply)));
         });
@@ -370,10 +379,37 @@ mod tests {
             send(&mut wr, &auth).await;
             let ready = next_json(&mut lines).await;
             assert_eq!(ready["t"], "ready");
-            assert_eq!(ready["door"], json!(["relay"]));
+            assert_eq!(ready["door"], json!(["relay", "helper"]));
             let door_line = next_json(&mut lines).await;
             assert_eq!(door_line["t"], "door");
             assert_eq!(door_line["relay"], Value::Null);
+            // No helper folder (or not Windows): the helper is not available (D14).
+            let helper = json!({"running": false, "pid": null, "restarts": 0,
+                "lastError": "windows helper not available"});
+            assert_eq!(door_line["helper"], helper);
+            assert_eq!(door_line["screen"], json!({"streams": 0}));
+            assert_eq!(door_line["streaming"], json!([]));
+            // The helper part's methods are answered by the door.
+            let phone = json!({"id": "c1", "kind": "phone"});
+            let p = json!({"pid": 2});
+            let call = json!({"op": "call", "id": 7, "m": "proc.kill", "p": p, "client": phone});
+            send(&mut wr, &call).await;
+            let res = next_t(&mut lines, "res").await;
+            let e = "refusing to kill system process 2";
+            assert_eq!(res, json!({"t": "res", "id": 7, "ok": false, "e": e}));
+            let p = json!({"seq": 1});
+            let call = json!({"op": "call", "id": 8, "m": "screen.ack", "p": p, "client": phone});
+            send(&mut wr, &call).await;
+            let res = next_t(&mut lines, "res").await;
+            assert_eq!(res, json!({"t": "res", "id": 8, "ok": true, "r": true}));
+            let call = json!({"op": "call", "id": 9, "m": "clip.get", "p": {}, "client": phone});
+            send(&mut wr, &call).await;
+            let res = next_t(&mut lines, "res").await;
+            assert_eq!((&res["id"], &res["ok"]), (&json!(9), &json!(false)));
+            let buffered = json!({"op": "client.buffered", "client": {"id": "c1"}, "high": true});
+            send(&mut wr, &buffered).await;
+            let closed = json!({"op": "client.closed", "client": {"id": "c1"}});
+            send(&mut wr, &closed).await;
             // A door.* method the door does not know.
             let local = json!({"local": true});
             let call = json!({"op": "call", "id": 1, "m": "door.nope", "p": {}, "client": local});

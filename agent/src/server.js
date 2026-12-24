@@ -825,6 +825,9 @@ export function createAgentServer({
       lastError: r?.lastError ? String(r.lastError) : null,
       reconnects: Number(r?.reconnects) || 0,
     };
+    // The windows helper: this engine's own, or (desktop app M6b, `helper` delegated) the door's, from its
+    // cached `t:"door"` line (index.js monitor.helper); `screen` and `phones[].streaming` come the same way
+    // (createDoorHelperPart's monitorStatus / describeClient). No helper at all: "windows helper not available".
     const h = source('helper', null);
     const helper = {
       running: !!h?.running,

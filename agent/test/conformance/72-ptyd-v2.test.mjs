@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 
-import { connectPtyHost, defaultPipeName } from '../../src/ptyhostClient.js';
+import { connectPtyHost, defaultPipeName } from '../legacy/ptyhostClient.js';
 import {
   IS_WIN,
   IS_MAC,

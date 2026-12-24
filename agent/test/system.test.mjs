@@ -8,6 +8,7 @@
 
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 
@@ -113,6 +114,46 @@ describe('pure helpers', () => {
   test('encodeFrame writes the §3 binary header', () => {
     const f = encodeFrame(0x01020304, 3, Buffer.from([0xff, 0xd8, 0xff]));
     assert.deepEqual([...f], [0x01, 0x01, 0x02, 0x03, 0x04, 0x00, 0x03, 0xff, 0xd8, 0xff]);
+  });
+});
+
+// Shared vectors with the door (m67-spec §5.4, §5.6, §11.5): keys.rs / screen.rs read the same files.
+describe('shared vectors (test/vectors/keys.json, screen-frame.json)', () => {
+  const vectors = (name) => JSON.parse(fs.readFileSync(new URL(`./vectors/${name}`, import.meta.url), 'utf8'));
+
+  test('keys.json: the KeyboardEvent.code table, named keys, modifiers and the mapping cases', () => {
+    const K = vectors('keys.json');
+    assert.deepEqual([...KEY_CODES].sort(), K.keyCodes.map((k) => k.code).sort(), 'the same codes');
+    for (const k of K.keyCodes) assert.deepEqual(resolveKeyCode(k.code), k, k.code);
+    for (const [name, vk] of Object.entries(K.namedKeys)) assert.deepEqual(resolveKey(name), { vk, mods: [] }, name);
+    for (const [mod, vk] of Object.entries(K.modifiers)) assert.deepEqual(resolveKey('F1', [mod]).mods, [vk], mod);
+    const run = (c) => {
+      switch (c.fn) {
+        case 'resolveKeyCode': return resolveKeyCode(c.code);
+        case 'resolveKey': return resolveKey(c.key, c.mods ?? undefined);
+        case 'toDesktopPixels': return toDesktopPixels(c.monitor, c.x, c.y);
+        case 'virtualDesktop': return virtualDesktop(c.monitors);
+        default: throw new Error(`unknown vector fn ${c.fn}`);
+      }
+    };
+    assert.ok(K.cases.length > 0);
+    for (const c of K.cases) {
+      const what = JSON.stringify(c).slice(0, 120);
+      if ('error' in c) assert.throws(() => run(c), { message: c.error }, what);
+      else assert.deepEqual(run(c), c.out, what);
+    }
+  });
+
+  test('screen-frame.json: the 7-byte header, monitor −1 as 0xFFFF, seq wrap 0xFFFFFFFF → 1', () => {
+    const F = vectors('screen-frame.json');
+    assert.equal(F.headerBytes, screenModule.FRAME_HEADER_BYTES);
+    assert.equal(F.type, screenModule.FRAME_TYPE_SCREEN);
+    for (const c of F.cases) {
+      assert.equal(encodeFrame(c.seq, c.monitor, Buffer.from(c.jpeg, 'hex')).toString('hex'), c.frame, JSON.stringify(c));
+    }
+    // screen.js sendFrame: the next seq after `seq`.
+    const nextSeq = (seq) => (seq >= 0xffffffff ? 1 : seq + 1);
+    for (const [seq, next] of F.seqNext) assert.equal(nextSeq(seq), next, `after ${seq}`);
   });
 });
 

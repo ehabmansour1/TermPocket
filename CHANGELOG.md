@@ -77,6 +77,13 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
   `relay.json` and `sync.json` keep their format. The relay lines are in the app's `engine.log`.
   `"nodeFallback": ["relay"]` in `config.json` keeps the old Node relay client, for diagnosis. On
   macOS App Nap no longer throttles the app while no window is open.
+- **The desktop app runs the screen, input and system tools itself** (M6b): the Windows helper
+  (`winhelper.ps1`, now shipped in the app's `helper` folder), `sys.info`, the process list, power,
+  clipboard, screen sharing and remote input moved from the Node engine into the app (Rust,
+  `crates/tp-door`). Nothing changes for paired phones; the `[winhelper]`, `[system]` and `[screen]`
+  lines are in the app's `engine.log`. `"nodeFallback": ["helper"]` in `config.json` keeps the old Node
+  helper, for diagnosis. `proc.kill` now also refuses the terminal host (termpocket-ptyd). The app no
+  longer ships node-pty or the Node terminal host: terminals always run in termpocket-ptyd.
 
 ### Fixed
 

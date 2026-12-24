@@ -55,7 +55,7 @@ Start with the **tray icon** (green / amber / red, hover for the reason) and the
 | The terminal panel flashes on the PC when I open a terminal | That is the snapshot (VS Code's *Select All* + *Copy*, clipboard restored). Turn it off with `termpocket.terminalSnapshot: false`. |
 | "terminal host is reconnecting; try again in a moment" | The engine is reconnecting to the app's services, or the services to the terminal host (termpocket-ptyd); it takes a second or two. Your terminals keep running meanwhile. If it stays, look at the terminal host's log (below) and the dashboard's *Terminals host* card. |
 | "terminals need the TermPocket app" | Terminals live in the desktop app's terminal host. An agent started on its own (`npm start`, the old autostart) has no terminals: start the TermPocket app instead. |
-| Terminals don't come back after a reboot; the dashboard (`/status` → `ptyHost.mode`) says "node" | termpocket-ptyd could not start (antivirus quarantine, blocked process creation), so the app runs the older Node terminal host: terminals work, but they do not come back after a reboot. See the ptyd log below; allow `%LOCALAPPDATA%\TermPocketData\runtime\ptyd-<version>\termpocket-ptyd.exe` in your antivirus if it was quarantined. |
+| No terminals at all; the dashboard (`/status` → `ptyHost.mode`) says "none" with an error | termpocket-ptyd could not start (antivirus quarantine, blocked process creation). Since desktop app M6b there is no Node terminal host to fall back to, so terminals need ptyd. See the ptyd log below; allow `%LOCALAPPDATA%\TermPocketData\runtime\ptyd-<version>\termpocket-ptyd.exe` in your antivirus if it was quarantined, then restart the app. (An older app showed "node" here and ran terminals that did not survive a reboot.) |
 | Terminals came back after a restart, but did not run my program again | By design: only the shell (in its last folder) and a Claude Code conversation are started again, never the command a terminal was running (a dev server, `ssh`, a script). The old output is kept above the "Ended by restart" line. |
 | Terminals stay greyed out ("dormant") after a restart | The setting *after a restart* is "ask", the terminal could not be restarted (it ran a program, not a shell), or more than 32 came back at once. Open it and choose **Restart**, or **Remove** it. With the default setting ("all") terminals restart by themselves. |
 | After going back to an older TermPocket, a restarted terminal shows as ended | The older app saw the terminal end before termpocket-ptyd restarted it; it shows it as exited until the older app reconnects (quit and start it again), or remove it. |
@@ -75,6 +75,9 @@ Start with the **tray icon** (green / amber / red, hover for the reason) and the
 | Win / Alt+Tab / Esc act on the laptop | Keyboard lock needs full screen, Chrome or Edge, and HTTPS. The toolbar shows *Keys locked* when it is active. |
 | Clipboard doesn't sync | Needs HTTPS and the browser's clipboard permission (site settings → Clipboard). The toolbar's **To PC** / **From PC** buttons copy by hand. |
 | Stuck key on the PC | Leave and re-enter Remote Desktop, or focus another window: the app releases every held key and button. |
+| Where are the helper's lines? (desktop app) | From M6b the app runs the screen / input helper itself: its `[winhelper]`, `[system]` and `[screen]` lines are in the app's `engine.log` (`%LOCALAPPDATA%\TermPocketData\logs\`), and the dashboard's log shows them too. The helper files are in the `helper` folder of the app's install folder (`winhelper.ps1`, `winhelper.cs`); if security software blocks `Add-Type`, allow that folder. |
+| "the windows helper is only available on Windows" (Mac) | By design: the screen, input, process, power and clipboard features need the Windows helper. On a Mac, `sys.info` works (no battery or monitors), the rest answers this error. |
+| Nothing happens on the PC, and the log says `[dryrun] input.mouse …` | The agent runs in dry-run mode (`TERMPOCKET_DRYRUN_INPUT=1`, or demo mode): input, power, `proc.kill`, clipboard writes and `sys.open` are logged as `[dryrun] <method> <params>` instead of executed. Unset the variable (and `TERMPOCKET_DEMO`) and restart. |
 
 ## Laptop browser
 
@@ -105,14 +108,19 @@ See [relay.md → Troubleshooting](relay.md#troubleshooting-the-relay).
 - **`nodeFallback` (desktop app 1.x only).** If the app's relay client misbehaves and the old one worked, add
   `"nodeFallback": ["relay"]` to `config.json` (`%APPDATA%\TermPocket\config.json`, macOS
   `~/Library/Application Support/TermPocket/config.json`) and restart the app: the bundled Node engine then
-  connects to the relay and runs Upload/Get, as before M6. The app never writes this setting; remove it again
-  after the diagnosis and report what you saw. Desktop app 2.x (M7) ignores it.
+  connects to the relay and runs Upload/Get, as before M6. In the same way `"helper"` (e.g.
+  `"nodeFallback": ["helper"]`, or both: `["relay", "helper"]`) makes the Node engine run the screen / input
+  helper again, as before M6b, if the app's screen, input or system features misbehave. The app never writes
+  this setting; remove it again after the diagnosis and report what you saw. It does not bring back the Node
+  terminal host. Desktop app 2.x (M7) ignores it.
 
 ## Logs and reporting a bug
 
 - Agent: `%APPDATA%\TermPocket\agent.log` (autostart) or its console; `TERMPOCKET_DEBUG=1` for verbose logs.
 - Terminal host (termpocket-ptyd): `%LOCALAPPDATA%\TermPocketData\logs\ptyd-<version>.log` (macOS:
-  `~/Library/Application Support/TermPocket/data/logs/`); the Node fallback host: `%APPDATA%\TermPocket\ptyhost.log`.
+  `~/Library/Application Support/TermPocket/data/logs/`); the Node terminal host of older versions:
+  `%APPDATA%\TermPocket\ptyhost.log`. The desktop app's engine, relay client and screen / input helper:
+  `engine.log` in the same `logs` folder.
   Tray monitor: `%APPDATA%\TermPocket\monitor.log`.
 - VS Code: the **TermPocket** output channel.
 - The dashboard shows the last 200 log lines with secrets removed.

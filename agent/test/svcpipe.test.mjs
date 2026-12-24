@@ -21,7 +21,10 @@ import { WebSocket } from 'ws';
 import { createAgentServer, createPhoneRegistry, cleanDevice } from '../src/server.js';
 import { createPtyFacade, PTY_RECONNECTING } from '../src/ptyFacade.js';
 import {
+  createDoorHelperPart,
   createSvcForwarder,
+  DOOR_BUFFERED_HIGH,
+  DOOR_HELPER_METHODS,
   svcClientProof,
   svcProof,
   SVC_FEATURES,
@@ -809,9 +812,10 @@ describe('services forwarder: a door host (M6)', () => {
     const host = await startFakeSvc({ pipe, secret, root, features: [...SVC_FEATURES, 'sync', 'pty2'], door });
     const seen = { delegate: [], relay: [], log: [] };
     const stub = { state: () => ({ state: 'none', dev: '', epoch: '', limits: { ...DEFAULT_LIMITS }, push: false }), request: async () => ({ status: 0, e: 'x' }) };
+    const registry = createPhoneRegistry();
     const f = createSvcForwarder({
       log: quiet,
-      registry: createPhoneRegistry(),
+      registry,
       hostname: 'TEST-PC',
       machineId: '01TESTMACHINE0000000000000',
       version: '9.9.9',
@@ -821,25 +825,50 @@ describe('services forwarder: a door host (M6)', () => {
       onDelegate: (parts) => seen.delegate.push(parts),
       doorTap: { relay: (m) => seen.relay.push(m), log: (m) => seen.log.push(m) },
     });
-    return { host, f, seen, pipe, secret, stub };
+    return { host, f, seen, pipe, secret, stub, registry };
   }
 
-  test('ready.door → relay delegated once; engine op with delegate/port/host/pid; relay.tags; no sync.net', async () => {
+  /** A phone socket for the registry: records text and binary messages in order; `buffered` is its bufferedAmount. */
+  function fakeSocket(id) {
+    const sock = {
+      id,
+      got: [],
+      buffered: 0,
+      open: true,
+      sendText(text) {
+        sock.got.push({ kind: 'text', msg: JSON.parse(text) });
+      },
+      sendBinary(buf) {
+        sock.got.push({ kind: 'bin', buf: Buffer.from(buf) });
+      },
+      get bufferedAmount() {
+        return sock.buffered;
+      },
+      isOpen() {
+        return sock.open;
+      },
+    };
+    return sock;
+  }
+
+  test('ready.door → relay and helper delegated once; engine op with delegate/port/host/pid; relay.tags; no sync.net', async () => {
     const { host, f, seen, pipe, secret, stub } = await doorPair();
     try {
+      assert.deepEqual(DOOR_PARTS, ['relay', 'helper']);
       f.setPairTags(['t1', 't2', 't3', 't4']);
       const decided = f.whenDecided(5000);
       f.start({ pipe, secret });
-      assert.deepEqual(await decided, ['relay']);
-      assert.deepEqual(seen.delegate, [['relay']]);
-      assert.deepEqual(f.delegated(), ['relay']);
+      assert.deepEqual(await decided, ['relay', 'helper']);
+      assert.deepEqual(seen.delegate, [['relay', 'helper']]);
+      assert.deepEqual(f.delegated(), ['relay', 'helper']);
+      assert.equal(f.hostPid(), process.pid, 'the pid of the host hello');
       const eng = await waitFor(() => host.ops('engine')[0], 5000, 'engine op');
-      assert.deepEqual(eng, { op: 'engine', machineId: '01TESTMACHINE0000000000000', hostname: 'TEST-PC', version: '9.9.9', delegate: ['relay'] });
+      assert.deepEqual(eng, { op: 'engine', machineId: '01TESTMACHINE0000000000000', hostname: 'TEST-PC', version: '9.9.9', delegate: ['relay', 'helper'] });
       const tags = await waitFor(() => host.ops('relay.tags')[0], 5000, 'relay.tags');
       assert.deepEqual(tags, { op: 'relay.tags', tags: ['t1', 't2', 't3'] }, 'at most 3, after the engine op');
       f.setEngineInfo({ port: 4321, host: '127.0.0.1', pid: 77 });
       const eng2 = await waitFor(() => host.ops('engine')[1], 5000, 'second engine op');
-      assert.deepEqual(eng2, { op: 'engine', machineId: '01TESTMACHINE0000000000000', hostname: 'TEST-PC', version: '9.9.9', port: 4321, host: '127.0.0.1', pid: 77, delegate: ['relay'] });
+      assert.deepEqual(eng2, { op: 'engine', machineId: '01TESTMACHINE0000000000000', hostname: 'TEST-PC', version: '9.9.9', port: 4321, host: '127.0.0.1', pid: 77, delegate: ['relay', 'helper'] });
       f.setPairTags([]);
       await waitFor(() => host.ops('relay.tags').some((x) => x.tags.length === 0), 5000, 'empty relay.tags');
       // RC1: while the door runs the relay, the engine never reports its own sync transport.
@@ -851,11 +880,13 @@ describe('services forwarder: a door host (M6)', () => {
       assert.equal(host.ops('sync.push').length, 0);
       // The door's lines.
       host.send({ t: 'relay', state: 'connected', url: 'https://pc.example.com', version: '1.2.0', multi: true });
-      host.send({ t: 'door', relay: { configured: true, url: 'https://pc.example.com', connected: true }, helper: null, screen: { streams: 0 }, streaming: [] });
+      host.send({ t: 'door', relay: { configured: true, url: 'https://pc.example.com', connected: true }, helper: { running: true, pid: 4242, restarts: 0, lastError: null }, screen: { streams: 1 }, streaming: ['c9'] });
       host.send({ t: 'log', at: 1, level: 'INFO', scope: 'relay', msg: 'relay: connected' });
       await waitFor(() => seen.relay.length === 1 && seen.log.length === 1 && f.doorStatus(), 5000, 'door lines');
       assert.equal(seen.relay[0].url, 'https://pc.example.com');
       assert.equal(f.doorStatus().relay.connected, true);
+      assert.deepEqual(f.doorStatus().helper, { running: true, pid: 4242, restarts: 0, lastError: null });
+      assert.deepEqual(f.doorStatus().streaming, ['c9']);
       // A door call carries the caller (kind included) and is not counted against the per-client cap.
       const r = await f.callDoor('relay.share', {}, { id: 'c9', via: 'relay', clientName: 'Laptop', device: 'Laptop', local: false, deviceId: 'd_0123456789ABCDEFGHJKMNPQRS', deviceKind: 'computer' });
       assert.equal(r.m, 'relay.share');
@@ -884,16 +915,103 @@ describe('services forwarder: a door host (M6)', () => {
     }
   });
 
-  test('config.json nodeFallback ["relay"]: the engine keeps the relay (delegate [], its own sync.net)', async () => {
+  test('config.json nodeFallback ["relay"]: the engine keeps the relay (delegate ["helper"], its own sync.net)', async () => {
     const { host, f, seen, pipe, secret } = await doorPair({ fallback: ['relay'] });
+    try {
+      f.start({ pipe, secret });
+      assert.deepEqual(await f.whenDecided(5000), ['helper']);
+      assert.deepEqual(seen.delegate, [['helper']]);
+      const eng = await waitFor(() => host.ops('engine')[0], 5000, 'engine op');
+      assert.deepEqual(eng.delegate, ['helper']);
+      await waitFor(() => host.ops('sync.net')[0], 5000, 'sync.net');
+      assert.equal(host.ops('relay.tags').length, 0);
+    } finally {
+      f.dispose();
+      await host.kill();
+    }
+  });
+
+  test('config.json nodeFallback ["relay","helper"]: nothing is delegated', async () => {
+    const { host, f, seen, pipe, secret } = await doorPair({ fallback: ['relay', 'helper'] });
     try {
       f.start({ pipe, secret });
       assert.deepEqual(await f.whenDecided(5000), []);
       assert.deepEqual(seen.delegate, [[]]);
       const eng = await waitFor(() => host.ops('engine')[0], 5000, 'engine op');
       assert.deepEqual(eng.delegate, []);
-      await waitFor(() => host.ops('sync.net')[0], 5000, 'sync.net');
-      assert.equal(host.ops('relay.tags').length, 0);
+    } finally {
+      f.dispose();
+      await host.kill();
+    }
+  });
+
+  test('{t:"bin"} → a binary message to the "to" sockets only, after the meta event that precedes it', async () => {
+    const { host, f, pipe, secret, registry } = await doorPair();
+    const a = fakeSocket('c1');
+    const b = fakeSocket('c2');
+    registry.add(a);
+    registry.add(b);
+    try {
+      f.start({ pipe, secret });
+      await f.whenDecided(5000);
+      const frame = Buffer.from([0x01, 0, 0, 0, 7, 0xff, 0xff, 0xff, 0xd8, 0xff, 0xd9]);
+      host.send({ t: 'evt', ev: 'screen.meta', p: { seq: 7, monitor: -1, width: 2, height: 2, cursor: null }, to: ['c1'] });
+      host.send({ t: 'bin', to: ['c1'], b64: frame.toString('base64') });
+      await waitFor(() => a.got.length === 2, 5000, 'the meta and the frame');
+      assert.equal(a.got[0].kind, 'text');
+      assert.equal(a.got[0].msg.ev, 'screen.meta');
+      assert.equal(a.got[1].kind, 'bin');
+      assert.deepEqual(a.got[1].buf, frame);
+      // Malformed lines are ignored; a frame for both reaches both.
+      host.send({ t: 'bin', b64: frame.toString('base64') });
+      host.send({ t: 'bin', to: ['c1'], b64: 5 });
+      host.send({ t: 'bin', to: [], b64: frame.toString('base64') });
+      host.send({ t: 'bin', to: ['c1', 'c2', 'nobody'], b64: frame.toString('base64') });
+      await waitFor(() => b.got.length === 1, 5000, 'the frame for both');
+      await delay(100);
+      assert.equal(a.got.length, 3);
+      assert.deepEqual(b.got[0].buf, frame);
+      assert.equal(host.ops('client.buffered').length, 0, 'never backed up: no report');
+    } finally {
+      f.dispose();
+      await host.kill();
+    }
+  });
+
+  test('client.buffered: only the edges, high after a frame crossed 4 MiB, low once it drains; none after a close', async () => {
+    const { host, f, pipe, secret, registry } = await doorPair();
+    const a = fakeSocket('c1');
+    registry.add(a);
+    const bin = { t: 'bin', to: ['c1'], b64: Buffer.from([1, 0, 0, 0, 1, 0, 0, 0xff, 0xd8]).toString('base64') };
+    try {
+      f.start({ pipe, secret });
+      await f.whenDecided(5000);
+      a.buffered = DOOR_BUFFERED_HIGH; // not above: not backed up
+      host.send(bin);
+      await waitFor(() => a.got.length === 1, 5000, 'frame 1');
+      await delay(150);
+      assert.equal(host.ops('client.buffered').length, 0);
+      a.buffered = DOOR_BUFFERED_HIGH + 1;
+      host.send(bin);
+      host.send(bin);
+      await waitFor(() => host.ops('client.buffered').length === 1, 5000, 'the high edge');
+      assert.deepEqual(host.ops('client.buffered')[0], { op: 'client.buffered', client: { id: 'c1' }, high: true });
+      await delay(200);
+      assert.equal(host.ops('client.buffered').length, 1, 'one report per edge');
+      a.buffered = 1024;
+      await waitFor(() => host.ops('client.buffered').length === 2, 5000, 'the low edge');
+      assert.deepEqual(host.ops('client.buffered')[1], { op: 'client.buffered', client: { id: 'c1' }, high: false });
+      // Backed up again, then the socket closes: client.closed, and no low edge for a closed socket.
+      a.buffered = 8 * 1024 * 1024;
+      host.send(bin);
+      await waitFor(() => host.ops('client.buffered').length === 3, 5000, 'high again');
+      a.open = false;
+      registry.delete(a);
+      f.onClientClose(a);
+      await waitFor(() => host.ops('client.closed').some((x) => x.client.id === 'c1'), 5000, 'client.closed');
+      a.buffered = 0;
+      await delay(200);
+      assert.equal(host.ops('client.buffered').length, 3);
     } finally {
       f.dispose();
       await host.kill();
@@ -924,5 +1042,112 @@ describe('services forwarder: a door host (M6)', () => {
     assert.equal(doorTimeoutFor('door.clipFormats', {}), 70_000);
     assert.equal(doorTimeoutFor('input.text', { text: 'abcd' }), 60_020);
     assert.equal(doorTimeoutFor(42, {}), 30_000);
+  });
+});
+
+describe('the helper part (M6b, createDoorHelperPart)', () => {
+  /** A forwarder stand-in: records callDoor, says what the door's t:"door" line and the host said. */
+  function fakeSvc({ hostPid = 7001, pty = { mode: 'ptyd', pid: 7002 }, door = null } = {}) {
+    const calls = [];
+    return {
+      calls,
+      door,
+      callDoor: async (m, p, client) => {
+        calls.push({ m, p, client });
+        return { door: m };
+      },
+      doorStatus() {
+        return this.door;
+      },
+      hostPid: () => hostPid,
+      ptyInfo: () => pty,
+    };
+  }
+  /** A local set like system.js / screen.js: answers {local: m}. */
+  function localSet(names) {
+    const seen = [];
+    const closed = [];
+    return {
+      seen,
+      closed,
+      methods: Object.fromEntries(names.map((m) => [m, async (p, client) => {
+        seen.push({ m, p, client });
+        return { local: m };
+      }])),
+      onClientClose(client) {
+        closed.push(client);
+      },
+      monitorStatus: () => ({ screen: { streams: 3 } }),
+      describeClient: (client) => ({ streaming: client?.id === 'c1' }),
+    };
+  }
+
+  test('lists every helper method; waits for the decision; then local or the door', async () => {
+    const svc = fakeSvc();
+    const sys = localSet(['sys.info', 'proc.kill']);
+    const scr = localSet(['screen.start', 'input.mouse']);
+    let delegated = false;
+    let settle;
+    const decided = new Promise((r) => (settle = r));
+    const part = createDoorHelperPart({ svc, sets: [sys, null, scr], decided: () => decided, delegated: () => delegated });
+    assert.deepEqual(Object.keys(part.methods).sort(), [...DOOR_HELPER_METHODS].sort());
+    for (const m of ['sys.info', 'proc.list', 'proc.kill', 'power', 'clip.get', 'clip.set', 'sys.open', 'screen.monitors', 'screen.start', 'screen.ack', 'screen.stop', 'screen.snapshot', 'input.mouse', 'input.key', 'input.keyraw', 'input.releaseAll', 'input.text']) {
+      assert.ok(DOOR_HELPER_METHODS.includes(m), m);
+    }
+    const client = { id: 'c1' };
+    let answered = false;
+    const pending = part.methods['sys.info']({}, client).then((r) => {
+      answered = true;
+      return r;
+    });
+    await delay(50);
+    assert.equal(answered, false, 'no answer before the delegation is decided');
+    settle();
+    assert.deepEqual(await pending, { local: 'sys.info' });
+    assert.deepEqual(await part.methods['input.mouse']({ x: 1 }, client), { local: 'input.mouse' });
+    await assert.rejects(part.methods['proc.list']({}, client), { message: 'unknown method: proc.list' });
+    delegated = true;
+    assert.deepEqual(await part.methods['proc.list']({ limit: 5 }, client), { door: 'proc.list' });
+    assert.deepEqual(svc.calls, [{ m: 'proc.list', p: { limit: 5 }, client }]);
+    assert.equal(sys.seen.length, 1, 'the local sets are not called while delegated');
+  });
+
+  test('proc.kill while this engine runs the helper: the host and ptyd pids are refused, the rest goes to system.js', async () => {
+    const svc = fakeSvc();
+    const sys = localSet(['proc.kill']);
+    const part = createDoorHelperPart({ svc, sets: [sys], delegated: () => false });
+    const kill = (p) => part.methods['proc.kill'](p, null);
+    await assert.rejects(kill({ pid: 7001 }), { message: 'refusing to kill the TermPocket agent' });
+    await assert.rejects(kill({ pid: 7002, force: true }), { message: 'refusing to kill the TermPocket terminal host' });
+    // Invalid params and pid ≤ 4 are system.js's to answer (its messages, its order).
+    for (const p of [{ pid: 7001, force: 'x' }, { pid: 3 }, { pid: '7001' }, { pid: 99 }]) assert.deepEqual(await kill(p), { local: 'proc.kill' });
+    assert.equal(sys.seen.length, 4);
+    // A terminal host that is not ptyd is not refused here.
+    const other = createDoorHelperPart({ svc: fakeSvc({ pty: { mode: 'none', pid: 7002 } }), sets: [sys], delegated: () => false });
+    assert.deepEqual(await other.methods['proc.kill']({ pid: 7002 }, null), { local: 'proc.kill' });
+    // Delegated: the door applies the rules itself.
+    const door = fakeSvc();
+    const dpart = createDoorHelperPart({ svc: door, sets: [sys], delegated: () => true });
+    assert.deepEqual(await dpart.methods['proc.kill']({ pid: 7001 }, null), { door: 'proc.kill' });
+  });
+
+  test('status: the door cache while delegated (screen, streaming), else the local sets; onClientClose only locally', async () => {
+    const svc = fakeSvc({ door: { screen: { streams: 2 }, streaming: ['c7'] } });
+    const scr = localSet(['screen.start']);
+    let delegated = false;
+    const part = createDoorHelperPart({ svc, sets: [scr], delegated: () => delegated });
+    assert.deepEqual(part.monitorStatus(), { screen: { streams: 3 } });
+    assert.deepEqual(part.describeClient({ id: 'c1' }), { streaming: true });
+    await part.onClientClose({ id: 'c1' });
+    assert.equal(scr.closed.length, 1);
+    delegated = true;
+    assert.deepEqual(part.monitorStatus(), { screen: { streams: 2 } });
+    assert.deepEqual(part.describeClient({ id: 'c7' }), { streaming: true });
+    assert.deepEqual(part.describeClient({ id: 'c1' }), { streaming: false });
+    await part.onClientClose({ id: 'c7' });
+    assert.equal(scr.closed.length, 1, 'the door hears of it through client.closed');
+    svc.door = null;
+    assert.deepEqual(part.monitorStatus(), { screen: { streams: 0 } });
+    assert.deepEqual(part.describeClient({ id: 'c7' }), { streaming: false });
   });
 });

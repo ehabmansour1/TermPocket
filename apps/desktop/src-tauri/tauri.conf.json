@@ -32,7 +32,8 @@
     ],
     "resources": {
       "../resources/engine/": "engine/",
-      "../resources/ptyd/": "ptyd/"
+      "../resources/ptyd/": "ptyd/",
+      "../resources/helper/": "helper/"
     },
     "windows": {
       "nsis": {

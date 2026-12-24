@@ -1,18 +1,25 @@
-//! The door (m67 §2.3, §2.6, §4.4): its runtime, the API the host calls, task supervision, and
-//! the M6 orchestration of the relay part (relay client, sync transport, relay admin) on behalf
-//! of the Node engine that delegated it over the door pipe (doorpipe.rs).
+//! The door (m67 §2.3, §2.6, §4.4, §5): its runtime, the API the host calls, task supervision,
+//! and the M6 orchestration of the parts it runs on behalf of the Node engine that delegated
+//! them over the door pipe (doorpipe.rs): `relay` (relay client, sync transport, relay admin)
+//! and `helper` (the windows helper and the system, screen and input methods, M6b).
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::helper::{DryRun, Helper};
+use crate::input::{self, Client, Input};
 use crate::jsonfile::{self, OValue};
 use crate::lines;
 use crate::log::Log;
@@ -20,7 +27,9 @@ use crate::relay::{RelayClient, RelayEnv, RelayOpen, RelaySink, Timings};
 use crate::relayadmin::{self, FirstState, RelayHost};
 use crate::relaycfg::{self, RelayCfg};
 use crate::relaysplice;
+use crate::screen::{self, Screen};
 use crate::syncnet::SyncNet;
+use crate::system::{self, PidsFn, System};
 use crate::tls::{self, WsClient};
 use crate::util::{lock, panic_message};
 
@@ -69,6 +78,10 @@ pub struct Knobs {
     pub relay_retry_ms: Option<u64>,
     /// `--test-sync-retry-ms N`.
     pub sync_retry_ms: Option<u64>,
+    /// `--fake-helper`: the helper is this binary's scripted fake (`--as-fake-helper`).
+    pub fake_helper: bool,
+    /// `--test-helper-start-delay-ms N`: the fake helper (implied) answers its handshake this late.
+    pub helper_start_delay_ms: Option<u64>,
 }
 
 /// A door method's error: `{e, code?, data?}` on the wire (`code` only when `^E_[A-Z_]+$`).
@@ -80,25 +93,22 @@ pub(crate) struct DoorError {
 }
 
 pub(crate) type Reply = Result<Value, DoorError>;
+/// A door call under way (its order among one client's input calls is already reserved).
+pub(crate) type ReplyFuture = Pin<Box<dyn Future<Output = Reply> + Send + 'static>>;
 
 /// Who calls (the `client` Node forwards with a call, §4.7).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Caller {
-    #[allow(dead_code)] // WP3 (screen/input per client)
     pub client: String,
-    #[allow(dead_code)] // WP3, M7
+    #[allow(dead_code)] // M7
     pub via: String,
-    #[allow(dead_code)] // WP3, M7
+    #[allow(dead_code)] // M7
     pub name: String,
     pub device: String,
     pub local: bool,
     pub device_id: String,
     pub kind: String,
 }
-
-/// A door line to every Node link (M6).
-#[allow(dead_code)] // WP3 (helper lines)
-pub(crate) type LineOut = Arc<dyn Fn(&Value) + Send + Sync>;
 
 /// The forwarded `client` object as a [`Caller`] (svcClient.js `clientInfo`).
 pub(crate) fn caller_from(client: &Value) -> Caller {
@@ -182,6 +192,13 @@ where
     })
 }
 
+/// `config.json` as JSON (null when missing or invalid).
+fn read_config(config_dir: &Path) -> Value {
+    let read = jsonfile::read(&config_dir.join("config.json"));
+    let doc = read.ok().flatten();
+    doc.map_or(Value::Null, |d| jsonfile::to_value(&d))
+}
+
 /// The strings of a JSON array (anything else: none).
 fn strings(v: Option<&Value>) -> Vec<String> {
     let Some(items) = v.and_then(Value::as_array) else {
@@ -206,10 +223,16 @@ fn node_fallback(config_dir: &Path) -> Vec<String> {
     }
 }
 
-/// The parts this door offers (`ready.door`): M6a has `relay` only.
+/// A helper-part method (`sys.* proc.* power clip.* screen.* input.*`, `door.clipFormats`).
+pub(crate) fn is_helper_method(m: &str) -> bool {
+    let lists = [system::METHODS, screen::METHODS, input::METHODS];
+    lists.iter().any(|list| list.contains(&m))
+}
+
+/// The parts this door offers (`ready.door`), minus those `nodeFallback` keeps in Node.
 fn offer(config_dir: &Path) -> Vec<String> {
     let fallback = node_fallback(config_dir);
-    ["relay"]
+    ["relay", "helper"]
         .iter()
         .filter(|p| !fallback.iter().any(|f| f == *p))
         .map(|p| (*p).to_string())
@@ -222,6 +245,110 @@ struct NodeEntry {
     out: mpsc::UnboundedSender<String>,
     /// It delegated `relay` (its last `engine` op).
     relay: bool,
+    /// Its process (the `engine` op's `pid`): `proc.kill` refuses it.
+    pid: Option<u32>,
+}
+
+/// The helper part (M6b): the windows helper and the methods it serves. Built with the door;
+/// the helper process starts with the first call that needs it.
+pub(crate) struct HelperPart {
+    pub(crate) helper: Arc<Helper>,
+    pub(crate) input: Arc<Input>,
+    pub(crate) screen: Arc<Screen>,
+    pub(crate) system: System,
+}
+
+/// What the helper part is built from.
+struct HelperSetup {
+    helper_dir: Option<PathBuf>,
+    demo_dir: Option<PathBuf>,
+    screen: screen::Settings,
+    host_pid: u32,
+    fake: Option<crate::helper::Launch>,
+}
+
+impl HelperPart {
+    /// Inside the door runtime (the screen starts its sending task).
+    fn new(
+        core: &Weak<Core>,
+        services: &tp_services::Services,
+        setup: HelperSetup,
+        log: &Log,
+    ) -> HelperPart {
+        let helper = match setup.fake {
+            Some(launch) => fake_helper(launch, log),
+            None => Helper::new(setup.helper_dir, setup.demo_dir, log.clone()),
+        };
+        let dry = Arc::new(DryRun::new(log));
+        let input = Input::new(Arc::clone(&helper), Arc::clone(&dry), log);
+        let weak = core.clone();
+        let sink = move |c: &Client, meta: &Value, frame: Option<&[u8]>| {
+            let core = weak.upgrade();
+            core.is_some_and(|core| core.send_to_client(c, meta, frame))
+        };
+        let sink: screen::FrameSink = Arc::new(sink);
+        let weak = core.clone();
+        let backed_up = move |c: &Client| weak.upgrade().is_some_and(|core| core.is_backed_up(c));
+        let backed_up: screen::BackedUp = Arc::new(backed_up);
+        let (h, i) = (Arc::clone(&helper), Arc::clone(&input));
+        let screen = Screen::new(h, i, log, setup.screen, sink, backed_up);
+        let weak = core.clone();
+        let host_pid = setup.host_pid;
+        let agent_pids: PidsFn = Arc::new(move || {
+            let mut pids = vec![host_pid];
+            if let Some(core) = weak.upgrade() {
+                pids.extend(core.engine_pids());
+            }
+            pids
+        });
+        let services = services.clone();
+        let terminal_pids: PidsFn = Arc::new(move || services.ptyd_pids());
+        let system = System::new(Arc::clone(&helper), dry, log, agent_pids, terminal_pids);
+        HelperPart {
+            helper,
+            input,
+            screen,
+            system,
+        }
+    }
+
+    /// Stops the streams, releases what clients hold, then ends the helper (bounded).
+    async fn dispose(&self) {
+        self.screen.dispose();
+        self.input.dispose().await;
+        self.helper.dispose().await;
+    }
+}
+
+#[cfg(feature = "test-knobs")]
+fn fake_helper(launch: crate::helper::Launch, log: &Log) -> Arc<Helper> {
+    Helper::with_launch(launch, log.clone())
+}
+
+#[cfg(not(feature = "test-knobs"))]
+fn fake_helper(_launch: crate::helper::Launch, log: &Log) -> Arc<Helper> {
+    Helper::new(None, None, log.clone())
+}
+
+/// `--fake-helper`, or `--test-helper-start-delay-ms N`, which implies it (conformance 86 #13
+/// gives only the delay): this binary again, as
+/// `--as-fake-helper [--test-helper-start-delay-ms N]`.
+#[cfg(feature = "test-knobs")]
+fn fake_launch(knobs: &Knobs) -> Option<crate::helper::Launch> {
+    if !knobs.fake_helper && knobs.helper_start_delay_ms.is_none() {
+        return None;
+    }
+    let program = std::env::current_exe().ok()?;
+    let mut args = vec![std::ffi::OsString::from("--as-fake-helper")];
+    if let Some(ms) = knobs.helper_start_delay_ms {
+        args.push("--test-helper-start-delay-ms".into());
+        args.push(ms.to_string().into());
+    }
+    Some(crate::helper::Launch {
+        program,
+        args,
+        envs: Vec::new(),
+    })
 }
 
 /// The relay part (§4.4).
@@ -285,6 +412,10 @@ pub(crate) struct Core {
     /// The sync transport's last reported state (`sync.net` `state`).
     sync_state: Mutex<String>,
     relay: Mutex<RelayPart>,
+    /// The helper part (M6b).
+    pub(crate) parts: HelperPart,
+    /// The clients whose last `client.buffered` said `high`.
+    buffered: Mutex<HashSet<Client>>,
 }
 
 impl Core {
@@ -319,8 +450,31 @@ impl Core {
         self.broadcast(line);
     }
 
-    fn send_door_line(&self) {
-        self.broadcast(&lines::door_line(self.relay_status()));
+    /// The `door` line of a Node link (its own clients in `streaming`).
+    fn door_line_for(&self, link: u64) -> Value {
+        let mut door = lines::door_line(self.relay_status());
+        if self.offers("helper") {
+            door["helper"] = self.parts.helper.status();
+        }
+        door["screen"] = self.parts.screen.status()["screen"].clone();
+        door["streaming"] = Value::from(self.parts.screen.streaming(link));
+        door
+    }
+
+    /// The `door` line to every Node link.
+    pub(crate) fn send_door_line(&self) {
+        let outs: Vec<_> = lock(&self.links)
+            .iter()
+            .map(|l| (l.id, l.out.clone()))
+            .collect();
+        for (id, out) in outs {
+            let _ = out.send(lines::to_line(&self.door_line_for(id)));
+        }
+    }
+
+    /// This door offers `part` (`ready.door`).
+    pub(crate) fn offers(&self, part: &str) -> bool {
+        self.offer.iter().any(|p| p == part)
     }
 
     /// `/status.relay`: the client's status, the stub of an invalid relay.json, or `None`.
@@ -340,12 +494,13 @@ impl Core {
     /// A new Node link (after its `ready`): it gets the `door` line now.
     pub(crate) fn add_link(&self, out: mpsc::UnboundedSender<String>) -> u64 {
         let id = self.next_link.fetch_add(1, Ordering::SeqCst) + 1;
-        let door = lines::door_line(self.relay_status());
+        let door = self.door_line_for(id);
         let _ = out.send(lines::to_line(&door));
         let entry = NodeEntry {
             id,
             out,
             relay: false,
+            pid: None,
         };
         lock(&self.links).push(entry);
         id
@@ -357,6 +512,70 @@ impl Core {
         if owner {
             self.owner_lost();
         }
+        // Its clients are gone with it: their streams stop and what they hold is released.
+        lock(&self.buffered).retain(|c| c.link != id);
+        self.parts.screen.forget_link(id);
+    }
+
+    /// The engines' pids (`proc.kill` refuses them).
+    fn engine_pids(&self) -> Vec<u32> {
+        lock(&self.links).iter().filter_map(|l| l.pid).collect()
+    }
+
+    /// `client.closed` of a Node link: its stream stops, its queued input is dropped and what
+    /// it holds is released (the line is forwarded to the services too).
+    pub(crate) fn on_client_closed(&self, link: u64, id: &str) {
+        let client = Client {
+            link,
+            id: id.to_string(),
+        };
+        lock(&self.buffered).remove(&client);
+        self.parts.screen.on_client_closed(&client);
+    }
+
+    /// `{"op":"client.buffered","client":{"id"},"high":bool}` (§5.5).
+    pub(crate) fn on_client_buffered(&self, link: u64, msg: &Value) {
+        let id = msg.pointer("/client/id").and_then(Value::as_str);
+        let Some(id) = id.filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let client = Client {
+            link,
+            id: id.to_string(),
+        };
+        let high = msg.get("high") == Some(&Value::Bool(true));
+        let mut buffered = lock(&self.buffered);
+        if high {
+            buffered.insert(client);
+        } else {
+            buffered.remove(&client);
+        }
+    }
+
+    fn is_backed_up(&self, client: &Client) -> bool {
+        lock(&self.buffered).contains(client)
+    }
+
+    /// A `screen.meta` event and, when given, its binary frame right after it, to one client
+    /// (false: its Node link is gone).
+    fn send_to_client(&self, client: &Client, meta: &Value, frame: Option<&[u8]>) -> bool {
+        let out = lock(&self.links)
+            .iter()
+            .find(|l| l.id == client.link)
+            .map(|l| l.out.clone());
+        let Some(out) = out else {
+            return false;
+        };
+        let to = [client.id.as_str()];
+        let evt = json!({"t": "evt", "ev": "screen.meta", "p": meta, "to": to});
+        if out.send(lines::to_line(&evt)).is_err() {
+            return false;
+        }
+        let Some(frame) = frame else {
+            return true;
+        };
+        let bin = json!({"t": "bin", "to": to, "b64": STANDARD.encode(frame)});
+        out.send(lines::to_line(&bin)).is_ok()
     }
 
     pub(crate) fn link_delegates_relay(&self, id: u64) -> bool {
@@ -385,10 +604,16 @@ impl Core {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let pid = msg
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|p| *p > 0);
         {
             let mut links = lock(&self.links);
             if let Some(l) = links.iter_mut().find(|l| l.id == id) {
                 l.relay = delegated;
+                l.pid = pid;
             }
         }
         if delegated {
@@ -753,6 +978,40 @@ impl Core {
 
     // ---- door calls ----------------------------------------------------------------------
 
+    /// A door call of Node link `link`, started now: the helper part's methods take their
+    /// place in the caller's input queue (and stops and acks act) before this returns; the
+    /// rest run in the future.
+    pub(crate) fn dispatch(
+        self: &Arc<Self>,
+        link: u64,
+        m: &str,
+        p: Value,
+        c: Caller,
+    ) -> ReplyFuture {
+        let client = (!c.client.is_empty()).then(|| Client {
+            link,
+            id: c.client.clone(),
+        });
+        let parts = &self.parts;
+        if input::METHODS.contains(&m) {
+            let fut = parts.input.dispatch(m, p, client);
+            return fut.unwrap_or_else(|| input::ready(Err(unknown(m))));
+        }
+        if screen::METHODS.contains(&m) {
+            let fut = parts.screen.dispatch(m, p, client);
+            return fut.unwrap_or_else(|| input::ready(Err(unknown(m))));
+        }
+        let core = Arc::clone(self);
+        let m = m.to_string();
+        if system::METHODS.contains(&m.as_str()) {
+            return Box::pin(async move {
+                let reply = core.parts.system.call(&m, p).await;
+                reply.unwrap_or_else(|| Err(unknown(&m)))
+            });
+        }
+        Box::pin(async move { core.door_call(&m, p, &c).await })
+    }
+
     /// `relay.*`, `syncnet.*` and `door.*` calls of a Node link.
     pub(crate) async fn door_call(self: &Arc<Self>, m: &str, p: Value, c: &Caller) -> Reply {
         if m.starts_with("relay.") {
@@ -775,7 +1034,8 @@ impl Core {
         Err(unknown(m))
     }
 
-    /// The stop sequence on the door runtime: relay client, sync transport, links.
+    /// The stop sequence on the door runtime: relay client and the helper part side by side
+    /// (each bounded), the sync transport, links.
     async fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         let client = {
@@ -784,9 +1044,12 @@ impl Core {
             r.owner = None;
             r.client.take()
         };
-        if let Some(client) = client {
-            client.stop().await;
-        }
+        let relay = async {
+            if let Some(client) = client {
+                client.stop().await;
+            }
+        };
+        tokio::join!(relay, self.parts.dispose());
         self.stop_sync();
         lock(&self.links).clear();
         *lock(&self.door_link) = None;
@@ -877,12 +1140,19 @@ pub fn start(cfg: DoorConfig) -> Result<Door, String> {
     #[cfg(not(feature = "test-knobs"))]
     let (extra_root, retry_ms, sync_retry_ms): (Option<PathBuf>, Option<u64>, Option<u64>) =
         (None, None, None);
+    #[cfg(feature = "test-knobs")]
+    let fake = fake_launch(&knobs);
+    #[cfg(not(feature = "test-knobs"))]
+    let fake = None;
     let DoorConfig {
         config_dir,
         services,
         mode,
+        helper_dir,
+        demo_dir,
         on_line,
         log,
+        host_pid,
         ..
     } = cfg;
     let pipe = match mode {
@@ -929,31 +1199,57 @@ pub fn start(cfg: DoorConfig) -> Result<Door, String> {
         }
     };
     let offer = offer(&config_dir);
-    let core = Arc::new_cyclic(|me| Core {
-        me: me.clone(),
-        config_dir,
-        services,
-        log: log.clone(),
-        secret,
-        offer,
-        on_line,
-        tls: tls_cfg,
-        timings,
-        sync_retry_ms,
-        next_link: AtomicU64::new(0),
-        stopping: AtomicBool::new(false),
-        links: Mutex::new(Vec::new()),
-        door_link: Mutex::new(Some(door_link.sender())),
-        sync: Mutex::new(None),
-        sync_state: Mutex::new(String::new()),
-        relay: Mutex::new(RelayPart::new()),
-    });
+    let setup = HelperSetup {
+        helper_dir,
+        demo_dir,
+        screen: screen::screen_defaults(&read_config(&config_dir)),
+        host_pid,
+        fake,
+    };
+    let door_sender = door_link.sender();
+    let core = {
+        // The helper part starts tasks.
+        let _entered = rt.enter();
+        Arc::new_cyclic(|me| {
+            let parts = HelperPart::new(me, &services, setup, &log);
+            Core {
+                me: me.clone(),
+                config_dir,
+                services,
+                log: log.clone(),
+                secret,
+                offer,
+                on_line,
+                tls: tls_cfg,
+                timings,
+                sync_retry_ms,
+                next_link: AtomicU64::new(0),
+                stopping: AtomicBool::new(false),
+                links: Mutex::new(Vec::new()),
+                door_link: Mutex::new(Some(door_sender)),
+                sync: Mutex::new(None),
+                sync_state: Mutex::new(String::new()),
+                relay: Mutex::new(RelayPart::new()),
+                parts,
+                buffered: Mutex::new(HashSet::new()),
+            }
+        })
+    };
     let weak = Arc::downgrade(&core);
     log.set_tap(Some(Arc::new(move |entry: &Value| {
         if let Some(core) = weak.upgrade() {
             core.broadcast(&lines::log_line(entry));
         }
     })));
+    // A helper start, crash or failure and a stream start or stop re-send the `door` line.
+    let weak = Arc::downgrade(&core);
+    let hook: crate::helper::Hook = Arc::new(move || {
+        if let Some(core) = weak.upgrade() {
+            core.send_door_line();
+        }
+    });
+    core.parts.helper.set_hook(Some(Arc::clone(&hook)));
+    core.parts.screen.set_hook(Some(hook));
     rt.spawn(door_link_loop(Arc::clone(&core), door_link));
     let listener = Arc::new(tokio::sync::Mutex::new(listener));
     {
@@ -989,7 +1285,8 @@ fn stop_inner(inner: &DoorInner) {
         core.shutdown().await;
         let _ = tx.send(());
     });
-    let _ = rx.recv_timeout(Duration::from_secs(3));
+    // The relay client's stop and the helper part's (releases 2 s, helper 2 s) are bounded.
+    let _ = rx.recv_timeout(Duration::from_secs(5));
     inner.core.log.set_tap(None);
     rt.shutdown_background();
     #[cfg(unix)]
@@ -1066,12 +1363,31 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tp-door-offer-{pid}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(offer(&dir), vec!["relay".to_string()]);
+        assert_eq!(offer(&dir), ["relay", "helper"]);
         std::fs::write(dir.join("config.json"), "{\"nodeFallback\":[\"relay\"]}").unwrap();
+        assert_eq!(offer(&dir), ["helper"]);
+        let both = "{\"nodeFallback\":[\"helper\",\"relay\"]}";
+        std::fs::write(dir.join("config.json"), both).unwrap();
         assert!(offer(&dir).is_empty());
         std::fs::write(dir.join("config.json"), "{\"nodeFallback\":\"relay\"}").unwrap();
-        assert_eq!(offer(&dir).len(), 1);
+        assert_eq!(offer(&dir).len(), 2);
+        let screen = "{\"screen\":{\"fps\":4}}";
+        std::fs::write(dir.join("config.json"), screen).unwrap();
+        assert_eq!(screen::screen_defaults(&read_config(&dir)).fps, 4.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_methods() {
+        for m in "sys.info proc.kill power clip.set door.clipFormats".split(' ') {
+            assert!(is_helper_method(m), "{m}");
+        }
+        for m in "screen.start screen.ack input.keyraw input.releaseAll".split(' ') {
+            assert!(is_helper_method(m), "{m}");
+        }
+        for m in "relay.set door.x pty.open sys.nope screen".split(' ') {
+            assert!(!is_helper_method(m), "{m}");
+        }
     }
 
     #[test]

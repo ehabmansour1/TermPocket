@@ -2,6 +2,7 @@
 // the real screen, and input / power always dry-run. Nothing here reads the real screen or injects input.
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -70,6 +71,27 @@ describe('demo mode', () => {
     assert.deepEqual(h.status(), { running: true, pid: null, restarts: 0, lastError: null, demo: true });
     await h.dispose();
     await assert.rejects(h.call('monitors'), /disposed/);
+  });
+
+  // The contract demo.rs reproduces (m67-spec §5.7): exact texts, the hash rule and the fixed samples.
+  test('demo helper contract: exact refusal text, hash = first 16 hex of sha1(file), fixed samples', async () => {
+    const h = createDemoHelper();
+    await assert.rejects(h.call('mouse', {}), { message: 'demo mode: "mouse" is not available (input and actions are dry-run)' });
+    await assert.rejects(h.call('grab', { monitor: 1 }), { message: 'no such monitor: 1 (have 1)' });
+    for (const img of demoImages()) {
+      const hash = crypto.createHash('sha1').update(fs.readFileSync(img.file)).digest('hex').slice(0, 16);
+      const r = await h.call('grab', { monitor: 0, maxWidth: img.width });
+      assert.deepEqual([r.width, r.height, r.hash], [img.width, img.height, hash], img.file);
+      assert.deepEqual([r.srcWidth, r.srcHeight, r.x, r.y], [1920, 1080, 0, 0]);
+    }
+    assert.deepEqual(await h.call('battery'), { percent: 84, charging: true });
+    assert.deepEqual(await h.call('ping'), { pong: true });
+    assert.deepEqual(await h.call('cursor', { monitor: 0 }), { monitor: 0, pointer: { x: 0.585, y: 0.405, visible: true } });
+    assert.deepEqual(await h.call('clipGet'), { hasText: true, text: 'npm run dev', formats: ['UnicodeText', 'Text'] });
+    const procs = await h.call('procs');
+    assert.equal(procs.length, 17);
+    assert.deepEqual(procs[0], { pid: 4120, name: 'Code', mem: Math.round(612.4 * 1024 * 1024), cpuSec: 412.6, title: 'server.ts - my-app - Visual Studio Code' });
+    await h.dispose();
   });
 
   test('demo is always dry-run; sys.info / proc.list / clip.get show sample data only', async () => {

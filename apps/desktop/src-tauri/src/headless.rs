@@ -111,7 +111,7 @@ pub fn run(raw: &[OsString]) -> i32 {
     let supervisor = Supervisor::new(setup, status_printer());
     let _ = slot.set(supervisor.clone());
     if let Some(exe) = args.ptyd.clone() {
-        start_terminals(&services, &supervisor, &paths, exe);
+        start_terminals(&services, &paths, exe);
     }
     if let Err(e) = supervisor.start() {
         door.stop();
@@ -125,30 +125,14 @@ pub fn run(raw: &[OsString]) -> i32 {
     0
 }
 
-/// `--ptyd`: tp-services finds or starts that terminal host, with the staged engine's Node host
-/// as the fallback (as the tray does).
-fn start_terminals(
-    services: &tp_services::Services,
-    supervisor: &Supervisor,
-    paths: &Paths,
-    exe: PathBuf,
-) {
-    let node_fallback = match supervisor.prepare() {
-        Ok(dir) => {
-            let script = dir.join("agent").join("src").join("ptyhost.js");
-            Some((dir.join(engine::NODE_BIN), script))
-        }
-        Err(e) => {
-            err_line(&format!("engine: {e}"));
-            None
-        }
-    };
+/// `--ptyd`: tp-services finds or starts that terminal host (as the tray does; M6b: no Node
+/// fallback host any more).
+fn start_terminals(services: &tp_services::Services, paths: &Paths, exe: PathBuf) {
     let plain_child = std::env::var_os("TERMPOCKET_PTYD_SPAWN").is_some_and(|v| v == "child");
     let cfg = tp_services::PtydConfig {
         exe: Some(exe),
         version: ANY_PTYD.to_string(),
         config_dir: paths.config_dir.clone(),
-        node_fallback,
         plain_child,
     };
     if let Err(e) = services.set_ptyd(cfg) {

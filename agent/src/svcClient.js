@@ -37,6 +37,11 @@
 // sends `sync.net` / `sync.push` (the door's transport owns tp-services' sync state), forwards `relay.*` and
 // `syncnet.*` with callDoor() (no per-client cap, its own timeouts), sends `{"op":"relay.tags"}` after every
 // `engine` op and on every change, and gets `{"t":"relay"}`, `{"t":"door"}` and `{"t":"log"}` lines back.
+// While `helper` is delegated (M6b) index.js forwards `sys.* proc.* power clip.* screen.* input.*` and
+// `door.clipFormats` with callDoor(); the door's screen frames arrive as `{"t":"bin","to":[id],"b64"}` lines
+// (each after its `screen.meta` event) and go to those sockets as binary messages, uncompressed; when a
+// socket's `bufferedAmount` then crosses 4 MiB the engine reports the edges as
+// `{"op":"client.buffered","client":{"id"},"high":true|false}` (polling every 50 ms while it is high).
 
 import crypto from 'node:crypto';
 import net from 'node:net';
@@ -91,8 +96,15 @@ const SYNC_LONG = new Set([
   'sync.upload', 'sync.apply', 'sync.undo', 'sync.export', 'sync.import', 'sync.auto',
 ]);
 
-/** Parts of the engine a door may run (M6a: the relay client and the Upload/Get transport). */
-export const DOOR_PARTS = ['relay'];
+/**
+ * Parts of the engine a door may run: `relay` (M6a: the relay client and the Upload/Get transport) and
+ * `helper` (M6b: the Windows helper with sys.* proc.* power clip.* screen.* input.*).
+ */
+export const DOOR_PARTS = ['relay', 'helper'];
+/** A socket whose `bufferedAmount` is above this is backed up (§5.5; screen.js MAX_BUFFERED_BYTES). */
+export const DOOR_BUFFERED_HIGH = 4 * 1024 * 1024;
+/** While a socket is backed up, its `bufferedAmount` is checked this often until it drains. */
+export const DOOR_BUFFERED_POLL_MS = 50;
 /** Namespaces of the door's own methods (forwarded with callDoor(), never with call()). */
 const DOOR_HELPER_NS = new Set(['sys', 'proc', 'clip', 'screen', 'input']);
 /** relay.* (except relay.set) and the default for door calls. */
@@ -114,6 +126,115 @@ export function doorTimeoutFor(m, p) {
   const dot = m.indexOf('.');
   if (dot > 0 && DOOR_HELPER_NS.has(m.slice(0, dot))) return DOOR_LONG_TIMEOUT_MS;
   return DOOR_RELAY_TIMEOUT_MS;
+}
+
+/** The methods of the door part `helper` (system.js and screen.js in this engine; PROTOCOL.md §8, §10.19). */
+export const DOOR_HELPER_METHODS = Object.freeze([
+  'sys.info', 'proc.list', 'proc.kill', 'power', 'clip.get', 'clip.set', 'sys.open',
+  'screen.monitors', 'screen.start', 'screen.ack', 'screen.stop', 'screen.snapshot',
+  'input.mouse', 'input.key', 'input.keyraw', 'input.releaseAll', 'input.text',
+]);
+
+/**
+ * The `helper` part as one handler set (index.js, managed mode): every method of DOOR_HELPER_METHODS waits
+ * until the delegation is settled, then goes to the door with `svc.callDoor()` while `helper` is delegated,
+ * else to this engine's own sets (system.js / screen.js on the lazily created winhelper). The methods are
+ * always listed, so the auth features keep `sys screen input` on every OS (D14); a method neither the door
+ * nor a local set has answers `unknown method: <m>` as before.
+ *
+ * `proc.kill` (D15), while this engine runs the helper: besides system.js's own refusals (pid ≤ 4, this
+ * engine, the helper), the services host's pid (`svc.hostPid()`) is refused as `refusing to kill the
+ * TermPocket agent` and the terminal host's pid (`svc.ptyInfo().pid`) as `refusing to kill the TermPocket
+ * terminal host`. The door applies the same rules itself.
+ *
+ * @param {object} opts
+ * @param {object} opts.svc                     the forwarder (callDoor, doorStatus, hostPid, ptyInfo)
+ * @param {Array<object|null>} [opts.sets]      this engine's helper sets (system, screen), null entries skipped
+ * @param {() => Promise<unknown>} [opts.decided]  settles once the delegation is decided
+ * @param {() => boolean} opts.delegated        is `helper` delegated now?
+ */
+export function createDoorHelperPart({ svc, sets = [], decided = () => Promise.resolve(), delegated }) {
+  const local = sets.filter(Boolean);
+  const isDelegated = () => {
+    try {
+      return !!delegated?.();
+    } catch {
+      return false;
+    }
+  };
+  const localMethod = (m) => {
+    for (const s of local) {
+      const fn = s.methods?.[m];
+      if (typeof fn === 'function') return fn;
+    }
+    return null;
+  };
+  /** D15 refusals this engine adds while it runs the helper itself (only for a valid request, as system.js orders them). */
+  const guardKill = (p) => {
+    const pid = p && typeof p === 'object' ? p.pid : undefined;
+    if (!Number.isInteger(pid) || pid <= 4) return;
+    if (p.force !== undefined && p.force !== null && typeof p.force !== 'boolean') return;
+    const hostPid = typeof svc?.hostPid === 'function' ? svc.hostPid() : null;
+    if (hostPid && pid === hostPid) throw new Error('refusing to kill the TermPocket agent');
+    const pty = typeof svc?.ptyInfo === 'function' ? svc.ptyInfo() : null;
+    if (pty && pty.mode === 'ptyd' && Number.isInteger(pty.pid) && pid === pty.pid) {
+      throw new Error('refusing to kill the TermPocket terminal host');
+    }
+  };
+  const methods = {};
+  for (const m of DOOR_HELPER_METHODS) {
+    methods[m] = async (p, client) => {
+      await decided();
+      if (isDelegated()) return svc.callDoor(m, p, client);
+      const fn = localMethod(m);
+      if (!fn) throw new Error(`unknown method: ${m}`);
+      if (m === 'proc.kill') guardKill(p);
+      return fn(p, client);
+    };
+  }
+  const door = () => (typeof svc?.doorStatus === 'function' ? svc.doorStatus() : null);
+  return {
+    methods,
+    /** The door hears of a closed socket from `client.closed` (svc's own onClientClose). */
+    onClientClose(client) {
+      if (isDelegated()) return undefined;
+      const out = [];
+      for (const s of local) {
+        if (typeof s.onClientClose === 'function') out.push(s.onClientClose(client));
+      }
+      return Promise.all(out).then(() => undefined);
+    },
+    /** /status.screen: the door's `t:"door"` line while delegated, else screen.js. */
+    monitorStatus() {
+      if (isDelegated()) {
+        const sc = door()?.screen;
+        return { screen: { streams: Number(sc?.streams) || 0 } };
+      }
+      for (const s of local) {
+        if (typeof s.monitorStatus !== 'function') continue;
+        const part = s.monitorStatus();
+        if (part && part.screen !== undefined) return { screen: part.screen };
+      }
+      return {};
+    },
+    /** /status.phones[].streaming: the ids in the door's `streaming` while delegated, else screen.js. */
+    describeClient(client) {
+      if (isDelegated()) {
+        const ids = door()?.streaming;
+        return { streaming: Array.isArray(ids) && !!client && ids.includes(client.id) };
+      }
+      let streaming = false;
+      for (const s of local) {
+        if (typeof s.describeClient !== 'function') continue;
+        const d = s.describeClient(client);
+        if (d && d.streaming) streaming = true;
+      }
+      return { streaming };
+    },
+    async dispose() {
+      for (const s of local) await s.dispose?.();
+    },
+  };
 }
 
 /** A device kind as the door expects it in `client.kind`: computer | phone | browser | "". */
@@ -267,6 +388,10 @@ export function createSvcForwarder({
   let hostFeatures = new Set();
   /** The host's terminal host as it describes it (optional), or null. */
   let hostPty = null;
+  /** The pid the host's hello names (proc.kill refuses it), or null. */
+  let hostPid = null;
+  /** client → poll timer of the sockets reported `client.buffered {high:true}` (§5.5). */
+  const backedUp = new Map();
   /** Bumped on every ready and every close: a `net.res` for an older connection is dropped. */
   let connGen = 0;
   let netSendWarned = false;
@@ -386,6 +511,7 @@ export function createSvcForwarder({
         hostFeatures = new Set();
         hostPty = null;
         doorStatus = null;
+        stopBufferedWatches();
         connGen += 1;
         for (const [, entry] of [...pending]) entry.done(noSvc());
         pending.clear();
@@ -472,6 +598,7 @@ export function createSvcForwarder({
           return false;
         }
         sn = msg.nonce;
+        hostPid = Number.isSafeInteger(msg.pid) && msg.pid > 0 ? msg.pid : null;
         stage = 'ready';
         s.write(`${JSON.stringify({ op: 'auth', proof: svcClientProof(secret, cn, sn) })}\n`);
         return false;
@@ -592,6 +719,74 @@ export function createSvcForwarder({
     });
   }
 
+  /** `bufferedAmount` of a socket (0 when it cannot say). */
+  function bufferedOf(client) {
+    try {
+      return Number(client.bufferedAmount) || 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function clientOpen(client) {
+    try {
+      return typeof client.isOpen !== 'function' || client.isOpen();
+    } catch {
+      return false;
+    }
+  }
+
+  /** Stop watching `client` (its `{high:false}` is sent only when `report` and it is still open). */
+  function stopBufferedWatch(client, report) {
+    const timer = backedUp.get(client);
+    if (timer === undefined) return;
+    clearInterval(timer);
+    backedUp.delete(client);
+    if (report) send({ op: 'client.buffered', client: { id: client.id }, high: false });
+  }
+
+  function stopBufferedWatches() {
+    for (const c of [...backedUp.keys()]) stopBufferedWatch(c, false);
+  }
+
+  /**
+   * §5.5: after a frame went to `client`, report the edge when its socket buffer crossed 4 MiB, then poll
+   * every 50 ms until it drains and report that edge. The door treats a client without reports as not backed up.
+   */
+  function checkBuffered(client) {
+    if (backedUp.has(client) || bufferedOf(client) <= DOOR_BUFFERED_HIGH) return;
+    if (!send({ op: 'client.buffered', client: { id: client.id }, high: true })) return;
+    const timer = setInterval(() => {
+      if (!clientOpen(client)) {
+        // The socket closed: the host learns that from client.closed, no low edge needed.
+        stopBufferedWatch(client, false);
+        return;
+      }
+      if (bufferedOf(client) <= DOOR_BUFFERED_HIGH) stopBufferedWatch(client, true);
+    }, DOOR_BUFFERED_POLL_MS);
+    timer.unref?.();
+    backedUp.set(client, timer);
+  }
+
+  /** `{t:"bin", to, b64}`: one binary frame (screen) for those sockets, sent uncompressed (§5.5, §10.19). */
+  function onBin(msg) {
+    if (!Array.isArray(msg.to) || typeof msg.b64 !== 'string' || !msg.b64) return;
+    const to = new Set(msg.to.filter((x) => typeof x === 'string' && x));
+    if (!to.size) return;
+    let buf = null;
+    for (const c of registry.clients()) {
+      if (!to.has(c.id) || typeof c.sendBinary !== 'function') continue;
+      buf ??= Buffer.from(msg.b64, 'base64');
+      try {
+        c.sendBinary(buf);
+      } catch (err) {
+        logger.debug(`services: a frame for ${c.id} was not sent: ${err.message}`);
+        continue;
+      }
+      checkBuffered(c);
+    }
+  }
+
   // ---- Upload/Get transport (feature sync) ---------------------------------------------------------
 
   /** `{op:"sync.net"}` from syncNet.state() (null: no transport in this engine). Never the secret or the url. */
@@ -649,6 +844,10 @@ export function createSvcForwarder({
   function onMessage(msg) {
     if (msg.t === 'relay' || msg.t === 'door' || msg.t === 'log') {
       onDoorLine(msg);
+      return false;
+    }
+    if (msg.t === 'bin') {
+      onBin(msg);
       return false;
     }
     if (msg.t === 'net') {
@@ -872,7 +1071,13 @@ export function createSvcForwarder({
 
     /** A phone socket (or a VS Code pseudo client) went away: the host drops its rooms and attachments. */
     onClientClose(client) {
+      if (client) stopBufferedWatch(client, false);
       if (client && typeof client.id === 'string' && client.id) send({ op: 'client.closed', client: { id: client.id } });
+    },
+
+    /** The pid the host's hello named (the desktop app, or tp-svc / tp-door in tests), or null. */
+    hostPid() {
+      return hostPid;
     },
 
     /** Local monitor (/status). */
@@ -893,6 +1098,7 @@ export function createSvcForwarder({
       connected = false;
       hostFeatures = new Set();
       hostPty = null;
+      stopBufferedWatches();
       connGen += 1;
       since = null;
       for (const [, entry] of [...pending]) entry.done(noSvc());

@@ -6,15 +6,16 @@ name: Desktop
 # Per OS / architecture: cargo fmt, build termpocket-ptyd (the terminal host, crates/ptyd, profile
 # release-ptyd with panic=unwind), stage it (resources/ptyd/) and smoke-test it (v1 and v2 handshakes, a
 # shell, Ctrl+C, it outlives its launcher), stage the web workbench (dist/) and the bundled engine
-# (resources/engine/: node, agent + production node_modules, web/), an engine smoke test (the engine has
-# no terminals of its own since M5: pty.list is [] and pty.create fails with E_NOSVC without the app's
-# services) with the node-pty gate of the Node fallback terminal host (agent/src/ptyhost.js), clippy
+# (resources/engine/: node, agent + production node_modules, web/) with the windows helper (resources/helper/:
+# winhelper.ps1 + winhelper.cs on Windows, a README.txt on macOS; the app's door runs it, M6b), an engine smoke
+# test (the engine has no terminals of its own since M5: pty.list is [] and pty.create fails with E_NOSVC
+# without the app's services; since M6b no node-pty and no Node terminal host are staged, m5 D3), clippy
 # -D warnings, the Rust unit tests, then the installer as an artifact:
 #   Windows x64     NSIS installer (unsigned)
 #   macOS arm64     disk image (ad-hoc signed), cross-built on the Intel runner (see below)
 #   macOS x64       disk image (ad-hoc signed; Intel runner, allowed to fail)
-# One disk image per architecture: the bundled node binary and the node-pty prebuild are per-arch,
-# so there is no universal build while Node is bundled (until M7).
+# One disk image per architecture: the bundled node binary is per-arch, so there is no universal build
+# while Node is bundled (until M7).
 #
 # No step builds the whole workspace with --release (no `cargo build --release --workspace`, no
 # `cargo test --release`): termpocket-ptyd has a compile_error! guard against the release profile (it
@@ -43,15 +44,20 @@ name: Desktop
 #
 # TLS guard (M6a): the door's HTTPS/WSS stack is rustls with ring; `cargo tree -i aws-lc-sys` and
 # `-i openssl-sys` must find nothing. Host smoke (M6a, review RC7): after `tauri build` on Windows x64 and
-# macOS x64, smoke-engine.mjs --host runs the built app's `engine` subcommand against a stand-in relay.
+# macOS x64, smoke-engine.mjs --host runs the built app's `engine` subcommand against a stand-in relay (M6b:
+# and `sys.info` through the door's helper part: battery and monitors on Windows, battery null on macOS).
+#
+# agent-lock (m67-spec §9.1): nobody regenerates agent/package-lock.json locally. Each conformance cell runs
+# `npm install --package-lock-only` in agent/ before `npm ci` (a warning when it changed anything), and the
+# Windows svc cell uploads the result as the `agent-lock` artifact, to commit as is.
 #
 # cargo fmt is a gate and nobody on this project has a local Rust toolchain: when it fails, the Windows
 # job also uploads the diff `cargo fmt --all` would apply (artifact cargo-fmt-diff), to apply as is.
 #
 # Apple Silicon: GitHub's arm64 macOS runners (macos-latest) sat queued for hours or were cancelled
 # for capacity on this repo, so the arm64 app is cross-built on macos-15-intel: rustc targets
-# aarch64-apple-darwin, and stage-resources downloads the arm64 Node and node-pty prebuild and checks
-# their Mach-O headers. Nothing arm64 can run there, so that job skips the engine smoke test and the
+# aarch64-apple-darwin, and stage-resources downloads the arm64 Node and checks its Mach-O header and
+# signature. Nothing arm64 can run there, so that job skips the engine smoke test and the
 # Rust tests (the x64 job runs them on the same code). Back to a native runner once they schedule.
 #
 # Updates (tauri-plugin-updater, apps/desktop/src-tauri/src/updater.rs): when the repository secret
@@ -226,7 +232,8 @@ jobs:
           done
 
       # tauri-build / generate_context! check the icons, the frontend (dist/) and the bundle resources
-      # (resources/engine/) at compile time, so all three exist before clippy, the tests and the build.
+      # (resources/engine/, ptyd/, helper/) at compile time, so all of them exist before clippy, the tests and
+      # the build.
       - name: Generate icons
         working-directory: apps/desktop
         run: npm run icons
@@ -253,20 +260,20 @@ jobs:
         timeout-minutes: 5
         run: node scripts/smoke-ptyd.mjs
 
-      - name: Stage the bundled engine into apps/desktop/resources/engine
+      # Also stages resources/helper/ (winhelper.ps1 + winhelper.cs on Windows, README.txt on macOS, D14).
+      - name: Stage the bundled engine and the windows helper into apps/desktop/resources
         working-directory: apps/desktop
         run: npm run stage:resources -- --arch ${{ matrix.arch }}
 
       # Runs the staged engine (--managed) twice with a temporary TERMPOCKET_HOME: ready line, /healthz,
       # /ws auth + machineId, no terminals without the app's services (pty.list [], pty.create E_NOSVC, no
-      # terminal host started), exit on stdin EOF and SIGTERM. The node-pty gate checks the Node fallback
-      # terminal host (bundled node + agent/src/ptyhost.js: spawn, echo, kill on its own test pipe); with
-      # --pty-gate auto a failure there is a warning on macOS (terminals then rely on termpocket-ptyd alone).
-      - name: Engine smoke test (and the node-pty gate)
+      # terminal host started), exit on stdin EOF and SIGTERM; the layout has no node-pty and no Node
+      # terminal host (M6b, m5 D3: the PTY gate of the old fallback host is gone with it).
+      - name: Engine smoke test
         if: ${{ !matrix.cross }}
         working-directory: apps/desktop
         timeout-minutes: 10
-        run: node scripts/smoke-engine.mjs --pty-gate auto
+        run: node scripts/smoke-engine.mjs
 
       # In the cross job clippy checks the arm64 target (it compiles, nothing runs); the tests are skipped.
       - name: cargo clippy
@@ -311,8 +318,9 @@ jobs:
       # M6a (review RC7): the built app's hidden `engine` subcommand (tp-services + the door + the staged Node
       # engine) with temp --home/--data and a relay.json pointing at a stand-in relay on 127.0.0.1: ready,
       # /healthz, /ws auth, exactly one /agent?m= connection without Sec-WebSocket-Extensions (the door's Rust
-      # client, not Node's), a relay line "connected", a phone through the stand-in reaches auth, exit 0 on
-      # stdin EOF and no Node left. Not on the cross job (nothing arm64 runs there).
+      # client, not Node's), a relay line "connected", a phone through the stand-in reaches auth, sys.info
+      # through the door's helper (--helper-dir resources/helper; Windows: battery + monitors, macOS: battery
+      # null and no monitors), exit 0 on stdin EOF and no Node left. Not on the cross job (nothing arm64 runs there).
       - name: Host smoke test (the engine subcommand with the door)
         if: ${{ !matrix.cross }}
         working-directory: apps/desktop
@@ -324,7 +332,7 @@ jobs:
             if [ -f "$c" ]; then exe="$c"; break; fi
           done
           [ -n "$exe" ] || { echo "::error::no TermPocket binary in target/release"; ls ../../target/release; exit 1; }
-          node scripts/smoke-engine.mjs --host "$exe" --engine resources/engine
+          node scripts/smoke-engine.mjs --host "$exe" --engine resources/engine --helper resources/helper
 
       # `TermPocket migrate --dry-run` against a fabricated legacy install (old tasks, old folder): it
       # must exit 0, write the report and change nothing.
@@ -421,6 +429,32 @@ jobs:
             relay/package-lock.json
             e2e/package-lock.json
             vscode-extension/package-lock.json
+
+      # agent-lock (m67-spec §9.1): the lock npm resolves from agent/package.json. A change is a warning here
+      # (the cell goes on with the resolved lock); the Windows svc cell uploads it below to commit as is.
+      - name: Agent lock (npm install --package-lock-only)
+        id: agentlock
+        working-directory: agent
+        shell: bash
+        run: |
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          if git diff --quiet -- package-lock.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "agent/package-lock.json is up to date"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git diff --stat -- package-lock.json
+            echo "::warning::agent/package-lock.json is not what npm resolves: commit the agent-lock artifact"
+          fi
+
+      - name: Upload agent-lock
+        if: steps.agentlock.outputs.changed == 'true' && runner.os == 'Windows' && matrix.target == 'svc'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-lock
+          path: agent/package-lock.json
+          if-no-files-found: error
+          retention-days: 30
 
       - name: npm ci - agent
         working-directory: agent

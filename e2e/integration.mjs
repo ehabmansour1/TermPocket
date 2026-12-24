@@ -24,7 +24,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
-import { shutdownPtyHost } from '../agent/src/ptyhostClient.js';
+import { shutdownPtyHost } from '../agent/test/legacy/ptyhostClient.js';
 import { parkWindowsOffscreen } from './lib/harness.mjs';
 
 // ------------------------------------------------------------------------------------------------

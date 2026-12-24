@@ -80,9 +80,9 @@ install in.
    identity.
 
 On macOS a fresh install always starts with an empty settings folder; there is nothing to move.
-Hosting terminals on a Mac depends on the node-pty build for macOS: CI checks it on every build
-(the "PTY gate" in the job summary). If that check fails for a build, that Mac build works as an
-editor and a client of your other PCs only, until terminals move to Rust in M5.
+Terminals on a Mac run in termpocket-ptyd, as on Windows. The screen, input, process, power and
+clipboard features need the Windows helper, so a Mac answers them with "the windows helper is only
+available on Windows" (`sys.info` works).
 
 ## Updates
 
@@ -284,9 +284,10 @@ apps/desktop/
     stage-web.mjs           dist/ = web/ (with web/vendor) + ui/, minus the phone app's own files
     stage-resources.mjs     resources/engine/ = Node runtime + agent + production node_modules + web/
     engine-manifest.mjs     MANIFEST.sha256 of resources/engine/ (written and checked)
-    smoke-engine.mjs        black-box test of the staged engine (CI), incl. the macOS PTY gate
+    smoke-engine.mjs        black-box test of the staged engine (CI), and of the built app's engine subcommand (--host)
   dist/                     the staged frontend (generated, git-ignored)
   resources/engine/         the bundled engine (generated, git-ignored), installed as engine/
+  resources/helper/         the windows helper (winhelper.ps1 + winhelper.cs; README.txt on macOS), installed as helper/
   src-tauri/                the Rust app (Cargo workspace member): host, engine supervisor, tray,
                             autostart, migration, windows, Tauri commands; pure logic is in the
                             library part (src/lib.rs) with unit tests
@@ -362,9 +363,9 @@ stdin EOF and on SIGTERM); `clippy -D warnings`; the Rust unit tests; `tauri bui
 `TermPocket migrate --dry-run` against a fabricated old install, which must write its report and
 change nothing.
 
-The smoke test includes the **macOS PTY gate**: it spawns a shell through node-pty with the bundled
-Node, and through the engine's `pty.create`. Its result is in each job's summary. On macOS a failure
-is a warning, not a failed build. The job also keeps the resolved `Cargo.lock` as an artifact.
+The smoke test's results are in each job's summary. Since M6b the bundle has no node-pty and no
+Node terminal host (terminals live in termpocket-ptyd only), so there is no PTY gate any more; the
+smoke test checks that neither is staged. The job also keeps the resolved `Cargo.lock` as an artifact.
 
 **Update signing.** With the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and
 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (the project's minisign key; its public half is

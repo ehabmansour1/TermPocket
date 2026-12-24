@@ -501,9 +501,12 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
     // The door's lines reach the supervisor once the host state exists (the engine, whose
     // delegation makes the door emit, starts after that).
     let supervisor_slot: Arc<OnceLock<Supervisor>> = Arc::new(OnceLock::new());
-    let door = services
-        .as_ref()
-        .and_then(|s| start_door(&paths, s, app_version.clone(), &supervisor_slot));
+    // The windows helper (winhelper.ps1 + winhelper.cs) ships in `<resources>/helper` (M6b).
+    let helper_dir = app.path().resource_dir().ok().map(|d| d.join("helper"));
+    let door = services.as_ref().and_then(|s| {
+        let version = app_version.clone();
+        start_door(&paths, s, version, helper_dir, &supervisor_slot)
+    });
     let version = match &source {
         Some(dir) => engine::bundled_version(dir, &app_version),
         None => app_version,
@@ -576,11 +579,13 @@ fn start_services(paths: &Paths, version: String) -> Option<tp_services::Service
 
 /// Starts the door (tp-door, in this process, on its own runtime) in its Proxy mode: the Node
 /// engine reaches the services through it, and it runs the relay client, the sync transport and
-/// relay admin when the engine delegates them. Its `relay` lines go to the host status.
+/// relay admin when the engine delegates them, and (M6b) the windows helper with the screen,
+/// input and system methods from `<resources>/helper`. Its `relay` lines go to the host status.
 fn start_door(
     paths: &Paths,
     services: &tp_services::Services,
     version: String,
+    helper_dir: Option<PathBuf>,
     supervisor: &Arc<OnceLock<Supervisor>>,
 ) -> Option<tp_door::Door> {
     let slot = Arc::clone(supervisor);
@@ -596,7 +601,7 @@ fn start_door(
         services: services.clone(),
         mode: tp_door::DoorMode::Proxy { pipe: None },
         web_root: None,
-        helper_dir: None,
+        helper_dir,
         demo_dir: None,
         on_line,
         log: door_logger(paths),
@@ -641,8 +646,8 @@ fn start_host(app: &AppHandle) {
 }
 
 /// Stages termpocket-ptyd and hands it to the file services, which find (or start) the terminal
-/// host, with the engine's Node host as the fallback. Before the engine starts, so its first
-/// terminal call finds the host. Without staged files a running ptyd is still used.
+/// host (M6b: no Node fallback host any more). Before the engine starts, so its first terminal
+/// call finds the host. Without staged files a running ptyd is still used.
 fn start_terminals(app: &AppHandle, host: &Host) {
     let Some(services) = &host.services else {
         return;
@@ -662,21 +667,10 @@ fn start_terminals(app: &AppHandle, host: &Host) {
         }
         None => host.log("ptyd: this build has no terminal host files"),
     }
-    let node_fallback = match host.engine.prepare() {
-        Ok(dir) => {
-            let script = dir.join("agent").join("src").join("ptyhost.js");
-            Some((dir.join(engine::NODE_BIN), script))
-        }
-        Err(e) => {
-            host.log(&format!("engine: {e}"));
-            None
-        }
-    };
     let cfg = tp_services::PtydConfig {
         exe,
         version,
         config_dir: paths.config_dir.clone(),
-        node_fallback,
         plain_child: false,
     };
     if let Err(e) = services.set_ptyd(cfg) {

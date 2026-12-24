@@ -2,8 +2,8 @@
 //   test ──/ws──► engine (ptyFacade.js) ──svc pipe──► tp-svc (pty.*) ──pipe v2──► termpocket-ptyd
 // attach shapes (raw buffer, snapshot, delta), the reply/data ordering (D21), visibility, the size owner (D18),
 // keystroke-like calls past the in-flight cap (D22), the engine's list cache while tp-svc is down, dormant
-// terminals after a crash of ptyd (auto-restore, policy "ask", pty.restore), VS Code mirrors as pseudo clients,
-// and the Node fallback host (no pty2, terminals v1).
+// terminals after a crash of ptyd (auto-restore, policy "ask", pty.restore) and VS Code mirrors as pseudo
+// clients. (The Node fallback host left the bundle in M6b, m5 D3; 71 keeps it as the v1 reference.)
 // Needs TERMPOCKET_TEST_SVC_BIN and TERMPOCKET_TEST_PTYD_BIN; every stack runs on its own temp folders.
 
 import { test, describe, before, after } from 'node:test';
@@ -14,7 +14,7 @@ import path from 'node:path';
 import { WebSocket } from 'ws';
 
 import { agentProof, extensionProof } from '../../src/server.js';
-import { closeAll, delay, IS_WIN, rpc, SKIP, SKIP_PTYD, startStack, waitFor } from './lib.mjs';
+import { closeAll, delay, IS_WIN, rpc, SKIP_PTYD, startStack, waitFor } from './lib.mjs';
 
 const SHELL = IS_WIN ? 'cmd.exe' : '/bin/sh';
 /** A command whose output differs from its echo (the echoed command line never matches the output). */
@@ -367,29 +367,5 @@ describe('73 terminals v2 (pty2)', { skip: SKIP_PTYD }, () => {
     await waitFor(async () => !(await a.call('pty.list', {})).some((x) => x.id === s.id), 10_000, 'removed');
     await w2.close();
     b = await rpc(stack.port, stack.token, { device: 'Laptop B' });
-  });
-});
-
-describe('73 the Node fallback terminal host (terminals v1)', { skip: SKIP }, () => {
-  let stack;
-  before(async () => {
-    stack = await startStack({ ptyHost: 'node' });
-  });
-  after(closeAll);
-
-  test('no pty2; create, attach, input and kill work; v2-only calls are E_UNSUPPORTED', { timeout: 120_000 }, async () => {
-    const c = await rpc(stack.port, stack.token, { device: 'Fallback' });
-    assert.ok(!c.info.features.includes('pty2'));
-    const s = await c.call('pty.create', { shell: SHELL, cols: 80, rows: 24 });
-    assert.ok(Number.isInteger(s.pid) && s.pid > 0);
-    const att = await c.call('pty.attach', { id: s.id });
-    assert.equal(typeof att.buffer, 'string');
-    await c.call('pty.input', { id: s.id, d: echoCmd('fall', 'back-ok') });
-    await waitFor(() => textOf(c, s.id).includes('fallback-ok'), 15_000, 'output through the Node host');
-    for (const m of ['pty.restore', 'pty.policy']) {
-      await assert.rejects(c.call(m, { id: s.id }), (err) => err.code === 'E_UNSUPPORTED', m);
-    }
-    await c.call('pty.kill', { id: s.id });
-    await waitFor(async () => !(await c.call('pty.list', {})).some((x) => x.id === s.id), 10_000, 'removed');
   });
 });

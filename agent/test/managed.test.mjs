@@ -22,7 +22,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 import { generateMachineId, getConfigDir, loadConfig, macConfigDir, MACHINE_ID_RE } from '../src/config.js';
 import { startRelayClient } from '../src/relayClient.js';
-import { readHostInfo } from '../src/ptyhostClient.js';
+import { readHostInfo } from './legacy/ptyhostClient.js';
 import { PROTOCOL_VERSION, VERSION } from '../src/server.js';
 import { DEVICE_TOKEN_RE } from '../src/devices.js';
 

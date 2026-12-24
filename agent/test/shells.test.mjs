@@ -1,5 +1,5 @@
 // Shells for new terminals (PROTOCOL §4.1, §10.17): the menus built from pty.shells (web/js/termseq.js),
-// Git Bash in the Node terminal host (agent/src/ptycore.js: --login -i, CHERE_INVOKING, "Git Bash", its prompt
+// Git Bash in the Node terminal host (agent/test/legacy/ptycore.js: --login -i, CHERE_INVOKING, "Git Bash", its prompt
 // title) and pty.setDefaultShell (agent/src/shellSetting.js: defaultShell in config.json, nothing else touched).
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,7 +10,7 @@ import path from 'node:path';
 import {
   FALLBACK_SHELLS, shellChoices, newTerminalItems, defaultShellPicks, shellChips,
 } from '../../web/js/termseq.js';
-import { defaultArgs, isGitBash, isShellTitle, shellEnv, shellTitle } from '../src/ptycore.js';
+import { defaultArgs, isGitBash, isShellTitle, shellEnv, shellTitle } from './legacy/ptycore.js';
 import { cleanShell, createShellSettingHandlers, SHELL_MAX_CHARS, writeDefaultShell } from '../src/shellSetting.js';
 
 const GIT_BASH = 'C:\\Program Files\\Git\\bin\\bash.exe';

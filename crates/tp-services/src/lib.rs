@@ -318,6 +318,28 @@ impl Services {
         }
     }
 
+    /// The pids of the terminal hosts (D15: `proc.kill` refuses them): the connected one, and
+    /// every live termpocket-ptyd of this data folder. Reads the info files: call it off the
+    /// runtime's workers.
+    pub fn ptyd_pids(&self) -> Vec<u32> {
+        let core = &self.inner.core;
+        let status = core.host.status();
+        let mut pids = Vec::new();
+        if status.mode != "none" {
+            if let Ok(pid) = u32::try_from(status.pid) {
+                if pid > 0 {
+                    pids.push(pid);
+                }
+            }
+        }
+        for info in ptyhost::live_ptyds(&core.data_dir) {
+            if !pids.contains(&info.pid) {
+                pids.push(info.pid);
+            }
+        }
+        pids
+    }
+
     /// Stops the watchers and the runtime (without blocking on it). Safe to call twice.
     pub fn shutdown(&self) {
         let rt = lock(&self.inner.rt).take();
@@ -435,12 +457,13 @@ mod tests {
         let status = services.pty_status();
         assert_eq!(status.mode, "none");
         assert_eq!((status.live, status.dormant), (0, 0));
-        // No exe and no fallback: the ensure finds nothing and retries later.
+        let none = services.ptyd_pids().is_empty();
+        assert!(none, "no terminal host to protect");
+        // No exe and no live host: the ensure finds nothing and retries later.
         let ptyd = PtydConfig {
             exe: None,
             version: "2.0.0".to_string(),
             config_dir: base.join("config"),
-            node_fallback: None,
             plain_child: true,
         };
         services.set_ptyd(ptyd.clone()).unwrap();

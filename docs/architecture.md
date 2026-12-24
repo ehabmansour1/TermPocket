@@ -42,8 +42,7 @@ Plain ESM JavaScript for Node.js 20+ (tested with 24), no build step. Few depend
 | `src/rpc.js` | The JSON envelope: requests, responses, events |
 | `src/ptyFacade.js` | Terminals as the phone sees them (M5): forwards `pty.*` to the desktop app's services, keeps the session list for `pty.list` and `/status`, plumbs VS Code mirrors. Never loads node-pty |
 | `src/svcClient.js` | The services pipe to the desktop app (files, Git, workspaces, terminals) |
-| `src/ptycore.js` | Session core of the Node fallback terminal host: ConPTY processes, scrollback rings, metadata |
-| `src/ptyhost.js` / `src/ptyhostClient.js` | The Node fallback terminal host (used by the app when termpocket-ptyd cannot start), and connecting to it |
+| `test/legacy/ptycore.js`, `ptyhost.js`, `ptyhostClient.js` | The v1 terminal host reference (session core, host, client). Out of the shipped engine since desktop app M6b (node-pty is a devDependency); only the pipe-v1 tests run it |
 | `src/vscodeHub.js` | Registry of VS Code windows; relays `vsc.call`; mirrored-terminal plumbing |
 | `src/system.js` | `sys.info`, processes, power, clipboard, open |
 | `src/screen.js` | Screen streaming with flow control, mouse and keyboard input |
@@ -99,9 +98,9 @@ list (`src/ptyFacade.js`); it never loads node-pty.
 - **After a reboot** every terminal comes back: by itself (the default), or as *dormant* (its last screen,
   until you restart it) with the "ask" setting. A Claude Code tab resumes its conversation. Ids, creation times
   and folder links stay the same.
-- **Fallback.** When ptyd cannot start, the services run the Node terminal host (`agent/src/ptyhost.js`, the
-  pre-M5 host, PROTOCOL.md §7.1) with the bundled Node: terminals work, without the v2 extras (no restore after a
-  reboot).
+- **No fallback host.** Until M6b, when ptyd could not start, the services ran the Node terminal host (the
+  pre-M5 host, PROTOCOL.md §7.1). Since desktop app M6b it is gone (it lives on in `agent/test/legacy/` as the
+  v1 reference for the tests): without ptyd there are no terminals, and `/status` `ptyHost.mode` says `none`.
 - **Ending terminals.** Only *Quit and end all terminals* (the tray), the uninstaller and the per-user session
   ending stop them; quitting the app normally keeps them running.
 

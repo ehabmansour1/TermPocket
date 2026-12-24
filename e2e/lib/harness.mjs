@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
-import { shutdownPtyHost } from '../../agent/src/ptyhostClient.js';
+import { shutdownPtyHost } from '../../agent/test/legacy/ptyhostClient.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const E2E_DIR = path.resolve(HERE, '..');

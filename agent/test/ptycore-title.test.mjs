@@ -1,4 +1,4 @@
-// Program titles in the Node terminal host (agent/src/ptycore.js, PROTOCOL.md §10.17): the OSC 0/2 scanner,
+// Program titles in the Node terminal host (agent/test/legacy/ptycore.js, PROTOCOL.md §10.17): the OSC 0/2 scanner,
 // the cleaning rules shared with termpocket-ptyd (crates/ptyd/src/sniff.rs), the 1 s throttle, titleSet, and
 // the `title` event that ptyhost.js passes only to a client that sent the `titles` op.
 
@@ -9,9 +9,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { cleanTitle, createPtyCore, createTitleScanner, isShellTitle, TITLE_EVENT_GAP_MS } from '../src/ptycore.js';
-import { startPtyHost } from '../src/ptyhost.js';
-import { connectPtyHost } from '../src/ptyhostClient.js';
+import { cleanTitle, createPtyCore, createTitleScanner, isShellTitle, TITLE_EVENT_GAP_MS } from './legacy/ptycore.js';
+import { startPtyHost } from './legacy/ptyhost.js';
+import { connectPtyHost } from './legacy/ptyhostClient.js';
 
 const quietLog = { info() {}, warn() {}, error() {}, debug() {} };
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));

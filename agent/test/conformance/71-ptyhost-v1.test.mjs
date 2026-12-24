@@ -1,5 +1,5 @@
 // Pipe v1 conformance (PROTOCOL.md §7.1; m5 §3.1, §11.3) against both terminal hosts:
-//   node: `node agent/src/ptyhost.js --pipe P --home H`                          (the reference)
+//   node: `node agent/test/legacy/ptyhost.js --pipe P --home H`                    (the reference)
 //   ptyd: `$TERMPOCKET_TEST_PTYD_BIN --pipe P --home H --data D --v1-info H/ptyhost.json --no-adopt --no-legacy --test`
 // Both run the same black-box assertions; then a scripted exchange recorded from both must be byte-identical
 // after masking (§11.3-6). The ptyd parts are skipped unless TERMPOCKET_TEST_PTYD_BIN is set.
@@ -15,8 +15,8 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-import { hostProof, clientProof, defaultPipeName } from '../../src/ptyhost.js';
-import { connectPtyHost, ensurePtyHost } from '../../src/ptyhostClient.js';
+import { hostProof, clientProof, defaultPipeName } from '../legacy/ptyhost.js';
+import { connectPtyHost, ensurePtyHost } from '../legacy/ptyhostClient.js';
 import {
   IS_WIN,
   PTYD_BIN,

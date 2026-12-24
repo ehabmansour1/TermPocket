@@ -1,9 +1,9 @@
-//! `tp-svc --config <dir> --data <dir> [--pipe <name>] [--sync-key-file <path>] [--ptyd <exe>]
-//! [--node-fallback <node> <script>]`: runs the file services alone (for the conformance suite).
-//! Prints the handoff line, then runs until stdin closes. The sync key file holds the key's stored
-//! form; it is read on each use of the key. `--ptyd` and `--node-fallback` give the services a
-//! terminal host (termpocket-ptyd, or the engine's Node host); `TERMPOCKET_PTYD_SPAWN=child`
-//! starts it as a plain child process, so a test ends it with tp-svc.
+//! `tp-svc --config <dir> --data <dir> [--pipe <name>] [--sync-key-file <path>] [--ptyd <exe>]`:
+//! runs the file services alone (for the conformance suite). Prints the handoff line, then runs
+//! until stdin closes. The sync key file holds the key's stored form; it is read on each use of
+//! the key. `--ptyd` gives the services a terminal host (termpocket-ptyd; M6b dropped the Node
+//! fallback host and its `--node-fallback`); `TERMPOCKET_PTYD_SPAWN=child` starts it as a plain
+//! child process, so a test ends it with tp-svc.
 //!
 //! `tp-svc --launch-probe <exe> <out.json>` starts `exe` the way the app starts termpocket-ptyd
 //! (outside every job) and writes `{"inJob","method","pid"}` (the CI Task Scheduler probe).
@@ -23,8 +23,8 @@ use serde_json::json;
 use tp_services::{launch_probe, start, Config, PtydConfig};
 
 const USAGE: &str = "usage: tp-svc --config <dir> --data <dir> [--pipe <name>] \
-                     [--sync-key-file <path>] [--ptyd <exe>] [--node-fallback <node> <script>] \
-                     (absolute paths), or tp-svc --launch-probe <exe> <out.json>";
+                     [--sync-key-file <path>] [--ptyd <exe>] (absolute paths), \
+                     or tp-svc --launch-probe <exe> <out.json>";
 
 /// The ptyd a test names is used whatever its version.
 const ANY_PTYD: &str = "0.0.0";
@@ -35,7 +35,6 @@ struct Args {
     pipe: Option<String>,
     sync_key_file: Option<PathBuf>,
     ptyd: Option<PathBuf>,
-    node_fallback: Option<(PathBuf, PathBuf)>,
 }
 
 fn main() -> ExitCode {
@@ -65,12 +64,11 @@ fn main() -> ExitCode {
     if let Some(file) = args.sync_key_file {
         services.set_key_provider(Arc::new(move || read_key(&file)));
     }
-    if args.ptyd.is_some() || args.node_fallback.is_some() {
+    if args.ptyd.is_some() {
         let ptyd = PtydConfig {
             exe: args.ptyd,
             version: ANY_PTYD.to_string(),
             config_dir: args.config_dir,
-            node_fallback: args.node_fallback,
             plain_child: plain_child(),
         };
         if let Err(message) = services.set_ptyd(ptyd) {
@@ -136,23 +134,18 @@ fn read_key(file: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// `--config` and `--data` (absolute) are required; `--pipe`, `--sync-key-file`, `--ptyd` and
-/// `--node-fallback` (absolute paths) are optional.
+/// `--config` and `--data` (absolute) are required; `--pipe`, `--sync-key-file` and `--ptyd`
+/// (absolute paths) are optional.
 fn parse_args(raw: &[OsString]) -> Option<Args> {
     let mut config_dir = None;
     let mut data_dir = None;
     let mut pipe = None;
     let mut sync_key_file = None;
     let mut ptyd = None;
-    let mut node_fallback = None;
     let mut rest = raw;
     loop {
         match rest {
             [] => break,
-            [flag, node, script, tail @ ..] if flag == "--node-fallback" => {
-                node_fallback = Some((absolute(node)?, absolute(script)?));
-                rest = tail;
-            }
             [flag, value, tail @ ..] => {
                 match flag.to_str()? {
                     "--config" => config_dir = Some(absolute(value)?),
@@ -173,7 +166,6 @@ fn parse_args(raw: &[OsString]) -> Option<Args> {
         pipe,
         sync_key_file,
         ptyd,
-        node_fallback,
     })
 }
 
