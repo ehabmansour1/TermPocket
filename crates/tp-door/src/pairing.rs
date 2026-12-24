@@ -82,7 +82,17 @@ impl PairFailure {
             failure: false,
         }
     }
+}
 
+/// The close of the socket after a pairing error frame (m67 §6.6): `E_DENIED` → 4403 `denied`,
+/// `E_PAIR` → 4401 `bad pairing code`, `E_BUSY` → 4401 `busy`, else 4401 `bad pairing request`.
+pub(crate) fn pair_close(code: &str) -> (u16, &'static str) {
+    match code {
+        "E_DENIED" => (4403, "denied"),
+        "E_PAIR" => (4401, "bad pairing code"),
+        "E_BUSY" => (4401, "busy"),
+        _ => (4401, "bad pairing request"),
+    }
 }
 
 /// Typed or scanned code → the 10 canonical characters (uppercase; `-` and white space removed;
@@ -929,11 +939,9 @@ mod tests {
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         let failure = PairFailure::new("E_DENIED", E_DENIED_NO);
-        assert_eq!(failure.close(), (4403, "denied"));
-        assert_eq!(
-            PairFailure::new("E_BADPARAM", "x").close(),
-            (4401, "bad pairing request")
-        );
+        assert_eq!(pair_close(failure.code), (4403, "denied"));
+        let other = PairFailure::new("E_BADPARAM", "x");
+        assert_eq!(pair_close(other.code), (4401, "bad pairing request"));
     }
 
     #[test]

@@ -63,6 +63,9 @@ pub(crate) enum Out {
     PeerClose(Option<(u16, String)>),
     /// A protocol failure: send a close with this code and end the socket.
     Fail(u16),
+    /// The peer ended its side without a close frame (ws `socketOnEnd`): write what is queued,
+    /// then end the socket.
+    End,
 }
 
 struct Shared {
@@ -302,7 +305,18 @@ where
             f = frames.next() => f,
         };
         let msg = match item {
-            None | Some(Err(ReadErr::Io)) => break (1006, String::new()),
+            // The writer holds the write half: it must end too, or a socket without the ping
+            // (`/__echo`) keeps its task, buffers, deflate state and connection forever.
+            None => {
+                queue.mark_closing();
+                queue.control(Out::End);
+                break (1006, String::new());
+            }
+            // ws `socketOnError`: the socket is destroyed.
+            Some(Err(ReadErr::Io)) => {
+                queue.terminate();
+                break (1006, String::new());
+            }
             Some(Err(ReadErr::Proto(code))) => {
                 queue.mark_closing();
                 queue.control(Out::Fail(code));
@@ -645,6 +659,7 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
                 }
                 return Ok(Flow::Done);
             }
+            Out::End => return Ok(Flow::Done),
         }
         Ok(Flow::Go)
     }
@@ -964,6 +979,70 @@ mod tests {
             let closed = Some(Inbound::Closed(1006, String::new()));
             assert_eq!(t.inbound.recv().await, closed);
             assert!(t.out.is_closed());
+        });
+    }
+
+    /// A socket without the ping whose peer goes away without a close frame: before, its writer
+    /// waited forever and kept the connection, its buffers and its deflate state.
+    #[test]
+    fn a_peer_gone_without_a_close_ends_the_socket() {
+        let limit = Duration::from_secs(5);
+        // The peer ends its side (ws socketOnEnd): what is queued is written, then the end.
+        rt().block_on(async {
+            let (mut t, mut c) = start(Some(Params::default()), MAX_PAYLOAD);
+            assert!(t.out.text(Bytes::from_static(b"queued")));
+            c.shutdown().await.unwrap();
+            let closed = Some(Inbound::Closed(1006, String::new()));
+            assert_eq!(t.inbound.recv().await, closed);
+            assert!(!t.out.text(Bytes::from_static(b"late")));
+            let mut rest = Vec::new();
+            let read = tokio::time::timeout(limit, c.read_to_end(&mut rest)).await;
+            assert!(read.expect("the socket ends").is_ok());
+            assert_eq!(rest, b"\x81\x06queued");
+        });
+        // The transport fails (it ends inside a frame: a read error, ws socketOnError): the
+        // socket is destroyed, so the writer ends too (the kill signal is sent).
+        rt().block_on(async {
+            let (mut t, mut c) = start(None, MAX_PAYLOAD);
+            let mut kill = t.out.kill_signal();
+            c.write_all(&[0x81]).await.unwrap();
+            drop(c);
+            let closed = Some(Inbound::Closed(1006, String::new()));
+            assert_eq!(t.inbound.recv().await, closed);
+            let ended = tokio::time::timeout(limit, killed(&mut kill)).await;
+            assert!(ended.is_ok(), "the writer ended");
+            assert!(t.out.is_closed());
+        });
+    }
+
+    /// Many compressed messages each way with context takeover (Autobahn 12.1.x): every one
+    /// round-trips and nothing waits in the queue once it was written.
+    #[test]
+    fn deflated_echoes_with_context_takeover_stay_bounded() {
+        rt().block_on(async {
+            let (mut t, mut c) = start(Some(Params::default()), MAX_PAYLOAD);
+            let mut def = Deflater::new(false);
+            let mut inf = Inflater::new(false);
+            // 200 messages keep the debug build quick; each one checks the same bounds.
+            for i in 0..200 {
+                let text = format!("{i:04} {}", "{\"line\":\"terminal output\"} ".repeat(600));
+                let packed = def.compress(text.as_bytes()).unwrap();
+                c.write_all(&cframe(0xc1, &packed)).await.unwrap();
+                let Some(Inbound::Text(got)) = t.inbound.recv().await else {
+                    panic!("message {i} not received");
+                };
+                assert_eq!(got, text);
+                // The inflate buffer grows by doubling from its first guess, never past that.
+                let room = got.capacity();
+                assert!(room <= 2 * got.len() + 1024, "message {i}: {room} for {}", got.len());
+                assert!(t.out.text(Bytes::from(got)));
+                let (b0, p) = sframe(&mut c).await;
+                assert_eq!(b0, 0xc1);
+                assert!(p.len() < text.len() / 4, "message {i} compressed");
+                let back = inf.inflate(&p, MAX_PAYLOAD).unwrap();
+                assert_eq!(back, text.as_bytes());
+                assert_eq!(t.out.buffered(), 0);
+            }
         });
     }
 

@@ -220,7 +220,7 @@ async fn write_leg(mut sink: Sink, mut rx: OutRx, queue: OutQueue) {
                 }
                 return;
             }
-            Out::Pong(_) | Out::PeerClose(_) | Out::Fail(_) => continue,
+            Out::Pong(_) | Out::PeerClose(_) | Out::Fail(_) | Out::End => continue,
         };
         let sent = sink.send(msg).await;
         queue.sent(n);

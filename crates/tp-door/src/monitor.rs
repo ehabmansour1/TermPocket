@@ -154,7 +154,10 @@ fn helper_block(h: Option<&Value>) -> Value {
 fn pty_host_block(ph: Option<&Value>) -> Value {
     let get = |k: &str| ph.and_then(|h| h.get(k));
     let known = |m: &&str| matches!(*m, "ptyd" | "node");
-    let mode = get("mode").and_then(Value::as_str).filter(known).unwrap_or("none");
+    let mode = get("mode")
+        .and_then(Value::as_str)
+        .filter(known)
+        .unwrap_or("none");
     let version = get("version")
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty());

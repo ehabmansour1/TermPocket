@@ -19,12 +19,10 @@ use crate::devices::{clean_device, device_token_ok, CLOSE_UNAUTHORIZED, LEGACY_O
 use crate::door::{unknown, DoorError, Reply, ReplyFuture};
 use crate::http::Front;
 use crate::log::Log;
-use crate::pairing::{normalize_code, PairFailure, WaitSink};
+use crate::pairing::{normalize_code, pair_close, PairFailure, WaitSink};
 use crate::peer::PeerInfo;
 use crate::util::{b64url, ct_eq, hmac_b64url, js_slice, now_ms, random_bytes, round_secs, sha256};
 
-/// server.js `CLOSE_DENIED`.
-const CLOSE_DENIED: u16 = 4403;
 /// server.js `CLOSE_RATE_LIMITED`.
 const CLOSE_RATE_LIMITED: u16 = 4429;
 /// A `pair.exchange` socket waits this long for the PC's answer.
@@ -503,12 +501,7 @@ fn exchanged(ctx: &Ctx, id: &Value, via: &str, result: Result<Value, PairFailure
         f.message.as_str()
     };
     conn.respond(id, &Err(coded(message, code)));
-    let (close, reason) = match code {
-        "E_DENIED" => (CLOSE_DENIED, "denied"),
-        "E_PAIR" => (CLOSE_UNAUTHORIZED, "bad pairing code"),
-        "E_BUSY" => (CLOSE_UNAUTHORIZED, "busy"),
-        _ => (CLOSE_UNAUTHORIZED, "bad pairing request"),
-    };
+    let (close, reason) = pair_close(code);
     conn.close(close, reason);
 }
 
