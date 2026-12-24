@@ -387,8 +387,13 @@ fn run_blocking(ctx: &Arc<Ctx>, conn: &Arc<Conn>, op: &str, a: &Value) -> OpResu
             ok_true()
         }
         "checkpoint" => {
-            ctx.reg.checkpoint_all(ctx);
-            ok_true()
+            // Answered once everything is on disk (PROTOCOL.md: it flushes and fsyncs), within the
+            // client's 15 s request timeout; an error when the disk is slower than that.
+            if ctx.reg.checkpoint_within(ctx, std::time::Duration::from_secs(10)) {
+                ok_true()
+            } else {
+                Err("checkpoint: the store did not finish in 10 s".to_string())
+            }
         }
         "adoptedBy" => {
             let pid = a

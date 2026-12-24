@@ -87,6 +87,10 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 
 ### Fixed
 
+- **A terminal opened just before the PC lost power (or the terminal host was killed) is no longer lost.**
+  The terminal host (2.1.1) now saves a new terminal's record before it reports it started; before, with
+  many terminals opened at once on a slow disk, the newest ones could vanish instead of coming back after
+  the restart. Its `checkpoint` also waits until everything is on disk.
 - **Welcome › This PC no longer shows the word "null"** under *Pair a device… / Pair a computer…* when no
   computer code is shown (also on the "Moved into the app" card).
 - The bundled ConPTY of 0.6.2 now really runs: the terminal host is version 2.1.0 (0.6.2 kept the running

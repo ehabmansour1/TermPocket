@@ -789,7 +789,7 @@ fn on_end_session(ctx: &Arc<Ctx>) {
         }
         ctx.reg.update_meta(&l.sid, up);
     }
-    ctx.reg.checkpoint_all(ctx);
+    let _ = ctx.reg.checkpoint_all(ctx);
     ctx.log.info(&format!(
         "end of session: saved in {} ms",
         started.elapsed().as_millis()

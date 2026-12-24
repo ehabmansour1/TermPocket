@@ -5,7 +5,9 @@ description = "TermPocket terminal host: ConPTY / openpty sessions that outlive 
 # info and lock files and the staged runtime folder; a higher version adopts the lower ones.
 # CI fails when either tree changed since the last desktop-v* tag and this did not grow
 # (tools/check-ptyd-version.mjs). 2.1.0: the bundled ConPTY (conpty.dll + OpenConsole.exe).
-version = "2.1.0"
+# 2.1.1: a new session's first meta.json is written before the spawn is answered; checkpoint
+# answers only once the store finished.
+version = "2.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
