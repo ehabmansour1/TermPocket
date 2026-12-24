@@ -631,11 +631,11 @@ describe('auth', () => {
   });
 
   test('onClientClose fan-out when a phone disconnects', async () => {
-    const before = closedClients.length;
-    const { phone } = await authedPhone();
+    const { phone, info } = await authedPhone();
     await phone.close();
-    for (let i = 0; i < 50 && closedClients.length === before; i++) await delay(20);
-    assert.equal(closedClients.length, before + 1);
+    // Wait for this phone's own close: an earlier test's phone may still be closing (counted late).
+    for (let i = 0; i < 50 && !closedClients.includes(info.clientId); i++) await delay(20);
+    assert.equal(closedClients.filter((id) => id === info.clientId).length, 1);
   });
 
   test('makeConn: symmetric requests, events, timeout and close rejection', async () => {

@@ -24,7 +24,7 @@ use crate::opts::Opts;
 use crate::server::Hub;
 use crate::session::{self, Backend, PtyReq, Session, SpawnFn, State};
 use crate::shell::{self, ArgsSpec, Argv, EnvSpec, Profile};
-use crate::store::{Job, LogRef, Store, StoreHooks};
+use crate::store::{Job, LogRef, Store, StoreHooks, META_FILE};
 use crate::vt::{Vt, HISTORY_LINES};
 
 /// Exited sessions kept before the oldest are pruned (real exits only, §3.1-7).
@@ -519,12 +519,26 @@ impl Registry {
         }
         st.vt = Some(vt);
         let sess = Session::new(dir.clone(), st);
+        // The first meta.json is written here, before anyone can reach the session or the spawn is
+        // answered. Through the store queue it could still be waiting when the host is killed (many
+        // spawns at once on a slow disk), and the next boot skips a session folder without meta.json:
+        // the terminal would vanish instead of coming back dormant.
+        let first = serde_json::to_vec(&sess.lock().meta).map_err(|e| e.to_string());
+        if let Err(e) = first.and_then(|bytes| atomic_write(&dir.join(META_FILE), &bytes)) {
+            ctx.log.warn(&format!(
+                "pty {id}: could not write its first meta.json: {e}"
+            ));
+        }
         lock(&self.inner).sessions.push(Arc::clone(&sess));
         // Before the reader starts: its first output announces the pid on pipe v1.
         if cfg!(windows) {
             sess.hide_v1_pid(ctx);
         }
-        sess.attach_pty(ctx, parts)?;
+        if let Err(e) = sess.attach_pty(ctx, parts) {
+            // As before the early write: a session that never ran leaves no record for the next boot.
+            let _ = std::fs::remove_file(dir.join(META_FILE));
+            return Err(e);
+        }
         {
             let mut g = sess.lock();
             sess.write_meta(ctx, &mut g);
@@ -1080,16 +1094,25 @@ impl Registry {
     // Checkpoints, scans, GC
     // --------------------------------------------------------------------------------------------
 
-    /// Flushes every held session's log, meta and snapshot, then fsyncs (the `checkpoint` op,
-    /// end-session and shutdown).
-    pub(crate) fn checkpoint_all(&self, ctx: &Arc<Ctx>) {
+    /// Flushes every held session's log, meta and snapshot, then fsyncs (end-session and
+    /// shutdown: at most 3 s). False when the store did not finish in time.
+    pub(crate) fn checkpoint_all(&self, ctx: &Arc<Ctx>) -> bool {
+        self.checkpoint_within(ctx, Duration::from_secs(3))
+    }
+
+    /// [`Registry::checkpoint_all`] waiting at most `wait` for the store (the `checkpoint` op).
+    pub(crate) fn checkpoint_within(&self, ctx: &Arc<Ctx>, wait: Duration) -> bool {
         for s in self.all() {
             session::checkpoint(&s, ctx, true);
         }
         let full = ctx.ending.load(Ordering::SeqCst) != 0;
-        if !ctx.store.flush(full, Duration::from_secs(3)) {
-            ctx.log.warn("checkpoint: the store did not finish in 3 s");
+        let done = ctx.store.flush(full, wait);
+        if !done {
+            let secs = wait.as_secs();
+            ctx.log
+                .warn(&format!("checkpoint: the store did not finish in {secs} s"));
         }
+        done
     }
 
     /// The periodic checkpoint (every 30 s, §4.3).

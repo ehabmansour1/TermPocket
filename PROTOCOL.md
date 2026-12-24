@@ -1508,7 +1508,7 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
 | `restore` | `{sid, cols?, rows?}` | Meta2 | restarts a dormant terminal (§10.17). Errors: `no such session: <sid>`, `terminal is not dormant`, `terminal cannot be restarted: <reason>` |
 | `procs` | `{sid}` | `{busy:bool, programs:[string≤5], claude:{running, sessionId}\|null}` | fresh scan, ≤ 300 ms |
 | `policy` | `{restoreAfterRestart?:"all"\|"ask", historyOnDisk?:bool}` | `true` | writes `policy.json` (`historyOnDisk` absent → true) |
-| `checkpoint` | `{}` | `true` | flushes logs and meta (fsync) and writes snapshots; used by "Quit" and by tests |
+| `checkpoint` | `{}` | `true` | flushes logs and meta (fsync) and writes snapshots, answering once they are on disk (an error after 10 s: `checkpoint: the store did not finish in 10 s`); ptyd 2.1.1. Used by tests (ptyd saves on its own at the end of a Windows session and when it stops) |
 | `adoptedBy` | `{pid, version}` | `{released:[sid…]}` | the receiver enters **drain** (a newer ptyd took its sessions over) and unloads its dormant and exited sessions, whose sids it returns |
 | `shutdown` | `{keepStore?:bool, ifIdle?:bool}` | `true` | v1 semantics: kills every live session. Without `keepStore`, it also deletes every session directory (`end all terminals`). With `keepStore`, used for a drained upstream, the directories stay. With `ifIdle`, the check and the shutdown are atomic: if any session is live or another client is connected, it fails with `pty host is busy` and nothing happens. |
 | `meta` (v2 extras) | `{…v1 args, resetTitle?:true}` | `true` | `resetTitle`: `title` = the shell's name, `titleSet` false (written to `meta.json`); `meta` follows |

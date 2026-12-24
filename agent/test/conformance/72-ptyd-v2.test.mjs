@@ -855,11 +855,9 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
     await waitFor(() => c.events('removed').length >= 2, 30_000, 'the oldest real exits pruned');
     await delay(1000);
     const list = await listOf(c);
-    for (const sid of alive) {
-      const m = list.find((x) => x.id === sid);
-      assert.ok(m, `${sid} still listed`);
-      assert.equal(m.dormant?.reason, 'restart');
-    }
+    const missing = alive.filter((sid) => !list.some((x) => x.id === sid));
+    assert.deepEqual(missing, [], `missing after the restart (${list.length} listed)`);
+    for (const sid of alive) assert.equal(list.find((x) => x.id === sid).dormant?.reason, 'restart', sid);
     assert.ok(c.events('removed').every((e) => !alive.includes(e.sid)));
     c.close();
   });
