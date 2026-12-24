@@ -1,0 +1,84 @@
+# Terminal speed bench: the same test file (agent/test/conformance/99-latency.bench.mjs) on the Node front
+# door of 0.8.x (the tree at 201e573: Node behind tp-door, as M6 shipped) and on the Rust front door of this
+# commit (tp-door --serve), both in release builds on the same runner type. Keystroke echo, a 40-key burst and
+# a large output, each directly on /ws and through a local relay. Runs on pushes to bench* branches only.
+name: Bench
+
+on:
+  push:
+    branches: ['bench*']
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: Bench (${{ matrix.engine }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        engine: [node, rust]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: The 0.8.x tree (Node front door) for the node row
+        if: matrix.engine == 'node'
+        shell: bash
+        run: |
+          cp agent/test/conformance/99-latency.bench.mjs "$RUNNER_TEMP/"
+          git checkout -f 201e573
+          cp "$RUNNER_TEMP/99-latency.bench.mjs" agent/test/conformance/
+          git log --oneline -1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: npm ci - agent
+        working-directory: agent
+        run: npm ci --no-audit --no-fund
+
+      - name: npm ci - relay
+        working-directory: relay
+        run: npm ci --no-audit --no-fund
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-${{ matrix.engine }}-${{ matrix.os }}
+
+      - name: Build tp-door and termpocket-ptyd (release)
+        shell: bash
+        run: |
+          cargo build --release -p tp-door --bin tp-door --features tp-door/test-knobs
+          cargo build --release -p termpocket-ptyd
+
+      - name: Bench (${{ matrix.engine }})
+        working-directory: agent
+        shell: bash
+        env:
+          TERMPOCKET_TEST_ENGINE: ${{ matrix.engine }}
+          TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/release/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_ENGINE_BIN: ${{ github.workspace }}/target/release/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_PTYD_BIN: ${{ github.workspace }}/target/release/termpocket-ptyd${{ runner.os == 'Windows' && '.exe' || '' }}
+          BENCH_OUT: ${{ github.workspace }}/bench-${{ matrix.engine }}-${{ runner.os }}.jsonl
+        run: |
+          for round in 1 2; do
+            echo "== round $round"
+            node test/conformance/99-latency.bench.mjs
+          done
+
+      - name: Upload the numbers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.engine }}-${{ runner.os }}
+          path: bench-${{ matrix.engine }}-${{ runner.os }}.jsonl
+          if-no-files-found: warn
