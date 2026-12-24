@@ -550,7 +550,10 @@ impl Helper {
             self.log.info(&text);
             self.changed();
             let step = Duration::from_secs(2);
-            if tokio::time::timeout(step, exited.wait_for(|e| *e)).await.is_err() {
+            if tokio::time::timeout(step, exited.wait_for(|e| *e))
+                .await
+                .is_err()
+            {
                 kill.notify_one();
             }
             return;
@@ -1436,7 +1439,10 @@ mod tests {
         let script = launch.args.last().unwrap();
         assert_eq!(script, r"C:\Program Files\TermPocket\helper\winhelper.ps1");
         let plain = Launch::powershell(std::path::Path::new(r"D:\Apps\TermPocket\helper"));
-        assert_eq!(plain.args.last().unwrap(), r"D:\Apps\TermPocket\helper\winhelper.ps1");
+        assert_eq!(
+            plain.args.last().unwrap(),
+            r"D:\Apps\TermPocket\helper\winhelper.ps1"
+        );
     }
 
     /// The real helper (PowerShell compiling winhelper.cs) starts from a `\\?\` folder, the form
@@ -1446,7 +1452,11 @@ mod tests {
     fn the_real_helper_starts_from_a_verbatim_folder() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("helper");
         let dir = std::fs::canonicalize(src).unwrap();
-        assert!(dir.to_string_lossy().starts_with(r"\\?\"), "{}", dir.display());
+        assert!(
+            dir.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            dir.display()
+        );
         let (log, lines) = logger();
         let h = Helper::build(native_backend(Some(dir)), log, Timing::default());
         rt().block_on(async {
