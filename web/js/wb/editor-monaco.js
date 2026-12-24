@@ -13,7 +13,8 @@
 //   on disk ↔ the unsaved text) via fs.read. Upload/Get (M4 §12.4, desktop app): 'sync:<stream>'
 //   (another PC's upload) and 'sync:<stream>:merged' (the merge preview) via sync.preview, and the
 //   banner "LAPTOP-A uploaded a newer version · 5 min ago [Compare] [Get]" (the unsaved-changes
-//   banner of another device wins).
+//   banner of another device wins). A Graph file (scm.js): 'range:<left>..<right>[|<old path>]'
+//   (rangeRef of gitgraph.js), both sides via git.show and read-only: "a.js (1a2b3c4^ ↔ 1a2b3c4)".
 // * Per VS Code window an editor group (tabs, MRU, closed stack) — switching windows swaps groups.
 // * With a shared wb.state (a folder opened through the file services) the tabs and the view state
 //   (cursor, scroll) live in the folder's state document, so every device reopens the same tabs.
@@ -27,6 +28,7 @@ import * as connModule from '../conn.js';
 import { ci, fileIcon, notify, dialog, progressBar, pathKey, relativeTo, kbBoxes, MONACO_BASE, contextMenu, actionBtn } from './base.js';
 import { createTabStrip, tabContextMenu, createBreadcrumbs } from './tabs.js';
 import { loadSyncLib } from './c-common.js';
+import { parseRangeRef, shortRev } from './gitgraph.js';
 
 export const THEME = 'termpocket-dark-modern';
 
@@ -710,6 +712,7 @@ export function createEditorService(wb, part) {
   }
 
   function isTabDirty(t) {
+    if (t.kind === 'diff' && parseRangeRef(t.ref)) return false; // a Graph file: committed versions only
     const d = t.path ? docs.get(docKey(t.path, t.winKey)) : null;
     return !!(d && d.dirty);
   }
@@ -769,7 +772,12 @@ export function createEditorService(wb, part) {
   async function showTab(tab, { focus, line, column } = {}) {
     const my = ++showSeq;
     renderCrumbs(tab);
-    if (tab.kind === 'diff') { await showDiff(tab, my, { focus, line, column }); return; }
+    if (tab.kind === 'diff') {
+      const range = parseRangeRef(tab.ref);
+      if (range) await showRangeDiff(tab, range, my, { focus, line, column });
+      else await showDiff(tab, my, { focus, line, column });
+      return;
+    }
     const d = getDoc(tab.path);
     if (d.state !== 'ready') {
       showPlaceholder('loading');
@@ -854,19 +862,85 @@ export function createEditorService(wb, part) {
     done();
     if (my !== showSeq) return;
     if (d.state !== 'ready') { showPlaceholder(d.state, d); return; }
-    if (!diffEditor) {
-      diffEditor = monaco.editor.createDiffEditor(diffHost, {
-        ...baseOptions(), originalEditable: false, renderSideBySide: true, enableSplitViewResizing: true,
-        ignoreTrimWhitespace: true, renderIndicators: true, renderMarginRevertIcon: false, automaticLayout: true,
-      });
-      wireEditor(diffEditor.getModifiedEditor(), true);
-    }
+    ensureDiffEditor();
     codeHost.hidden = true;
     placeholder.hidden = true;
     diffHost.hidden = false;
     const o = diffOrig.get(tab.key);
     diffEditor.setModel({ original: o.model, modified: d.model });
     diffEditor.getModifiedEditor().updateOptions({ readOnly: d.readOnly });
+    shown = { kind: 'diff', key: tab.key };
+    diffEditor.layout();
+    if (line) revealPos(diffEditor.getModifiedEditor(), line, column);
+    if (focus) diffEditor.getModifiedEditor().focus();
+    renderTabs();
+    emitActive();
+    renderBanner();
+  }
+
+  function ensureDiffEditor() {
+    if (diffEditor) return;
+    diffEditor = monaco.editor.createDiffEditor(diffHost, {
+      ...baseOptions(), originalEditable: false, renderSideBySide: true, enableSplitViewResizing: true,
+      ignoreTrimWhitespace: true, renderIndicators: true, renderMarginRevertIcon: false, automaticLayout: true,
+    });
+    wireEditor(diffEditor.getModifiedEditor(), true);
+  }
+
+  /**
+   * A file of a Graph row (diffWith rangeRef()): the left side at `left` (the old path of a rename),
+   * the right side at `right`, both from git.show and read-only; a side that does not exist there
+   * (an added / deleted file, a root commit's parent) is empty. No document of the file is used.
+   */
+  async function showRangeDiff(tab, range, my, { focus, line, column }) {
+    showPlaceholder('loading');
+    const done = progress.start();
+    try {
+      await ensureMonaco();
+      let o = diffOrig.get(tab.key);
+      if (!o || o.state === 'error') {
+        const mine = { state: 'loading', model: null, modModel: null, promise: null };
+        diffOrig.set(tab.key, mine);
+        mine.promise = (async () => {
+          try {
+            const show = async (path, ref) => {
+              const r = await wb.call('git.show', { path, ref });
+              return { text: r && r.exists !== false && !r.binary ? String(r.content ?? '') : '', binary: !!(r && r.binary) };
+            };
+            const [a, b] = await Promise.all([show(range.oldPath || tab.path, range.left), show(tab.path, range.right)]);
+            if (diffOrig.get(tab.key) !== mine) return; // the tab was closed meanwhile: no orphan models
+            const lang = monacoLanguage(monaco, null, tab.path);
+            mine.model = monaco.editor.createModel(a.text, lang);
+            mine.modModel = monaco.editor.createModel(b.text, lang);
+            mine.binary = a.binary || b.binary;
+            mine.state = 'ready';
+          } catch (err) {
+            mine.state = 'error';
+            mine.error = err && err.message ? err.message : String(err);
+            throw err;
+          }
+        })();
+        o = mine;
+      }
+      // A second showTab while the first is still fetching waits for the same models.
+      if (o.state === 'loading') await o.promise;
+      if (diffOrig.get(tab.key) !== o || !o.model || !o.modModel) { done(); return; }
+    } catch (err) {
+      const o = diffOrig.get(tab.key);
+      if (o) { o.state = 'error'; o.error = err.message; }
+      done();
+      if (my === showSeq) showPlaceholder('error', { error: err.message, path: tab.path, retry: () => showTab(tab, { focus }) });
+      return;
+    }
+    done();
+    if (my !== showSeq) return;
+    ensureDiffEditor();
+    codeHost.hidden = true;
+    placeholder.hidden = true;
+    diffHost.hidden = false;
+    const o = diffOrig.get(tab.key);
+    diffEditor.setModel({ original: o.model, modified: o.modModel });
+    diffEditor.getModifiedEditor().updateOptions({ readOnly: true });
     shown = { kind: 'diff', key: tab.key };
     diffEditor.layout();
     if (line) revealPos(diffEditor.getModifiedEditor(), line, column);
@@ -1099,6 +1173,7 @@ export function createEditorService(wb, part) {
     // 'disk': the file on the PC ↔ the unsaved text here (the save conflict's Compare).
     const disk = t.kind === 'diff' && t.ref === 'disk';
     const sref = t.kind === 'diff' ? parseSyncRef(t.ref) : null;
+    const range = t.kind === 'diff' ? parseRangeRef(t.ref) : null;
     let label = t.kind === 'diff' ? (disk ? `${name} (On Disk ↔ Unsaved)` : `${name} (Working Tree)`) : name;
     let tooltip;
     if (sref) {
@@ -1107,7 +1182,15 @@ export function createEditorService(wb, part) {
       label = sref.which === 'merged' ? `${name} (merge preview ↔ Working Tree)` : `${name} (${who} ↔ Working Tree)`;
       tooltip = `${t.path} (${sref.which === 'merged' ? `merge preview with ${who}'s upload` : `uploaded by ${who}`}) ↔ ${t.path} (Working Tree)`;
     } else if (disk) tooltip = `${t.path} (on ${machineName()}) ↔ ${t.path} (your unsaved changes)`;
-    else if (t.kind === 'diff') tooltip = `${t.path} (${t.ref === '~' || t.ref === ':0' ? 'Index' : t.ref}) ↔ ${t.path} (Working Tree)`;
+    else if (range) {
+      // A Graph file: VS Code's "a.js (1a2b3c4^ ↔ 1a2b3c4)", read-only, never dirty.
+      label = `${name} (${shortRev(range.left)} ↔ ${shortRev(range.right)})`;
+      tooltip = `${range.oldPath || t.path} (${range.left}) ↔ ${t.path} (${range.right})`;
+      return {
+        key: t.key, path: t.path, label, description, icon: fileIcon(t.path), dirty: false, preview: t.preview,
+        active: t.key === g.activeKey, readOnly: true, tooltip,
+      };
+    } else if (t.kind === 'diff') tooltip = `${t.path} (${t.ref === '~' || t.ref === ':0' ? 'Index' : t.ref}) ↔ ${t.path} (Working Tree)`;
     else tooltip = t.path + (d && d.dirty ? ' • Modified' : '') + (d && d.diskChanged ? ' • Changed on disk' : '');
     return {
       key: t.key, path: t.path, label, description, icon: fileIcon(t.path), dirty: !!(d && d.dirty), preview: t.preview,
@@ -1205,6 +1288,7 @@ export function createEditorService(wb, part) {
       if (o) {
         if (shown && shown.key === t.key && diffEditor) diffEditor.setModel(null);
         if (o.model) o.model.dispose();
+        if (o.modModel) o.modModel.dispose();
         diffOrig.delete(t.key);
       }
     }
@@ -1418,6 +1502,7 @@ export function createEditorService(wb, part) {
   function activeDoc() {
     const g = grp();
     const t = g.tabs.find((x) => x.key === g.activeKey);
+    if (t && t.kind === 'diff' && parseRangeRef(t.ref)) return null; // read-only committed versions: nothing to save
     return t && t.path ? docs.get(docKey(t.path)) : null;
   }
 

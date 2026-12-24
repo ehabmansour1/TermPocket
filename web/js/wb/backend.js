@@ -87,7 +87,7 @@ export function callTimeout(m) {
   if (m === 'git.stage' || m === 'git.unstage' || m === 'git.discard') return 65000;
   // The network calls of the Graph toolbar take up to 60 s on the PC (engine: 70 s).
   if (m === 'git.fetch' || m === 'git.pull' || m === 'git.push' || m === 'git.sync') return 75000;
-  if (m === 'git.log') return 40000;
+  if (m === 'git.log' || m === 'git.commitChanges') return 40000;
   return 30000;
 }
 

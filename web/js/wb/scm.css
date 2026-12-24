@@ -82,9 +82,19 @@
 .wbc-scm-graph-msg .wbc-link { color: #4daafc; cursor: pointer; background: none; border: 0; padding: 0; font: inherit; }
 .wbc-scm-graph-msg .wbc-link:hover { text-decoration: underline; }
 
-/* A history item row (VS Code's .history-item): the graph, the subject with the author dimmed, the
-   ref labels. VS Code's rows start after the tree's twistie (8 px indent + 16 px + 6 px). */
-.wbc-row.scm-commit, .wbc-row.scm-commit-more { padding-left: 30px !important; gap: 0; }
+/* A history item row (VS Code's .history-item): the twistie, the graph, the subject with the author
+   dimmed, the ref labels. The graph starts after the twistie (8 px indent + 16 px + 6 px). */
+.wbc-row.scm-commit, .wbc-row.scm-commit-more { padding-left: 8px !important; gap: 0; }
+/* Its files (VS Code's history item changes): no indent, so the lanes beside them line up with the
+   graph above and below; then the file as in the Changes list. */
+.wbc-row.scm-commit-change { padding-left: 8px !important; }
+.wbc-row.scm-commit-change .wbc-guide { display: none; }
+.wbc-row.scm-commit-change .wbc-scm-graph-svg.lanes { margin-right: 6px; }
+.wbc-row.scm-commit-file .wbc-label.git-D { text-decoration: line-through; }
+.wbc-row.scm-commit-file .git-T { color: var(--wbc-git-modified); }
+.wbc-row.scm-commit-msg > .ci { flex: none; margin-right: 4px; color: var(--wbc-warn); }
+.wbc-scm-change-msg { color: var(--wbc-fg-dim); }
+.wbc-scm-change-msg.error { color: var(--wbc-warn); }
 .wbc-scm-graph-svg { flex: none; display: block; height: 22px; overflow: visible; }
 .wbc-scm-item-label { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; overflow: hidden; white-space: nowrap; }
 .wbc-scm-item-label .wbc-scm-subject { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }

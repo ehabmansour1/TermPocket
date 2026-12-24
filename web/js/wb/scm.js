@@ -19,7 +19,10 @@
 // and "Graph" (VS Code's Source Control Graph: git.log drawn by gitgraph.js, a port of VS Code's
 // scmHistory.ts, with its Incoming / Outgoing Changes rows and ref labels; the title has the History
 // Item Reference Picker — Auto, All or chosen refs from git.refs, saved per repository — Go to
-// Current History Item, Fetch, Pull, Push / Publish Branch, Refresh). The Graph, Amend and the
+// Current History Item, Fetch, Pull, Push / Publish Branch, Refresh). Each row expands to the files
+// it changed (git.commitChanges, loaded on the first expansion; Incoming / Outgoing Changes: between
+// the merge base and the upstream / HEAD), and a file opens the diff "<file> (<hash>^ ↔ <hash>)"
+// (diffWith rangeRef(), both sides read-only through git.show). The Graph, Amend and the
 // network actions need the PC's file services with git.log: a VS Code window or an older PC
 // ("unknown method") has no Graph section.
 
@@ -33,7 +36,7 @@ import { quickPickMany } from './base.js';
 import {
   toViewModels, graphShapes, placeholderShapes, historyItemOf, graphColorMap, badgesOf, commitTooltip, laneColor,
   filterLabel as filterText, normalizeFilter, shortRefName, SWIMLANE_HEIGHT, LABEL_FOREGROUND,
-  DEFAULT_LABEL_FOREGROUND, DEFAULT_LABEL_BACKGROUND,
+  DEFAULT_LABEL_FOREGROUND, DEFAULT_LABEL_BACKGROUND, changesQuery, changedFiles, rangeRef, CHANGE_TITLES,
 } from './gitgraph.js';
 
 const CALL_TIMEOUT_MS = 20000;
@@ -45,6 +48,8 @@ const GRAPH_TIMEOUT_MS = 45000;
 const NET_TIMEOUT_MS = 80000;
 const GRAPH_PAGE = 200;
 const GRAPH_MIN_H = 66;
+// The file lists of history items kept (a commit never changes; Incoming / Outgoing are keyed by both ends).
+const CHANGES_KEEP = 100;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const NET = {
   fetch: { m: 'git.fetch', label: 'Fetch' },
@@ -1683,10 +1688,33 @@ function mountScm(wb, container, model, ctx, sx) {
   const graphTree = createTree({
     label: 'Graph',
     roots: () => graphNodes,
-    twistieless: true,
     rowClass: (n) => (n.kind === 'more' ? 'scm-commit-more'
-      : ['scm-commit', n.vm.kind === 'HEAD' && 'is-head', n.kind === 'changes' && 'scm-commit-virtual']),
+      : n.kind === 'commit-file' ? 'scm-commit-change scm-commit-file'
+        : n.kind === 'changes-msg' ? 'scm-commit-change scm-commit-msg'
+          : ['scm-commit', n.vm.kind === 'HEAD' && 'is-head', n.kind === 'changes' && 'scm-commit-virtual']),
     renderRow: (n, row) => {
+      if (n.kind === 'commit-file') {
+        // VS Code's history item change: the lanes go on beside it, then the file as in Changes.
+        const f = n.f;
+        const cls = `git-${f.status}`;
+        const title = CHANGE_TITLES[f.status] || f.status;
+        row.title = `${f.oldRel ? `${f.oldRel} → ` : ''}${f.rel} • ${title}`;
+        row.append(
+          graphSvg(placeholderShapes(n.columns), ['lanes']),
+          fileIcon(wb, f.base),
+          h('span', { class: ['wbc-label', cls] }, f.base),
+          f.dir ? h('span', { class: 'wbc-desc' }, f.dir) : null,
+          h('span', { class: 'wbc-row-end' }, h('span', { class: ['wbc-deco', cls], title }, f.status)));
+        return;
+      }
+      if (n.kind === 'changes-msg') {
+        row.title = n.error ? `${n.text} (click to try again)` : n.text;
+        row.append(
+          graphSvg(placeholderShapes(n.columns), ['lanes']),
+          n.error ? cicon('warning') : null,
+          h('span', { class: ['wbc-label', 'wbc-scm-change-msg', n.error && 'error'] }, n.text));
+        return;
+      }
       if (n.kind === 'more') {
         row.title = 'Load More Commits';
         row.append(graphSvg(placeholderShapes(n.columns), ['placeholder']),
@@ -1708,10 +1736,94 @@ function mountScm(wb, container, model, ctx, sx) {
           item.author ? h('span', { class: 'wbc-scm-author' }, item.author) : null),
         refBadges(item.references));
     },
-    onOpen: (n) => { if (n.kind === 'more') loadGraph({ more: true }); },
+    onOpen: (n, { pinned }) => {
+      if (n.kind === 'more') loadGraph({ more: true });
+      else if (n.kind === 'commit-file') openCommitChange(n, pinned);
+      else if (n.kind === 'changes-msg' && n.error && n.owner) loadChanges(n.owner);
+    },
+    // Expanded: its files, asked once (an error is asked again on the next expansion).
+    onToggle: (n, open) => { if (open && n.query) loadChanges(n, { render: false }); },
     onContext: (n, e) => { if (n.kind === 'commit') commitRowMenu(n.vm.historyItem.commit, e.clientX, e.clientY); },
   });
   graphScroller.append(graphTree.el);
+
+  /* The files of a history item (git.commitChanges): `${root}\n${query.key}` → {state: 'loading' |
+     'ready' | 'error', files, truncated, error}, the last CHANGES_KEEP. */
+  const changesCache = new Map();
+  const changesKeyOf = (n) => `${n.root}\n${n.query.key}`;
+
+  /** The child rows of an expandable Graph row: "Loading…", its error, "No changes" or its files. */
+  function changesChildren(n) {
+    const e = changesCache.get(changesKeyOf(n));
+    const columns = n.vm.outputSwimlanes;
+    const msg = (key, text, error = false) => ({ id: `${n.id}\n:${key}`, kind: 'changes-msg', text, error, columns, owner: n });
+    // "Loading…", the error and "No changes" share one id: the keyboard focus stays on it (a retry).
+    if (!e || e.state === 'loading') return [msg('msg', 'Loading…')];
+    if (e.state === 'error') return [msg('msg', e.error, true)];
+    if (!e.files.length) return [msg('msg', 'No changes')];
+    const kids = e.files.map((f) => ({ id: `${n.id}\n${f.path}`, kind: 'commit-file', f, q: n.query, columns }));
+    if (e.truncated) kids.push(msg('more', `Only the first ${e.files.length} files are shown.`));
+    return kids;
+  }
+
+  /** New child rows for the Graph rows of `key` → whether one is shown. */
+  function updateChanges(key) {
+    let hit = false;
+    for (const g of graphNodes) {
+      if (g.query && changesKeyOf(g) === key) { g.children = changesChildren(g); hit = true; }
+    }
+    return hit;
+  }
+
+  /** git.commitChanges for a Graph row, unless it is known or on its way; `render:false` inside a toggle. */
+  async function loadChanges(n, { render = true } = {}) {
+    const key = changesKeyOf(n);
+    const cur = changesCache.get(key);
+    if (cur && cur.state !== 'error') {
+      // Used again: the last to go when the cache is full.
+      changesCache.delete(key);
+      changesCache.set(key, cur);
+      return;
+    }
+    const e = { state: 'loading', files: [], truncated: false, error: '' };
+    changesCache.delete(key);
+    changesCache.set(key, e);
+    while (changesCache.size > CHANGES_KEEP) changesCache.delete(changesCache.keys().next().value);
+    if (updateChanges(key) && render) graphTree.render();
+    const p = { hash: n.query.hash };
+    if (n.query.base) p.base = n.query.base;
+    if (n.multi) p.root = n.root;
+    try {
+      const res = await callT(wb, 'git.commitChanges', p, GRAPH_TIMEOUT_MS);
+      e.files = changedFiles(res);
+      e.truncated = !!(res && res.truncated);
+      e.state = 'ready';
+    } catch (err) {
+      e.state = 'error';
+      e.error = unknownMethod(err)
+        ? 'The files of a commit need a newer TermPocket on this PC.'
+        : `The changes could not be read: ${errText(err)}`;
+    }
+    if (changesCache.get(key) !== e || !updateChanges(key)) return;
+    // The keyboard focus on "Loading…" moves to the first file (else it is lost and ↓ goes to the top).
+    const msgId = `${n.id}\n:msg`;
+    const onMsg = graphTree.focusedId === msgId;
+    graphTree.render();
+    if (onMsg && !graphTree.row(msgId)) {
+      const g = graphNodes.find((x) => x.id === n.id);
+      const first = g && Array.isArray(g.children) ? g.children[0] : null;
+      if (first && graphTree.row(first.id)) graphTree.setFocus(first.id, { reveal: false });
+    }
+  }
+
+  /** A history item's file: its diff "<file> (<hash>^ ↔ <hash>)", both sides read-only. */
+  function openCommitChange(n, pinned) {
+    const { f, q } = n;
+    try {
+      const r = wb.editors.open(f.path, { diffWith: rangeRef(q.left, q.right, f.oldPath), preview: !pinned });
+      if (r && typeof r.catch === 'function') r.catch((err) => reportError(err, `Could not open ${f.base}`));
+    } catch (err) { reportError(err, `Could not open ${f.base}`); }
+  }
   graphScroller.addEventListener('scroll', () => {
     // Near the end: the next page (VS Code's scm.graph.pageOnScroll).
     if (graph.more && !graph.loading && graphScroller.scrollTop + graphScroller.clientHeight > graphScroller.scrollHeight - 3 * SWIMLANE_HEIGHT) {
@@ -1807,13 +1919,25 @@ function mountScm(wb, container, model, ctx, sx) {
       addOutgoing: inFilter(graph.headRef),
       mergeBase: graph.mergeBase,
     });
+    // Each commit (and Incoming / Outgoing Changes) is collapsible: its files are its children.
+    const ends = { mergeBase: graph.mergeBase, upstream: graph.upstreamRef && graph.upstreamRef.revision, head: graph.head };
     graphNodes = graph.viewModels.map((vm) => {
       const virtual = vm.kind === 'incoming-changes' || vm.kind === 'outgoing-changes';
-      return { id: virtual ? vm.historyItem.id : `c:${vm.historyItem.id}`, kind: virtual ? 'changes' : 'commit', vm };
+      const n = { id: virtual ? vm.historyItem.id : `c:${vm.historyItem.id}`, kind: virtual ? 'changes' : 'commit', vm, expanded: false };
+      const query = r ? changesQuery(vm, ends) : null;
+      if (query) {
+        Object.assign(n, { query, root: r.root, multi: model.repos.length > 1 });
+        n.children = changesChildren(n);
+      }
+      return n;
     });
     if (graph.more) {
       const last = graph.viewModels[graph.viewModels.length - 1];
       graphNodes.push({ id: 'more', kind: 'more', columns: last ? last.outputSwimlanes : [] });
+    }
+    // Rows still expanded after a reload (or Incoming / Outgoing Changes with new ends): their files.
+    for (const n of graphNodes) {
+      if (n.query && graphTree.isExpanded(n) && !changesCache.has(changesKeyOf(n))) loadChanges(n, { render: false });
     }
     graphTree.render();
     renderGraphMsg();

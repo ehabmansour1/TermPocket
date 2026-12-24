@@ -12,8 +12,10 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::error::{SvcError, SvcResult};
+use crate::fs::set_field;
 use crate::git::{self, git_fail, run_git, OnTimeout, RepoLoc, RepoProbe};
 use crate::params::{clamp_int, opt_bool, opt_str};
+use crate::search::join_rel;
 use crate::svccore::{Caller, Core, Workspace};
 use crate::util::{display, is_lower_hex};
 
@@ -27,6 +29,10 @@ const FIELD_CAP: usize = 500;
 const MAX_FILTER_REFS: usize = 100;
 /// Refs `git.refs` lists.
 const MAX_REFS: usize = 5000;
+/// Files `git.commitChanges` lists.
+const MAX_CHANGED: usize = 3000;
+/// The longest revision a client may name.
+const MAX_REV: usize = 256;
 /// hash, parents, author name, author e-mail, author time (unix s), refs, subject: unit separators
 /// between the fields, a record separator after each commit.
 const FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1e";
@@ -41,6 +47,17 @@ const MOVING_FROM: &str = "checkout: moving from ";
 /// The subjects of reflog entries.
 const SUBJECTS: &str = "--format=%gs";
 const ORIGIN: &str = "refs/remotes/origin/";
+/// The files of one commit against a parent (or the empty tree): renames found, NUL-separated.
+const DIFF_TREE: [&str; 6] = [
+    "diff-tree",
+    "-r",
+    "-M",
+    "--no-commit-id",
+    "-z",
+    "--name-status",
+];
+/// The files changed between two commits.
+const DIFF: [&str; 5] = ["diff", "--no-color", "--name-status", "-z", "-M"];
 
 /// A ref shown next to a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +162,14 @@ pub fn log(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
 pub fn refs(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     let w = core.workspace(p)?;
     refs_in(&w, p)
+}
+
+/// `git.commitChanges {ws, root?, hash, base?}` → `{root, hash, base, files: [{path, oldPath?,
+/// status}], truncated}`: the files a commit changed (against its first parent), or between `base`
+/// and `hash` when given (the Graph's Incoming / Outgoing Changes).
+pub fn commit_changes(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
+    let w = core.workspace(p)?;
+    commit_changes_in(&w, p)
 }
 
 /// The repository a call is about: `root` when given (as `git.commit`), else that of the first
@@ -658,11 +683,152 @@ pub(crate) fn parse_refs(text: &str) -> Vec<LogRef> {
     out
 }
 
+/// A file a commit changed (`--name-status -z`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChangedFile {
+    /// `A`, `M`, `D`, `R`, `C` or `T`.
+    pub status: char,
+    /// Repository-relative, '/'-joined: the new name of a rename or a copy.
+    pub path: String,
+    /// The old name of a rename or a copy.
+    pub old_path: Option<String>,
+}
+
+/// Read only. The commit and `base` are resolved to checked hashes first: nothing a client sends
+/// reaches git's command line as an option, a range or a path.
+pub(crate) fn commit_changes_in(w: &Workspace, p: &Value) -> SvcResult {
+    let Some(hash) = rev_param(p, "hash")? else {
+        return Err(SvcError::bad_param("hash"));
+    };
+    let base = rev_param(p, "base")?;
+    git::require_git()?;
+    let loc = repo_of(w, p)?;
+    let top = loc.top.as_path();
+    let commit = resolve_commit(top, hash)?;
+    let from = match base {
+        Some(base) => Some(resolve_commit(top, base)?),
+        None => first_parent(top, &commit)?,
+    };
+    let mut args: Vec<&str> = Vec::new();
+    if base.is_some() {
+        args.extend(DIFF);
+    } else {
+        args.extend(DIFF_TREE);
+    }
+    match from.as_deref() {
+        Some(from) => args.push(from),
+        // The root commit: against the empty tree.
+        None => args.push("--root"),
+    }
+    args.extend([commit.as_str(), "--"]);
+    let out = run_git(top, &args, None, LOG_TIMEOUT, OnTimeout::Kill)?;
+    if out.code != 0 {
+        return Err(git_fail("diff", &out));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (files, truncated) = parse_name_status(&text, MAX_CHANGED);
+    let list: Vec<Value> = files.iter().map(|f| changed_value(top, f)).collect();
+    Ok(json!({
+        "root": display(top), "hash": commit, "base": from, "files": list,
+        "truncated": truncated,
+    }))
+}
+
+/// A revision a client names: a commit hash, a branch, a tag or `HEAD`, with `^` / `~` suffixes.
+/// Never an option (`-…`), a range (`a..b`), a path (`rev:path`) or a reflog entry (`@{…}`).
+fn valid_rev(rev: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "_./~^-".contains(c);
+    let shape = !rev.starts_with(['-', '.', '/']) && !rev.contains("..");
+    !rev.is_empty() && rev.len() <= MAX_REV && shape && rev.chars().all(allowed)
+}
+
+/// `key` as a revision (`None` when absent); `E_BADPARAM` when it is not one.
+fn rev_param<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>, SvcError> {
+    match opt_str(p, key)? {
+        None => Ok(None),
+        Some(rev) if valid_rev(rev) => Ok(Some(rev)),
+        Some(rev) => {
+            let msg = format!("invalid ref: {}", cap(rev));
+            Err(SvcError::new("E_BADPARAM", msg))
+        }
+    }
+}
+
+/// The commit `rev` names (its full hash); `E_NOTFOUND` when there is none.
+fn resolve_commit(top: &Path, rev: &str) -> Result<String, SvcError> {
+    let spec = format!("{rev}^{{commit}}");
+    let out = git::git_op(top, &["rev-parse", "-q", "--verify", spec.as_str()])?;
+    let text = first_line(&out.stdout);
+    if out.code == 0 && is_hash(&text) {
+        return Ok(text);
+    }
+    let msg = format!("unknown commit: {rev}");
+    Err(SvcError::new("E_NOTFOUND", msg))
+}
+
+/// The first parent of `commit` (VS Code shows a merge against it); `None` for a root commit.
+fn first_parent(top: &Path, commit: &str) -> Result<Option<String>, SvcError> {
+    let spec = format!("{commit}^1^{{commit}}");
+    let out = git::git_op(top, &["rev-parse", "-q", "--verify", spec.as_str()])?;
+    let text = first_line(&out.stdout);
+    let ok = out.code == 0 && is_hash(&text);
+    Ok(ok.then_some(text))
+}
+
+fn changed_value(top: &Path, f: &ChangedFile) -> Value {
+    let path = display(&join_rel(top, &f.path));
+    let mut v = json!({"path": path, "status": f.status.to_string()});
+    if let Some(old) = &f.old_path {
+        let old = display(&join_rel(top, old));
+        set_field(&mut v, "oldPath", Value::from(old));
+    }
+    v
+}
+
+/// The records of `--name-status -z`: a status (`M`, `A`, `D`, `T`, `R100`, `C075`…), then its
+/// path, or for a rename or a copy the old path and the new one. At most `max` files; the flag
+/// says that there were more. Another status (`U`, `X`) reads as `M`.
+pub(crate) fn parse_name_status(text: &str, max: usize) -> (Vec<ChangedFile>, bool) {
+    let mut out: Vec<ChangedFile> = Vec::new();
+    let mut fields = text.split('\0');
+    while let Some(code) = fields.next() {
+        let Some(letter) = code.trim().chars().next() else {
+            continue;
+        };
+        let Some(first) = fields.next() else {
+            break;
+        };
+        let pair = matches!(letter, 'R' | 'C');
+        let second = if pair { fields.next() } else { None };
+        if first.is_empty() || (pair && second.is_none_or(str::is_empty)) {
+            continue;
+        }
+        if out.len() == max {
+            return (out, true);
+        }
+        let status = match letter {
+            'A' | 'D' | 'R' | 'C' | 'T' => letter,
+            _ => 'M',
+        };
+        let (path, old_path) = match second {
+            Some(new) => (new.to_string(), Some(first.to_string())),
+            None => (first.to_string(), None),
+        };
+        out.push(ChangedFile {
+            status,
+            path,
+            old_path,
+        });
+    }
+    (out, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fs::test_workspace;
     use crate::git::{git_op, test_git_env};
+    use crate::search::rel_after;
     use std::path::PathBuf;
 
     const H1: &str = "1111111111111111111111111111111111111111";
@@ -787,6 +953,170 @@ mod tests {
         assert_eq!(list[2].kind(), "tag");
         // origin/HEAD points at a branch that is not here.
         assert_eq!(default_branch(&list), None);
+    }
+
+    /// "status path" (renames: "status old -> new") of `parse_name_status`.
+    fn named(list: &[ChangedFile]) -> Vec<String> {
+        let mut out = Vec::new();
+        for f in list {
+            let line = match &f.old_path {
+                Some(old) => format!("{} {old} -> {}", f.status, f.path),
+                None => format!("{} {}", f.status, f.path),
+            };
+            out.push(line);
+        }
+        out
+    }
+
+    /// The same of a `git.commitChanges` answer, paths relative to `dir`, sorted.
+    fn changed_of(r: &Value, dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        for f in r["files"].as_array().unwrap() {
+            let status = f["status"].as_str().unwrap();
+            let path = rel_after(Path::new(f["path"].as_str().unwrap()), dir);
+            let line = match f["oldPath"].as_str() {
+                Some(old) => format!("{status} {} -> {path}", rel_after(Path::new(old), dir)),
+                None => format!("{status} {path}"),
+            };
+            out.push(line);
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn records_of_name_status() {
+        let text = "M\0src/a.rs\0R087\0old name.txt\0new name.txt\0A\0dir/b\0\
+                    C100\0x\0y\0D\0gone\0T\0link\0U\0odd\0";
+        let (list, more) = parse_name_status(text, 100);
+        assert!(!more);
+        let want = [
+            "M src/a.rs",
+            "R old name.txt -> new name.txt",
+            "A dir/b",
+            "C x -> y",
+            "D gone",
+            "T link",
+            "M odd",
+        ];
+        assert_eq!(named(&list), want);
+        assert_eq!(list[1].old_path.as_deref(), Some("old name.txt"));
+        // Exactly the cap: not truncated; one more: truncated.
+        let (again, more) = parse_name_status(text, 7);
+        assert!(!more);
+        assert_eq!(again, list);
+        let (cut, more) = parse_name_status(text, 2);
+        assert!(more);
+        let want = ["M src/a.rs", "R old name.txt -> new name.txt"];
+        assert_eq!(named(&cut), want);
+        // Empty or cut short: nothing made up.
+        assert_eq!(parse_name_status("", 10), (Vec::new(), false));
+        assert!(parse_name_status("R100\0only-old\0", 10).0.is_empty());
+        assert!(parse_name_status("M\0", 10).0.is_empty());
+    }
+
+    #[test]
+    fn revisions_a_client_may_name() {
+        let good = [
+            H1,
+            "HEAD",
+            "HEAD~2",
+            "main",
+            "origin/feat-x",
+            "v1.0",
+            "abc123^",
+        ];
+        for rev in good {
+            assert!(valid_rev(rev), "{rev}");
+        }
+        let bad = [
+            "",
+            "-x",
+            "--output=/tmp/x",
+            "a..b",
+            "a...b",
+            "HEAD:src/a.rs",
+            "@{-1}",
+            ".hidden",
+            "/abs",
+            "a b",
+        ];
+        for rev in bad {
+            assert!(!valid_rev(rev), "{rev}");
+        }
+        assert!(!valid_rev(&"a".repeat(MAX_REV + 1)));
+        assert_eq!(rev_param(&json!({}), "base").unwrap(), None);
+        let e = rev_param(&json!({"hash": "-x"}), "hash").unwrap_err();
+        assert_eq!(e.code, "E_BADPARAM");
+        assert!(rev_param(&json!({"hash": 5}), "hash").is_err());
+    }
+
+    #[test]
+    fn the_changes_of_a_commit() {
+        if !test_git_env() {
+            return;
+        }
+        let dir = temp_root("gitlog-changes");
+        let w = test_workspace(vec![dir.clone()]);
+        git(&dir, &["init", "-q"]);
+        let text = "one\ntwo\nthree\nfour\nfive\nsix\n";
+        std::fs::write(dir.join("keep.txt"), text).unwrap();
+        let root = commit(&dir, "a.txt", "first");
+        // Modified, added and renamed; then deleted and added.
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        git(&dir, &["mv", "keep.txt", "kept.txt"]);
+        let second = commit(&dir, "b.txt", "second");
+        std::fs::remove_file(dir.join("b.txt")).unwrap();
+        let third = commit(&dir, "c.txt", "third");
+
+        // The root commit: against the empty tree.
+        let r = commit_changes_in(&w, &json!({"hash": root})).unwrap();
+        assert_eq!(r["root"], display(&dir));
+        assert_eq!(r["hash"], root);
+        assert_eq!(r["base"], Value::Null);
+        assert_eq!(r["truncated"], false);
+        assert_eq!(changed_of(&r, &dir), ["A a.txt", "A keep.txt"]);
+
+        // A short hash names the commit too; the base is its parent.
+        let p = json!({"hash": &second[..12]});
+        let r = commit_changes_in(&w, &p).unwrap();
+        assert_eq!(r["hash"], second);
+        assert_eq!(r["base"], root);
+        let want = ["A b.txt", "M a.txt", "R keep.txt -> kept.txt"];
+        assert_eq!(changed_of(&r, &dir), want);
+        let r = commit_changes_in(&w, &json!({"hash": third})).unwrap();
+        assert_eq!(changed_of(&r, &dir), ["A c.txt", "D b.txt"]);
+
+        // Between two commits (Incoming / Outgoing Changes).
+        let p = json!({"hash": third, "base": root});
+        let r = commit_changes_in(&w, &p).unwrap();
+        assert_eq!(r["base"], root);
+        let want = ["A c.txt", "M a.txt", "R keep.txt -> kept.txt"];
+        assert_eq!(changed_of(&r, &dir), want);
+
+        // A merge: against its first parent.
+        git(&dir, &["checkout", "-q", "-b", "side"]);
+        commit(&dir, "d.txt", "side");
+        git(&dir, &["checkout", "-q", "main"]);
+        let mine = commit(&dir, "e.txt", "mine");
+        git(&dir, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+        let merge = git(&dir, &["rev-parse", "HEAD"]);
+        let r = commit_changes_in(&w, &json!({"hash": merge})).unwrap();
+        assert_eq!(r["base"], mine);
+        assert_eq!(changed_of(&r, &dir), ["A d.txt"]);
+
+        // Never an option, a range or a path; an unknown commit is not found.
+        let p = json!({"hash": "--output=x"});
+        assert_eq!(commit_changes_in(&w, &p).unwrap_err().code, "E_BADPARAM");
+        let p = json!({"hash": third, "base": "a..b"});
+        assert_eq!(commit_changes_in(&w, &p).unwrap_err().code, "E_BADPARAM");
+        let p = json!({"hash": "HEAD:a.txt"});
+        assert_eq!(commit_changes_in(&w, &p).unwrap_err().code, "E_BADPARAM");
+        let p = json!({});
+        assert_eq!(commit_changes_in(&w, &p).unwrap_err().code, "E_BADPARAM");
+        let p = json!({"hash": "0123456789012345678901234567890123456789"});
+        assert_eq!(commit_changes_in(&w, &p).unwrap_err().code, "E_NOTFOUND");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

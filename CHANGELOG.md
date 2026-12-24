@@ -8,6 +8,10 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 
 ### Added
 
+- **Source Control › Graph rows expand to their files**, as in VS Code: a commit lists the files it changed
+  (against its first parent), Incoming / Outgoing Changes the files between the merge base and the
+  upstream / HEAD; clicking a file opens the read-only diff "a.js (1a2b3c4^ ↔ 1a2b3c4)" (services:
+  `git.commitChanges`).
 - **The desktop app updates itself.** It checks 30 s after it starts and every 6 hours (Welcome › This PC
   › *Check for updates automatically*, on by default), or when you choose **Check for Updates…** in the
   tray or the palette; a newer version downloads in the background (signed packages only) and is offered

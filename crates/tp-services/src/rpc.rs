@@ -66,6 +66,7 @@ fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
         "git.init" => git::init(core, p, caller),
         "git.log" => gitlog::log(core, p, caller),
         "git.refs" => gitlog::refs(core, p, caller),
+        "git.commitChanges" => gitlog::commit_changes(core, p, caller),
         "git.fetch" => gitnet::fetch(core, p, caller),
         "git.pull" => gitnet::pull(core, p, caller),
         "git.push" => gitnet::push(core, p, caller),

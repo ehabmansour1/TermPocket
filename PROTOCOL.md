@@ -1108,6 +1108,15 @@ git run at most 45 s); the network calls end with `git.changed`.
   branch, remote branch and tag (at most 5000; a remote's HEAD is left out), branches first, then remote
   branches, then tags, each by name; `revision` is the commit (an annotated tag's peeled commit). For the
   Graph's History Item Reference Picker.
+- `git.commitChanges {ws, root?, hash, base?}` → `{root, hash, base, files: [{path, oldPath?, status: A|M|D|R|C|T}],
+  truncated}`: the files a commit changed, for a Graph row expanded — against its first parent (a merge too;
+  a root commit against the empty tree: `base` null), `git diff-tree -r -M --name-status -z`; with `base`,
+  the files changed between `base` and `hash` (`git diff --name-status -z -M`; Incoming / Outgoing Changes:
+  the merge base and the upstream / HEAD). `hash` / `base` are a commit hash (short or full), a branch, a tag
+  or `HEAD` with `^` / `~` suffixes, resolved to commits first (`E_BADPARAM` for anything that starts with `-`
+  or holds `..`, `:`, `@`, spaces; `E_NOTFOUND` when no such commit); the answer's `hash` / `base` are full
+  hashes. Read only. `path` / `oldPath` (renames and copies) are absolute; at most 3000 files (`truncated`).
+  A file's two sides are `git.show` at `<hash>^` (or `base`) and at `hash`.
 - `git.fetch {ws, root?, remote?}` → `{root, remote}`: `git fetch --prune <remote>`; default: the upstream's
   remote, else `origin`, else the only remote (`E_NOREMOTE` without one).
 - `git.pull {ws, root?}` → `{root, branch, upstream, from, to, updated}`: `git pull --no-rebase --ff-only` from

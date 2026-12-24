@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import {
   toViewModels, graphShapes, placeholderShapes, historyItemOf, referencesOf, graphColorMap, badgesOf, compareRefs,
   historyItemIndex, filterLabel, normalizeFilter, shortRefName, laneColor, ago, commitTooltip,
+  changesQuery, changedFiles, rangeRef, parseRangeRef, shortRev, CHANGE_TITLES,
   INCOMING_ID, OUTGOING_ID, COLORS, COLOR_REGISTRY, SWIMLANE_HEIGHT, SWIMLANE_WIDTH,
 } from '../../web/js/wb/gitgraph.js';
 
@@ -299,4 +300,69 @@ test('gitgraph: relative dates and the tooltip', () => {
   assert.equal(rows[4], `Commit ${'a'.repeat(40)}`);
   assert.equal(rows[5], 'main');
   assert.equal(commitTooltip(null), '');
+});
+
+test('gitgraph: what a row\'s files are and the sides of their diffs', () => {
+  const [A, B, C, D] = ['a', 'b', 'c', 'd'].map((x) => x.repeat(40));
+  const ends = { mergeBase: B, upstream: C, head: D };
+  // A commit: against its first parent (a merge too; a root commit's parent side is just missing).
+  assert.deepEqual(changesQuery({ kind: 'node', historyItem: { id: A, parentIds: [B, C] } }, ends),
+    { key: A, hash: A, left: `${A}^`, right: A });
+  assert.deepEqual(changesQuery({ kind: 'HEAD', historyItem: { id: D, parentIds: [] } }, ends).left, `${D}^`);
+  // Incoming: merge base → upstream; Outgoing: merge base → HEAD.
+  assert.deepEqual(changesQuery({ kind: 'incoming-changes', historyItem: { id: INCOMING_ID } }, ends),
+    { key: `${B}..${C}`, hash: C, base: B, left: B, right: C });
+  assert.deepEqual(changesQuery({ kind: 'outgoing-changes', historyItem: { id: OUTGOING_ID } }, ends),
+    { key: `${B}..${D}`, hash: D, base: B, left: B, right: D });
+  // Nothing to list: no merge base, the same ends, an id that is not a commit, no row.
+  assert.equal(changesQuery({ kind: 'incoming-changes', historyItem: { id: INCOMING_ID } }, { upstream: C }), null);
+  assert.equal(changesQuery({ kind: 'outgoing-changes', historyItem: { id: OUTGOING_ID } }, { mergeBase: D, head: D }), null);
+  assert.equal(changesQuery({ kind: 'node', historyItem: { id: 'c' } }, ends), null);
+  assert.equal(changesQuery(null), null);
+  // SHA-256 repositories.
+  const long = 'e'.repeat(64);
+  assert.equal(changesQuery({ kind: 'node', historyItem: { id: long } }).right, long);
+});
+
+test('gitgraph: a git.commitChanges answer as tree rows', () => {
+  const files = changedFiles({
+    root: 'C:\\repo',
+    files: [
+      { path: 'C:\\repo\\src\\a.js', status: 'M' },
+      { path: 'C:\\repo\\top.txt', status: 'A' },
+      { path: 'C:\\repo\\lib\\new.js', oldPath: 'C:\\repo\\old.js', status: 'R' },
+      { path: 'C:\\repo\\x', oldPath: 'C:\\repo\\x', status: 'C' },
+      { path: 'C:\\repo\\odd', status: 'U' },
+      { path: '', status: 'M' }, null, { status: 'D' },
+    ],
+    truncated: false,
+  });
+  assert.deepEqual(files.map((f) => [f.status, f.rel, f.dir, f.base, f.oldPath, f.oldRel]), [
+    ['M', 'src\\a.js', 'src', 'a.js', '', ''],
+    ['A', 'top.txt', '', 'top.txt', '', ''],
+    ['R', 'lib\\new.js', 'lib', 'new.js', 'C:\\repo\\old.js', 'old.js'],
+    ['C', 'x', '', 'x', '', ''],
+    ['M', 'odd', '', 'odd', '', ''],
+  ]);
+  assert.equal(files[0].path, 'C:\\repo\\src\\a.js');
+  const posix = changedFiles({ root: '/home/u/repo/', files: [{ path: '/home/u/repo/d/e/f.rs', status: 'D' }, { path: '/elsewhere/g', status: 'T' }] });
+  assert.deepEqual(posix.map((f) => [f.rel, f.dir, f.base]), [['d/e/f.rs', 'd/e', 'f.rs'], ['/elsewhere/g', '/elsewhere', 'g']]);
+  assert.deepEqual(changedFiles(null), []);
+  assert.deepEqual(changedFiles({ files: 'nope' }), []);
+  assert.deepEqual(Object.keys(CHANGE_TITLES), ['A', 'M', 'D', 'R', 'C', 'T']);
+});
+
+test('gitgraph: the diff ref of a history item\'s file', () => {
+  const [A, B] = ['1a2b3c4d'.repeat(5), 'f'.repeat(40)];
+  const ref = rangeRef(`${A}^`, A);
+  assert.equal(ref, `range:${A}^..${A}`);
+  assert.deepEqual(parseRangeRef(ref), { left: `${A}^`, right: A, oldPath: '' });
+  const renamed = rangeRef(B, A, 'C:\\repo\\old name|x.js');
+  assert.deepEqual(parseRangeRef(renamed), { left: B, right: A, oldPath: 'C:\\repo\\old name|x.js' });
+  assert.equal(shortRev(`${A}^`), '1a2b3c4^');
+  assert.equal(shortRev(A), '1a2b3c4');
+  // The editor's other diff refs are not ranges.
+  for (const other of ['HEAD', '~', ':0', 'disk', 'sync:abc', 'sync:abc:merged', `range:${A}`, `range:HEAD..${A}`, `range:${A}..${A}^`, null]) {
+    assert.equal(parseRangeRef(other), null, String(other));
+  }
 });

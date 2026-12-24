@@ -486,3 +486,81 @@ export function normalizeFilter(v) {
   }
   return 'auto';
 }
+
+/* ------------------------------------------------------------ the files of a history item */
+
+const HASH_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const isHash = (v) => typeof v === 'string' && HASH_RE.test(v);
+
+/** The status letters of git.commitChanges and their titles (VS Code's history item changes). */
+export const CHANGE_TITLES = { A: 'Added', M: 'Modified', D: 'Deleted', R: 'Renamed', C: 'Copied', T: 'Type Changed' };
+
+/**
+ * What the files of a Graph row are (git.commitChanges) and the two sides of their diffs, or null
+ * when the row has none: a commit against its first parent (`<hash>^`; a root commit's parent is
+ * missing, so that side is empty), Incoming Changes from the merge base to the upstream, Outgoing
+ * Changes from the merge base to HEAD. → {key, hash, base?, left, right}
+ */
+export function changesQuery(vm, { mergeBase, upstream, head } = {}) {
+  const item = vm && vm.historyItem;
+  if (!item) return null;
+  const between = (base, hash) => (isHash(base) && isHash(hash) && base !== hash
+    ? { key: `${base}..${hash}`, hash, base, left: base, right: hash }
+    : null);
+  if (vm.kind === 'incoming-changes') return between(mergeBase, upstream);
+  if (vm.kind === 'outgoing-changes') return between(mergeBase, head);
+  if (!isHash(item.id)) return null;
+  return { key: item.id, hash: item.id, left: `${item.id}^`, right: item.id };
+}
+
+/** A path relative to the repository root (native separators kept), else the path itself. */
+function relToRoot(path, root) {
+  const r = String(root || '').replace(/[\\/]+$/, '');
+  if (r && path.length > r.length + 1 && path.startsWith(r) && /[\\/]/.test(path[r.length])) return path.slice(r.length + 1);
+  return path;
+}
+
+/**
+ * The files of a git.commitChanges answer for the tree: [{path, oldPath, status, rel, oldRel, dir,
+ * base}] (`oldPath` / `oldRel`: '' unless renamed or copied; an unknown status reads as M).
+ */
+export function changedFiles(res) {
+  const root = res && typeof res.root === 'string' ? res.root : '';
+  const list = res && Array.isArray(res.files) ? res.files : [];
+  const out = [];
+  for (const f of list) {
+    if (!f || typeof f.path !== 'string' || !f.path) continue;
+    const status = Object.hasOwn(CHANGE_TITLES, f.status) ? f.status : 'M';
+    const oldPath = typeof f.oldPath === 'string' && f.oldPath && f.oldPath !== f.path ? f.oldPath : '';
+    const rel = relToRoot(f.path, root);
+    const cut = Math.max(rel.lastIndexOf('/'), rel.lastIndexOf('\\'));
+    out.push({
+      path: f.path, oldPath, status, rel, oldRel: oldPath ? relToRoot(oldPath, root) : '',
+      dir: cut < 0 ? '' : rel.slice(0, cut), base: cut < 0 ? rel : rel.slice(cut + 1),
+    });
+  }
+  return out;
+}
+
+const RANGE_RE = /^range:([0-9a-f]{40}(?:[0-9a-f]{24})?\^?)\.\.([0-9a-f]{40}(?:[0-9a-f]{24})?)(?:\|([\s\S]+))?$/;
+
+/**
+ * The diff ref of a history item's file (the editor's diffWith): `range:<left>..<right>`, then
+ * `|<old path>` for a rename or a copy. Both sides are git.show refs (`<hash>^`, `<hash>`).
+ */
+export function rangeRef(left, right, oldPath = '') {
+  return `range:${left}..${right}${oldPath ? `|${oldPath}` : ''}`;
+}
+
+/** A rangeRef() → {left, right, oldPath}, else null (any other diff ref). */
+export function parseRangeRef(ref) {
+  const m = typeof ref === 'string' ? RANGE_RE.exec(ref) : null;
+  return m ? { left: m[1], right: m[2], oldPath: m[3] || '' } : null;
+}
+
+/** The short form of a rangeRef() side for a title: `1a2b3c4^`, `1a2b3c4`. */
+export function shortRev(rev) {
+  const s = String(rev || '');
+  const caret = s.endsWith('^');
+  return (caret ? s.slice(0, -1) : s).slice(0, 7) + (caret ? '^' : '');
+}
