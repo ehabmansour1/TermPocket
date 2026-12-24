@@ -310,11 +310,12 @@ pub fn open_any(app: &AppHandle) {
     }
 }
 
-/// The newest Recent folder of This PC whose root still exists, opened while the engine owns this
-/// PC; else Welcome.
+/// The folder of This PC every device mirrors (its focus, `workspace.focus`), else the newest
+/// Recent one, when its root still exists, opened while the engine owns this PC; else Welcome.
 fn open_last(app: AppHandle) {
     let host = app.state::<Host>();
-    let last = host.services.as_ref().and_then(|s| s.last_workspace());
+    let services = host.services.as_ref();
+    let last = services.and_then(|s| s.focused_workspace().or_else(|| s.last_workspace()));
     let usable = last.filter(|_| managed_after_start(&host));
     let ws = usable.map(|folder| folder.ws);
     let handle = app.clone();

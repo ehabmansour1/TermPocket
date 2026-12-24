@@ -24,7 +24,8 @@ use crate::util::{is_id_byte, lock, str_of};
 
 /// At most this many calls run at once per link.
 pub(crate) const MAX_INFLIGHT: usize = 64;
-/// The features of the `ready` line (plus `pty2` while the terminal host is termpocket-ptyd).
+/// The features of the `ready` line (plus `pty2` while the terminal host is termpocket-ptyd, and
+/// `ptyTitle`), then [`LAST_FEATURES`].
 pub(crate) const FEATURES: [&str; 8] = [
     "fs",
     "git",
@@ -35,6 +36,9 @@ pub(crate) const FEATURES: [&str; 8] = [
     "syncAuto",
     "gitClone",
 ];
+/// Advertised after the terminal host's features, so no earlier feature changes its place
+/// (`wsFocus`: `workspace.focus` / `workspace.focused`, the machine's focus).
+const LAST_FEATURES: [&str; 1] = ["wsFocus"];
 /// A client id is at most this long: a phone ("c12") or a VS Code window's pseudo client
 /// `vs:<windowId>` (a UUID; the engine caps window ids at 200 characters), never cut.
 const CLIENT_ID_MAX: usize = 256;
@@ -127,6 +131,7 @@ pub(crate) fn features(core: &Core) -> Vec<&'static str> {
     if core.host.titles() {
         all.push("ptyTitle");
     }
+    all.extend(LAST_FEATURES);
     all
 }
 
@@ -618,6 +623,13 @@ mod tests {
         line
     }
 
+    /// What a link advertises without termpocket-ptyd: FEATURES, then LAST_FEATURES.
+    fn plain_features() -> Value {
+        let mut all = FEATURES.to_vec();
+        all.extend(LAST_FEATURES);
+        json!(all)
+    }
+
     #[test]
     fn the_features_line_follows_the_terminal_host() {
         let (core, base) = test_core("link-features");
@@ -636,11 +648,13 @@ mod tests {
         let ready = ready_frame(&core);
         assert_eq!(ready["features"][8], "pty2");
         assert_eq!(ready["pty"], pty);
+        let last = ready["features"].as_array().unwrap().last().cloned();
+        assert_eq!(last, Some(json!("wsFocus")), "wsFocus comes last");
         // The Node host (basic mode): no pty2.
         core.host.connect(host, status("node", "1.0.0", 43));
         announce(&core);
         let line = features_of(&mut rx);
-        assert_eq!(line["features"], json!(FEATURES));
+        assert_eq!(line["features"], plain_features());
         assert_eq!(line["pty"]["mode"], "node");
         assert_eq!(line["pty"]["pid"], 43);
         let _ = std::fs::remove_dir_all(&base);
@@ -687,7 +701,7 @@ mod tests {
         let (mut link, ready) = LocalLink::attach(&core, rt.handle().clone(), opts);
         assert_eq!(ready["t"], "ready");
         assert_eq!(ready["protocol"], 1);
-        assert_eq!(ready["features"], json!(FEATURES));
+        assert_eq!(ready["features"], plain_features());
         let id = link.id();
         assert!(core.has_link(id));
         let client = json!({"id": "c1", "via": "direct", "local": true});

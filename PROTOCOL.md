@@ -1128,7 +1128,8 @@ email}`), `E_GH_NONE`, `E_GH_AUTH`, `E_GH_EXISTS` (`data {login, name}`), `E_GH_
 
 `auth {token, client, device?}`: `device` (≤ 64 chars) is the name other devices see ("Unsaved changes from
 LAPTOP-A"). The result adds `clientId` ("c12", per engine process; also on a re-auth). `features` adds
-`fs git workspace state buffer` while the file services are connected; `features.changed {features}` is
+`fs git workspace state buffer` while the file services are connected, and those of the services' own features
+they advertise (`sync syncAuto gitClone pty2 ptyTitle wsFocus`, §10.12); `features.changed {features}` is
 broadcast when that changes. Forwarded calls fail with `E_NOSVC` while they are not connected, `E_BUSY` above
 16 in flight per socket, `E_TIMEOUT` after 30 s (70 s for `git.*`).
 
@@ -1138,7 +1139,8 @@ A workspace is one or more folder roots on one machine: `ws = first 16 hex of sh
 roots)`, each root the canonical real path without a trailing separator, lowercased on Windows.
 
 `workspace.open {path}` → WorkspaceInfo · `workspace.info {ws}` · `workspace.close {ws}` ·
-`workspace.recent {max?}` · `workspace.forget {ws}` · `workspace.resolve {ws}` → `{ws, roots}`.
+`workspace.recent {max?}` · `workspace.forget {ws}` · `workspace.resolve {ws}` → `{ws, roots}` ·
+`workspace.focus {ws, origin?}` / `workspace.focused {}` (the machine's focus, below).
 
 `WorkspaceInfo = {ws, id, machineId, name, roots, folders:[{name, path}], isGit, missing, activeFile:null,
 lastOpened}`.
@@ -1152,6 +1154,25 @@ that of its earliest socket), and `terminals: {live, attention}` (`attention`: l
 the bell since their last input). `workspace.changed {reason:"recent"}` (no `ws`) is also pushed, coalesced to one
 per second, when a room gains or loses a device, a terminal is linked or unlinked, or a terminal's attention
 flag changes.
+
+**Focus (feature `wsFocus`, the Mirror; an older PC answers "unknown method").** One machine-level focus per PC:
+"the folder everyone works in on this PC". `Focus = {ws, rev, at, by: {client, device, deviceId, via, origin?}}`.
+- `workspace.focus {ws, origin?}` → Focus. `ws` must name a known workspace (`E_BADPARAM` / `E_NOWS`); `origin`
+  is the caller's opaque id under the rule of `buffer.put` (8–64 of `A–Z a–z 0–9 _ -`; anything else is left
+  out, not an error). When `ws` already has the focus, the current Focus comes back and nothing is written or
+  sent (this breaks echo loops and reconnect re-asserts). Otherwise `rev` + 1, `at` = the PC's time (ms), `by` =
+  the caller (with its `origin`); it is written to `<data>/workspaces/focus.json` (atomically), then the event
+  **`workspace.focus`** (payload: the Focus) goes to **every** client of the PC, in the folder's room or not,
+  never coalesced. The call joins no room (the focus is not presence: open the folder for its events).
+- `workspace.focused {}` → Focus, or `null` before the first `workspace.focus` on this PC.
+- `workspace.forget {ws, origin?}` of the focused workspace clears the focus: `{ws: null, rev + 1, at, by}`,
+  written and sent the same way (a later `workspace.focus` sets it again).
+- `rev` only grows, across restarts too. A client calls `workspace.focus` only for a deliberate folder switch
+  (never when it follows one, never from a reload or a reconnect), calls `workspace.focused` after every
+  `ready` (it may have missed an event), and tells its own changes from other devices' by `by.origin` (its own
+  origin id) and by the `rev` its call returned: it ignores events with a `rev` at most the last one it applied
+  or produced.
+- The desktop app opens the focused folder at a cold start (when its root exists), else the newest Recent one.
 
 ### 10.8 Files (fs.*)
 
@@ -1262,7 +1283,11 @@ Event `git.changed {ws, available, repos:[{root, branch, ahead, behind, changes}
 ### 10.10 State and unsaved buffers
 
 `state.get {ws}` → `{rev, doc}`; `state.patch {ws, set?, del?}` → `{rev}`; last writer wins per top-level key;
-event `state.changed {ws, rev, keys, by:{client, device}}`.
+event `state.changed {ws, rev, keys, by:{client, device}, values?, deleted?}`. When the JSON of the changed values
+is at most 32 KiB, the event carries them: `values: {key: value}` for the keys set and `deleted: [key]` for the
+keys deleted (both present, possibly empty; together they cover every key of `keys`; a key both set and deleted
+is deleted), so a client with the document at `rev - 1` applies them without a `state.get`. Larger: neither
+field (read the document again). An older PC never sends them.
 
 `buffer.put {ws, path, baseHash, content, origin?}` → `{path, savedAt}`; `buffer.list {ws}`;
 `buffer.get {ws, path}`; `buffer.drop {ws, path}`; event `buffer.changed {ws, path, op, savedAt, device, by}`.
@@ -1293,7 +1318,8 @@ the Node engine and `tp-svc` that used them: the services pipe (`\\.\pipe\termpo
 auth, the pipe's DACL, and the M6 door parts of `ready` (§10.19).
 
 The services' `ready` (`{"t":"ready","protocol":1,"version","features"}`) lists their own features (`fs git
-workspace state buffer sync syncAuto gitClone`; M5: `pty2` while termpocket-ptyd is connected; an optional
+workspace state buffer sync syncAuto gitClone`; M5: `pty2` while termpocket-ptyd is connected, `ptyTitle` while
+it sends program titles; then `wsFocus`, the machine's focus of §10.7, always last; an optional
 `pty: {mode:"ptyd"|"node"|"none", pid, version, startedAt}` names the terminal host, for `/status`). Later changes
 come as `{"t":"features","features":[…]}` (same optional `pty`): the front door updates its features and sends
 `features.changed` to the clients, as on connect. After that:

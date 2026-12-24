@@ -31,8 +31,11 @@ const SVC_NS: [&str; 7] = ["workspace", "fs", "git", "state", "buffer", "sync", 
 const SVC_LOCAL: [&str; 1] = ["pty.list"];
 /// The features of a connected tp-services.
 const SVC_FEATURES: [&str; 5] = ["fs", "git", "workspace", "state", "buffer"];
-/// The features passed on when tp-services advertises them.
-const SVC_DYNAMIC: [&str; 5] = ["sync", "syncAuto", "gitClone", "pty2", "ptyTitle"];
+/// The features passed on when tp-services advertises them (`wsFocus`: the machine's focus,
+/// `workspace.focus` / `workspace.focused`, PROTOCOL.md §10.7).
+const SVC_DYNAMIC: [&str; 6] = [
+    "sync", "syncAuto", "gitClone", "pty2", "ptyTitle", "wsFocus",
+];
 /// Terminal input methods with their own, larger cap.
 const SVC_EXEMPT: [&str; 5] = [
     "pty.input",
@@ -624,6 +627,9 @@ impl PtyBus for Bus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clients::NewClient;
+    use crate::conn::ConnHandle;
+    use crate::wscodec::{pipe, Out, PipeEnd};
 
     fn rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -754,6 +760,62 @@ mod tests {
             assert_eq!(last, json!({"op": "client.closed", "client": {"id": "c9"}}));
             assert_eq!(intern("E_X"), intern("E_X"));
             assert_eq!(intern("ENOENT"), None);
+        });
+    }
+
+    fn new_client(device_id: &str) -> NewClient {
+        NewClient {
+            remote: "10.0.0.2".to_string(),
+            via: "direct",
+            client_name: "pwa".to_string(),
+            device: "Phone".to_string(),
+            device_id: device_id.to_string(),
+            scope: "full".to_string(),
+            device_kind: None,
+            probe: false,
+            local: false,
+            selftest: false,
+            connected_at: 1,
+        }
+    }
+
+    /// The text frames a client got so far, parsed.
+    fn frames_of(end: &mut PipeEnd) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(o) = end.rx.try_recv() {
+            if let Out::Text(t) = o {
+                out.push(serde_json::from_slice(&t).unwrap());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn ws_focus_is_passed_on_and_its_event_reaches_every_client() {
+        rt().block_on(async {
+            let (bus, _lines) = bus_with_lines();
+            assert!(!bus.features().iter().any(|f| f == "wsFocus"));
+            bus.handle_line(r#"{"t":"features","features":["sync","pty2","wsFocus"]}"#);
+            let more = ["sync", "pty2", "wsFocus"];
+            let want: Vec<&str> = SVC_FEATURES.iter().copied().chain(more).collect();
+            assert_eq!(bus.features(), want);
+            // The services' broadcast (no `to`): every /ws client, in a folder's room or not.
+            let quiet = Log::new(Arc::new(|_: &str| {}));
+            let clients = Clients::new(quiet.clone());
+            let (t1, mut e1) = pipe();
+            let (t2, mut e2) = pipe();
+            let c1 = ConnHandle::start(t1, "a", quiet.clone());
+            let c2 = ConnHandle::start(t2, "b", quiet);
+            clients.add(&c1, new_client("local"));
+            clients.add(&c2, new_client("legacy"));
+            bus.attach(Arc::clone(&clients), Arc::new(|| {}));
+            let p = json!({"ws": "0123456789abcdef", "rev": 2, "at": 5, "by": {"client": "c1"}});
+            let line = json!({"t": "evt", "ev": "workspace.focus", "p": p});
+            bus.handle_line(&line.to_string());
+            let want = json!({"t": "evt", "ev": "workspace.focus", "p": p});
+            for end in [&mut e1, &mut e2] {
+                assert_eq!(frames_of(end), [want.clone()]);
+            }
         });
     }
 }

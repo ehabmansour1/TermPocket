@@ -34,11 +34,12 @@ describe('50 state and unsaved buffers', { skip: SKIP }, () => {
     assert.deepEqual(await a.call('state.get', { ws }), { rev: 0, doc: {} });
   });
 
-  test('state.patch: rev, state.changed with by.client / by.device to every member', async () => {
+  test('state.patch: rev, state.changed with by.client / by.device and the values to every member', async () => {
     const r = await a.call('state.patch', { ws, set: { editors: editorsA } });
     assert.deepEqual(r, { rev: 1 });
     const ev = await b.waitEvent('state.changed', (p) => p.rev === 1);
-    assert.deepEqual(ev.p, { ws, rev: 1, keys: ['editors'], by: { client: a.clientId, device: 'Device A' } });
+    const by = { client: a.clientId, device: 'Device A' };
+    assert.deepEqual(ev.p, { ws, rev: 1, keys: ['editors'], by, values: { editors: editorsA }, deleted: [] });
     // The sender gets it too (it recognises itself by by.client).
     const own = await a.waitEvent('state.changed', (p) => p.rev === 1);
     assert.equal(own.p.by.client, a.clientId);
@@ -58,11 +59,20 @@ describe('50 state and unsaved buffers', { skip: SKIP }, () => {
 
     assert.deepEqual(await a.call('state.patch', { ws, del: ['viewState'] }), { rev: 4 });
     assert.equal((await a.call('state.get', { ws })).doc.viewState, undefined);
+    const del = await b.waitEvent('state.changed', (p) => p.rev === 4);
+    assert.deepEqual([del.p.keys, del.p.values, del.p.deleted], [['viewState'], {}, ['viewState']]);
 
     await rejectsWith(a.call('state.patch', { ws, set: { '1bad': 1 } }), 'E_BADPARAM');
     await rejectsWith(a.call('state.patch', { ws }), 'E_BADPARAM');
     await rejectsWith(a.call('state.patch', { ws, set: { big: 'x'.repeat(1.1 * 1024 * 1024) } }), 'E_TOOBIG', /too large/);
     assert.equal((await a.call('state.get', { ws })).rev, 4, 'a refused patch changes nothing');
+
+    // Values over 32 KiB: state.changed carries neither values nor deleted (the clients read the document).
+    assert.deepEqual(await a.call('state.patch', { ws, set: { notes: 'n'.repeat(40 * 1024) } }), { rev: 5 });
+    const big = await b.waitEvent('state.changed', (p) => p.rev === 5);
+    assert.deepEqual(big.p.keys, ['notes']);
+    assert.equal('values' in big.p, false);
+    assert.equal('deleted' in big.p, false);
   });
 
   test('buffer.put / list / get / drop, with device and origin, and buffer.changed', async () => {

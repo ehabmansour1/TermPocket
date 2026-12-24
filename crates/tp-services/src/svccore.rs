@@ -94,7 +94,8 @@ impl Workspace {
 
 /// Lock order where two are held together: registry, then a workspace's fields, then rooms,
 /// then links, then ptylinks. `pty` is held alone, or before the host link's own lock (a leaf);
-/// never together with any other. No lock is held while emitting, running git or walking a tree.
+/// never together with any other. `focus` is a leaf, held while focus.json is written. No lock is
+/// held while emitting, running git or walking a tree.
 pub struct Core {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
@@ -115,6 +116,8 @@ pub struct Core {
     pub(crate) recent_gate: Mutex<()>,
     /// A presence push is scheduled (see [`touch_recent`]).
     pub(crate) recent_pending: AtomicBool,
+    /// The machine-level focus (focus.rs); None until focus.json was read.
+    pub(crate) focus: Mutex<Option<crate::focus::Focus>>,
     pub(crate) stopping: AtomicBool,
     /// Wakes the in-process links (link.rs) when the services stop.
     pub(crate) stop_notify: tokio::sync::Notify,
@@ -148,6 +151,7 @@ impl Core {
             next_link: AtomicU64::new(0),
             recent_gate: Mutex::new(()),
             recent_pending: AtomicBool::new(false),
+            focus: Mutex::new(None),
             stopping: AtomicBool::new(false),
             stop_notify: tokio::sync::Notify::new(),
             sync: crate::syncstore::SyncCore::new(),
