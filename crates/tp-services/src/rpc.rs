@@ -11,15 +11,19 @@ use crate::svccore::{touch_recent, Caller, Core};
 use crate::util::lock;
 use crate::workspace::valid_ws;
 use crate::{
-    buffer, git, github, gitlog, gitnet, gitnew, search, state, sync, synclive, watch, workspace,
+    buffer, focus, git, github, gitlog, gitnet, gitnew, search, state, sync, synclive, watch,
+    workspace,
 };
 
 /// Methods after which the caller does not join the room (`sync.export`: the caller is another
-/// PC and names no workspace).
-const NO_JOIN: [&str; 4] = [
+/// PC and names no workspace; `workspace.focus`: the focus is not presence, the caller opens the
+/// folder for its events).
+const NO_JOIN: [&str; 6] = [
     "workspace.close",
     "workspace.forget",
     "workspace.resolve",
+    "workspace.focus",
+    "workspace.focused",
     "sync.export",
 ];
 
@@ -46,6 +50,8 @@ fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
         "workspace.recent" => workspace::recent(core, p, caller),
         "workspace.forget" => workspace::forget(core, p, caller),
         "workspace.resolve" => workspace::resolve(core, p, caller),
+        "workspace.focus" => focus::focus(core, p, caller),
+        "workspace.focused" => focus::focused(core, p, caller),
         "fs.roots" => crate::fs::roots(core, p, caller),
         "fs.list" if browse_mode(p) => crate::fs::list_dirs_browse(req_str(p, "path")?),
         "fs.list" => crate::fs::list(core, p, caller),
@@ -195,5 +201,23 @@ mod tests {
         assert_eq!(core.room_size(&ws), 1);
         crate::watch::stop(&core.workspace_by_id(&ws).unwrap());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_focus_joins_no_room() {
+        let (core, base) = test_core("rpc-focus");
+        let dir = base.join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = crate::workspace::open_folder(&core, &dir).unwrap();
+        let ws = info["ws"].as_str().unwrap().to_string();
+        let me = Caller::test(1, "c1");
+        let p = json!({"ws": ws});
+        let got = dispatch(&core, "workspace.focus", &p, &me).unwrap();
+        assert_eq!(got["ws"], ws.as_str());
+        assert_eq!(got["rev"], 1);
+        let now = dispatch(&core, "workspace.focused", &p, &me).unwrap();
+        assert_eq!(now, got);
+        assert_eq!(core.room_size(&ws), 0);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

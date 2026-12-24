@@ -13,6 +13,8 @@ use crate::util::{atomic_write, display, json_bytes, load_json, lock, now_ms, qu
 const MAX_KEYS: usize = 64;
 /// The serialised document is at most 1 MiB.
 const MAX_BYTES: u64 = 1024 * 1024;
+/// `state.changed` carries the changed values while their JSON is at most this long.
+const MAX_EVENT_VALUES: usize = 32 * 1024;
 
 /// The loaded document and its revision.
 pub struct StateDoc {
@@ -60,17 +62,36 @@ pub fn get(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     Ok(json!({"rev": state.rev, "doc": state.doc}))
 }
 
-/// `state.patch {ws, set?, del?}` → `{rev}`; emits `state.changed` to the room.
+/// `state.patch {ws, set?, del?}` → `{rev}`; emits `state.changed` to the room, with the changed
+/// values when they are small.
 pub fn patch(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     let w = core.workspace(p)?;
     let change = patch_params(p)?;
     let rev = apply(core, &w, &change)?;
     let (set, del) = change;
-    let keys: Vec<String> = set.keys().cloned().chain(del).collect();
+    let keys: Vec<String> = set.keys().cloned().chain(del.iter().cloned()).collect();
     let by = json!({"client": caller.client, "device": caller.device});
-    let payload = json!({"rev": rev, "keys": keys, "by": by});
+    let mut payload = json!({"rev": rev, "keys": keys, "by": by});
+    if let (Some((values, deleted)), Value::Object(map)) = (changed(set, del), &mut payload) {
+        map.insert("values".to_string(), values);
+        map.insert("deleted".to_string(), deleted);
+    }
     core.emit_ws(&w.ws, "state.changed", payload);
     Ok(json!({"rev": rev}))
+}
+
+/// The event's `values` (`{key: value}` of the keys set) and `deleted` (the keys deleted; a key
+/// both set and deleted is deleted), or None when the values' JSON is over [`MAX_EVENT_VALUES`]
+/// (the clients read the document again).
+fn changed(mut values: Map<String, Value>, del: Vec<String>) -> Option<(Value, Value)> {
+    for key in &del {
+        values.remove(key);
+    }
+    let size = serde_json::to_vec(&values).map_or(usize::MAX, |bytes| bytes.len());
+    if size > MAX_EVENT_VALUES {
+        return None;
+    }
+    Some((Value::Object(values), Value::from(del)))
 }
 
 /// Applies a patch to a copy, checks the limits, writes `state.json`, then stores it.
@@ -230,8 +251,46 @@ mod tests {
             "rev": 1,
             "keys": ["editors"],
             "by": {"client": "c1", "device": "device-c1"},
+            "values": {"editors": {}},
+            "deleted": [],
         });
         assert_eq!(frame["p"], want);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn next_frame(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Value {
+        let line = rx.try_recv().unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["ev"], "state.changed");
+        frame
+    }
+
+    #[test]
+    fn small_changes_carry_their_values() {
+        let (core, base) = test_core("state-values");
+        let ws = workspace(&core, &base);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let link = core.add_link(tx);
+        let me = Caller::test(link, "c1");
+        lock(&core.rooms).join(&ws, &me);
+        let set = json!({"editors": {"v": 1}, "gone": 1});
+        let p = json!({"ws": ws, "set": set, "del": ["gone", "old"]});
+        patch(&core, &p, &me).unwrap();
+        let frame = next_frame(&mut rx);
+        assert_eq!(frame["p"]["values"], json!({"editors": {"v": 1}}));
+        assert_eq!(frame["p"]["deleted"], json!(["gone", "old"]));
+        // Over 32 KiB: neither field (the clients read the document again).
+        let p = json!({"ws": ws, "set": {"big": "x".repeat(MAX_EVENT_VALUES)}});
+        patch(&core, &p, &me).unwrap();
+        let frame = next_frame(&mut rx);
+        assert_eq!(frame["p"]["keys"], json!(["big"]));
+        assert!(frame["p"].get("values").is_none());
+        assert!(frame["p"].get("deleted").is_none());
+        let p = json!({"ws": ws, "del": ["big"]});
+        patch(&core, &p, &me).unwrap();
+        let frame = next_frame(&mut rx);
+        assert_eq!(frame["p"]["values"], json!({}));
+        assert_eq!(frame["p"]["deleted"], json!(["big"]));
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -384,11 +384,13 @@ fn member_value(m: &Member) -> Value {
     json!({"device": m.device, "deviceId": m.device_id, "via": m.via, "since": m.since})
 }
 
-/// `workspace.forget {ws}`: removes it from Recent only (state and buffers stay).
-pub fn forget(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
+/// `workspace.forget {ws, origin?}`: removes it from Recent only (state and buffers stay); when it
+/// had the machine's focus, the focus is cleared (focus.rs).
+pub fn forget(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     let ws = ws_param(p)?;
     edit_recent(core, ws, None)?;
     core.emit_all("workspace.changed", json!({"reason": "recent"}));
+    crate::focus::forgotten(core, ws, caller, p)?;
     Ok(Value::Bool(true))
 }
 
@@ -401,17 +403,28 @@ pub fn resolve(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
 /// The newest Recent workspace whose first root still exists: `(ws, name, root)`.
 pub fn recent_existing(core: &Core) -> Option<(String, String, PathBuf)> {
     for (ws, _) in read_recent(core) {
-        let Some(meta) = read_meta(core, &ws) else {
-            continue;
-        };
-        let Some(root) = meta.roots.into_iter().next() else {
-            continue;
-        };
-        if root.is_dir() {
-            return Some((ws, meta.name, root));
+        if let Some((name, root)) = existing_root(core, &ws) {
+            return Some((ws, name, root));
         }
     }
     None
+}
+
+/// The workspace with the machine's focus when its first root still exists: `(ws, name, root)`.
+pub fn focused_existing(core: &Core) -> Option<(String, String, PathBuf)> {
+    let ws = crate::focus::current(core).ws?;
+    let (name, root) = existing_root(core, &ws)?;
+    Some((ws, name, root))
+}
+
+/// The stored name and first root of `ws` (already validated) when that root still exists.
+fn existing_root(core: &Core, ws: &str) -> Option<(String, PathBuf)> {
+    let meta = read_meta(core, ws)?;
+    let root = meta.roots.into_iter().next()?;
+    if !root.is_dir() {
+        return None;
+    }
+    Some((meta.name, root))
 }
 
 #[cfg(test)]

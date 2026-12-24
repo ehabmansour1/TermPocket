@@ -115,8 +115,8 @@ fn parse_meta(v: &Value) -> Option<BufMeta> {
     })
 }
 
-/// `origin` when it is `^[A-Za-z0-9_-]{8,64}$`, else "".
-fn origin_param(p: &Value) -> String {
+/// `origin` when it is `^[A-Za-z0-9_-]{8,64}$`, else "" (`workspace.focus` uses the same rule).
+pub(crate) fn origin_param(p: &Value) -> String {
     let origin = str_of(p, "origin");
     let valid = (8..=64).contains(&origin.len()) && origin.bytes().all(is_id_byte);
     if !valid {

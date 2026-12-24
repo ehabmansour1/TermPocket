@@ -14,6 +14,7 @@
 mod applylog;
 mod buffer;
 mod error;
+mod focus;
 mod fs;
 mod git;
 mod gitclone;
@@ -191,6 +192,13 @@ impl Services {
     /// The newest Recent workspace whose root still exists.
     pub fn last_workspace(&self) -> Option<OpenedFolder> {
         let (ws, name, root) = workspace::recent_existing(&self.inner.core)?;
+        Some(OpenedFolder { ws, name, root })
+    }
+
+    /// The machine's focus (`workspace.focus`, the folder every device mirrors) when it names a
+    /// workspace whose root still exists.
+    pub fn focused_workspace(&self) -> Option<OpenedFolder> {
+        let (ws, name, root) = workspace::focused_existing(&self.inner.core)?;
         Some(OpenedFolder { ws, name, root })
     }
 
@@ -419,6 +427,28 @@ mod tests {
         assert!(services.resolve_path("../../x", "a").is_err());
         assert!(services.open_folder(&base.join("missing")).is_err());
         services.shutdown();
+        services.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_cold_start_prefers_the_focused_folder() {
+        let (cfg, base) = config("lib-focus");
+        let services = start(cfg).unwrap();
+        let one = base.join("one");
+        let two = base.join("two");
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        let first = services.open_folder(&one).unwrap();
+        let second = services.open_folder(&two).unwrap();
+        assert!(services.focused_workspace().is_none());
+        let me = svccore::Caller::test(1, "c1");
+        focus::focus(&services.inner.core, &json!({"ws": first.ws}), &me).unwrap();
+        assert_eq!(services.last_workspace(), Some(second));
+        assert_eq!(services.focused_workspace(), Some(first));
+        // A focused folder that is gone gives none: the host falls back to Recent.
+        std::fs::remove_dir_all(&one).unwrap();
+        assert!(services.focused_workspace().is_none());
         services.shutdown();
         let _ = std::fs::remove_dir_all(&base);
     }
