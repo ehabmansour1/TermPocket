@@ -180,6 +180,13 @@ PC's sockets, with 10 failures per address per 10 minutes. Phones don't need the
 in to the agent with their own token, end to end. Details: [relay.md](relay.md#security-notes) and
 [Several PCs on one relay](#several-pcs-on-one-relay).
 
+**In the desktop app (from M6)** the app's own process (the "door", Rust) runs the relay client and the
+Upload/Get transport; the bundled engine then never reads the relay key or `sync.json` and never connects to
+the relay. The app's HTTPS and WSS use rustls (no OpenSSL, no second TLS library) with the public web roots;
+proxy environment variables are ignored, and the relay key is sent only to `relay.json`'s own origin. The app
+removes the relay key, the sync credential, the services secret and the tokens from every log line it writes
+or passes to the dashboard.
+
 ### The app
 
 - Everything the PC sends is rendered as text (`textContent`, text nodes); terminal colours are applied as
@@ -277,7 +284,10 @@ ciphertext.
   computers you trust). Each paired device is bound to one computer for this, and a credential can only change
   or remove itself and the computers it set up. The engine sends only `/sync/v1` requests from a fixed list
   and adds the credential itself; the file services never see it or the relay key, and the engine never sees
-  the sync key or your files' contents.
+  the sync key or your files' contents. **The split stays when the app runs the transport (M6):** the app's
+  door holds the relay key and `sync.json` (same format, same `0600` / user-only permissions, the same list of
+  allowed requests), the file services still hold only the sync key and the files, and the two keep apart
+  inside the one process: neither part hands its secret to the other.
 - **Removing a computer** (Welcome › Upload/Get › Sync devices) revokes its relay credential at once. If it
   could have kept the sync code, also **Rotate sync key…**: it makes a new key, wipes the relay's Upload/Get
   data, and every other computer asks for the new sync code.

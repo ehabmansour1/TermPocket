@@ -28,7 +28,7 @@ import { createVscodeHub } from './vscodeHub.js';
 import { loadRelayConfig, startRelayClient } from './relayClient.js';
 import { createLogRing, redactSecrets } from './monitor.js';
 import { createDemoHelper, DEMO_IDENTITY, isDemo } from './demo.js';
-import { createSvcForwarder } from './svcClient.js';
+import { createSvcForwarder, DOOR_PARTS } from './svcClient.js';
 import { createSyncNet } from './syncNet.js';
 
 // ------------------------------------------------------------------------------------------------
@@ -56,6 +56,10 @@ if (MANAGED) {
 
 /** Managed mode: stdin control lines are buffered up to this many characters (the tail is kept). */
 const STDIN_MAX_BUFFER = 64 * 1024;
+/** Managed mode: how long to wait for the services endpoint on stdin before the relay starts here. */
+const SVC_START_GRACE_MS = 500;
+/** …and for the host's first `ready` (does its door run the relay? PROTOCOL.md §10.19). */
+const DOOR_DECIDE_MS = 10_000;
 
 /** Set once the `ready` line went out: a `fatal` line is only sent for a failed start. */
 let managedReady = false;
@@ -319,18 +323,49 @@ async function main() {
   // Upload/Get (PROTOCOL.md §10.15): the engine is only the HTTPS transport of the services to the relay's
   // /sync/v1 API, with this PC's relay sync credential (<configDir>/sync.json). `svc` is read only from callbacks
   // that run after it exists (createSyncNet calls nothing during construction).
-  const syncNet = MANAGED
-    ? createSyncNet({
-        configDir: config.configDir ?? null,
-        machineId: config.machineId ?? null,
-        hostname: demo ? DEMO_IDENTITY.hostname : os.hostname(),
-        log: log.child('sync'),
-        getRelay: () => (relayConfig ? { url: relayConfig.url, key: relayConfig.key } : null),
-        onState: (s) => svc?.syncState(s),
-        onSecret: (s) => logRing.addSecret(s),
+  //
+  // The door (desktop app M6, PROTOCOL.md §10.19): when the host's `ready` offers `relay` and config.json's
+  // `nodeFallback` does not keep it here, the host runs the relay client and the Upload/Get transport; this
+  // engine then never starts relayClient or syncNet (it never touches relay.json's connection or sync.json) and
+  // forwards relay.* / syncnet.* to the host. The delegation is settled at the first `ready` (applyDelegation).
+  const nodeFallback = Array.isArray(config.nodeFallback) ? config.nodeFallback.filter((x) => typeof x === 'string') : [];
+  if (nodeFallback.length) log.info(`nodeFallback: this engine keeps ${nodeFallback.join(', ')} (config.json)`);
+  /** The relay transport when this engine runs it (not delegated), created by startNodeSync(). */
+  let syncNet = null;
+  function startNodeSync() {
+    if (!MANAGED || syncNet) return;
+    syncNet = createSyncNet({
+      configDir: config.configDir ?? null,
+      machineId: config.machineId ?? null,
+      hostname: demo ? DEMO_IDENTITY.hostname : os.hostname(),
+      log: log.child('sync'),
+      getRelay: () => (relayConfig && typeof relayConfig.key === 'string' ? { url: relayConfig.url, key: relayConfig.key } : null),
+      onState: (s) => svc?.syncState(s),
+      onSecret: (s) => logRing.addSecret(s),
+    });
+    disposables.push(syncNet);
+    svc?.setSyncNet(syncNet);
+  }
+  /** The relay part (relay client, sync transport, relay.* / syncnet.*) runs in the host's door. */
+  let relayDelegated = false;
+  let relayDecided = false;
+  let listening = false;
+  const svc = MANAGED
+    ? createSvcForwarder({
+        log: log.child('svc'),
+        registry,
+        hostname: os.hostname(),
+        machineId: config.machineId,
+        version: VERSION,
+        delegable: DOOR_PARTS,
+        fallback: nodeFallback,
+        onDelegate: (parts) => applyDelegation(parts),
+        doorTap: {
+          relay: (m) => onDoorRelay(m),
+          log: (m) => logRing.pushEntry(m),
+        },
       })
     : null;
-  const svc = MANAGED ? createSvcForwarder({ log: log.child('svc'), registry, hostname: os.hostname(), machineId: config.machineId, version: VERSION, syncNet }) : null;
 
   // Terminals (PROTOCOL.md §4.1, §10.17): forwarded to the services, which keep them in the app's terminal
   // host; the facade keeps the list for pty.list and the VS Code mirror plumbing. Without the app (svc null)
@@ -408,7 +443,10 @@ async function main() {
     lanUrls,
     onLine: emit,
     onLocalEvent: (ev, p) => server?.notifyLocal(ev, p),
-    setPairTags: (tags) => relayClient?.setPairTags(tags),
+    setPairTags: (tags) => {
+      svc?.setPairTags(tags); // sent to the door only while it runs the relay
+      relayClient?.setPairTags(tags);
+    },
     onSecret: (secret) => logRing.addSecret(secret),
   });
 
@@ -514,13 +552,14 @@ async function main() {
     invalidateHosts: () => server?.invalidateHosts(),
     onChanged: () => server?.notifyLocal('devices.changed', {}),
     log: log.child('relay'),
+    delegated: () => relayDelegated,
+    callDoor: (m, p, client) => svc.callDoor(m, p, client),
   });
 
   // pty.setDefaultShell: `defaultShell` in config.json (the engine owns the file; the services read it).
   const shellSetting = createShellSettingHandlers({ config, log: log.child('pty') });
   const handlerSets = [pty, shellSetting, hub, system, screen, svc, relayAdmin].filter(Boolean);
   disposables.push(...handlerSets, { dispose: () => stopRelay() }, pairing, devices);
-  if (syncNet) disposables.push(syncNet);
 
   // Local monitor (/status, /monitor): log tail, windows helper and (once started) the relay bridge.
   const monitor = {
@@ -542,7 +581,9 @@ async function main() {
     // The desktop app's /pair page shows a pairing code; the standalone agent keeps its token QR code.
     pairingMode: MANAGED ? 'code' : 'legacy',
     routes,
-    syncNet,
+    // syncnet.* (managed mode): this engine's syncNet, or forwarded to the door while it runs the relay.
+    syncNet: MANAGED ? () => syncNet : null,
+    syncNetForward: MANAGED ? syncNetForward : null,
     onDeviceConnected: (d) => emit({ t: 'device.connected', id: d.id, name: d.name, ...(d.kind ? { kind: d.kind } : {}), via: d.via, at: Date.now() }),
   });
   svc?.setOnChange(() => registry.broadcast('features.changed', { features: server.features() }));
@@ -641,6 +682,95 @@ async function main() {
     log.error('unhandled rejection:', err instanceof Error ? err : String(err));
   });
 
+  // ---- the relay: here or in the host's door (M6, PROTOCOL.md §10.19) ----------------------------------
+
+  /** Settles once this engine knows who runs the relay (and has started it when it is this engine). */
+  let relayDecision = null;
+  async function decideRelay() {
+    if (svc) {
+      // The services endpoint comes on stdin right after start; then the first `ready` settles it.
+      if (!svc.isStarted()) await waitUntil(() => svc.isStarted(), SVC_START_GRACE_MS);
+      if (svc.isStarted()) await svc.whenDecided(DOOR_DECIDE_MS);
+      svc.lockDelegate([]); // no host answered in time: this engine keeps everything (no-op once decided)
+    }
+    if (!relayDelegated) startOwnRelay();
+  }
+
+  /** syncnet.* (server.js): the door's forwarder while it runs the relay, else null (this engine answers). */
+  async function syncNetForward() {
+    if (!relayDecided && relayDecision) await relayDecision.catch(() => {});
+    if (!relayDelegated || !svc) return null;
+    return (m, p, client) => svc.callDoor(m, p, client);
+  }
+
+  /** The delegated door parts, at the first `ready` and when a later host no longer offers one. */
+  function applyDelegation(parts) {
+    const want = Array.isArray(parts) && parts.includes('relay');
+    const first = !relayDecided;
+    relayDecided = true;
+    if (want) {
+      if (!first) return; // a delegation is only ever settled once: it can shrink, never grow
+      relayDelegated = true;
+      log.info('relay: run by the desktop app (this engine forwards relay.* and syncnet.*)');
+      monitor.relay = () => svc.doorStatus()?.relay ?? null;
+      monitor.relayConfigured = () => !!relayConfig || !!svc.doorStatus()?.relay?.configured;
+      return;
+    }
+    if (!relayDelegated) return; // the first decision without the door: decideRelay() starts the relay here
+    // The host stopped offering the relay (an older app restarted the services): take it over.
+    relayDelegated = false;
+    relayConfig = null;
+    relayInfo = { version: null, multi: null, isDefault: null };
+    monitor.relay = null;
+    monitor.relayConfigured = false;
+    server?.invalidateHosts();
+    recomputePublicUrl();
+    if (listening) startOwnRelay();
+  }
+
+  /** `{"t":"relay",…}` from the door (the managed line it emitted itself): routes, link base, Host policy. */
+  function onDoorRelay(m) {
+    if (!relayDelegated) return;
+    const before = relayOrigin();
+    const url = typeof m.url === 'string' && m.url ? m.url : null;
+    relayConfig = m.state === 'off' || !url ? null : { url, app: m.app === true };
+    relayInfo = {
+      version: typeof m.version === 'string' && m.version ? m.version.slice(0, 32) : null,
+      multi: typeof m.multi === 'boolean' ? m.multi : null,
+      isDefault: typeof m.isDefault === 'boolean' ? m.isDefault : null,
+    };
+    if (relayOrigin() !== before) {
+      server?.invalidateHosts();
+      recomputePublicUrl();
+    }
+  }
+
+  /** The engine's own relay client and Upload/Get transport (M5 behaviour; never while the door runs them). */
+  let ownRelayStarted = false;
+  function startOwnRelay() {
+    if (ownRelayStarted || relayDelegated) return;
+    ownRelayStarted = true;
+    startNodeSync();
+    // Public relay (relay.json in the config dir): outbound bridge so the PC is reachable without
+    // opening ports. Its https URL becomes the public base unless publicUrl is set explicitly. relay.set
+    // (relayAdmin.js) restarts or stops it later.
+    let relay = null;
+    try {
+      relay = config.configDir ? loadRelayConfig(config.configDir) : null;
+    } catch (err) {
+      log.error(`relay disabled: ${err.message}`);
+      // relay.json exists but is unusable: show it on the monitor (never the key).
+      monitor.relayConfigured = true;
+      monitor.relay = () => ({ configured: true, url: null, connected: false, since: null, sessions: 0, lastError: `relay disabled: ${err.message}`, reconnects: 0 });
+      emit({ t: 'relay', state: 'error', detail: `relay disabled: ${err.message}` });
+    }
+    if (!relay && !monitor.relayConfigured) emit({ t: 'relay', state: 'off' });
+    if (relay) startRelay(relay);
+    // Upload/Get on a computer without relay.json (enrolled by a paired PC): check its sync device now. With a
+    // relay, the relay client's first connection does it (startRelay).
+    else if (syncNet) syncNet.ensure().catch((err) => log.child('sync').warn(`sync: setup failed: ${err.message}`));
+  }
+
   let bound;
   try {
     bound = await server.listen(config.port, config.host);
@@ -662,24 +792,11 @@ async function main() {
   // A damaged devices.json was reset with legacy pairing on (fail-open for old phones): say so once.
   if (devices.warning()) emit({ t: 'devices.warning', detail: devices.warning() });
 
-  // Public relay (relay.json in the config dir): outbound bridge so the PC is reachable without
-  // opening ports. Its https URL becomes the public base unless publicUrl is set explicitly. relay.set
-  // (relayAdmin.js) restarts or stops it later.
-  let relay = null;
-  try {
-    relay = config.configDir ? loadRelayConfig(config.configDir) : null;
-  } catch (err) {
-    log.error(`relay disabled: ${err.message}`);
-    // relay.json exists but is unusable: show it on the monitor (never the key).
-    monitor.relayConfigured = true;
-    monitor.relay = () => ({ configured: true, url: null, connected: false, since: null, sessions: 0, lastError: `relay disabled: ${err.message}`, reconnects: 0 });
-    emit({ t: 'relay', state: 'error', detail: `relay disabled: ${err.message}` });
-  }
-  if (!relay && !monitor.relayConfigured) emit({ t: 'relay', state: 'off' });
-  if (relay) startRelay(relay);
-  // Upload/Get on a computer without relay.json (enrolled by a paired PC): check its sync device now. With a
-  // relay, the relay client's first connection does it (startRelay).
-  else if (syncNet) syncNet.ensure().catch((err) => log.child('sync').warn(`sync: setup failed: ${err.message}`));
+  listening = true;
+  svc?.setEngineInfo({ port: bound.port, host: config.host, pid: process.pid });
+  // The relay: here, unless the host's door runs it (M6: decided at the host's first `ready`, ≤ 10 s).
+  relayDecision = decideRelay();
+  relayDecision.catch((err) => log.error('relay start failed:', err));
 
   // Managed mode always looks for Tailscale (the app shows it next to the relay and it is a route of the
   // auth result); it only becomes the public base when nothing else is configured, as before.
@@ -692,6 +809,18 @@ async function main() {
   if (MANAGED) log.info(`listening on ${config.host}:${bound.port} (managed; config ${config.configPath})`);
   else printBanner(config, bound.port, detected);
   log.info(`ready (features: ${server.features().join(', ')})`);
+}
+
+/** Resolves once `fn()` is true, or after `ms`. */
+function waitUntil(fn, ms) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const tick = () => {
+      if (fn() || Date.now() - t0 >= ms) return resolve();
+      setTimeout(tick, 25).unref?.();
+    };
+    tick();
+  });
 }
 
 main().catch((err) => {

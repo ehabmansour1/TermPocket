@@ -462,8 +462,13 @@ function createAuthLimiter({ max, windowMs }) {
  * @param {() => object[]} [opts.routes]  [{kind, url}] origins this PC can be reached on (auth result)
  * @param {(d: {id, name, kind, via}) => void} [opts.onDeviceConnected]  managed `device.connected` line
  * @param {() => number} [opts.now]       clock of the device.connected de-duplication (tests)
- * @param {object|null} [opts.syncNet]    the Upload/Get relay transport (syncNet.js): adds the engine-owned
- *                                        `syncnet.*` methods (PROTOCOL.md §10.15)
+ * @param {object|(() => object|null)|null} [opts.syncNet]  the Upload/Get relay transport (syncNet.js), or a
+ *                                        getter of it (it may start later): adds the engine-owned `syncnet.*`
+ *                                        methods (PROTOCOL.md §10.15)
+ * @param {(() => Promise<((m, p, client) => Promise<object>)|null>)|null} [opts.syncNetForward]  desktop app M6
+ *                                        (PROTOCOL.md §10.19): resolves, once the engine knows, with the
+ *                                        forwarder of `syncnet.*` to the host's door (it runs the relay), or
+ *                                        null when this engine answers them itself
  */
 export function createAgentServer({
   config,
@@ -484,6 +489,7 @@ export function createAgentServer({
   onDeviceConnected = null,
   now = Date.now,
   syncNet = null,
+  syncNetForward = null,
 } = {}) {
   if (!config || typeof config.token !== 'string') throw new Error('createAgentServer: config with token required');
   const logger = log ?? { info() {}, warn() {}, error() {}, debug() {} };
@@ -1484,7 +1490,7 @@ export function createAgentServer({
     };
     /** syncnet.status result: never the secret; `id6` = the last 6 characters of this PC's sync device id. */
     const status = (extra = {}) => {
-      const s = syncNet.state();
+      const s = needSyncNet().state();
       return {
         state: s.state,
         url: s.url ?? null,
@@ -1499,18 +1505,27 @@ export function createAgentServer({
         ...extra,
       };
     };
-    return {
+    /**
+     * The door (M6): forwarded as is while the host runs the relay (it checks the caller itself, from the
+     * client's local / deviceId / kind); else this engine's syncNet answers.
+     */
+    const routed = (m, fn) => async (p, client) => {
+      const forward = typeof syncNetForward === 'function' ? await syncNetForward() : null;
+      if (typeof forward === 'function') return forward(m, p, client);
+      return fn(p, client);
+    };
+    const table = {
       'syncnet.status': async (p, client) => {
         requireLocal(client);
         if (p.probeSize !== undefined && typeof p.probeSize !== 'boolean') throw codedError('missing or invalid parameter: probeSize', 'E_BADPARAM');
         if (p.probeSize !== true) return status();
-        const probe = await syncNet.probeSize();
+        const probe = await needSyncNet().probeSize();
         return status({ probe });
       },
 
       'syncnet.ensure': async (_p, client) => {
         requireLocal(client);
-        await syncNet.ensure({ force: true });
+        await needSyncNet().ensure({ force: true });
         return status();
       },
 
@@ -1522,32 +1537,40 @@ export function createAgentServer({
           if (!d || d.kind !== 'computer') throw codedError('only this PC or a paired computer can do that', 'E_FORBIDDEN');
           deviceId = d.id;
         }
-        return syncNet.enroll({ machineId: p.machineId, name: p.name, deviceId });
+        return needSyncNet().enroll({ machineId: p.machineId, name: p.name, deviceId });
       },
 
       'syncnet.set': async (p, client) => {
         requireLocal(client);
-        await syncNet.set({ url: p.url, id: p.id, secret: p.secret });
+        await needSyncNet().set({ url: p.url, id: p.id, secret: p.secret });
         return status();
       },
 
       'syncnet.forget': (_p, client) => {
         requireLocal(client);
-        syncNet.forget();
+        needSyncNet().forget();
         return { forgot: true };
       },
 
       'syncnet.devices': async (_p, client) => {
         requireLocal(client);
-        return { devices: await syncNet.devices() };
+        return { devices: await needSyncNet().devices() };
       },
 
       'syncnet.remove': async (p, client) => {
         requireLocal(client);
-        await syncNet.remove(p.id);
+        await needSyncNet().remove(p.id);
         return { removed: true };
       },
     };
+    return Object.fromEntries(Object.entries(table).map(([m, fn]) => [m, routed(m, fn)]));
+  }
+
+  /** This engine's syncNet (the option, or what its getter returns now); E_BUSY while it does not exist yet. */
+  function needSyncNet() {
+    const s = typeof syncNet === 'function' ? syncNet() : syncNet;
+    if (!s || typeof s !== 'object') throw codedError('Upload/Get is not ready yet: try again in a moment', 'E_BUSY');
+    return s;
   }
 
   // Liveness: ping every 25 s, terminate sockets that did not answer the previous ping.

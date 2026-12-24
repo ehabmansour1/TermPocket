@@ -105,6 +105,20 @@ export function createLogRing(max = 200) {
       lines.push({ at: Date.now(), level: String(level).trim().toUpperCase(), scope: sc, msg: redactSecrets(text, [...secrets]) });
       if (lines.length > max) lines.splice(0, lines.length - max);
     },
+    /**
+     * Appends an entry built elsewhere (the desktop host's door, `{"t":"log"}` lines, M6): already redacted
+     * there; redacted again here (harmless) and cut to 2000 characters. Never printed again.
+     */
+    pushEntry(entry) {
+      if (!entry || typeof entry !== 'object') return;
+      const level = String(entry.level ?? 'INFO').trim().toUpperCase().slice(0, 8) || 'INFO';
+      const scope = String(entry.scope ?? '').slice(0, 40) || 'agent';
+      let text = String(entry.msg ?? '');
+      if (text.length > 2000) text = `${text.slice(0, 2000)}…`;
+      const at = Number.isFinite(entry.at) ? entry.at : Date.now();
+      lines.push({ at, level, scope, msg: redactSecrets(text, [...secrets]) });
+      if (lines.length > max) lines.splice(0, lines.length - max);
+    },
     entries() {
       return lines.map((l) => ({ ...l }));
     },

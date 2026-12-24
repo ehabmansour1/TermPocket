@@ -579,3 +579,32 @@ test('relay client: onSync throwing does not break the control socket; a hello w
   assert.equal(c3.status().sync, false);
   assert.deepEqual(seen, []);
 });
+
+// Shared vectors with the door's relaycfg.rs (m67-spec §11.5): loadRelayConfig, normalizeRelayUrl, validKey.
+test('relay config vectors (test/vectors/relay-config.json)', async () => {
+  const { normalizeRelayUrl, validKey } = await import('../src/relayAdmin.js');
+  const VECTORS = JSON.parse(fs.readFileSync(new URL('./vectors/relay-config.json', import.meta.url), 'utf8'));
+  for (const [i, c] of VECTORS.cases.load.entries()) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-relaycfg-'));
+    try {
+      const file = path.join(dir, 'relay.json');
+      if (typeof c.file === 'string') fs.writeFileSync(file, c.file);
+      if ('error' in c) {
+        const want = c.error.replace('<file>', file);
+        assert.throws(() => loadRelayConfig(dir), (err) => err.message.startsWith(want), `load #${i}`);
+      } else {
+        const got = loadRelayConfig(dir);
+        if (c.result === null) assert.equal(got, null, `load #${i}`);
+        else {
+          const { file: f, ...rest } = got;
+          assert.equal(f, file, `load #${i}: file`);
+          assert.deepEqual(rest, c.result, `load #${i}`);
+        }
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  for (const c of VECTORS.cases.normalize) assert.equal(normalizeRelayUrl(c.in), c.out, `normalize ${JSON.stringify(c.in)}`);
+  for (const c of VECTORS.cases.key) assert.equal(validKey(c.in), c.ok, `key ${JSON.stringify(c.in)}`);
+});

@@ -10,6 +10,11 @@
 // port 0 and a unique services pipe, and close() shuts down every terminal host it started, so the user's
 // real install (port 8765, %APPDATA%\TermPocket, %LOCALAPPDATA%\TermPocketData, its terminal host) is never
 // touched.
+//
+// Desktop app M6 (m67-spec §11.3, target.mjs): TERMPOCKET_TEST_SVC_BIN may also be tp-door (the "door" stack:
+// the door runs the relay client and the Upload/Get transport in-process with tp-services, Node delegates them).
+// Observation is target-neutral: `stack.lines` / `stack.allLines` merge the JSON stdout lines of every process
+// of the stack and `stack.log` their stderr; each line carries a non-enumerable `src` ("engine" | "svc").
 
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -24,10 +29,25 @@ import { WebSocket } from 'ws';
 import { generateMachineId, generateToken } from '../../src/config.js';
 import { shutdownPtyHost, readHostInfo } from '../../src/ptyhostClient.js';
 import { hostProof, clientProof, PTYHOST_ENTRY } from '../../src/ptyhost.js';
+import { REQUIRE, STACK_KIND, stackKindOf, svcArgs } from './target.mjs';
+
+export { ENGINE, HANDOVER_BINS, REQUIRE, STACK_KIND, expectedOwner, requireCap, requireOwner, skipOrFail } from './target.mjs';
+
+/**
+ * A file-level skip reason, or false. Under TERMPOCKET_TEST_REQUIRE=1 a reason throws instead (CI: a missing
+ * binary or relay/node_modules must never look like a green run).
+ */
+export function skipUnlessRequired(reason) {
+  if (!reason) return false;
+  if (REQUIRE) throw new Error(`not run (TERMPOCKET_TEST_REQUIRE=1): ${reason}`);
+  return reason;
+}
 
 export const SVC_BIN = process.env.TERMPOCKET_TEST_SVC_BIN || '';
+/** The services process's name in messages: tp-svc, or tp-door on the door stack. */
+export const SVC_LABEL = STACK_KIND === 'door' ? 'tp-door' : 'tp-svc';
 /** `{skip}` option for every conformance test file. */
-export const SKIP = SVC_BIN ? false : 'set TERMPOCKET_TEST_SVC_BIN to the tp-svc binary (cargo build -p tp-services --bin tp-svc)';
+export const SKIP = skipUnlessRequired(SVC_BIN ? false : 'set TERMPOCKET_TEST_SVC_BIN to the tp-svc binary (cargo build -p tp-services --bin tp-svc) or tp-door');
 /** termpocket-ptyd (M5): the terminal host tp-svc launches for the stack (`--ptyd`). */
 export const PTYD_BIN = process.env.TERMPOCKET_TEST_PTYD_BIN || '';
 /** `{skip}` option for tests that need ptyd (and tp-svc). */
@@ -181,8 +201,11 @@ function agentEnv(home, extra = {}) {
   };
 }
 
-/** Spawn a child with JSON-lines stdout; `next(pred)` resolves with the first parsed line matching. */
-function startChild(file, args, env, label) {
+/**
+ * Spawn a child with JSON-lines stdout; `next(pred)` resolves with the first parsed line matching. `tap`:
+ * {onLine(obj), onErr(text)} see every parsed line and stderr chunk as they arrive (the stack's merged view).
+ */
+function startChild(file, args, env, label, tap = null) {
   const child = spawn(file, args, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   const lines = [];
   let out = '';
@@ -195,7 +218,9 @@ function startChild(file, args, env, label) {
       const line = out.slice(0, i).replace(/\r$/, '');
       out = out.slice(i + 1);
       try {
-        lines.push(JSON.parse(line));
+        const obj = JSON.parse(line);
+        lines.push(obj);
+        tap?.onLine?.(obj);
       } catch {
         /* not a JSON line */
       }
@@ -205,6 +230,7 @@ function startChild(file, args, env, label) {
   child.stderr.on('data', (d) => {
     err += d;
     if (err.length > 200_000) err = err.slice(-100_000);
+    tap?.onErr?.(d);
   });
   child.stdin.on('error', () => {});
   const exited = new Promise((resolve) => {
@@ -249,23 +275,31 @@ async function stopChild(c, { graceful = true, timeoutMs = 8000 } = {}) {
 }
 
 /**
- * Spawn `tp-svc --config home --data data --pipe <unique>` and read its handoff line
- * `{"t":"svc","pipe","secret"}`. `onChild(child)` gets the process wrapper before the line is read.
+ * Spawn the services binary (`tp-svc --config home --data data --pipe <unique>`, or tp-door with the same flag
+ * names as `TermPocket engine`, target.mjs svcArgs) and read its handoff line `{"t":"svc","pipe","secret"}`.
+ * `onChild(child)` gets the process wrapper before the line is read. `opts`: svcArgs options (syncKeyFile, ptyd,
+ * nodeFallback, knobs, extraRoot). `tap`: see startChild.
  */
-async function spawnSvc(home, data, gitEnv, onChild = () => {}, extraArgs = [], extraEnv = {}) {
-  const s = startChild(SVC_BIN, ['--config', home, '--data', data, '--pipe', testPipeName(), ...extraArgs], { ...cleanEnv(), ...gitEnv, ...extraEnv }, 'tp-svc');
+async function spawnSvc(home, data, gitEnv, onChild = () => {}, opts = {}, extraEnv = {}, tap = null, bin = SVC_BIN) {
+  const kind = stackKindOf(bin);
+  const label = kind === 'door' ? 'tp-door' : 'tp-svc';
+  const args = svcArgs({ home, data, pipe: testPipeName(), ...opts }, kind);
+  const s = startChild(bin, args, { ...cleanEnv(), ...gitEnv, ...extraEnv }, label, tap);
   onChild(s);
   const line = await s.next((l) => l.t === 'svc' || l.t === 'fatal', 'the svc handoff line');
-  if (line.t === 'fatal') throw new Error(`tp-svc failed to start: ${line.message}\n${s.stderr()}`);
+  if (line.t === 'fatal') throw new Error(`${label} failed to start: ${line.message}\n${s.stderr()}`);
   if (typeof line.pipe !== 'string' || typeof line.secret !== 'string') throw new Error(`bad handoff line (keys ${Object.keys(line).join(', ')})`);
   return { proc: s, pipe: line.pipe, secret: line.secret };
 }
 
-/** Write a test config.json (the agent's field names; tp-svc reads `machineId` from it). */
-function writeConfig(home, token, machineId = MACHINE_ID) {
+/**
+ * Write a test config.json (the agent's field names; tp-svc reads `machineId` from it). `extra`: more keys
+ * (e.g. `nodeFallback`, or an unknown key a handover test checks is kept).
+ */
+function writeConfig(home, token, machineId = MACHINE_ID, extra = {}) {
   fs.writeFileSync(
     path.join(home, 'config.json'),
-    `${JSON.stringify({ port: 0, host: '127.0.0.1', token, machineId, defaultShell: IS_WIN ? 'cmd.exe' : '/bin/sh' }, null, 2)}\n`,
+    `${JSON.stringify({ port: 0, host: '127.0.0.1', token, machineId, defaultShell: IS_WIN ? 'cmd.exe' : '/bin/sh', ...extra }, null, 2)}\n`,
   );
 }
 
@@ -479,31 +513,78 @@ export async function closeAll() {
  *   syncKeyFile: an absolute path passed to tp-svc as `--sync-key-file` (the Upload/Get key in its stored
  *   form, see syncStoredForm / writeSyncKeyFile; never the keychain). tp-svc reads it when it first needs the
  *   key, so rewrite the file before restartAll() to change the key; a missing file means "no key".
+ *   M6 (m67 §11.3): nodeFallback: config.json `nodeFallback` (the parts Node keeps on the door stack); knobs:
+ *   tp-door's --test knobs (["--test-relay-retry-ms", "2000"]; tp-svc gets none); extraRoot: a PEM the door's
+ *   relay client trusts (with engineEnv {NODE_EXTRA_CA_CERTS} for Node); engineEnv: more engine environment;
+ *   config: more config.json keys; home: an existing config folder to reuse (never removed; its config.json
+ *   and token are kept); files: more config-folder files ({"devices.json": text}) written before the start;
+ *   svcBin: another services binary than TERMPOCKET_TEST_SVC_BIN (95-handover: tp-svc and tp-door on one home).
  */
-export async function startStack({ ptyd = undefined, ptyHost = false, machineId = MACHINE_ID, relay = null, syncKeyFile = null } = {}) {
-  if (!SVC_BIN) throw new Error('TERMPOCKET_TEST_SVC_BIN is not set');
-  if (!fs.existsSync(SVC_BIN)) throw new Error(`TERMPOCKET_TEST_SVC_BIN does not exist: ${SVC_BIN}`);
+export async function startStack({
+  ptyd = undefined,
+  ptyHost = false,
+  machineId = MACHINE_ID,
+  relay = null,
+  syncKeyFile = null,
+  nodeFallback = null,
+  knobs = [],
+  extraRoot = null,
+  engineEnv = {},
+  config = {},
+  home: givenHome = null,
+  files = {},
+  svcBin = SVC_BIN,
+} = {}) {
+  if (!svcBin) throw new Error('TERMPOCKET_TEST_SVC_BIN is not set');
+  if (!fs.existsSync(svcBin)) throw new Error(`the services binary does not exist: ${svcBin}`);
+  const kind = stackKindOf(svcBin);
   if (syncKeyFile !== null && !path.isAbsolute(syncKeyFile)) throw new Error(`syncKeyFile must be an absolute path: ${syncKeyFile}`);
   // Which terminal host: 'ptyd', 'node' (the fallback) or 'none'; `explicit` makes a missing pty2 fatal.
   const explicit = ptyd === true || ptyHost === true;
   const ptyMode = ptyHost === 'node' ? 'node' : explicit || (ptyd === undefined && PTYD_BIN) ? 'ptyd' : 'none';
   if (ptyMode === 'ptyd' && !PTYD_BIN) throw new Error('TERMPOCKET_TEST_PTYD_BIN is not set');
   if (ptyMode === 'ptyd' && !fs.existsSync(PTYD_BIN)) throw new Error(`TERMPOCKET_TEST_PTYD_BIN does not exist: ${PTYD_BIN}`);
-  const svcArgs = syncKeyFile ? ['--sync-key-file', syncKeyFile] : [];
-  if (ptyMode === 'ptyd') svcArgs.push('--ptyd', PTYD_BIN);
-  if (ptyMode === 'node') svcArgs.push('--node-fallback', process.execPath, PTYHOST_ENTRY);
+  const svcOpts = {
+    syncKeyFile,
+    ptyd: ptyMode === 'ptyd' ? PTYD_BIN : null,
+    nodeFallback: ptyMode === 'node' ? [process.execPath, PTYHOST_ENTRY] : null,
+    knobs,
+    extraRoot,
+  };
   // A plain child of tp-svc (no WMI / Task Scheduler process on CI runners); close() ends it.
   const svcEnv = ptyMode === 'ptyd' ? { TERMPOCKET_PTYD_SPAWN: 'child' } : {};
   const base = fs.mkdtempSync(path.join(REAL_TMP, 'tp-conf-'));
-  const home = path.join(base, 'home');
+  // `home`: reuse a config folder (95-handover: one home across stacks); it is never removed by close().
+  const home = givenHome ?? path.join(base, 'home');
   const data = path.join(base, 'data');
   const work = path.join(base, 'work');
   for (const d of [home, data, work]) fs.mkdirSync(d, { recursive: true });
-  const token = crypto.randomBytes(32).toString('base64url');
-  writeConfig(home, token, machineId);
+  let token;
+  if (givenHome && fs.existsSync(path.join(home, 'config.json'))) {
+    token = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8').replace(/^\uFEFF/, '')).token;
+  } else {
+    token = crypto.randomBytes(32).toString('base64url');
+    writeConfig(home, token, machineId, { ...(nodeFallback ? { nodeFallback } : {}), ...config });
+  }
   if (relay) writeRelayJson(home, relay);
+  // `files`: more config-folder files written before the start ({"devices.json": "…"}).
+  for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(home, name), text);
   const gitEnv = makeGitEnv(base);
-  const engineExtra = { ...gitEnv };
+  const engineExtra = { ...gitEnv, ...engineEnv };
+  /** Merged stdout lines (each with a non-enumerable src) and stderr of every process of the stack. */
+  const merged = { all: [], run: [], log: '' };
+  const tapOf = (src) => ({
+    onLine(obj) {
+      Object.defineProperty(obj, 'src', { value: src, enumerable: false });
+      merged.all.push(obj);
+      merged.run.push(obj);
+      if (merged.all.length > 20_000) merged.all.splice(0, 10_000);
+    },
+    onErr(d) {
+      merged.log += String(d);
+      if (merged.log.length > 400_000) merged.log = merged.log.slice(-200_000);
+    },
+  });
 
   const stack = {
     base,
@@ -518,6 +599,10 @@ export async function startStack({ ptyd = undefined, ptyHost = false, machineId 
     syncKeyFile,
     /** The terminal host tp-svc runs: 'ptyd', 'node' (the fallback) or 'none'. */
     ptyMode,
+    /** "svc" (tp-svc) or "door" (tp-door, M6). */
+    kind,
+    /** config.json `nodeFallback` of this stack (the parts Node keeps on the door stack), or null. */
+    nodeFallback,
     svc: null,
     engine: null,
     svcLine: '',
@@ -530,9 +615,20 @@ export async function startStack({ ptyd = undefined, ptyHost = false, machineId 
     get svcLog() {
       return stack.svc ? stack.svc.stderr() : '';
     },
-    /** The parsed stdout lines of the current engine (managed mode: ready, relay, pair.request, …). */
+    /**
+     * The parsed stdout lines since the current engine started, of every process (managed mode: ready, relay,
+     * pair.request, …; on the door stack the door's `relay` lines come from tp-door): each has `src`.
+     */
     get lines() {
-      return stack.engine ? stack.engine.lines : [];
+      return merged.run;
+    },
+    /** Every parsed stdout line of every process since the stack started. */
+    get allLines() {
+      return merged.all;
+    },
+    /** The merged stderr of every process of the stack (engine and services). */
+    get log() {
+      return merged.log;
     },
   };
 
@@ -544,7 +640,17 @@ export async function startStack({ ptyd = undefined, ptyHost = false, machineId 
   /** The first stdout line of the current engine matching `pred` (waits; rejects if the engine exits). */
   stack.nextLine = (pred, what = 'a stdout line', timeoutMs = 30_000) => {
     if (!stack.engine) throw new Error('the engine is not running');
-    return stack.engine.next(pred, what, timeoutMs);
+    const e = stack.engine;
+    return waitFor(
+      () => {
+        const hit = merged.run.find(pred);
+        if (hit) return hit;
+        if (e.child.exitCode !== null || e.child.signalCode !== null) throw new Error(`the engine exited (${e.child.exitCode ?? e.child.signalCode}) before ${what}:\n${e.stderr()}`);
+        return null;
+      },
+      timeoutMs,
+      `${what}\n--- stack stderr ---\n${merged.log.slice(-4000)}`,
+    );
   };
 
   async function startSvc() {
@@ -555,20 +661,27 @@ export async function startStack({ ptyd = undefined, ptyHost = false, machineId 
       (child) => {
         stack.svc = child;
       },
-      svcArgs,
+      svcOpts,
       svcEnv,
+      tapOf('svc'),
+      svcBin,
     );
     stack.svcLine = JSON.stringify({ t: 'svc', pipe: s.pipe, secret: s.secret });
     stack.endpoint = { pipe: s.pipe, secret: s.secret };
   }
 
   async function startEngine() {
-    const e = startChild(process.execPath, [AGENT, '--managed'], agentEnv(home, engineExtra), 'engine');
+    merged.run = [];
+    const e = startChild(process.execPath, [AGENT, '--managed'], agentEnv(home, engineExtra), 'engine', tapOf('engine'));
     stack.engine = e;
     e.child.stdin.write(`${stack.svcLine}\n`);
     const ready = await e.next((l) => l.t === 'ready', 'the ready line');
     stack.port = ready.port;
     await waitConnected(stack);
+    // The door stack: Node saw the door's offer (ready.door) before any test looks at who runs what.
+    if (kind === 'door') {
+      await waitFor(() => /the host is the door/.test(e.stderr()), 15_000, `the engine to see the door\n${e.stderr().slice(-3000)}`);
+    }
     if (ptyMode === 'ptyd') {
       try {
         await waitFeature(stack, 'pty2', explicit ? 60_000 : 20_000);
@@ -620,6 +733,10 @@ export async function startStack({ ptyd = undefined, ptyHost = false, machineId 
     await startSvc();
     await startEngine();
   };
+  /** Kill the engine hard (no stdin EOF): the services process keeps running. */
+  stack.killEngine = async () => stopChild(stack.engine, { graceful: false });
+  /** Start the engine again on the running services process (after stopEngine / killEngine). */
+  stack.startEngine = startEngine;
   stack.close = async () => {
     open.delete(stack);
     await stopChild(stack.engine);
@@ -742,7 +859,7 @@ export class ManagedAgent {
           this.svc = c;
           this.#tap(c, 'tp-svc');
         },
-        ['--ptyd', PTYD_BIN],
+        { ptyd: PTYD_BIN },
         { TERMPOCKET_PTYD_SPAWN: 'child' },
       );
       this.svcLine = JSON.stringify({ t: 'svc', pipe: s.pipe, secret: s.secret });

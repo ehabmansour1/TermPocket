@@ -16,6 +16,11 @@
 // terminal keys (`terminalShellIntegration`, `terminalCwdProbe`, `terminalHistoryOnDisk`) are read only by
 // the services; this file leaves them as the user wrote them.
 //
+// `nodeFallback` (desktop app M6 only, PROTOCOL.md §10.19): an array of door parts ("relay", "helper") that
+// the engine keeps running itself instead of delegating them to the desktop host's door. Read by index.js,
+// never written; ignored from M7 on (the host has no Node engine any more). Example:
+//   "nodeFallback": ["relay"]   → this engine runs the relay client and the Upload/Get transport again.
+//
 // TermPocket used to be called "VS Control". For existing installs:
 //   * every TERMPOCKET_* variable still accepts its old VSCONTROL_* name (envValue / applyLegacyEnv);
 //   * the settings in the old folder %APPDATA%\VSControl are copied into %APPDATA%\TermPocket once, on the

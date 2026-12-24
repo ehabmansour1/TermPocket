@@ -959,6 +959,11 @@ How the desktop app runs the agent. The app starts it with `cwd` = the `agent/` 
   | `{"t":"devices.warning","detail":"…"}` | once, after `ready`, when a damaged `devices.json` was reset (legacy pairing is on again) |
   | `{"t":"fatal","message":"…","code":"EADDRINUSE"?,"port":8765?}` | only before `ready`, when the start fails (port in use: `code` `EADDRINUSE`; unreadable config: `ECONFIG`); the process then exits non-zero |
 
+* **Who writes the `relay` line (desktop app M6, §10.19):** when the host's door runs the relay client (the
+  engine delegated `relay`), the **host** emits the `relay` lines itself, with the same fields, and the engine
+  emits none; the engine only reads the door's copy (`{"t":"relay",…}` on the services pipe) to keep its routes,
+  pairing link base and Host policy current. With `nodeFallback: ["relay"]` in `config.json`, or with a host
+  that has no door, the engine runs the relay and writes the lines as before.
 * **stdin** (app → engine, one JSON object per line): `{"t":"svc",…}` (§10.12) and
   `{"t":"pair.decide","req":"r_…","allow":true|false}` (the user's answer to a `pair.request`; an unknown or
   already decided `req` is ignored). The engine redacts tokens, codes, `#pair=` links and the relay key from
@@ -1170,18 +1175,21 @@ JSON lines:
 2. The host answers `{"t":"hello","nonce":sn,"proof","protocol":1,"pid"}` with
    `proof = base64url(HMAC-SHA256(secret, "termpocket-svc\n" + cn + "\n" + sn))`. The engine checks it first.
 3. The engine sends `{"op":"auth","proof"}` with `HMAC(secret, "termpocket-svcclient\n" + sn + "\n" + cn)`.
-4. The host answers `{"t":"ready","protocol":1,"version","features"}` (`features` lists the services' own
+4. The host answers `{"t":"ready","protocol":1,"version","features","door"?}` (`features` lists the services' own
    features, now including `syncAuto` and `gitClone`; M5: it holds `pty2` while termpocket-ptyd is connected; an optional `pty: {mode:"ptyd"|"node"|"none", pid, version, startedAt}` names
    the terminal host, for `/status`). Later changes come as `{"t":"features","features":[…]}` (same optional
    `pty`): the engine updates its features and sends `features.changed` to the clients, as on connect.
+   **M6: the host may be the door** (§10.19): then `ready` also carries `"door":["relay",…]`, the parts of the
+   engine the host offers to run (a host without a door sends no `door`; the engine then delegates nothing).
 
 Before auth: 4 KiB per line, 5 s. After auth: 24 MiB per line. **Pipe security (M5):** on Windows the pipe gets a
 per-user DACL `D:P(A;;GA;;;<user SID>)(A;;GA;;;SY)`, rejects remote clients and is created as the first
 instance (a squatter makes the host fail instead of serving it); the macOS socket is mode 0600.
 
-- Calls `{"id","op":"call","m","p","client":{id,via,name,device,local,deviceId}}` → `{"t":"res","id","ok","r"|"e",
+- Calls `{"id","op":"call","m","p","client":{id,via,name,device,local,deviceId,kind}}` → `{"t":"res","id","ok","r"|"e",
   "code"?,"data"?}`. `via` is `relay`, `tailscale` or `direct` (anything else counts as `direct`); `deviceId` is
-  `"local"`, `"legacy"`, `"d_…"` or `""` when unknown (M3).
+  `"local"`, `"legacy"`, `"d_…"` or `""` when unknown (M3); `kind` (M6) is the paired device's kind,
+  `computer`, `phone`, `browser` or `""` (this PC, the master token, unknown).
 - **`pty.*` (M5)** is forwarded like the other namespaces: every `pty.*` call goes to the services as is, except
   `pty.list`, which the engine answers from its cache (fed by `pty.changed` / `pty.exit` and a `pty.list` after
   every `ready`). `pty.input`, `pty.resize`, `pty.claimSize`, `pty.setVisible` and `pty.detach` are exempt from
@@ -1194,6 +1202,9 @@ instance (a squatter makes the host fail instead of serving it); the macOS socke
   and `pty.exit`) are routed by the engine to that window (`mirror.data`, `mirror.exit`); they never reach a
   phone socket.
 - Notifications `{"op":"engine"|"client.closed"|"pty.mirror"|"sync.net"|"sync.push"|"net.res",…}`.
+  `{"op":"engine","machineId","hostname","version","port"?,"host"?,"pid"?,"delegate":[…]}` introduces the engine
+  after every `ready`; M6 adds where it listens (`port`, `host`, `pid`, once it does, and the op is sent
+  again then) and the door parts it delegates (`delegate`, §10.19; `[]` for a host without a door).
   `{"op":"pty.mirror","id":"<pty id>","windowId":"…"|null}` (M5): the session is shown in that VS Code window
   (`Session.mirror`), or no longer (`null`); sent when a mirror opens or closes, and again for every open
   mirror after a reconnect. `{"op":"client.closed","client":{"id"}}` also ends a window's pseudo client
@@ -1562,3 +1573,58 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
 - `uid` = 32 lowercase hex characters (16 random bytes). It is never reused, and it names the session directory.
 - `createdAt` = ms at first spawn; it never changes. `startedAt` = ms of the current process: equal to `createdAt` at first, then set again on restore. For an adopted session it is the Node `createdAt`.
 - **Collision on adopt:** if an upstream id is already taken by a different `uid`/`createdAt`, the proxied session gets a fresh local `pN`. The mapping local id ↔ upstream sid lives in the proxy. This can only happen when something spawned on the old host after ptyd took over (for example, a reverted old agent).
+
+### 10.19 The door (desktop app M6)
+
+From desktop app M6 the host's services process may also be **the door**: Rust code in the host
+(`crates/tp-door`) that runs parts of the engine itself. The engine (Node) is still the front door (`/ws`,
+`/vscode`, pairing, devices); the services pipe of §10.12 is then served by the door, which forwards
+everything below that it does not handle itself to the services, unchanged. M7 moves the front door into the
+host too; then this section and §10.12 no longer apply (the app has no services pipe).
+
+**Parts.** `relay` (M6a): the relay client (§10.14, the control and data sockets), the Upload/Get transport to
+the relay's `/sync/v1` (§10.15–10.16, `sync.json`), and the `relay.*` / `syncnet.*` methods. `helper`
+(M6b): the Windows helper and the `sys.* proc.* power clip.* screen.* input.*` methods.
+
+**Delegation.** The door's `ready` lists the parts it offers in `door` (minus those `config.json`
+`nodeFallback` keeps in the engine). At the **first** `ready` the engine delegates every offered part it
+knows that `nodeFallback` does not name, and says so in its `engine` op (`delegate`). The decision is made
+once per engine process: a later `ready` (the host restarted) can only take parts back (the engine then runs
+them itself again), never add one. In managed mode the engine waits up to 10 s for that first `ready` before
+starting a relay client of its own. The door starts a part only while an engine link delegated it **and**
+reported its `port`; when that link ends, the door stops the part (the next engine delegates again).
+Delegation is all or nothing per part, so the engine and the door never write the same file: while `relay` is
+delegated the engine never connects to the relay, never reads or writes `sync.json`, and only reads
+`relay.json` for its Host policy.
+
+**`nodeFallback`** (`config.json`, M6 only, written by hand, never by the app): an array of part names, e.g.
+`"nodeFallback": ["relay"]`, that the engine keeps running in Node. For diagnosing a problem in the door's
+relay client; M7 ignores it.
+
+**Lines on the services pipe while the door is the host:**
+
+| Direction | Line | Meaning |
+|---|---|---|
+| host → engine | `ready` + `"door":["relay","helper"]` | the parts the door offers |
+| engine → host | `{"op":"engine",machineId,hostname,version,port,host,pid,"delegate":[…]}` | sent after every `ready` and whenever it changes (forwarded to the services too) |
+| engine → host | `{"op":"relay.tags","tags":[…]}` | the rendezvous tags (≤ 3) of the live pairing codes, for the relay client; sent after every `engine` op and on every change, only while `relay` is delegated |
+| engine → host | `{"op":"call",m,p,"client":{…,"kind"}}` for `relay.*`, `syncnet.*` (part `relay`) | answered by the door with the usual `{"t":"res",…}`; the door checks the caller (`local`, `deviceId`, `kind`) with the same rules and texts as the engine |
+| engine → host | `client.closed` | handled by the door **and** forwarded |
+| host → engine | `{"t":"relay",…}` | the same object as the managed `relay` line (§10.3), which the host now writes itself |
+| host → engine | `{"t":"door","relay":status\|null,"helper":status\|null,"screen":{"streams":n},"streaming":[…]}` | after `ready` and on every change; the engine's `/status` shows its `relay` block (same shape as before) |
+| host → engine | `{"t":"log","at","level","scope","msg"}` | every non-debug door log entry, already redacted, ≤ 2000 characters: the engine appends it to its log ring (`/status.log`, `/monitor`) and never prints it again (the host's `engine.log` already has it) |
+| engine → host | `sync.net`, `sync.push`, `net.res` | never sent by the engine while `relay` is delegated (dropped by the door if they come): the door reports the transport to the services itself. While `relay` is not delegated they pass as in §10.12, and `{"t":"net"}` requests reach the engine |
+
+**Door calls.** The engine forwards the door's methods without the per-client cap of 16 and with their own
+timeouts: `relay.set` and the other `relay.*` 30 s, `syncnet.*` 70 s (the helper-backed methods of M6b: 70 s,
+`input.text` 60 s + 5 ms per character); a timeout answers `E_TIMEOUT` "services timeout: <m>". The door caps
+them at 256 in flight per engine link (`E_BUSY` "too many requests"). After a successful `relay.share` for a
+paired computer the engine records it in `devices.json` (`relayKeyShared`), as before. Unknown `door.*`
+methods answer `unknown method: <m>`; phones cannot reach the `door` namespace.
+
+**The Upload/Get transport in the door** follows §10.15–10.16 and the engine's rules: at most 4 requests to the
+relay in flight, at most 64 waiting (`{status:0,e:"too many requests"}` beyond), each answered within 60 s
+(`{status:0,e:"timeout"}`), the same allowlist of `/sync/v1` paths and the same body limits, the relay key
+only ever sent to `relay.json`'s own origin, `sync.json` in the same format and key order (a file the engine
+wrote loads, and the other way round). Its HTTPS and WSS use rustls with the webpki roots; proxy environment
+variables are not read.

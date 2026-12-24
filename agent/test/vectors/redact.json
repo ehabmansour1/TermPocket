@@ -1,0 +1,278 @@
+{
+  "source": "agent/src/monitor.js:40-76 (redactSecrets); agent/test/monitor.test.mjs:600-666",
+  "cases": [
+    {
+      "in": "auth with d_0123456789ABCDEFGHJKMNPQRS.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa- ok",
+      "out": "auth with [redacted] ok"
+    },
+    {
+      "in": "d_0123456789ABCDEFGHJKMNPQRS.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-",
+      "out": "[redacted]"
+    },
+    {
+      "in": "{\"m\":\"x d_0123456789ABCDEFGHJKMNPQRS.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-\"}",
+      "out": "{\"m\":\"x [redacted]\"}"
+    },
+    {
+      "in": "scan https://pc.example.com/?m=01ABCDEFGH#pair=7KQ2MX9PDA now",
+      "out": "scan https://pc.example.com/?m=01ABCDEFGH#pair=[redacted] now"
+    },
+    {
+      "in": "x&pair=7KQ2M-X9PDA&y=1",
+      "out": "x&pair=[redacted]&y=1"
+    },
+    {
+      "in": "{\"m\":\"see \\\"https://h/#pair=ABCDEFGHJK\\\"\"}",
+      "out": "{\"m\":\"see \\\"https://h/#pair=[redacted]\\\"\"}"
+    },
+    {
+      "in": "device d_0123456789ABCDEFGHJKMNPQRS revoked",
+      "out": "device d_0123456789ABCDEFGHJKMNPQRS revoked"
+    },
+    {
+      "in": "link https://pc.example.com/#pair=ABCDE12345 token d_0123456789ABCDEFGHJKMNPQRS.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-",
+      "out": "link https://pc.example.com/#pair=[redacted] token [redacted]"
+    },
+    {
+      "in": "Authorization: TP-Sync s_0123456789abcdef01234567.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA_",
+      "out": "Authorization: TP-Sync [redacted]"
+    },
+    {
+      "in": "cred s_0123456789abcdef01234567.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA_ ok",
+      "out": "cred [redacted] ok"
+    },
+    {
+      "in": "{\"m\":\"x s_0123456789abcdef01234567.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA_\"}",
+      "out": "{\"m\":\"x [redacted]\"}"
+    },
+    {
+      "in": "{\"id\":\"s_0123456789abcdef01234567\",\"secret\":\"abc-DEF_123\",\"v\":1}",
+      "out": "{\"id\":\"s_0123456789abcdef01234567\",\"secret\":\"[redacted]\",\"v\":1}"
+    },
+    {
+      "in": "your sync code: 000G-40R4-0M30-E209-185G-R38E-1WXG done",
+      "out": "your sync code: [redacted] done"
+    },
+    {
+      "in": "Sync code 000g-40r4-0m30-e209-185g-r38e-1wxg",
+      "out": "Sync code [redacted]"
+    },
+    {
+      "in": "https://pc.example.com/#sk=000G-40R4-0M30-E209-185G-R38E-1WXG",
+      "out": "https://pc.example.com/#sk=[redacted]"
+    },
+    {
+      "in": "your sync code: 000G40R40M30E209185GR38E1WXG done",
+      "out": "your sync code: [redacted] done"
+    },
+    {
+      "in": "Sync code 000g40r40m30e209185gr38e1wxg",
+      "out": "Sync code [redacted]"
+    },
+    {
+      "in": "https://pc.example.com/#sk=000G40R40M30E209185GR38E1WXG",
+      "out": "https://pc.example.com/#sk=[redacted]"
+    },
+    {
+      "in": "your sync code: 7KQ2M-X9PDA-000G-40R4-0M30-E209-185G-R38E-1WXG done",
+      "out": "your sync code: [redacted] done"
+    },
+    {
+      "in": "Sync code 7kq2m-x9pda-000g-40r4-0m30-e209-185g-r38e-1wxg",
+      "out": "Sync code [redacted]"
+    },
+    {
+      "in": "https://pc.example.com/#sk=7KQ2M-X9PDA-000G-40R4-0M30-E209-185G-R38E-1WXG",
+      "out": "https://pc.example.com/#sk=[redacted]"
+    },
+    {
+      "in": "your sync code: 7KQ2MX9PDA000G40R40M30E209185GR38E1WXG done",
+      "out": "your sync code: [redacted] done"
+    },
+    {
+      "in": "Sync code 7kq2mx9pda000g40r40m30e209185gr38e1wxg",
+      "out": "Sync code [redacted]"
+    },
+    {
+      "in": "https://pc.example.com/#sk=7KQ2MX9PDA000G40R40M30E209185GR38E1WXG",
+      "out": "https://pc.example.com/#sk=[redacted]"
+    },
+    {
+      "in": "sync device s_0123456789abcdef01234567 created",
+      "out": "sync device s_0123456789abcdef01234567 created"
+    },
+    {
+      "in": "GET /sync/v1/obj/881adfb53a25fe4e42e59c24ca087c0a6aa4f438372a93de9197a6267fb4b3e7 200 12ms",
+      "out": "GET /sync/v1/obj/881adfb53a25fe4e42e59c24ca087c0a6aa4f438372a93de9197a6267fb4b3e7 200 12ms"
+    },
+    {
+      "in": "tag d70bb4348da240ef48f3c0c3697b9a99",
+      "out": "tag d70bb4348da240ef48f3c0c3697b9a99"
+    },
+    {
+      "in": "that sync code has a typo (the check does not match)",
+      "out": "that sync code has a typo (the check does not match)"
+    },
+    {
+      "in": "the sync code is not complete (28 characters)",
+      "out": "the sync code is not complete (28 characters)"
+    },
+    {
+      "in": "enrolled with s_0123456789abcdef01234567.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA_, sync code 000G-40R4-0M30-E209-185G-R38E-1WXG",
+      "out": "enrolled with [redacted], sync code [redacted]"
+    },
+    {
+      "in": "GET /x?token=abc123&y=1",
+      "out": "GET /x?token=[redacted]&y=1"
+    },
+    {
+      "in": "Authorization: Bearer abc.def-ghi",
+      "out": "Authorization: Bearer [redacted]"
+    },
+    {
+      "in": "plain text",
+      "out": "plain text"
+    },
+    {
+      "in": "{\"m\":\"see \\\"http://x/#token=abc\\\"\"}",
+      "out": "{\"m\":\"see \\\"http://x/#token=[redacted]\\\"\"}"
+    },
+    {
+      "in": "open http://x/#token=abcdefghijklmnop now",
+      "out": "open http://x/#token=[redacted] now"
+    },
+    {
+      "in": "{\"token\":\"zzzzzzzzzzzz\",\"other\":1}",
+      "out": "{\"token\":\"[redacted]\",\"other\":1}"
+    },
+    {
+      "in": "xd_0123456789ABCDEFGHJKMNPQRS.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-",
+      "out": "xd_0123456789ABCDEFGHJKMNPQRS.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-"
+    },
+    {
+      "in": "d_0123456789ABCDEFGHJKMNPQRS.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x",
+      "out": "d_0123456789ABCDEFGHJKMNPQRS.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x"
+    },
+    {
+      "in": "-s_0123456789abcdef01234567.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA_",
+      "out": "-s_0123456789abcdef01234567.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA_"
+    },
+    {
+      "in": "[d_0123456789ABCDEFGHJKMNPQRS.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-]",
+      "out": "[[redacted]]"
+    },
+    {
+      "in": "xBearer abc",
+      "out": "xBearer abc"
+    },
+    {
+      "in": "bearer abc",
+      "out": "bearer [redacted]"
+    },
+    {
+      "in": "BEARER  a/b+c=",
+      "out": "BEARER  [redacted]"
+    },
+    {
+      "in": "Bearer",
+      "out": "Bearer"
+    },
+    {
+      "in": "ab#TOKEN=xyz&q=1",
+      "out": "ab#TOKEN=[redacted]&q=1"
+    },
+    {
+      "in": "?KEY=abc def",
+      "out": "?KEY=[redacted] def"
+    },
+    {
+      "in": "&access_token=t0k3n\"x",
+      "out": "&access_token=[redacted]\"x"
+    },
+    {
+      "in": "{\"relayKey\" : \"k\", \"Proof\":\"p\", \"name\":\"n\"}",
+      "out": "{\"relayKey\" : \"[redacted]\", \"Proof\":\"[redacted]\", \"name\":\"n\"}"
+    },
+    {
+      "in": "mysync code 000G40R40M30E209185GR38E1WXG",
+      "out": "mysync code 000G40R40M30E209185GR38E1WXG"
+    },
+    {
+      "in": "sync code:\"000G40R40M30E209185GR38E1WXG\"",
+      "out": "sync code:\"[redacted]\""
+    },
+    {
+      "in": "sync code ::: 000G40R40M30E209185GR38E1WXG",
+      "out": "sync code ::: 000G40R40M30E209185GR38E1WXG"
+    },
+    {
+      "in": "sync code :::: 000G40R40M30E209185GR38E1WXG",
+      "out": "sync code :::: 000G40R40M30E209185GR38E1WXG"
+    },
+    {
+      "in": "sync code 000G40R40M30E209185GR38E1WXGX",
+      "out": "sync code 000G40R40M30E209185GR38E1WXGX"
+    },
+    {
+      "in": "#SK=7KQ2MX9PDA000G40R40M30E209185GR38E1WXG.",
+      "out": "#SK=[redacted]."
+    },
+    {
+      "in": "sync code 000G40R40M30E209185GR38E1WXG",
+      "out": "sync code 000G40R40M30E209185GR38E1WXG"
+    },
+    {
+      "in": "two: #pair=AAAA #pair=BBBB",
+      "out": "two: #pair=[redacted] #pair=[redacted]"
+    },
+    {
+      "in": "é#token=ü€ next",
+      "out": "é#token=[redacted] next"
+    },
+    {
+      "in": "d_0123456789ABCDEFGHJKMNPQRS.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa- and d_0123456789ABCDEFGHJKMNPQRS.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-",
+      "out": "[redacted] and [redacted]"
+    },
+    {
+      "in": "Bearer abc Bearer def",
+      "out": "Bearer [redacted] Bearer [redacted]"
+    },
+    {
+      "in": "token is master-token-0123456789abcdef",
+      "secrets": [
+        "master-token-0123456789abcdef"
+      ],
+      "out": "token is [redacted]"
+    },
+    {
+      "in": "master-token-0123456789abcdefmaster-token-0123456789abcdef",
+      "secrets": [
+        "master-token-0123456789abcdef"
+      ],
+      "out": "[redacted][redacted]"
+    },
+    {
+      "in": "short secret abc",
+      "secrets": [
+        "abc"
+      ],
+      "out": "short secret abc"
+    },
+    {
+      "in": "key relay-key-0123456789abcdef0123456789 in #token=x",
+      "secrets": [
+        "relay-key-0123456789abcdef0123456789"
+      ],
+      "patterns": false,
+      "out": "key [redacted] in #token=x"
+    },
+    {
+      "in": "a secret-1 b secret-12",
+      "secrets": [
+        "secret-1",
+        "secret-12"
+      ],
+      "out": "a [redacted] b [redacted]2"
+    }
+  ]
+}

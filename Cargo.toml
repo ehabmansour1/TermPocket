@@ -1,9 +1,16 @@
 # Rust workspace: the TermPocket Desktop app (Tauri 2) and the shared crates: tp-services (the file
-# services the app host runs in-process), tp-ipc (the terminal-host pipe: auth, framing, names, info
-# files, protocol types) and termpocket-ptyd (the terminal host, its own process and lifetime).
+# services the app host runs in-process), tp-door (the engine parts that moved to Rust, in-process on
+# their own runtime), tp-ipc (the terminal-host pipe: auth, framing, names, info files, protocol
+# types) and termpocket-ptyd (the terminal host, its own process and lifetime).
 [workspace]
 resolver = "2"
-members = ["apps/desktop/src-tauri", "crates/tp-services", "crates/tp-ipc", "crates/ptyd"]
+members = [
+  "apps/desktop/src-tauri",
+  "crates/tp-services",
+  "crates/tp-door",
+  "crates/tp-ipc",
+  "crates/ptyd",
+]
 
 [workspace.package]
 edition = "2021"
@@ -11,16 +18,20 @@ license = "MIT"
 repository = "https://github.com/ehabmansour1/TermPocket"
 
 # Small, fast desktop binaries (the app is a thin shell around a webview).
-# Never build the whole workspace with --release: termpocket-ptyd refuses panic = "abort" (D1).
+# panic = "unwind" since M6a (m67 D4): a panic in a door task (tp-door, in the tray process) ends
+# that task, which is restarted, not the tray. Cargo cannot set panic per package. The host's panic
+# hook still aborts for every thread whose name does not start with "tp-door", so a panicking Tauri,
+# supervisor or tp-services thread crashes the process as before (and Task Scheduler restarts it).
 [profile.release]
 codegen-units = 1
 lto = true
 opt-level = "s"
-panic = "abort"
+panic = "unwind"
 strip = true
 
 # termpocket-ptyd only (`cargo build -p termpocket-ptyd --profile release-ptyd`): a panic in the VT
-# model or one session's reader must unwind and leave every other terminal running.
+# model or one session's reader must unwind and leave every other terminal running (it inherits
+# unwind from release now; ptyd's compile_error! guard against abort still holds).
 [profile.release-ptyd]
 inherits = "release"
 panic = "unwind"

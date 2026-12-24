@@ -799,4 +799,37 @@ describe('relay.set (relayAdmin.js)', () => {
     const b = admin(() => Promise.resolve({ state: 'error', detail: 'relay refused the connection: HTTP 401 (wrong key in relay.json?)' }));
     await assert.rejects(b.set({ url: good, key: 'n'.repeat(40) }), (e) => e.code === 'E_RELAY' && /refused the key/.test(e.message));
   });
+
+  test('the desktop app runs the relay (M6): relay.* go to the door; the engine still guards and marks the share', async () => {
+    const devices = createDeviceStore({ file: null });
+    const lap = devices.mint({ name: 'Laptop', kind: 'computer' }).device;
+    const phone = devices.mint({ name: 'Phone', kind: 'phone' }).device;
+    const doorCalls = [];
+    let changed = 0;
+    const a = createRelayAdmin({
+      configDir: path.join(tmp, 'never-read'),
+      devices,
+      getRelay: () => null,
+      restart: () => assert.fail('the engine never restarts a relay it does not run'),
+      onChanged: () => (changed += 1),
+      delegated: () => true,
+      callDoor: async (m, p, client) => {
+        doorCalls.push({ m, p, client });
+        return m === 'relay.share' ? { url: 'wss://pc.example.com', key: 'k'.repeat(40) } : { ok: m };
+      },
+    });
+    const viaPhone = { local: false, deviceId: phone.id };
+    assert.throws(() => a.methods['relay.share']({}, viaPhone), (e) => e.code === 'E_FORBIDDEN');
+    await assert.rejects(async () => a.methods['relay.set']({ url: null }, viaPhone), (e) => e.code === 'E_FORBIDDEN');
+    assert.equal(doorCalls.length, 0, 'refused here, never forwarded');
+    const r = await a.methods['relay.share']({}, { local: false, deviceId: lap.id });
+    assert.deepEqual(r, { url: 'wss://pc.example.com', key: 'k'.repeat(40) });
+    assert.equal(devices.get(lap.id).relayKeyShared, true);
+    assert.equal(changed, 1);
+    assert.deepEqual(await a.methods['relay.set']({ url: null }, { local: true }), { ok: 'relay.set' });
+    assert.deepEqual(await a.methods['relay.makeDefault']({}, { local: true }), { ok: 'relay.makeDefault' });
+    assert.deepEqual(doorCalls.map((c) => c.m), ['relay.share', 'relay.set', 'relay.makeDefault']);
+    assert.equal(fs.existsSync(path.join(tmp, 'never-read')), false);
+    devices.dispose();
+  });
 });

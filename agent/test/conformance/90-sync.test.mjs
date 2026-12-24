@@ -162,9 +162,14 @@ describe('90 Upload → Get between two PCs through the relay', { skip, timeout:
       assert.equal(st.how, 'relay-key');
       assert.equal(typeof st.id6, 'string');
     }
+    // Target-neutral (m67 §11.3): on the door stack the relay client runs in tp-door, so check every process.
+    const keys = [fs.readFileSync(keyA, 'utf8').trim(), fs.readFileSync(keyB, 'utf8').trim()];
     for (const s of [A, B]) {
-      assert.ok(!s.engineLog.includes(relay.key), 'the relay key never reaches the engine log');
-      assert.ok(!s.svcLog.includes(fs.readFileSync(keyA, 'utf8').trim()), 'the sync key never reaches the tp-svc log');
+      assert.ok(!s.log.includes(relay.key), 'the relay key never reaches stack.log');
+      for (const k of keys) {
+        assert.ok(!s.log.includes(k), 'the sync key K (stored form) never reaches stack.log');
+        assert.ok(!s.log.includes(k.split('.')[2]), 'nor K itself');
+      }
     }
   });
 

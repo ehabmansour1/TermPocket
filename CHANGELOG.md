@@ -71,6 +71,12 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
   Dock and `TermPocket open <folder>` switch the one window instead.
 - **Terminals no longer change size when another device focuses them.** Update TermPocket on every
   computer: an older app still resizes on focus.
+- **The desktop app runs the relay connection itself** (M6a): the relay client, Upload/Get and the
+  `relay.*` / `syncnet.*` methods moved from the Node engine into the app (Rust, `crates/tp-door`),
+  which also serves the engine's services pipe. Nothing changes for paired phones and computers;
+  `relay.json` and `sync.json` keep their format. The relay lines are in the app's `engine.log`.
+  `"nodeFallback": ["relay"]` in `config.json` keeps the old Node relay client, for diagnosis. On
+  macOS App Nap no longer throttles the app while no window is open.
 
 ### Fixed
 

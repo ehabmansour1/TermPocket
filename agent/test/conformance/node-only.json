@@ -1,0 +1,6 @@
+{
+  "00-pipe.test.mjs::*": "architecture: the services pipe exists only while Node is the front door (runs against tp-svc and tp-door's door pipe)",
+  "10-engine.test.mjs::tp-svc goes away: features.changed without fs, then E_NOSVC": "architecture: no separate services process from M7 on",
+  "70-pty.test.mjs::after an engine restart (same tp-svc) the terminal and its link survive": "architecture: no separate services process from M7 on (WP7 adds the target-neutral twin)",
+  "release-binary": {}
+}

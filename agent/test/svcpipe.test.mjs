@@ -28,6 +28,8 @@ import {
   SVC_MAX_INFLIGHT,
   SVC_MAX_EXEMPT_INFLIGHT,
   SVC_NS,
+  DOOR_PARTS,
+  doorTimeoutFor,
   timeoutFor,
   wellFormedJson,
 } from '../src/svcClient.js';
@@ -63,9 +65,10 @@ const pipeName = () => {
  * `p.hang:true` never; `pty.list` with `sessions`; `fs.order` with its reply and `p.then` (lines) written in
  * ONE chunk. `push(ev, p, to)` sends an event. `badProof` makes the host prove a different secret. `features`:
  * what `ready` advertises (add 'sync' for an M4 host, 'pty2' for an M5 host with termpocket-ptyd). `send(obj)`
- * writes any line to every connection (e.g. a `{t:"net"}` request or a `{t:"features"}` line).
+ * writes any line to every connection (e.g. a `{t:"net"}` request or a `{t:"features"}` line). `door`: the
+ * parts the `ready` line offers (a door host, desktop app M6), or none.
  */
-async function startFakeSvc({ pipe, secret, root, badProof = false, features = SVC_FEATURES }) {
+async function startFakeSvc({ pipe, secret, root, badProof = false, features = SVC_FEATURES, door = null }) {
   const received = [];
   /** What pty.list answers. */
   const sessions = [];
@@ -113,7 +116,7 @@ async function startFakeSvc({ pipe, secret, root, badProof = false, features = S
       if (stage === 'auth') {
         if (msg.op !== 'auth' || msg.proof !== svcClientProof(secret, cn, sn)) return sock.destroy();
         stage = 'open';
-        return send({ t: 'ready', protocol: 1, version: 'fake', features });
+        return send({ t: 'ready', protocol: 1, version: 'fake', features, ...(door ? { door } : {}) });
       }
       if (msg.op !== 'call') return;
       const { id, m, p, client } = msg;
@@ -344,7 +347,7 @@ describe('services forwarder (fake host)', () => {
     assert.notEqual(b.info.clientId, a.info.clientId);
     // The engine introduced itself.
     const eng = await waitFor(() => fake.ops('engine')[0], 5000, 'engine op');
-    assert.deepEqual(eng, { op: 'engine', machineId: '01TESTMACHINE0000000000000', hostname: 'TEST-PC', version: '9.9.9' });
+    assert.deepEqual(eng, { op: 'engine', machineId: '01TESTMACHINE0000000000000', hostname: 'TEST-PC', version: '9.9.9', delegate: [] });
     // The terminals facade loaded the list; the M3 terminal notifications are gone (tp-services owns them).
     await waitFor(() => fake.received.some((x) => x.op === 'call' && x.m === 'pty.list'), 5000, 'pty.list after ready');
     for (const op of ['pty.live', 'pty.attention', 'pty.link', 'pty.unlink']) assert.equal(fake.ops(op).length, 0, op);
@@ -789,5 +792,137 @@ describe('services forwarder: Upload/Get transport (feature sync)', () => {
       g.dispose();
       await h.kill();
     }
+  });
+});
+
+// ------------------------------------------------------------------------------------------------
+// The door (desktop app M6, PROTOCOL.md §10.19): a host whose ready offers "relay"
+// ------------------------------------------------------------------------------------------------
+
+describe('services forwarder: a door host (M6)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-svcpipe-door-'));
+  after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  async function doorPair({ fallback = [], door = ['relay', 'helper'] } = {}) {
+    const pipe = pipeName();
+    const secret = crypto.randomBytes(32).toString('base64url');
+    const host = await startFakeSvc({ pipe, secret, root, features: [...SVC_FEATURES, 'sync', 'pty2'], door });
+    const seen = { delegate: [], relay: [], log: [] };
+    const stub = { state: () => ({ state: 'none', dev: '', epoch: '', limits: { ...DEFAULT_LIMITS }, push: false }), request: async () => ({ status: 0, e: 'x' }) };
+    const f = createSvcForwarder({
+      log: quiet,
+      registry: createPhoneRegistry(),
+      hostname: 'TEST-PC',
+      machineId: '01TESTMACHINE0000000000000',
+      version: '9.9.9',
+      syncNet: stub,
+      delegable: DOOR_PARTS,
+      fallback,
+      onDelegate: (parts) => seen.delegate.push(parts),
+      doorTap: { relay: (m) => seen.relay.push(m), log: (m) => seen.log.push(m) },
+    });
+    return { host, f, seen, pipe, secret, stub };
+  }
+
+  test('ready.door → relay delegated once; engine op with delegate/port/host/pid; relay.tags; no sync.net', async () => {
+    const { host, f, seen, pipe, secret, stub } = await doorPair();
+    try {
+      f.setPairTags(['t1', 't2', 't3', 't4']);
+      const decided = f.whenDecided(5000);
+      f.start({ pipe, secret });
+      assert.deepEqual(await decided, ['relay']);
+      assert.deepEqual(seen.delegate, [['relay']]);
+      assert.deepEqual(f.delegated(), ['relay']);
+      const eng = await waitFor(() => host.ops('engine')[0], 5000, 'engine op');
+      assert.deepEqual(eng, { op: 'engine', machineId: '01TESTMACHINE0000000000000', hostname: 'TEST-PC', version: '9.9.9', delegate: ['relay'] });
+      const tags = await waitFor(() => host.ops('relay.tags')[0], 5000, 'relay.tags');
+      assert.deepEqual(tags, { op: 'relay.tags', tags: ['t1', 't2', 't3'] }, 'at most 3, after the engine op');
+      f.setEngineInfo({ port: 4321, host: '127.0.0.1', pid: 77 });
+      const eng2 = await waitFor(() => host.ops('engine')[1], 5000, 'second engine op');
+      assert.deepEqual(eng2, { op: 'engine', machineId: '01TESTMACHINE0000000000000', hostname: 'TEST-PC', version: '9.9.9', port: 4321, host: '127.0.0.1', pid: 77, delegate: ['relay'] });
+      f.setPairTags([]);
+      await waitFor(() => host.ops('relay.tags').some((x) => x.tags.length === 0), 5000, 'empty relay.tags');
+      // RC1: while the door runs the relay, the engine never reports its own sync transport.
+      assert.equal(f.syncState({ state: 'ok' }), false);
+      assert.equal(f.pushSync({ seq: 1, tags: null }), false);
+      f.setSyncNet(stub);
+      await delay(100);
+      assert.equal(host.ops('sync.net').length, 0);
+      assert.equal(host.ops('sync.push').length, 0);
+      // The door's lines.
+      host.send({ t: 'relay', state: 'connected', url: 'https://pc.example.com', version: '1.2.0', multi: true });
+      host.send({ t: 'door', relay: { configured: true, url: 'https://pc.example.com', connected: true }, helper: null, screen: { streams: 0 }, streaming: [] });
+      host.send({ t: 'log', at: 1, level: 'INFO', scope: 'relay', msg: 'relay: connected' });
+      await waitFor(() => seen.relay.length === 1 && seen.log.length === 1 && f.doorStatus(), 5000, 'door lines');
+      assert.equal(seen.relay[0].url, 'https://pc.example.com');
+      assert.equal(f.doorStatus().relay.connected, true);
+      // A door call carries the caller (kind included) and is not counted against the per-client cap.
+      const r = await f.callDoor('relay.share', {}, { id: 'c9', via: 'relay', clientName: 'Laptop', device: 'Laptop', local: false, deviceId: 'd_0123456789ABCDEFGHJKMNPQRS', deviceKind: 'computer' });
+      assert.equal(r.m, 'relay.share');
+      assert.deepEqual(r.client, { id: 'c9', via: 'relay', name: 'Laptop', device: 'Laptop', local: false, deviceId: 'd_0123456789ABCDEFGHJKMNPQRS', kind: 'computer' });
+      // The host restarts without a door (an older app): the engine takes the relay back (shrinks only).
+      await host.kill();
+      const plain = await startFakeSvc({ pipe, secret, root, features: SVC_FEATURES });
+      try {
+        await waitFor(() => seen.delegate.length === 2, 10_000, 'delegation shrinks');
+        assert.deepEqual(seen.delegate[1], []);
+        assert.deepEqual(f.delegated(), []);
+      } finally {
+        await plain.kill();
+      }
+      const again = await startFakeSvc({ pipe, secret, root, features: SVC_FEATURES, door: ['relay'] });
+      try {
+        const eng3 = await waitFor(() => again.ops('engine')[0], 10_000, 'engine op after a reconnect');
+        assert.deepEqual(eng3.delegate, [], 'never grows again');
+        assert.deepEqual(f.delegated(), []);
+      } finally {
+        await again.kill();
+      }
+    } finally {
+      f.dispose();
+      await host.kill().catch(() => {});
+    }
+  });
+
+  test('config.json nodeFallback ["relay"]: the engine keeps the relay (delegate [], its own sync.net)', async () => {
+    const { host, f, seen, pipe, secret } = await doorPair({ fallback: ['relay'] });
+    try {
+      f.start({ pipe, secret });
+      assert.deepEqual(await f.whenDecided(5000), []);
+      assert.deepEqual(seen.delegate, [[]]);
+      const eng = await waitFor(() => host.ops('engine')[0], 5000, 'engine op');
+      assert.deepEqual(eng.delegate, []);
+      await waitFor(() => host.ops('sync.net')[0], 5000, 'sync.net');
+      assert.equal(host.ops('relay.tags').length, 0);
+    } finally {
+      f.dispose();
+      await host.kill();
+    }
+  });
+
+  test('lockDelegate: no host in time → nothing delegated, and a later door ready does not change it', async () => {
+    const { host, f, seen, pipe, secret } = await doorPair();
+    try {
+      assert.equal(await f.whenDecided(50), null, 'not decided yet');
+      assert.deepEqual(f.lockDelegate([]), []);
+      assert.deepEqual(seen.delegate, [[]]);
+      f.start({ pipe, secret });
+      const eng = await waitFor(() => host.ops('engine')[0], 5000, 'engine op');
+      assert.deepEqual(eng.delegate, []);
+      assert.deepEqual(seen.delegate, [[]], 'decided once');
+    } finally {
+      f.dispose();
+      await host.kill();
+    }
+  });
+
+  test('doorTimeoutFor: §10.19 timeouts', () => {
+    assert.equal(doorTimeoutFor('relay.set', {}), 30_000);
+    assert.equal(doorTimeoutFor('relay.share', {}), 30_000);
+    assert.equal(doorTimeoutFor('syncnet.enroll', {}), 70_000);
+    assert.equal(doorTimeoutFor('sys.info', {}), 70_000);
+    assert.equal(doorTimeoutFor('door.clipFormats', {}), 70_000);
+    assert.equal(doorTimeoutFor('input.text', { text: 'abcd' }), 60_020);
+    assert.equal(doorTimeoutFor(42, {}), 30_000);
   });
 });

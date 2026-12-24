@@ -631,6 +631,26 @@ describe('log ring, redaction and status hooks', () => {
     assert.equal(ring.entries()[0].msg, 'link https://pc.example.com/#pair=[redacted] token [redacted]');
   });
 
+  test('pushEntry: the door\'s {"t":"log"} entries (M6) join the ring as is, bounded and redacted again', () => {
+    const ring = createLogRing(3);
+    ring.addSecret('k'.repeat(40));
+    ring.pushEntry({ at: 5, level: 'warn', scope: 'relay', msg: `relay: key ${'k'.repeat(40)} refused` });
+    assert.deepEqual(ring.entries()[0], { at: 5, level: 'WARN', scope: 'relay', msg: 'relay: key [redacted] refused' });
+    ring.pushEntry({ level: 'INFORMATIONAL', scope: 's'.repeat(60), msg: 'x'.repeat(2100) });
+    const e = ring.entries()[1];
+    assert.equal(e.level, 'INFORMAT');
+    assert.equal(e.scope.length, 40);
+    assert.equal(e.msg.length, 2001);
+    assert.ok(Number.isFinite(e.at));
+    ring.pushEntry({ msg: 'no level' });
+    assert.deepEqual([ring.entries()[2].level, ring.entries()[2].scope], ['INFO', 'agent']);
+    ring.pushEntry(null);
+    ring.pushEntry('text');
+    ring.pushEntry({ at: 9, level: 'INFO', scope: 'sync', msg: 'last' });
+    assert.equal(ring.entries().length, 3, 'bounded');
+    assert.equal(ring.entries()[2].msg, 'last');
+  });
+
   test('redactSecrets: sync credentials, "secret" fields and sync codes (M4)', () => {
     const cred = `s_0123456789abcdef01234567.${'A'.repeat(42)}_`;
     assert.equal(redactSecrets(`Authorization: TP-Sync ${cred}`), 'Authorization: TP-Sync [redacted]');
@@ -731,4 +751,13 @@ describe('log ring, redaction and status hooks', () => {
     assert.ok(!re.test('/index.html'));
     assert.ok(!/monitor/.test(sw.slice(sw.indexOf('const CORE'), sw.indexOf('const SCOPE'))), 'monitor files are not in the PWA cache list');
   });
+});
+
+// Shared vectors with the door's log.rs redaction (m67-spec §11.5).
+test('redaction vectors (test/vectors/redact.json)', () => {
+  const VECTORS = JSON.parse(fs.readFileSync(new URL('./vectors/redact.json', import.meta.url), 'utf8'));
+  for (const [i, c] of VECTORS.cases.entries()) {
+    const got = redactSecrets(c.in, c.secrets ?? [], { patterns: c.patterns ?? true });
+    assert.equal(got, c.out, `case #${i}: ${JSON.stringify(c.in).slice(0, 80)}`);
+  }
 });

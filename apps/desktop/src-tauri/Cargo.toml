@@ -38,6 +38,8 @@ uuid = { version = "1", features = ["v4"] }
 tp-services = { path = "../../../crates/tp-services" }
 # M5: the terminal host's info files and process checks (ptyd.rs staging and gc).
 tp-ipc = { path = "../../../crates/tp-ipc" }
+# M6: the door (relay client, sync transport, relay admin; m67), in-process on its own runtime.
+tp-door = { path = "../../../crates/tp-door" }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"

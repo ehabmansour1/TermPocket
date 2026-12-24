@@ -10,6 +10,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod headless;
 mod pairing;
 mod tray;
 mod updater;
@@ -20,7 +21,7 @@ use std::fs;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,6 +64,9 @@ pub struct Host {
     pub engine: Supervisor,
     /// The file services (None when they could not start: folders cannot be opened then).
     pub services: Option<tp_services::Services>,
+    /// The door (tp-door, M6: relay client, sync transport, relay admin), the engine's pipe.
+    /// None when it could not start (then neither can the engine reach the services).
+    pub door: Option<tp_door::Door>,
     mode: Mutex<HostMode>,
     machines_gate: Mutex<()>,
     /// The editor window (`wb-main`) and what it shows (wins.rs).
@@ -81,11 +85,17 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Host {
-    fn new(paths: Paths, engine: Supervisor, services: Option<tp_services::Services>) -> Host {
+    fn new(
+        paths: Paths,
+        engine: Supervisor,
+        services: Option<tp_services::Services>,
+        door: Option<tp_door::Door>,
+    ) -> Host {
         Host {
             paths,
             engine,
             services,
+            door,
             mode: Mutex::new(HostMode::Deciding),
             machines_gate: Mutex::new(()),
             windows: Mutex::new(Vec::new()),
@@ -158,6 +168,12 @@ impl Host {
 
 fn host_log(paths: &Paths, line: &str) {
     append_log(&paths.logs_dir.join("host.log"), line);
+}
+
+/// The door logs to `<logs>/engine.log`, next to the Node engine it serves (m67 §2.7).
+fn door_logger(paths: &Paths) -> tp_door::LogFn {
+    let file = paths.logs_dir.join("engine.log");
+    Arc::new(move |line: &str| append_log(&file, line))
 }
 
 /// The file services log to `<logs>/services.log` (rotated like host.log).
@@ -307,6 +323,10 @@ pub fn prepare_exit(app: &AppHandle, end_terminals: bool) {
     }
     host.exiting.store(true, Ordering::Relaxed);
     host.engine.stop();
+    // Then the door (the engine's pipe, the relay client), then the services.
+    if let Some(door) = &host.door {
+        door.stop();
+    }
     // The services stop first: they would otherwise start the terminal host again.
     if let Some(services) = &host.services {
         services.shutdown();
@@ -478,6 +498,12 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
     let source = engine_source(app);
     let app_version = app.package_info().version.to_string();
     let services = start_services(&paths, app_version.clone());
+    // The door's lines reach the supervisor once the host state exists (the engine, whose
+    // delegation makes the door emit, starts after that).
+    let supervisor_slot: Arc<OnceLock<Supervisor>> = Arc::new(OnceLock::new());
+    let door = services
+        .as_ref()
+        .and_then(|s| start_door(&paths, s, app_version.clone(), &supervisor_slot));
     let version = match &source {
         Some(dir) => engine::bundled_version(dir, &app_version),
         None => app_version,
@@ -488,10 +514,11 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
         paths: paths.clone(),
         source,
         version,
-        services_line: services.as_ref().map(|s| s.handoff_line()),
+        services_line: door.as_ref().and_then(|d| d.handoff_line().ok()),
     };
     let supervisor = Supervisor::new(setup, listener);
-    app.manage(Host::new(paths, supervisor, services));
+    app.manage(Host::new(paths, supervisor.clone(), services, door));
+    let _ = supervisor_slot.set(supervisor);
     let host = app.state::<Host>();
     host.log(&format!("host started ({mode:?})"));
     import_m0_machines(&host);
@@ -524,6 +551,8 @@ fn start_services(paths: &Paths, version: String) -> Option<tp_services::Service
         config_dir: paths.config_dir.clone(),
         data_dir: paths.data_dir.clone(),
         pipe: None,
+        // The door binds the engine's pipe and attaches in-process links (m67 §2.5).
+        bind_pipe: false,
         version,
         log: Some(services_logger(paths)),
     };
@@ -540,6 +569,44 @@ fn start_services(paths: &Paths, version: String) -> Option<tp_services::Service
         Err(e) => {
             eprintln!("TermPocket: file services did not start: {e}");
             host_log(paths, &format!("file services did not start: {e}"));
+            None
+        }
+    }
+}
+
+/// Starts the door (tp-door, in this process, on its own runtime) in its Proxy mode: the Node
+/// engine reaches the services through it, and it runs the relay client, the sync transport and
+/// relay admin when the engine delegates them. Its `relay` lines go to the host status.
+fn start_door(
+    paths: &Paths,
+    services: &tp_services::Services,
+    version: String,
+    supervisor: &Arc<OnceLock<Supervisor>>,
+) -> Option<tp_door::Door> {
+    let slot = Arc::clone(supervisor);
+    let on_line: tp_door::LineFn = Arc::new(move |line: &str| {
+        if let Some(supervisor) = slot.get() {
+            supervisor.external_line(line);
+        }
+    });
+    let config = tp_door::DoorConfig {
+        config_dir: paths.config_dir.clone(),
+        data_dir: paths.data_dir.clone(),
+        version,
+        services: services.clone(),
+        mode: tp_door::DoorMode::Proxy { pipe: None },
+        web_root: None,
+        helper_dir: None,
+        demo_dir: None,
+        on_line,
+        log: door_logger(paths),
+        host_pid: std::process::id(),
+    };
+    match tp_door::start(config) {
+        Ok(door) => Some(door),
+        Err(e) => {
+            eprintln!("TermPocket: the door did not start: {e}");
+            host_log(paths, &format!("the door did not start: {e}"));
             None
         }
     }
@@ -720,6 +787,9 @@ fn on_event(app: &AppHandle, event: RunEvent) {
             if let Some(host) = app.try_state::<Host>() {
                 host.exiting.store(true, Ordering::Relaxed);
                 host.engine.stop();
+                if let Some(door) = &host.door {
+                    door.stop();
+                }
                 if let Some(services) = &host.services {
                     services.shutdown();
                 }
@@ -791,9 +861,43 @@ fn cli_revert() -> i32 {
     }
 }
 
+/// m67 D4: the release profile unwinds (so a panic in a door task ends only that task, which is
+/// restarted). Every other thread keeps the old crash-and-restart behaviour: the panic is logged
+/// (location and message, redacted) to engine.log, then the process aborts, unless the panicking
+/// thread is one of the door runtime's (`tp-door*`).
+fn install_panic_hook() {
+    let log_file = Paths::detect().logs_dir.join("engine.log");
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let current = thread::current();
+        let name = current.name().unwrap_or("unnamed").to_string();
+        let payload = info.payload();
+        let message = match payload.downcast_ref::<&str>() {
+            Some(text) => (*text).to_string(),
+            None => payload.downcast_ref::<String>().cloned().unwrap_or_default(),
+        };
+        let place = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let line = format!("panic in thread {name} at {place}: {message}");
+        append_log(&log_file, &tp_door::redact(&line));
+        default_hook(info);
+        if !name.starts_with("tp-door") {
+            std::process::abort();
+        }
+    }));
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
+    install_panic_hook();
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // The hidden `engine` subcommand (m67 D3), before Tauri: no tray, no windows.
+    if raw.first().is_some_and(|a| a == "engine") {
+        std::process::exit(headless::run(&raw[1..]));
+    }
+    let args: Vec<String> = raw
+        .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let mode = termpocket_desktop_core::parse_mode(&args);

@@ -43,6 +43,15 @@ TermPocket service: you run the relay yourself, on your own server and your own 
 - Since relay **1.2** it also keeps your computers' **Upload/Get** uploads (`/sync/v1`): changed files a
   computer uploads for your other computers, **encrypted on the computer** with a sync key the relay never
   sees. See [Upload/Get storage](#uploadget-storage-relay-12).
+- **Who on the PC talks to the relay.** In the desktop app (from M6) the app itself runs the relay client
+  and the Upload/Get transport (Rust, in the app's own process, not the bundled Node engine); without the app
+  (the scripts install) the agent does. Both open the same sockets with the same headers, read the same
+  `relay.json` and `sync.json`, and log the same `[relay]` / `[sync]` lines. The app's client checks the
+  relay's certificate against the public web root certificates (it does not use the operating system's
+  certificate store, so a company TLS-inspecting proxy with its own root is not trusted), and it does **not**
+  read `HTTPS_PROXY` / `HTTP_PROXY`: the PC must reach the relay directly. It does not offer WebSocket
+  compression either. To run the relay client in the bundled Node engine instead (for one diagnosis), add
+  `"nodeFallback": ["relay"]` to `config.json` and restart the app; remove it again afterwards.
 - TLS ends at your server's reverse proxy. That server can therefore see the traffic it carries, including
   the pairing token in each connection's first message. **Run the relay only on a server you control and
   trust.** (With Tailscale, no server sits in between.)
@@ -545,3 +554,5 @@ More: [security.md](security.md).
 | Upload: the server is full (`507`) | `SYNC_QUOTA_MB` is used up, or the disk has less than `SYNC_MIN_FREE_MB` free. Raise the quota, free disk space, or wait: uploads expire after `SYNC_TTL_DAYS`. |
 | Relay log: `sync: bad credential from …` | A removed computer, or an old credential. After 10 in 10 minutes that address waits (`429`). In the app: Welcome › Upload/Get › "this computer was removed: Set up again". |
 | Connections drop after about a minute | The proxy's idle timeout is too short; set `proxy_read_timeout 3600s` (nginx) or the panel's equivalent. |
+| Desktop app: `relay refused the connection` | Same causes as with the agent: the key (`401`), the address waiting after bad keys (`429`), or the proxy (`502`). The app's log (`engine.log`) has the `[relay]` lines. |
+| Desktop app: the relay works from a browser on the PC but the app cannot connect | The app checks certificates against the public web roots only and does not use a proxy from `HTTPS_PROXY`: a network that requires a proxy, or a relay with a self-signed or private-CA certificate, does not work with the app's relay client. Use a public certificate (Let's Encrypt), or for a diagnosis set `"nodeFallback": ["relay"]` in `config.json` (the bundled Node engine then runs the client, as before M6). |

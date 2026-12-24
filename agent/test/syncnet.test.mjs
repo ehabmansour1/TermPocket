@@ -275,47 +275,38 @@ async function realRelay() {
 // Pure helpers
 // ------------------------------------------------------------------------------------------------
 
+// Shared with crates/tp-door/src/syncreq.rs (the door's port of these checks, m67 §11.2).
+const VECTORS = JSON.parse(fs.readFileSync(path.join(HERE, 'vectors', 'syncnet.json'), 'utf8')).cases;
+const vectors = (kind) => VECTORS.filter((c) => c.kind === kind);
+
 describe('syncNet helpers', () => {
-  test('allowedNet: exactly the §4.6 list', () => {
-    const id = 'a'.repeat(64);
-    for (const [m, p] of [
-      ['POST', '/sync/v1/obj/have'],
-      ['PUT', `/sync/v1/obj/${id}`],
-      ['GET', `/sync/v1/obj/${id}`],
-      ['POST', '/sync/v1/log'],
-      ['GET', '/sync/v1/log'],
-      ['POST', '/sync/v1/ack'],
-      ['GET', '/sync/v1/usage'],
-      ['POST', '/sync/v1/reset'],
-      ['GET', '/sync/v1/devices'],
-      ['POST', '/sync/v1/devices/self'],
-    ]) assert.equal(allowedNet(m, p), true, `${m} ${p}`);
-    for (const [m, p] of [
-      ['DELETE', '/sync/v1/devices/s_000000000000000000000001'],
-      ['POST', '/sync/v1/devices'],
-      ['GET', '/sync/v1/reset'],
-      ['PUT', '/sync/v1/obj/have'],
-      ['GET', `/sync/v1/obj/${'A'.repeat(64)}`],
-      ['GET', `/sync/v1/obj/${id}/../../usage`],
-      ['GET', '/sync/v1/obj/../../../etc/passwd'],
-      ['GET', '/sync/v1/usage?x=1'],
-      ['GET', '/sync/v1/usage/'],
-      ['GET', '//sync/v1/usage'],
-      ['GET', '/sync/v1/%75sage'],
-      ['GET', 'https://evil.example.com/sync/v1/usage'],
-      ['get', '/sync/v1/usage'],
-      ['GET', '/healthz'],
-      [null, '/sync/v1/usage'],
-      ['GET', 42],
-    ]) assert.equal(allowedNet(m, p), false, `${m} ${p}`);
+  test('allowedNet: exactly the §4.6 list (vectors/syncnet.json)', () => {
+    const cases = vectors('allow');
+    assert.ok(cases.length > 20);
+    for (const c of cases) assert.equal(allowedNet(c.method, c.path), c.ok, `${c.method} ${c.path}`);
   });
 
-  test('syncQuery: strings or arrays of strings matching ^[0-9a-z_-]{1,64}$', () => {
+  test('syncQuery: strings or arrays of strings matching ^[0-9a-z_-]{1,64}$ (vectors/syncnet.json)', () => {
     assert.equal(syncQuery(undefined), '');
-    assert.equal(syncQuery({}), '');
-    assert.equal(syncQuery({ tag: ['d70bb4348da240ef48f3c0c3697b9a99', 'fbfa57677ef63f874b0136c646e75471'], since: '0', limit: '500' }), '?tag=d70bb4348da240ef48f3c0c3697b9a99&tag=fbfa57677ef63f874b0136c646e75471&since=0&limit=500');
-    for (const bad of [{ tag: '../x' }, { tag: 'A' }, { tag: '' }, { tag: 5 }, { tag: ['ok', 'a&b=c'] }, { 'x-y': '1' }, { tag: 'x'.repeat(65) }, [], 'tag=x', { tag: Array(33).fill('a') }]) {
-      assert.equal(syncQuery(bad), null, JSON.stringify(bad));
+    assert.equal(syncQuery({ tag: ['b', 'a'], since: '0' }), '?tag=b&tag=a&since=0', 'insertion order');
+    const cases = vectors('query');
+    assert.ok(cases.length > 10);
+    for (const c of cases) assert.equal(syncQuery(c.query), c.out, JSON.stringify(c.query));
+  });
+
+  test('request checks: allowlist, query and body caps (vectors/syncnet.json)', async () => {
+    const sn = createSyncNet({ configDir: null, machineId: null, log: { info() {}, warn() {}, error() {}, debug() {} } });
+    try {
+      for (const c of vectors('body')) {
+        const req = c.req && typeof c.req === 'object' && !Array.isArray(c.req) ? { ...c.req } : c.req;
+        if (Number.isInteger(c.b64Bytes)) req.b64 = Buffer.alloc(c.b64Bytes).toString('base64');
+        if (Number.isInteger(c.jsonChars)) req.json = 'x'.repeat(c.jsonChars);
+        const r = await sn.request(req);
+        // Accepted requests then need a credential, which this engine does not have.
+        assert.deepEqual(r, c.e === null ? { status: 0, e: 'no sync credential', code: 'nocred' } : { status: 0, e: c.e }, JSON.stringify(c).slice(0, 200));
+      }
+    } finally {
+      sn.dispose();
     }
   });
 

@@ -60,6 +60,30 @@ encoding, `SendInput`, clipboard, process and power calls. It starts on first us
 **Why the agent is not a service.** Screen capture and input injection need the interactive desktop
 session, so the agent runs as you, started at logon by a per-user scheduled task.
 
+### The desktop app's door (M6)
+
+In the desktop app the engine (the agent above, bundled with its own Node) still serves `/ws`, `/vscode`,
+pairing and devices, but from M6 the app's own process takes over parts of it. That process (`crates/tp-door`,
+"the door") serves the services pipe the engine connects to, answers some methods itself and forwards the rest
+to the file services (`crates/tp-services`) unchanged:
+
+```
+ phone ──/ws──► engine (Node, 127.0.0.1:8765) ──services pipe──► app process
+                                                                 ├─ door (tp-door): relay client (/agent, /agent/data),
+                                                                 │    Upload/Get transport (/sync/v1, sync.json),
+                                                                 │    relay.* and syncnet.* methods
+                                                                 └─ file services (tp-services) ──pipe──► termpocket-ptyd
+```
+
+- **Relay (M6a).** The door connects to the relay, splices each phone's data socket onto the engine's local
+  `/ws` (so the engine sees a relay phone exactly as before), and runs the Upload/Get requests for the
+  services. The engine learns where the relay is from the door's `relay` lines (for its links and Host policy)
+  and asks the door for `relay.*` / `syncnet.*`.
+- **Delegation.** The door offers parts when the engine connects (`ready.door`); the engine takes each offered
+  part once, at its start, unless `config.json` `nodeFallback` names it. When the app restarts without a door,
+  the engine runs the part itself again. Never both: PROTOCOL.md §10.19.
+- **M7** moves `/ws` and the rest of the engine into the app as well; the bundled Node then goes away.
+
 ### Terminals host (termpocket-ptyd)
 
 Since M5 the terminals live in **termpocket-ptyd** (`crates/ptyd`), a small native process of the desktop app

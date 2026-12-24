@@ -846,6 +846,22 @@ struct Shared {
     /// The fatal message of the current run.
     fatal: Option<String>,
     staged: Option<PathBuf>,
+    /// The door's last `relay` line (`Supervisor::external_line`).
+    external_relay: Option<Relay>,
+}
+
+impl Shared {
+    /// `EngineStatus::reset`, keeping the door's relay status.
+    fn reset(&mut self, state: EngineState) {
+        self.status.reset(state);
+        self.keep_external_relay();
+    }
+
+    fn keep_external_relay(&mut self) {
+        if let Some(relay) = &self.external_relay {
+            self.status.relay = relay.clone();
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -884,6 +900,22 @@ impl Supervisor {
         lock(&self.inner.shared)
     }
 
+    /// A status line from the door (tp-door, in-process, M6): applied as if the engine had
+    /// printed it. The door's last `relay` line is kept and re-applied after every reset and
+    /// every `ready` (m67 §2.7, review RC27): while the door owns the relay, a Node restart never
+    /// shows "relay off".
+    pub fn external_line(&self, line: &str) {
+        let Some(event) = parse_line(line) else {
+            return;
+        };
+        let mut shared = self.shared();
+        if let EngineEvent::Relay(relay) = &event {
+            shared.external_relay = Some(relay.clone());
+        }
+        shared.status.apply(event);
+        self.publish(shared);
+    }
+
     /// Wakes waiters, then tells the listener (without holding the lock).
     fn publish(&self, shared: MutexGuard<'_, Shared>) {
         let status = shared.status.clone();
@@ -919,7 +951,7 @@ impl Supervisor {
             let mut shared = self.shared();
             shared.running = false;
             shared.wanted = false;
-            shared.status.reset(EngineState::Stopped);
+            shared.reset(EngineState::Stopped);
             self.publish(shared);
             return Err(format!("Cannot start the engine: {e}"));
         }
@@ -1035,7 +1067,7 @@ impl Supervisor {
             shared.crashes += 1;
             let detail = shared.fatal.take().unwrap_or(reason);
             self.log(&format!("engine stopped: {detail}"));
-            shared.status.reset(EngineState::Crashed);
+            shared.reset(EngineState::Crashed);
             shared.status.detail = Some(detail);
             if began.elapsed() >= STABLE_RUN {
                 attempt = 0;
@@ -1065,7 +1097,7 @@ impl Supervisor {
     /// The supervision thread ends: the engine is stopped.
     fn finish(&self, mut shared: MutexGuard<'_, Shared>) {
         shared.running = false;
-        shared.status.reset(EngineState::Stopped);
+        shared.reset(EngineState::Stopped);
         self.publish(shared);
     }
 
@@ -1174,7 +1206,11 @@ impl Supervisor {
             if let EngineEvent::Fatal(message) = &event {
                 shared.fatal = Some(message.clone());
             }
+            let ready = matches!(event, EngineEvent::Ready(_));
             shared.status.apply(event);
+            if ready {
+                shared.keep_external_relay();
+            }
             self.publish(shared);
         }
     }
@@ -1787,6 +1823,36 @@ mod tests {
         assert_eq!(engine.status().state, EngineState::Stopped);
         let sent = engine.send_control(&decide_line("r_12345678", true));
         assert!(sent.is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_door_relay_survives_engine_resets() {
+        let root = temp_dir("external-relay");
+        let setup = EngineSetup {
+            paths: Paths::under(&root),
+            source: None,
+            version: "0.2.0".into(),
+            services_line: None,
+        };
+        let engine = Supervisor::new(setup, Box::new(|_| {}));
+        engine.external_line("not json");
+        assert_eq!(engine.status().relay, Relay::default());
+        let line = r#"{"t":"relay","state":"connected","url":"https://pc.example.com"}"#;
+        engine.external_line(line);
+        assert_eq!(engine.status().relay.state, "connected");
+        let mut shared = engine.shared();
+        shared.reset(EngineState::Crashed);
+        assert_eq!(shared.status.relay.state, "connected");
+        shared.status.apply(EngineEvent::Relay(Relay::default()));
+        shared.keep_external_relay();
+        assert_eq!(shared.status.relay.state, "connected");
+        drop(shared);
+        engine.external_line(r#"{"t":"relay","state":"off"}"#);
+        let mut shared = engine.shared();
+        shared.reset(EngineState::Stopped);
+        assert_eq!(shared.status.relay.state, "off");
+        drop(shared);
         let _ = fs::remove_dir_all(root);
     }
 

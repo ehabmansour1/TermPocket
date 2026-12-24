@@ -240,7 +240,7 @@ The same `TermPocket` program has a few modes, chosen before any window opens:
 | | Windows | macOS |
 |---|---|---|
 | Settings (`config.json` with the pairing token, `relay.json`, `devices.json`, saved PCs) | `%APPDATA%\TermPocket` (or the folder in `TERMPOCKET_HOME`) | `~/Library/Application Support/TermPocket` |
-| Data: engine runtime copies, logs (`host.log`, `services.log` of the file services), workspaces, move state, updates (`updates.json`, the downloaded update in `updates/`) | `%LOCALAPPDATA%\TermPocketData` (`runtime\`, `logs\`, `workspaces\`, `migration.json`) | `~/Library/Application Support/TermPocket/data` |
+| Data: engine runtime copies, logs (`host.log`, `services.log` of the file services, `engine.log` with the engine's and the door's `[relay]` / `[sync]` lines), workspaces, move state, updates (`updates.json`, the downloaded update in `updates/`) | `%LOCALAPPDATA%\TermPocketData` (`runtime\`, `logs\`, `workspaces\`, `migration.json`) | `~/Library/Application Support/TermPocket/data` |
 | The app | `%LOCALAPPDATA%\TermPocket` (installer default) | `/Applications/TermPocket.app` |
 
 The settings folder is the one the old install used, so pairings carry over. The data folder is
@@ -252,14 +252,30 @@ replace a `node.exe` that is in use, and terminals keep running across updates.
 
 ```
 TermPocket(.exe)                       the host: tray, autostart, windows, engine supervisor
+ ├─ file services (crates/tp-services, in-process, threads "tp-svc")
+ ├─ the door (crates/tp-door, in-process, threads "tp-door"): the engine's services pipe, the relay
+ │    client and the Upload/Get transport (M6)
  ├─ editor windows (WebView2 / WKWebView), each with its own WebSocket to ws://127.0.0.1:<port>/ws
- └─ engine: <data>/runtime/engine-<ver>/node agent/src/index.js --managed   (TERMPOCKET_HOME = settings)
-      └─ terminals host (ptyhost.js): its own process, outlives the engine and the app
+ ├─ engine: <data>/runtime/engine-<ver>/node agent/src/index.js --managed   (TERMPOCKET_HOME = settings)
+ └─ terminal host (termpocket-ptyd): its own process, outlives the engine and the app
 ```
 
 The engine reports its state on stdout as JSON lines (`{"t":"ready", ...}`, `relay`, `tailscale`,
 `pair`, `fatal`), writes its log to stderr, and exits when the app closes its stdin or sends
-SIGTERM. It never stops the terminals host. See [PROTOCOL.md](../../PROTOCOL.md) §10.
+SIGTERM. It never stops the terminal host. See [PROTOCOL.md](../../PROTOCOL.md) §10.
+
+From M6 the engine reaches the file services through the door, and delegates the relay to it: the
+door connects to the relay (rustls, the webpki roots, no proxy environment variables), runs
+Upload/Get and answers `relay.*` / `syncnet.*`, and the host writes the `relay` status itself
+(PROTOCOL.md §10.19). `"nodeFallback": ["relay"]` in `config.json` keeps the relay in the engine,
+for diagnosing the door. Quit stops the engine, then the door, then the file services. A panic in a
+door task ends only that task, which is restarted; a panic anywhere else is logged to `engine.log`
+and ends the app, as before.
+
+`TermPocket engine --managed --home <config> --data <data> --engine-dir <dir> [--ptyd <exe>]
+[--sync-key-file <path>] [--helper-dir <dir>]` (hidden, for CI and diagnostics) runs the same
+services, door and engine without a tray or windows, prints the status lines on stdout and exits
+when stdin closes (`scripts/smoke-engine.mjs --host`).
 
 ```
 apps/desktop/

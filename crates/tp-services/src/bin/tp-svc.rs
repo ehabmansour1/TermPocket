@@ -53,6 +53,7 @@ fn main() -> ExitCode {
         config_dir: args.config_dir.clone(),
         data_dir: args.data_dir,
         pipe: args.pipe,
+        bind_pipe: true,
         version: env!("CARGO_PKG_VERSION").to_string(),
         log: None,
     };
@@ -77,7 +78,14 @@ fn main() -> ExitCode {
             return fatal(&mut out, &message);
         }
     }
-    let _ = out.write_all(services.handoff_line().as_bytes());
+    let line = match services.handoff_line() {
+        Ok(line) => line,
+        Err(message) => {
+            services.shutdown();
+            return fatal(&mut out, &message);
+        }
+    };
+    let _ = out.write_all(line.as_bytes());
     let _ = out.flush();
     let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
     services.shutdown();

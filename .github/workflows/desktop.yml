@@ -21,10 +21,13 @@ name: Desktop
 # must be built with release-ptyd, which keeps panic=unwind). `tauri build` builds only the desktop
 # package, and the ptyd steps use --profile release-ptyd.
 #
-# The `services` job (Windows x64 and macOS x64, independent of `build`) builds the file services
-# alone (crates/tp-services, debug `tp-svc`) and the terminal host (debug termpocket-ptyd), runs their
-# unit tests and the Node conformance suite (agent/test/conformance: engine /ws -> services pipe ->
-# tp-services -> termpocket-ptyd; TERMPOCKET_TEST_PTYD_BIN), on Windows the Task Scheduler breakaway
+# The `conformance` job (desktop app M6, m67-spec §12.1; Windows x64 and macOS x64 x {svc, door},
+# independent of `build`) builds the file services alone (crates/tp-services, debug `tp-svc`), the door
+# (crates/tp-door, debug `tp-door` with its test knobs) and the terminal host (debug termpocket-ptyd),
+# runs their unit tests and the Node conformance suite (agent/test/conformance, target.mjs: engine /ws ->
+# services pipe -> tp-svc on the `svc` cells, or -> tp-door, which also runs the relay client and the
+# Upload/Get transport, on the `door` cells; TERMPOCKET_TEST_REQUIRE=1, so nothing may skip itself);
+# `conformance-parity` then checks that every test ran in every cell. On Windows the Task Scheduler breakaway
 # probe (does a ptyd launched from a scheduled task, as the app's logon task does, leave the task's job
 # object and survive /End; it reports the launch method), plus the agent unit tests,
 # the PWA static check and the extension tests on this branch. It also installs the relay's
@@ -37,6 +40,10 @@ name: Desktop
 #
 # The `ptyd-version` job (Linux, full history and tags) fails when crates/ptyd or crates/tp-ipc changed
 # since the last desktop-v* release while PTYD_VERSION did not grow (D28, tools/check-ptyd-version.mjs).
+#
+# TLS guard (M6a): the door's HTTPS/WSS stack is rustls with ring; `cargo tree -i aws-lc-sys` and
+# `-i openssl-sys` must find nothing. Host smoke (M6a, review RC7): after `tauri build` on Windows x64 and
+# macOS x64, smoke-engine.mjs --host runs the built app's `engine` subcommand against a stand-in relay.
 #
 # cargo fmt is a gate and nobody on this project has a local Rust toolchain: when it fails, the Windows
 # job also uploads the diff `cargo fmt --all` would apply (artifact cargo-fmt-diff), to apply as is.
@@ -57,7 +64,7 @@ name: Desktop
 
 on:
   push:
-    branches: [desktop, main]
+    branches: [desktop, main, 'm6*', 'm7*']
   pull_request:
     paths:
       - 'apps/**'
@@ -69,6 +76,15 @@ on:
       - 'tools/**'
       - '.github/workflows/desktop.yml'
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'Conformance cells to run: svc | door | all'
+        required: false
+        default: all
+      files:
+        description: 'Conformance files (glob under agent/)'
+        required: false
+        default: test/conformance/*.test.mjs
 
 permissions:
   contents: read
@@ -193,6 +209,22 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      # M6a: the door must not pull a second TLS stack (aws-lc-sys from rustls' default provider, or
+      # openssl-sys from native-tls). `cargo tree -i` fails with "did not match any packages" when the
+      # crate is absent: that failure is the pass.
+      - name: TLS guard (no aws-lc-sys, no openssl-sys)
+        shell: bash
+        run: |
+          for crate in aws-lc-sys openssl-sys; do
+            if out=$(cargo tree --workspace --target all -i "$crate" 2>&1); then
+              echo "$out"
+              echo "::error::$crate is in the dependency tree (the door must use rustls with ring only)"
+              exit 1
+            fi
+            echo "$out" | grep -q "did not match any packages" || { echo "$out"; echo "::error::cargo tree -i $crate failed for another reason"; exit 1; }
+            echo "$crate: not in the tree"
+          done
+
       # tauri-build / generate_context! check the icons, the frontend (dist/) and the bundle resources
       # (resources/engine/) at compile time, so all three exist before clippy, the tests and the build.
       - name: Generate icons
@@ -204,7 +236,8 @@ jobs:
         run: npm run stage
 
       # The terminal host, before clippy and the tests: tauri-build checks resources/ptyd at compile time.
-      # Never the release profile (panic=abort): release-ptyd keeps panic=unwind (D1).
+      # Always its own release-ptyd profile (D1; panic=unwind there, and in the release profile too since
+      # M6a, m67 D4).
       - name: Build termpocket-ptyd (release-ptyd, panic=unwind)
         run: cargo build -p termpocket-ptyd --profile release-ptyd ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
@@ -275,6 +308,24 @@ jobs:
             find ../../target -path '*/release/bundle/*' -type f -name '*.sig' -print
           fi
 
+      # M6a (review RC7): the built app's hidden `engine` subcommand (tp-services + the door + the staged Node
+      # engine) with temp --home/--data and a relay.json pointing at a stand-in relay on 127.0.0.1: ready,
+      # /healthz, /ws auth, exactly one /agent?m= connection without Sec-WebSocket-Extensions (the door's Rust
+      # client, not Node's), a relay line "connected", a phone through the stand-in reaches auth, exit 0 on
+      # stdin EOF and no Node left. Not on the cross job (nothing arm64 runs there).
+      - name: Host smoke test (the engine subcommand with the door)
+        if: ${{ !matrix.cross }}
+        working-directory: apps/desktop
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          exe=""
+          for c in ../../target/release/TermPocket.exe ../../target/release/termpocket-desktop.exe ../../target/release/TermPocket ../../target/release/termpocket-desktop; do
+            if [ -f "$c" ]; then exe="$c"; break; fi
+          done
+          [ -n "$exe" ] || { echo "::error::no TermPocket binary in target/release"; ls ../../target/release; exit 1; }
+          node scripts/smoke-engine.mjs --host "$exe" --engine resources/engine
+
       # `TermPocket migrate --dry-run` against a fabricated legacy install (old tasks, old folder): it
       # must exit 0, write the report and change nothing.
       - name: Migration dry run against a fabricated legacy install
@@ -338,18 +389,26 @@ jobs:
           echo "fmt=${{ steps.fmt.outcome }} clippy=${{ steps.clippy.outcome }} test=${{ steps.test.outcome }}"
           exit 1
 
-  # The file services (crates/tp-services) without Tauri: a debug build of tp-svc, its unit tests, then
-  # the Node conformance suite (engine /ws -> services pipe -> tp-services) against that binary. Also
-  # the agent unit tests, the PWA static check and the extension tests, which ci.yml runs only on main
-  # and pull requests. Independent of `build`; not experimental.
-  services:
-    name: Services conformance (${{ matrix.os }})
+  # The file services (crates/tp-services) and the door (crates/tp-door) without Tauri (m67-spec §12.1):
+  # debug builds of tp-svc, tp-door (with its test knobs) and termpocket-ptyd, their unit tests, then the
+  # Node conformance suite against the services binary of the cell: `svc` = tp-svc (Node runs the relay
+  # client and the Upload/Get transport, as M5), `door` = tp-door in its Proxy mode (it runs them, Node
+  # delegates). Both binaries are built in every cell: 95-handover moves one home from one to the other and
+  # back. TERMPOCKET_TEST_REQUIRE=1: a missing binary, relay/node_modules or git, or any self-skip FAILS (only
+  # node-only.json may excuse a test, and not on these targets). The `svc` cells also run the agent unit
+  # tests, the PWA static check and the extension tests, which ci.yml runs only on main and pull requests.
+  # Independent of `build`; not experimental.
+  conformance:
+    name: Conformance (${{ matrix.target }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15-intel]
+        os: [windows-latest, macos-15-intel]   # arm64 runners do not schedule here; arm64 is cross-built only
+        target: [svc, door]                    # M6; M7: [node, rust]; after the deletion PR: [rust]
+    env:
+      TERMPOCKET_TEST_REQUIRE: '1'
     steps:
       - uses: actions/checkout@v4
 
@@ -360,13 +419,14 @@ jobs:
           cache-dependency-path: |
             agent/package-lock.json
             relay/package-lock.json
+            e2e/package-lock.json
             vscode-extension/package-lock.json
 
       - name: npm ci - agent
         working-directory: agent
         run: npm ci --no-audit --no-fund
 
-      - name: npm ci - relay (the relay tests and the two-PC end-to-end test start the real relay)
+      - name: npm ci - relay (the relay tests and the two-PC end-to-end tests start the real relay)
         working-directory: relay
         run: npm ci --no-audit --no-fund
 
@@ -374,36 +434,71 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: services-${{ matrix.os }}
+          key: conformance-${{ matrix.os }}
 
-      # A debug build of the services crate alone: no Tauri, no LTO, a few minutes.
-      - name: Build tp-svc
-        run: cargo build -p tp-services --bin tp-svc
+      # Debug builds: no Tauri, no LTO. Three commands (a --bin filter would drop termpocket-ptyd's own bin).
+      - name: Build tp-svc, tp-door (test knobs) and termpocket-ptyd
+        shell: bash
+        run: |
+          cargo build -p tp-services --bin tp-svc
+          cargo build -p tp-door --bin tp-door --features tp-door/test-knobs
+          cargo build -p termpocket-ptyd
 
-      - name: Services unit tests
-        run: cargo test -p tp-services
+      - name: Rust unit tests (tp-services, tp-door with test knobs, tp-ipc, ptyd)
+        shell: bash
+        run: |
+          cargo test -p tp-services -p tp-door --features tp-door/test-knobs
+          cargo test -p tp-ipc -p termpocket-ptyd
 
-      # The terminal host (debug: panic=unwind) and the unit tests of tp-ipc and ptyd.
-      - name: Build termpocket-ptyd
-        run: cargo build -p termpocket-ptyd
-
-      - name: ptyd unit tests
-        run: cargo test -p tp-ipc -p termpocket-ptyd
-
-      - name: Conformance (engine /ws -> svc pipe -> tp-services)
+      - name: Conformance gate (${{ matrix.target }})
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == matrix.target }}
         working-directory: agent
         shell: bash
         env:
-          TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/tp-svc${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_ENGINE: node
+          TERMPOCKET_TEST_SVC_BIN: ${{ github.workspace }}/target/debug/${{ matrix.target == 'svc' && 'tp-svc' || 'tp-door' }}${{ runner.os == 'Windows' && '.exe' || '' }}
           TERMPOCKET_TEST_PTYD_BIN: ${{ github.workspace }}/target/debug/termpocket-ptyd${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: npm run test:conformance
+          TERMPOCKET_TEST_HANDOVER_SVC_BIN: ${{ github.workspace }}/target/debug/tp-svc${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_HANDOVER_DOOR_BIN: ${{ github.workspace }}/target/debug/tp-door${{ runner.os == 'Windows' && '.exe' || '' }}
+          TERMPOCKET_TEST_OWNERS_FILE: ${{ github.workspace }}/owners-${{ matrix.target }}-${{ runner.os }}.txt
+          FILES: ${{ inputs.files || 'test/conformance/*.test.mjs' }}
+        run: |
+          : > "$TERMPOCKET_TEST_OWNERS_FILE"
+          node --test --test-concurrency=1 \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination=../conf-${{ matrix.target }}-${{ runner.os }}.xml \
+            $FILES
+
+      # The phone-side end-to-end run without VS Code or the headless browser (same runner, temp home).
+      # Windows only: integration.mjs opens powershell.exe / cmd.exe terminals and starts the standalone
+      # agent, not the stack of the cell (WP7 moves it onto target.mjs and makes it run on macOS too).
+      - name: npm ci - e2e
+        if: runner.os == 'Windows'
+        working-directory: e2e
+        run: npm ci --no-audit --no-fund
+
+      - name: End-to-end integration (no VS Code, no browser)
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        run: node e2e/integration.mjs --no-vscode --no-browser
+
+      - name: Upload the conformance results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conf-${{ matrix.target }}-${{ runner.os }}
+          path: |
+            conf-${{ matrix.target }}-${{ runner.os }}.xml
+            owners-${{ matrix.target }}-${{ runner.os }}.txt
+          if-no-files-found: warn
+          retention-days: 14
 
       # Windows only (rust-host map §10-1, m5 spec §12): the app starts at logon from a Task Scheduler task,
       # whose job object would end every terminal when the task ends. tp-svc --launch-probe launches ptyd the
       # way the app does and writes {"inJob","method","pid"}. Fails when the method is `child` or the ptyd
       # did not survive /End; only warns when the task does not start (no interactive logon on the runner).
       - name: Task Scheduler breakaway probe
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.target == 'svc'
         shell: pwsh
         timeout-minutes: 10
         run: |
@@ -463,32 +558,57 @@ jobs:
 
       # bash (-e) on both OSes: in pwsh only the last command's exit code would fail the step.
       - name: Relay syntax check
+        if: matrix.target == 'svc'
         shell: bash
         run: |
           node --check relay/server.js
           node --check relay/sync.js
 
-      # ci.yml only runs these on main / pull requests; the desktop branch needs them too.
-      # The agent tests target Windows (ci.yml runs them there only). On macOS some PTY tests time out and
-      # one can hang, so they are informational there and capped at 10 minutes.
+      # ci.yml only runs these on main / pull requests; the desktop branch needs them too. From M6a they gate
+      # on macOS as well (m67-spec §12.1, gap G7): a test that cannot pass there is fixed or skipped by name.
       - name: Agent unit tests
+        if: matrix.target == 'svc'
         working-directory: agent
-        continue-on-error: ${{ runner.os == 'macOS' }}
-        timeout-minutes: ${{ runner.os == 'macOS' && 10 || 20 }}
+        timeout-minutes: 20
         run: npm test
 
       - name: PWA static check
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.target == 'svc'
         run: node web/tools/check-refs.mjs --strict
 
       - name: npm ci - extension
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.target == 'svc'
         working-directory: vscode-extension
         run: npm ci --no-audit --no-fund
 
       - name: Extension tests
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.target == 'svc'
         working-directory: vscode-extension
         run: |
           npm test
           npm run check
+
+  # Every conformance test id ran in every cell, nothing failed, the door cells skipped only what
+  # node-only.json allows, every part-owning file asserted its owner there, and no conformance file has a
+  # silent process.platform early return (agent/test/conformance/parity.mjs).
+  conformance-parity:
+    name: Conformance parity
+    needs: conformance
+    if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: conf-*
+          merge-multiple: true
+          path: conf-results
+
+      - name: Parity
+        run: node agent/test/conformance/parity.mjs conf-results door

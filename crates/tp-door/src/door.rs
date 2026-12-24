@@ -1,0 +1,1097 @@
+//! The door (m67 §2.3, §2.6, §4.4): its runtime, the API the host calls, task supervision, and
+//! the M6 orchestration of the relay part (relay client, sync transport, relay admin) on behalf
+//! of the Node engine that delegated it over the door pipe (doorpipe.rs).
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::jsonfile::{self, OValue};
+use crate::lines;
+use crate::log::Log;
+use crate::relay::{RelayClient, RelayEnv, RelayOpen, RelaySink, Timings};
+use crate::relayadmin::{self, FirstState, RelayHost};
+use crate::relaycfg::{self, RelayCfg};
+use crate::relaysplice;
+use crate::syncnet::SyncNet;
+use crate::tls::{self, WsClient};
+use crate::util::{lock, panic_message};
+
+/// One managed line (D10), compact JSON without the newline; never called with a lock held.
+pub type LineFn = Arc<dyn Fn(&str) + Send + Sync>;
+/// One formatted log line (D22).
+pub type LogFn = tp_services::LogFn;
+
+/// How to start the door.
+pub struct DoorConfig {
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    /// The app version (display only).
+    pub version: String,
+    pub services: tp_services::Services,
+    pub mode: DoorMode,
+    /// Serve (M7): `resource_dir()/web`.
+    pub web_root: Option<PathBuf>,
+    /// Windows: `resource_dir()/helper` (M6b).
+    pub helper_dir: Option<PathBuf>,
+    /// Tests only (agent/demo).
+    pub demo_dir: Option<PathBuf>,
+    pub on_line: LineFn,
+    pub log: LogFn,
+    pub host_pid: u32,
+    #[cfg(feature = "test-knobs")]
+    pub knobs: Knobs,
+}
+
+/// Proxy (M6): Node is the front door and reaches the door over its pipe. Serve (M7): the door
+/// is the front door.
+pub enum DoorMode {
+    Proxy { pipe: Option<String> },
+    Serve,
+}
+
+/// Test knobs (m67 §11.6), only with the `test-knobs` feature.
+#[cfg(feature = "test-knobs")]
+#[derive(Debug, Clone, Default)]
+pub struct Knobs {
+    /// `--test`: stdin `test.clock` lines are honoured (M7).
+    pub test: bool,
+    /// `--test-extra-root PEM`: an extra trust anchor for a TLS test relay.
+    pub extra_root: Option<PathBuf>,
+    /// `--test-relay-retry-ms N`.
+    pub relay_retry_ms: Option<u64>,
+    /// `--test-sync-retry-ms N`.
+    pub sync_retry_ms: Option<u64>,
+}
+
+/// A door method's error: `{e, code?, data?}` on the wire (`code` only when `^E_[A-Z_]+$`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DoorError {
+    pub code: Option<&'static str>,
+    pub message: String,
+    pub data: Option<Value>,
+}
+
+pub(crate) type Reply = Result<Value, DoorError>;
+
+/// Who calls (the `client` Node forwards with a call, §4.7).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Caller {
+    #[allow(dead_code)] // WP3 (screen/input per client)
+    pub client: String,
+    #[allow(dead_code)] // WP3, M7
+    pub via: String,
+    #[allow(dead_code)] // WP3, M7
+    pub name: String,
+    pub device: String,
+    pub local: bool,
+    pub device_id: String,
+    pub kind: String,
+}
+
+/// A door line to every Node link (M6).
+#[allow(dead_code)] // WP3 (helper lines)
+pub(crate) type LineOut = Arc<dyn Fn(&Value) + Send + Sync>;
+
+/// The forwarded `client` object as a [`Caller`] (svcClient.js `clientInfo`).
+pub(crate) fn caller_from(client: &Value) -> Caller {
+    let text = |k: &str| {
+        client
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let via = match client.get("via").and_then(Value::as_str) {
+        Some("relay") => "relay",
+        Some("tailscale") => "tailscale",
+        _ => "direct",
+    };
+    let kind = match client.get("kind").and_then(Value::as_str) {
+        Some(k @ ("computer" | "phone" | "browser")) => k,
+        _ => "",
+    };
+    Caller {
+        client: text("id"),
+        via: via.to_string(),
+        name: text("name"),
+        device: text("device"),
+        local: client.get("local") == Some(&Value::Bool(true)),
+        device_id: text("deviceId"),
+        kind: kind.to_string(),
+    }
+}
+
+/// `unknown method: <m>`.
+pub(crate) fn unknown(m: &str) -> DoorError {
+    DoorError {
+        code: None,
+        message: format!("unknown method: {m}"),
+        data: None,
+    }
+}
+
+/// Aborts the task when dropped (a supervisor that is itself aborted takes its task along).
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs a long-lived task and restarts it after a panic (review RC5): `ERROR [door] <name>
+/// crashed: <message>; restarting`, after 1 s doubling to 30 s (reset after 60 s alive). Ends when
+/// the task returns or is cancelled. Call it inside a tokio runtime.
+pub(crate) fn supervise<F, Fut>(name: &'static str, log: &Log, factory: F) -> JoinHandle<()>
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let log = log.root().scope("door");
+    tokio::spawn(async move {
+        let mut backoff = 1000u64;
+        loop {
+            let started = tokio::time::Instant::now();
+            let mut task = AbortOnDrop(tokio::spawn(factory()));
+            let result = (&mut task.0).await;
+            let e = match result {
+                Ok(()) => return,
+                Err(e) => e,
+            };
+            if !e.is_panic() {
+                return;
+            }
+            let payload = e.into_panic();
+            let why = panic_message(&*payload);
+            log.error(&format!("{name} crashed: {why}; restarting"));
+            if started.elapsed() >= Duration::from_secs(60) {
+                backoff = 1000;
+            }
+            tokio::time::sleep(Duration::from_millis(backoff)).await;
+            backoff = backoff.saturating_mul(2).min(30_000);
+        }
+    })
+}
+
+/// The strings of a JSON array (anything else: none).
+fn strings(v: Option<&Value>) -> Vec<String> {
+    let Some(items) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|t| t.as_str().map(String::from))
+        .collect()
+}
+
+/// `config.json` `nodeFallback`: the door parts Node keeps (M6; read, never written).
+fn node_fallback(config_dir: &Path) -> Vec<String> {
+    let read = jsonfile::read(&config_dir.join("config.json"));
+    let doc = read.ok().flatten();
+    match doc.as_ref().and_then(|d| d.get("nodeFallback")) {
+        Some(OValue::Arr(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The parts this door offers (`ready.door`): M6a has `relay` only.
+fn offer(config_dir: &Path) -> Vec<String> {
+    let fallback = node_fallback(config_dir);
+    ["relay"]
+        .iter()
+        .filter(|p| !fallback.iter().any(|f| f == *p))
+        .map(|p| (*p).to_string())
+        .collect()
+}
+
+/// A Node engine on the door pipe.
+struct NodeEntry {
+    id: u64,
+    out: mpsc::UnboundedSender<String>,
+    /// It delegated `relay` (its last `engine` op).
+    relay: bool,
+}
+
+/// The relay part (§4.4).
+struct RelayPart {
+    /// Bumped on every (re)start and stop: callbacks of older clients are ignored.
+    gen: u64,
+    /// The Node link it runs for, with that engine's port and machine id.
+    owner: Option<u64>,
+    port: u16,
+    machine: Option<String>,
+    client: Option<Arc<RelayClient>>,
+    /// The valid relay.json in use.
+    cfg: Option<RelayCfg>,
+    /// relay.json is invalid: the message after `relay disabled: `.
+    disabled: Option<String>,
+    was_up: bool,
+    ensured: bool,
+    pair_tags: Vec<String>,
+    first: watch::Sender<Option<(String, Option<String>)>>,
+}
+
+impl RelayPart {
+    fn new() -> RelayPart {
+        let (first, _) = watch::channel(None);
+        RelayPart {
+            gen: 0,
+            owner: None,
+            port: 0,
+            machine: None,
+            client: None,
+            cfg: None,
+            disabled: None,
+            was_up: false,
+            ensured: false,
+            pair_tags: Vec::new(),
+            first,
+        }
+    }
+}
+
+/// The door's shared state. Locks are never held while calling out (lines, sends, the relay
+/// client, the sync transport, tp-services).
+pub(crate) struct Core {
+    me: Weak<Core>,
+    pub(crate) config_dir: PathBuf,
+    pub(crate) services: tp_services::Services,
+    pub(crate) log: Log,
+    /// The door pipe's secret (redacted from every log line).
+    pub(crate) secret: String,
+    /// `ready.door`.
+    pub(crate) offer: Vec<String>,
+    on_line: LineFn,
+    tls: Result<Arc<rustls::ClientConfig>, String>,
+    timings: Timings,
+    sync_retry_ms: Option<u64>,
+    next_link: AtomicU64,
+    stopping: AtomicBool,
+    links: Mutex<Vec<NodeEntry>>,
+    door_link: Mutex<Option<tp_services::LinkSender>>,
+    sync: Mutex<Option<Arc<SyncNet>>>,
+    /// The sync transport's last reported state (`sync.net` `state`).
+    sync_state: Mutex<String>,
+    relay: Mutex<RelayPart>,
+}
+
+impl Core {
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    fn tls_cfg(&self) -> Option<Arc<rustls::ClientConfig>> {
+        self.tls.as_ref().ok().map(Arc::clone)
+    }
+
+    /// Sends a line to every Node link.
+    pub(crate) fn broadcast(&self, v: &Value) {
+        let text = lines::to_line(v);
+        let outs: Vec<_> = lock(&self.links).iter().map(|l| l.out.clone()).collect();
+        for out in outs {
+            let _ = out.send(text.clone());
+        }
+    }
+
+    /// A line to tp-services on the door's own link.
+    pub(crate) fn to_door_link(&self, line: &str) {
+        let link = lock(&self.door_link).clone();
+        if let Some(link) = link {
+            link.send(line);
+        }
+    }
+
+    /// A relay line: to the host and to Node.
+    fn emit_relay(&self, line: &Value) {
+        (self.on_line)(&line.to_string());
+        self.broadcast(line);
+    }
+
+    fn send_door_line(&self) {
+        self.broadcast(&lines::door_line(self.relay_status()));
+    }
+
+    /// `/status.relay`: the client's status, the stub of an invalid relay.json, or `None`.
+    pub(crate) fn relay_status(&self) -> Option<Value> {
+        let (client, disabled) = {
+            let r = lock(&self.relay);
+            (r.client.clone(), r.disabled.clone())
+        };
+        if let Some(client) = client {
+            return Some(client.status());
+        }
+        disabled.map(|m| lines::relay_disabled_status(&m))
+    }
+
+    // ---- Node links ----------------------------------------------------------------------
+
+    /// A new Node link (after its `ready`): it gets the `door` line now.
+    pub(crate) fn add_link(&self, out: mpsc::UnboundedSender<String>) -> u64 {
+        let id = self.next_link.fetch_add(1, Ordering::SeqCst) + 1;
+        let door = lines::door_line(self.relay_status());
+        let _ = out.send(lines::to_line(&door));
+        let entry = NodeEntry {
+            id,
+            out,
+            relay: false,
+        };
+        lock(&self.links).push(entry);
+        id
+    }
+
+    pub(crate) fn remove_link(self: &Arc<Self>, id: u64) {
+        lock(&self.links).retain(|l| l.id != id);
+        let owner = lock(&self.relay).owner == Some(id);
+        if owner {
+            self.owner_lost();
+        }
+    }
+
+    pub(crate) fn link_delegates_relay(&self, id: u64) -> bool {
+        lock(&self.links).iter().any(|l| l.id == id && l.relay)
+    }
+
+    /// `{"op":"engine",machineId,hostname,port?,host?,pid?,delegate}`.
+    pub(crate) fn on_engine(self: &Arc<Self>, id: u64, msg: &Value) {
+        let offered = self.offer.iter().any(|p| p == "relay");
+        let asked = msg
+            .get("delegate")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v == "relay"));
+        let delegated = offered && asked;
+        let port = msg
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0);
+        let machine = msg
+            .get("machineId")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let hostname = msg
+            .get("hostname")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        {
+            let mut links = lock(&self.links);
+            if let Some(l) = links.iter_mut().find(|l| l.id == id) {
+                l.relay = delegated;
+            }
+        }
+        if delegated {
+            if let Some(sync) = self.ensure_sync() {
+                sync.set_identity(machine.as_deref().unwrap_or_default(), &hostname);
+            }
+            let Some(port) = port else {
+                return;
+            };
+            let restart = {
+                let r = lock(&self.relay);
+                r.owner != Some(id) || r.port != port || r.machine != machine
+            };
+            if restart {
+                let loaded = relaycfg::load(&self.config_dir);
+                self.start_relay((id, port, machine), loaded);
+            }
+            return;
+        }
+        let owner = lock(&self.relay).owner == Some(id);
+        if owner {
+            self.owner_lost();
+        }
+        let anyone = lock(&self.links).iter().any(|l| l.relay);
+        if !anyone {
+            self.stop_sync();
+        }
+    }
+
+    /// `{"op":"relay.tags","tags"}` from the engine that runs pairing.
+    pub(crate) fn on_relay_tags(&self, id: u64, msg: &Value) {
+        let tags = strings(msg.get("tags"));
+        let client = {
+            let mut r = lock(&self.relay);
+            if r.owner.is_some_and(|o| o != id) {
+                return;
+            }
+            r.pair_tags = tags.clone();
+            r.client.clone()
+        };
+        if let Some(client) = client {
+            client.set_pair_tags(tags);
+        }
+    }
+
+    // ---- the sync transport --------------------------------------------------------------
+
+    fn ensure_sync(self: &Arc<Self>) -> Option<Arc<SyncNet>> {
+        let running = lock(&self.sync).clone();
+        if running.is_some() {
+            return running;
+        }
+        let tls_cfg = self.tls_cfg()?;
+        let weak = Arc::downgrade(self);
+        let to_services: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
+            if let Some(core) = weak.upgrade() {
+                core.from_sync(line);
+            }
+        });
+        let sync = SyncNet::start(&self.config_dir, self.log.scope("sync"), tls_cfg, to_services);
+        apply_sync_retry(&sync, self.sync_retry_ms);
+        let sync = Arc::new(sync);
+        let existing = {
+            let mut slot = lock(&self.sync);
+            match slot.as_ref() {
+                Some(e) => Some(Arc::clone(e)),
+                None => {
+                    *slot = Some(Arc::clone(&sync));
+                    None
+                }
+            }
+        };
+        match existing {
+            Some(e) => {
+                drop(sync);
+                Some(e)
+            }
+            None => Some(sync),
+        }
+    }
+
+    fn stop_sync(&self) {
+        let sync = lock(&self.sync).take();
+        drop(sync);
+        lock(&self.sync_state).clear();
+    }
+
+    /// A line from the sync transport (`sync.net`, `net.res`) to tp-services.
+    fn from_sync(&self, line: &str) {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if v.get("op").and_then(Value::as_str) == Some("sync.net") {
+                if let Some(state) = v.get("state").and_then(Value::as_str) {
+                    *lock(&self.sync_state) = state.to_string();
+                }
+            }
+        }
+        self.to_door_link(line);
+    }
+
+    /// A line tp-services sent on the door link: `t:"net"` requests (§2.5, review RC1).
+    fn on_door_link_line(&self, line: &str) {
+        let text = line.trim();
+        let scrubbed = tp_ipc::frame::scrub_lone_surrogates(text);
+        let Ok(v) = serde_json::from_str::<Value>(&scrubbed) else {
+            return;
+        };
+        if v.get("t").and_then(Value::as_str) != Some("net") {
+            return;
+        }
+        let sync = lock(&self.sync).clone();
+        if let Some(sync) = sync {
+            sync.on_net_request(&v);
+            return;
+        }
+        // relay not delegated: the engine's own transport answers.
+        let node = lock(&self.links).last().map(|l| l.out.clone());
+        let sent = node.is_some_and(|out| out.send(format!("{text}\n")).is_ok());
+        if !sent {
+            let id = v.get("id").cloned().unwrap_or(Value::Null);
+            let res = json!({"op": "net.res", "id": id, "status": 0, "e": "engine disconnected"});
+            self.to_door_link(&res.to_string());
+        }
+    }
+
+    // ---- the relay part ------------------------------------------------------------------
+
+    /// (Re)starts the relay part for `owner` = (link, port, machine id) with relay.json as
+    /// loaded; the receiver gets the new client's first `connected`/`error` state.
+    fn start_relay(
+        self: &Arc<Self>,
+        owner: (u64, u16, Option<String>),
+        loaded: Result<Option<RelayCfg>, String>,
+    ) -> FirstState {
+        let (id, port, machine) = owner;
+        let (first_tx, first_rx) = watch::channel(None);
+        let (old, gen, tags) = {
+            let mut r = lock(&self.relay);
+            r.gen += 1;
+            r.owner = Some(id);
+            r.port = port;
+            r.machine = machine.clone();
+            r.cfg = None;
+            r.disabled = None;
+            r.was_up = false;
+            r.ensured = false;
+            r.first = first_tx;
+            if let Ok(Some(cfg)) = &loaded {
+                r.cfg = Some(cfg.clone());
+            }
+            if let Err(msg) = &loaded {
+                r.disabled = Some(msg.clone());
+            }
+            (r.client.take(), r.gen, r.pair_tags.clone())
+        };
+        if let Some(old) = old {
+            tokio::spawn(async move { old.stop().await });
+        }
+        let sync = lock(&self.sync).clone();
+        match loaded {
+            Ok(None) => {
+                if let Some(sync) = &sync {
+                    sync.set_relay(None);
+                    sync.ensure(false);
+                }
+                self.emit_relay(&lines::relay_off());
+                // No client will report: relay.set {url:null} answers at once (index.js
+                // restartRelay resolves {state:"off"}), not after its 5 s wait.
+                self.settle_first(gen, "off", None);
+            }
+            Err(msg) => {
+                self.log.error(&format!("relay disabled: {msg}"));
+                if let Some(sync) = &sync {
+                    sync.set_relay(None);
+                    sync.ensure(false);
+                }
+                self.emit_relay(&lines::relay_disabled(&msg));
+                let detail = format!("relay disabled: {msg}");
+                self.settle_first(gen, "error", Some(detail));
+            }
+            Ok(Some(cfg)) => {
+                self.log.add_secret(&cfg.key);
+                if let Some(sync) = &sync {
+                    sync.set_relay(Some((cfg.url.clone(), cfg.key.clone())));
+                }
+                let env = RelayEnv {
+                    tls: self.tls.clone(),
+                    log: self.log.scope("relay"),
+                    timings: self.timings,
+                };
+                let sink = self.relay_sink(gen);
+                let client = Arc::new(RelayClient::start_with(cfg, machine, sink, env));
+                if !tags.is_empty() {
+                    client.set_pair_tags(tags);
+                }
+                let stale = {
+                    let mut r = lock(&self.relay);
+                    if r.gen == gen {
+                        r.client = Some(Arc::clone(&client));
+                        None
+                    } else {
+                        Some(client)
+                    }
+                };
+                if let Some(stale) = stale {
+                    tokio::spawn(async move { stale.stop().await });
+                }
+            }
+        }
+        self.send_door_line();
+        first_rx
+    }
+
+    /// The first state of relay part `gen` when no client runs to report one.
+    fn settle_first(&self, gen: u64, state: &str, detail: Option<String>) {
+        let r = lock(&self.relay);
+        if r.gen == gen {
+            r.first.send_replace(Some((state.to_string(), detail)));
+        }
+    }
+
+    /// The owner engine went away (or stopped delegating): stop the client; `off` when no relay
+    /// is configured, else `connecting` (§4.4).
+    fn owner_lost(&self) {
+        let (client, line) = {
+            let mut r = lock(&self.relay);
+            r.gen += 1;
+            r.owner = None;
+            r.was_up = false;
+            let line = match (&r.cfg, &r.disabled) {
+                (Some(cfg), _) => {
+                    let origin = relaycfg::http_origin(&cfg.url);
+                    lines::relay_line("connecting", None, &json!({}), origin.as_deref(), cfg.app)
+                }
+                (None, Some(msg)) => lines::relay_disabled(msg),
+                (None, None) => lines::relay_off(),
+            };
+            (r.client.take(), line)
+        };
+        if let Some(client) = client {
+            tokio::spawn(async move { client.stop().await });
+        }
+        let sync = lock(&self.sync).clone();
+        if let Some(sync) = sync {
+            sync.set_push(false);
+        }
+        self.emit_relay(&line);
+        self.send_door_line();
+    }
+
+    fn relay_sink(self: &Arc<Self>, gen: u64) -> RelaySink {
+        let w1 = Arc::downgrade(self);
+        let w2 = Weak::clone(&w1);
+        let w3 = Weak::clone(&w1);
+        RelaySink {
+            on_state: Arc::new(move |state: &str, detail: Option<&str>, info: &Value| {
+                if let Some(core) = w1.upgrade() {
+                    core.on_relay_state(gen, state, detail, info);
+                }
+            }),
+            on_sync: Arc::new(move |msg: Value| {
+                if let Some(core) = w2.upgrade() {
+                    core.on_relay_sync(gen, &msg);
+                }
+            }),
+            on_open: Arc::new(move |open: RelayOpen, ws: WsClient| match w3.upgrade() {
+                Some(core) => core.on_relay_open(gen, open, ws),
+                None => open.session.finish(),
+            }),
+        }
+    }
+
+    /// A state report: sync triggers (index.js:466-477), the `relay` line, the `door` line.
+    fn on_relay_state(&self, gen: u64, state: &str, detail: Option<&str>, info: &Value) {
+        let sync = lock(&self.sync).clone();
+        let sync_ok = lock(&self.sync_state).as_str() == "ok";
+        let up = state == "connected";
+        let (line, ensure) = {
+            let mut r = lock(&self.relay);
+            if r.gen != gen {
+                return;
+            }
+            let mut ensure = false;
+            if sync.is_some() {
+                ensure = up && !r.was_up && (!r.ensured || !sync_ok);
+                if ensure {
+                    r.ensured = true;
+                }
+                r.was_up = up;
+            }
+            if state == "connected" || state == "error" {
+                let first = Some((state.to_string(), detail.map(String::from)));
+                r.first.send_if_modified(|v| {
+                    if v.is_some() {
+                        return false;
+                    }
+                    *v = first;
+                    true
+                });
+            }
+            let origin = r.cfg.as_ref().and_then(|c| relaycfg::http_origin(&c.url));
+            let app = r.cfg.as_ref().is_some_and(|c| c.app);
+            let line = lines::relay_line(state, detail, info, origin.as_deref(), app);
+            (line, ensure)
+        };
+        if let Some(sync) = &sync {
+            sync.set_push(up);
+            if ensure {
+                sync.ensure(false);
+            }
+        }
+        self.emit_relay(&line);
+        self.send_door_line();
+    }
+
+    /// The relay pushed `{t:"sync"}` (or its hello carried `sync`): a new epoch is checked
+    /// first, then tp-services fetch (index.js:500-506, svcClient.js `pushSync`).
+    fn on_relay_sync(&self, gen: u64, msg: &Value) {
+        if lock(&self.relay).gen != gen {
+            return;
+        }
+        let sync = lock(&self.sync).clone();
+        if let (Some(sync), Some(epoch)) = (sync, msg.get("epoch").and_then(Value::as_str)) {
+            if sync.epoch().as_deref() != Some(epoch) {
+                sync.ensure(false);
+            }
+        }
+        let op = if msg.get("reset") == Some(&Value::Bool(true)) {
+            json!({"op": "sync.push", "reset": true, "epoch": msg.get("epoch")})
+        } else {
+            let tags = msg
+                .get("tags")
+                .filter(|t| t.is_array())
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut op = json!({"op": "sync.push", "seq": msg.get("seq"), "tags": tags});
+            if let Some(epoch) = msg.get("epoch").filter(|e| e.is_string()) {
+                op["epoch"] = epoch.clone();
+            }
+            op
+        };
+        self.to_door_link(&op.to_string());
+    }
+
+    /// A relayed client: spliced to the owner engine's `/ws` (M6).
+    fn on_relay_open(&self, gen: u64, open: RelayOpen, ws: WsClient) {
+        let port = {
+            let r = lock(&self.relay);
+            (r.gen == gen && r.owner.is_some()).then_some(r.port)
+        };
+        let (Some(port), Some(tls_cfg)) = (port, self.tls_cfg()) else {
+            drop(ws);
+            open.session.finish();
+            return;
+        };
+        relaysplice::splice_local(open, ws, port, tls_cfg, self.log.scope("relay"));
+    }
+
+    // ---- door calls ----------------------------------------------------------------------
+
+    /// `relay.*`, `syncnet.*` and `door.*` calls of a Node link.
+    pub(crate) async fn door_call(self: &Arc<Self>, m: &str, p: Value, c: &Caller) -> Reply {
+        if m.starts_with("relay.") {
+            let host: &dyn RelayHost = &**self;
+            let reply = relayadmin::call(host, m, &p, c).await;
+            return reply.unwrap_or_else(|| Err(unknown(m)));
+        }
+        if m.starts_with("syncnet.") {
+            let sync = lock(&self.sync).clone();
+            let Some(sync) = sync else {
+                return Err(DoorError {
+                    code: None,
+                    message: "the sync transport is not running".to_string(),
+                    data: None,
+                });
+            };
+            let reply = sync.call(m, p, c).await;
+            return reply.unwrap_or_else(|| Err(unknown(m)));
+        }
+        Err(unknown(m))
+    }
+
+    /// The stop sequence on the door runtime: relay client, sync transport, links.
+    async fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let client = {
+            let mut r = lock(&self.relay);
+            r.gen += 1;
+            r.owner = None;
+            r.client.take()
+        };
+        if let Some(client) = client {
+            client.stop().await;
+        }
+        self.stop_sync();
+        lock(&self.links).clear();
+        *lock(&self.door_link) = None;
+    }
+}
+
+impl RelayHost for Core {
+    fn config_dir(&self) -> Option<PathBuf> {
+        Some(self.config_dir.clone())
+    }
+
+    fn current(&self) -> Option<RelayCfg> {
+        lock(&self.relay).cfg.clone()
+    }
+
+    fn restart(&self, cfg: Option<RelayCfg>) -> Option<FirstState> {
+        let core = self.me.upgrade()?;
+        let owner = {
+            let r = lock(&self.relay);
+            r.owner.map(|id| (id, r.port, r.machine.clone()))
+        }?;
+        Some(core.start_relay(owner, Ok(cfg)))
+    }
+
+    fn make_default(&self) -> bool {
+        let client = lock(&self.relay).client.clone();
+        client.is_some_and(|c| c.make_default())
+    }
+
+    fn http(&self) -> Result<reqwest::Client, String> {
+        let cfg = self.tls.clone()?;
+        tls::http_client(&cfg)
+    }
+
+    fn log(&self) -> Log {
+        self.log.scope("relay")
+    }
+}
+
+/// `--test-sync-retry-ms` (test-knobs builds only).
+#[cfg(feature = "test-knobs")]
+fn apply_sync_retry(sync: &SyncNet, ms: Option<u64>) {
+    if let Some(ms) = ms {
+        sync.set_retry_ms(ms);
+    }
+}
+
+#[cfg(not(feature = "test-knobs"))]
+fn apply_sync_retry(_sync: &SyncNet, _ms: Option<u64>) {}
+
+/// The door link's reader: `t:"net"` requests of tp-services.
+async fn door_link_loop(core: Arc<Core>, mut link: tp_services::LocalLink) {
+    while let Some(line) = link.recv().await {
+        core.on_door_link_line(&line);
+    }
+}
+
+/// The running door. Clones share it; [`Door::stop`] (or dropping the last clone) stops it.
+#[derive(Clone)]
+pub struct Door {
+    inner: Arc<DoorInner>,
+}
+
+struct DoorInner {
+    rt: Mutex<Option<Runtime>>,
+    core: Arc<Core>,
+    pipe: String,
+    stopped: AtomicBool,
+}
+
+impl Drop for DoorInner {
+    fn drop(&mut self) {
+        stop_inner(self);
+    }
+}
+
+/// Starts the door: its runtime, the door pipe (Proxy) and the door's own services link. Never
+/// blocks on the runtime.
+pub fn start(cfg: DoorConfig) -> Result<Door, String> {
+    #[cfg(feature = "test-knobs")]
+    let knobs = cfg.knobs.clone();
+    #[cfg(feature = "test-knobs")]
+    let (extra_root, retry_ms, sync_retry_ms) =
+        (knobs.extra_root.clone(), knobs.relay_retry_ms, knobs.sync_retry_ms);
+    #[cfg(not(feature = "test-knobs"))]
+    let (extra_root, retry_ms, sync_retry_ms): (Option<PathBuf>, Option<u64>, Option<u64>) =
+        (None, None, None);
+    let DoorConfig {
+        config_dir,
+        services,
+        mode,
+        on_line,
+        log,
+        ..
+    } = cfg;
+    let pipe = match mode {
+        DoorMode::Proxy { pipe } => {
+            pipe.unwrap_or_else(|| tp_services::default_pipe_name(&config_dir))
+        }
+        DoorMode::Serve => return Err("the door cannot be the front door yet (M7)".to_string()),
+    };
+    let log = Log::new(log);
+    let tls_cfg = tls::client_config(extra_root.as_deref());
+    if let Err(e) = &tls_cfg {
+        log.scope("door").error(e);
+    }
+    let secret = tp_ipc::auth::new_secret()?;
+    log.add_secret(&secret);
+    let timings = match retry_ms {
+        Some(ms) => Timings::default().with_retry_ms(ms),
+        None => Timings::default(),
+    };
+    let built = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("tp-door")
+        .enable_all()
+        .build();
+    let rt = built.map_err(|e| format!("could not start the door runtime: {e}"))?;
+    let bound = {
+        let _entered = rt.enter();
+        tp_ipc::pipe::bind(&pipe)
+    };
+    let listener = match bound {
+        Ok(listener) => listener,
+        Err(e) => {
+            rt.shutdown_background();
+            return Err(e);
+        }
+    };
+    let opts = tp_services::LinkOptions { serves_net: true };
+    let door_link = match services.attach_local(opts) {
+        Ok((link, _ready)) => link,
+        Err(e) => {
+            drop(listener);
+            rt.shutdown_background();
+            return Err(e);
+        }
+    };
+    let offer = offer(&config_dir);
+    let core = Arc::new_cyclic(|me| Core {
+        me: me.clone(),
+        config_dir,
+        services,
+        log: log.clone(),
+        secret,
+        offer,
+        on_line,
+        tls: tls_cfg,
+        timings,
+        sync_retry_ms,
+        next_link: AtomicU64::new(0),
+        stopping: AtomicBool::new(false),
+        links: Mutex::new(Vec::new()),
+        door_link: Mutex::new(Some(door_link.sender())),
+        sync: Mutex::new(None),
+        sync_state: Mutex::new(String::new()),
+        relay: Mutex::new(RelayPart::new()),
+    });
+    let weak = Arc::downgrade(&core);
+    log.set_tap(Some(Arc::new(move |entry: &Value| {
+        if let Some(core) = weak.upgrade() {
+            core.broadcast(&lines::log_line(entry));
+        }
+    })));
+    rt.spawn(door_link_loop(Arc::clone(&core), door_link));
+    let listener = Arc::new(tokio::sync::Mutex::new(listener));
+    {
+        let _entered = rt.enter();
+        let accept_core = Arc::clone(&core);
+        let factory = move || {
+            crate::doorpipe::accept_loop(Arc::clone(&accept_core), Arc::clone(&listener))
+        };
+        supervise("door pipe", &log, factory);
+    }
+    log.scope("door").info(&format!("listening on {pipe}"));
+    let inner = DoorInner {
+        rt: Mutex::new(Some(rt)),
+        core,
+        pipe,
+        stopped: AtomicBool::new(false),
+    };
+    Ok(Door {
+        inner: Arc::new(inner),
+    })
+}
+
+fn stop_inner(inner: &DoorInner) {
+    if inner.stopped.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let rt = lock(&inner.rt).take();
+    let Some(rt) = rt else {
+        return;
+    };
+    let core = Arc::clone(&inner.core);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    rt.spawn(async move {
+        core.shutdown().await;
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(Duration::from_secs(3));
+    inner.core.log.set_tap(None);
+    rt.shutdown_background();
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(&inner.pipe);
+    }
+}
+
+impl Door {
+    /// Proxy: `{"t":"svc","pipe","secret"}\n` for Node's stdin. Contains the secret: never log it.
+    pub fn handoff_line(&self) -> Result<String, String> {
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return Err("the door is stopped".to_string());
+        }
+        let frame = json!({"t": "svc", "pipe": self.inner.pipe, "secret": self.inner.core.secret});
+        Ok(tp_ipc::frame::to_line(&frame))
+    }
+
+    /// A stdin control line (`pair.decide`, `test.clock`): answered from M7 on.
+    pub fn control(&self, line: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            return;
+        };
+        if let Some(t) = v.get("t").and_then(Value::as_str) {
+            let log = self.inner.core.log.scope("door");
+            log.debug(&format!("control line {t} ignored (Proxy mode)"));
+        }
+    }
+
+    /// Proxy: ready once started. M7: bound (+ relay connected if relay.json).
+    pub fn wait_ready(&self, _timeout: Duration) -> Result<(), String> {
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return Err("the door is stopped".to_string());
+        }
+        Ok(())
+    }
+
+    /// Stops the relay client and the sync transport, closes the pipe; idempotent. Terminals
+    /// never end (they live in termpocket-ptyd).
+    pub fn stop(&self) {
+        stop_inner(&self.inner);
+    }
+
+    /// `/status.relay`: the relay client's status, or null.
+    pub fn relay_snapshot(&self) -> Value {
+        self.inner.core.relay_status().unwrap_or(Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callers_and_errors() {
+        let c = caller_from(&json!({"id": "c3", "via": "relay", "name": "Pixel", "device": "Phone",
+            "local": 1, "deviceId": "d_X", "kind": "tablet"}));
+        assert_eq!(c.client, "c3");
+        assert_eq!(c.via, "relay");
+        assert!(!c.local, "only true counts");
+        assert_eq!(c.kind, "");
+        let c = caller_from(&json!({"local": true, "kind": "computer", "via": "x"}));
+        assert!(c.local);
+        assert_eq!(c.kind, "computer");
+        assert_eq!(c.via, "direct");
+        assert_eq!(unknown("door.x").message, "unknown method: door.x");
+    }
+
+    #[test]
+    fn the_offer_follows_node_fallback() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("tp-door-offer-{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(offer(&dir), vec!["relay".to_string()]);
+        std::fs::write(dir.join("config.json"), "{\"nodeFallback\":[\"relay\"]}").unwrap();
+        assert!(offer(&dir).is_empty());
+        std::fs::write(dir.join("config.json"), "{\"nodeFallback\":\"relay\"}").unwrap();
+        assert_eq!(offer(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panicking_task_is_restarted() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen = Arc::clone(&lines);
+            let sink = move |l: &str| seen.lock().unwrap().push(l.to_string());
+            let log = Log::with_debug(Arc::new(sink), false);
+            let runs = Arc::new(AtomicU64::new(0));
+            let counter = Arc::clone(&runs);
+            let factory = move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                        panic!("boom");
+                    }
+                }
+            };
+            let task = supervise("test task", &log, factory);
+            let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
+            ended.unwrap().unwrap();
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+            let lines = lines.lock().unwrap().clone();
+            let want = "ERROR [door] test task crashed: boom; restarting";
+            assert!(lines.iter().any(|l| l.ends_with(want)));
+        });
+    }
+}

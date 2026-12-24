@@ -6,6 +6,9 @@
 //! run in termpocket-ptyd (or, as a fallback, the engine's Node host); the services find or start
 //! it ([`Services::set_ptyd`]) and serve the engine's `pty.*` calls. `tp-svc` runs them alone,
 //! for the conformance suite.
+//!
+//! From M6 the app host does not bind the pipe ([`Config::bind_pipe`] false): its door
+//! (tp-door) attaches in-process links ([`Services::attach_local`]) and serves the engine itself.
 
 #![cfg_attr(
     not(test),
@@ -24,6 +27,7 @@ mod gitlog;
 mod gitnet;
 mod gitnew;
 mod gitparse;
+mod link;
 mod params;
 mod pathsafe;
 mod pipe;
@@ -65,6 +69,8 @@ use crate::pathsafe::{resolve, Access};
 use crate::svccore::{spawn_tick, to_line, Core};
 use crate::util::{lock, str_of};
 
+pub use crate::auth::default_pipe_name;
+pub use crate::link::{LinkOptions, LinkSender, LocalLink};
 pub use crate::ptyhost::{EndCfg, PtyStatus, PtydConfig};
 pub use crate::svccore::LogFn;
 pub use crate::synckey::{code_from_stored, generate_stored, kid_from_stored, stored_from_code};
@@ -90,6 +96,9 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// The pipe name; `None` → the default one for this user and config folder.
     pub pipe: Option<String>,
+    /// Bind the pipe and accept engines on it (`tp-svc`: true). The app host (M6) passes false:
+    /// its door binds the engine's pipe and attaches in-process links instead.
+    pub bind_pipe: bool,
     pub version: String,
     /// Where log lines go; `None` → stderr.
     pub log: Option<LogFn>,
@@ -105,6 +114,8 @@ struct Inner {
     core: Arc<Core>,
     rt: Mutex<Option<Runtime>>,
     pipe: String,
+    /// The pipe is bound (`Config::bind_pipe`).
+    bound: bool,
     secret: String,
 }
 
@@ -115,7 +126,9 @@ impl Drop for Inner {
         if let Some(rt) = rt {
             self.core.stop();
             rt.shutdown_background();
-            remove_socket(&self.pipe);
+            if self.bound {
+                remove_socket(&self.pipe);
+            }
         }
     }
 }
@@ -128,13 +141,15 @@ pub struct OpenedFolder {
     pub root: PathBuf,
 }
 
-/// Creates the runtime (2 workers, threads "tp-svc"), binds the pipe, spawns the accept loop and
-/// the maintenance thread. Never blocks on the runtime (the host may be inside another one).
+/// Creates the runtime (2 workers, threads "tp-svc"), binds the pipe (with `bind_pipe`), spawns
+/// the accept loop and the maintenance thread. Never blocks on the runtime (the host may be
+/// inside another one).
 pub fn start(cfg: Config) -> Result<Services, String> {
     let Config {
         config_dir,
         data_dir,
         pipe,
+        bind_pipe,
         version,
         log,
     } = cfg;
@@ -151,29 +166,36 @@ pub fn start(cfg: Config) -> Result<Services, String> {
         Ok(rt) => rt,
         Err(e) => return Err(format!("could not start the services runtime: {e}")),
     };
-    let bound = {
-        let _entered = rt.enter();
-        pipe::bind(&pipe)
-    };
-    let listener = match bound {
-        Ok(listener) => listener,
-        Err(e) => {
-            rt.shutdown_background();
-            return Err(e);
+    let listener = if bind_pipe {
+        let bound = {
+            let _entered = rt.enter();
+            pipe::bind(&pipe)
+        };
+        match bound {
+            Ok(listener) => Some(listener),
+            Err(e) => {
+                rt.shutdown_background();
+                return Err(e);
+            }
         }
+    } else {
+        None
     };
     if let Err(e) = spawn_tick(&core) {
         rt.shutdown_background();
         return Err(e);
     }
     syncauto::start(&core);
-    let shared = Arc::new(secret.clone());
-    rt.spawn(pipe::accept_loop(Arc::clone(&core), listener, shared));
-    core.log(&format!("listening on {pipe}"));
+    if let Some(listener) = listener {
+        let shared = Arc::new(secret.clone());
+        rt.spawn(pipe::accept_loop(Arc::clone(&core), listener, shared));
+        core.log(&format!("listening on {pipe}"));
+    }
     let inner = Inner {
         core,
         rt: Mutex::new(Some(rt)),
         pipe,
+        bound: bind_pipe,
         secret,
     };
     Ok(Services {
@@ -193,11 +215,32 @@ impl Services {
         &self.inner.pipe
     }
 
-    /// `{"t":"svc","pipe":…,"secret":…}\n`: contains the secret, so never log it.
-    pub fn handoff_line(&self) -> String {
+    /// `{"t":"svc","pipe":…,"secret":…}\n`: contains the secret, so never log it. An error when
+    /// the pipe is not bound (`bind_pipe` false: the door hands its own pipe to the engine).
+    pub fn handoff_line(&self) -> Result<String, String> {
         let inner = &self.inner;
+        if !inner.bound {
+            return Err("the services pipe is not bound (the door serves the engine)".to_string());
+        }
         let frame = json!({"t": "svc", "pipe": inner.pipe, "secret": inner.secret});
-        to_line(&frame).unwrap_or_default()
+        to_line(&frame).ok_or_else(|| "could not encode the handoff line".to_string())
+    }
+
+    /// An in-process engine link (M6, D5): the svc line protocol after `auth`, without a pipe.
+    /// Returns the link and the `ready` frame (as the pipe sends it). Dropping the link is a
+    /// pipe disconnect. An error once the services stopped.
+    pub fn attach_local(&self, opts: LinkOptions) -> Result<(LocalLink, Value), String> {
+        let handle = {
+            let rt = lock(&self.inner.rt);
+            let Some(rt) = rt.as_ref() else {
+                return Err("the services are stopped".to_string());
+            };
+            rt.handle().clone()
+        };
+        if self.inner.core.is_stopping() {
+            return Err("the services are stopped".to_string());
+        }
+        Ok(LocalLink::attach(&self.inner.core, handle, opts))
     }
 
     /// `workspace.open` for the host (no room).
@@ -287,7 +330,9 @@ impl Services {
             watch::stop(&w);
         }
         rt.shutdown_background();
-        remove_socket(&self.inner.pipe);
+        if self.inner.bound {
+            remove_socket(&self.inner.pipe);
+        }
         core.log("stopped");
     }
 }
@@ -371,6 +416,7 @@ mod tests {
             config_dir,
             data_dir: base.join("data"),
             pipe: Some(test_pipe_name(name)),
+            bind_pipe: true,
             version: "0".to_string(),
             log: Some(log),
         };
@@ -416,7 +462,7 @@ mod tests {
         let pipe = cfg.pipe.clone();
         let services = start(cfg).unwrap();
         assert_eq!(Some(services.pipe().to_string()), pipe);
-        let line = services.handoff_line();
+        let line = services.handoff_line().unwrap();
         assert!(line.ends_with('\n'));
         let handoff: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(handoff["t"], "svc");
@@ -426,6 +472,7 @@ mod tests {
             config_dir: base.join("other"),
             data_dir: base.join("other"),
             pipe,
+            bind_pipe: true,
             version: "0".to_string(),
             log: None,
         };
@@ -472,6 +519,41 @@ mod tests {
         }
         services.shutdown();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn without_the_pipe_engines_attach_in_process() {
+        let (mut cfg, base) = config("lib-local");
+        cfg.bind_pipe = false;
+        let pipe = cfg.pipe.clone().unwrap();
+        let services = start(cfg).unwrap();
+        assert!(services.handoff_line().is_err());
+        // The name stays free for the door.
+        let (mut again, other_base) = config("lib-local-2");
+        again.pipe = Some(pipe);
+        let other = start(again).unwrap();
+        assert!(other.handoff_line().is_ok());
+        other.shutdown();
+        let opts = LinkOptions { serves_net: false };
+        let (mut link, ready) = services.attach_local(opts).unwrap();
+        assert_eq!(ready["t"], "ready");
+        assert!(services.inner.core.has_link(link.id()));
+        let client = json!({"id": "c1", "via": "direct", "local": true});
+        let call = json!({"op": "call", "id": 7, "m": "fs.roots", "p": {}, "client": client});
+        link.send(&call.to_string());
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        let rt = builder.enable_all().build().unwrap();
+        let wait = std::time::Duration::from_secs(10);
+        let line = rt.block_on(async { tokio::time::timeout(wait, link.recv()).await });
+        let res: Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
+        assert_eq!(res["id"], 7);
+        assert_eq!(res["ok"], true);
+        services.shutdown();
+        assert!(rt.block_on(link.recv()).is_none());
+        assert!(services.attach_local(opts).is_err());
+        drop(link);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&other_base);
     }
 
     #[test]

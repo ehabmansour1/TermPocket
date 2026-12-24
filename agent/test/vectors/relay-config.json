@@ -1,0 +1,295 @@
+{
+  "source": "agent/src/relayClient.js:79-145 (loadRelayConfig), agent/src/relayAdmin.js:14-36 (normalizeRelayUrl, validKey); agent/test/relay.test.mjs:43-62,349-392",
+  "cases": {
+    "load": [
+      {
+        "result": null
+      },
+      {
+        "file": "{\"url\":\"https://x\",\"key\":\"k\"}",
+        "error": "<file>: \"url\" must start with wss:// (or ws:// for local tests)"
+      },
+      {
+        "file": "{\"url\":\"wss://pc.example.com/\",\"key\":\"short\"}",
+        "error": "<file>: \"key\" missing or shorter than 32 characters"
+      },
+      {
+        "file": "﻿{\"url\":\"wss://pc.example.com/\",\"key\":\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"}",
+        "result": {
+          "url": "wss://pc.example.com",
+          "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+          "mayDefault": true,
+          "app": false
+        }
+      },
+      {
+        "file": "{\"url\":\"wss://pc.example.com\",\"key\":\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\",\"default\":false,\"app\":true}",
+        "result": {
+          "url": "wss://pc.example.com",
+          "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+          "mayDefault": false,
+          "app": true
+        }
+      },
+      {
+        "file": "{\"url\":\"wss://pc.example.com\",\"key\":\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\",\"default\":\"no\",\"app\":1}",
+        "result": {
+          "url": "wss://pc.example.com",
+          "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+          "mayDefault": true,
+          "app": false
+        }
+      },
+      {
+        "file": "{\"url\":",
+        "error": "<file>: invalid JSON ("
+      },
+      {
+        "file": "",
+        "error": "<file>: invalid JSON ("
+      },
+      {
+        "file": "\"just a string\"",
+        "error": "<file>: \"url\" must start with wss:// (or ws:// for local tests)"
+      },
+      {
+        "file": "[1,2]",
+        "error": "<file>: \"url\" must start with wss:// (or ws:// for local tests)"
+      },
+      {
+        "file": "null",
+        "error": "<file>: \"url\" must start with wss:// (or ws:// for local tests)"
+      },
+      {
+        "file": "{\"url\":\"  WSS://pc.example.com///  \",\"key\":\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"}",
+        "result": {
+          "url": "WSS://pc.example.com",
+          "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+          "mayDefault": true,
+          "app": false
+        }
+      },
+      {
+        "file": "{\"url\":\"ws://127.0.0.1:8080\",\"key\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}",
+        "result": {
+          "url": "ws://127.0.0.1:8080",
+          "key": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+          "mayDefault": true,
+          "app": false
+        }
+      },
+      {
+        "file": "{\"url\":\"wss://pc.example.com\",\"key\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}",
+        "error": "<file>: \"key\" missing or shorter than 32 characters"
+      },
+      {
+        "file": "{\"url\":\"wss://pc.example.com\",\"key\":1.234567890123457e+34}",
+        "error": "<file>: \"key\" missing or shorter than 32 characters"
+      },
+      {
+        "file": "{\"key\":\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"}",
+        "error": "<file>: \"url\" must start with wss:// (or ws:// for local tests)"
+      },
+      {
+        "file": "{\"url\":\"wss://pc.example.com\",\"key\":\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\",\"url2\":1,\"default\":true,\"app\":true}",
+        "result": {
+          "url": "wss://pc.example.com",
+          "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+          "mayDefault": true,
+          "app": true
+        }
+      },
+      {
+        "file": "{\"url\":\"wss://a.example.com\",\"key\":\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\",\"url\":\"wss://b.example.com\"}",
+        "result": {
+          "url": "wss://b.example.com",
+          "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+          "mayDefault": true,
+          "app": false
+        }
+      },
+      {
+        "file": "{\"url\":\"wss://pc.example.com\",\"key\":\"éééééééééééééééééééééééééééééééé\"}",
+        "result": {
+          "url": "wss://pc.example.com",
+          "key": "éééééééééééééééééééééééééééééééé",
+          "mayDefault": true,
+          "app": false
+        }
+      },
+      {
+        "file": "{\"url\":\"wss://pc.example.com\",\"key\":\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\"}",
+        "result": {
+          "url": "wss://pc.example.com",
+          "key": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+          "mayDefault": true,
+          "app": false
+        }
+      }
+    ],
+    "normalize": [
+      {
+        "in": "wss://pc.example.com",
+        "out": "wss://pc.example.com"
+      },
+      {
+        "in": "wss://pc.example.com/",
+        "out": "wss://pc.example.com"
+      },
+      {
+        "in": " wss://pc.example.com// ",
+        "out": "wss://pc.example.com"
+      },
+      {
+        "in": "WSS://PC.Example.COM",
+        "out": "wss://pc.example.com"
+      },
+      {
+        "in": "wss://pc.example.com:443",
+        "out": "wss://pc.example.com"
+      },
+      {
+        "in": "wss://pc.example.com:8443",
+        "out": "wss://pc.example.com:8443"
+      },
+      {
+        "in": "ws://127.0.0.1:8080",
+        "out": "ws://127.0.0.1:8080"
+      },
+      {
+        "in": "ws://[::1]:8080/",
+        "out": "ws://[::1]:8080"
+      },
+      {
+        "in": "wss://pc.example.com/path",
+        "out": null
+      },
+      {
+        "in": "wss://pc.example.com?x=1",
+        "out": null
+      },
+      {
+        "in": "wss://pc.example.com/?",
+        "out": "wss://pc.example.com"
+      },
+      {
+        "in": "wss://pc.example.com#frag",
+        "out": null
+      },
+      {
+        "in": "wss://pc.example.com/#",
+        "out": "wss://pc.example.com"
+      },
+      {
+        "in": "wss://user@pc.example.com",
+        "out": null
+      },
+      {
+        "in": "wss://u:p@pc.example.com",
+        "out": null
+      },
+      {
+        "in": "https://pc.example.com",
+        "out": null
+      },
+      {
+        "in": "wss://",
+        "out": null
+      },
+      {
+        "in": "wss:///x",
+        "out": "wss://x"
+      },
+      {
+        "in": "",
+        "out": null
+      },
+      {
+        "in": "   ",
+        "out": null
+      },
+      {
+        "in": "wss://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "out": null
+      },
+      {
+        "in": "ws://pc.example.com:80",
+        "out": "ws://pc.example.com"
+      },
+      {
+        "in": "wss://pc.example.com:99999",
+        "out": null
+      },
+      {
+        "in": "wss://bücher.example",
+        "out": "wss://xn--bcher-kva.example"
+      },
+      {
+        "in": "wss://pc.example.com:0",
+        "out": "wss://pc.example.com:0"
+      },
+      {
+        "in": "wss://pc .example.com",
+        "out": null
+      },
+      {
+        "in": "wss:pc.example.com",
+        "out": null
+      },
+      {
+        "in": "wss://pc.example.com/%2F",
+        "out": null
+      },
+      {
+        "in": 12,
+        "out": null
+      },
+      {
+        "in": null,
+        "out": null
+      }
+    ],
+    "key": [
+      {
+        "in": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+        "ok": false
+      },
+      {
+        "in": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+        "ok": true
+      },
+      {
+        "in": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+        "ok": true
+      },
+      {
+        "in": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+        "ok": false
+      },
+      {
+        "in": "kkkkkkkkkkkkkkkkkkkk kkkkkkkkkkkkkkkkkkkk",
+        "ok": false
+      },
+      {
+        "in": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk ",
+        "ok": false
+      },
+      {
+        "in": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk　",
+        "ok": false
+      },
+      {
+        "in": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "ok": true
+      },
+      {
+        "in": "éééééééééééééééééééééééééééééééé",
+        "ok": true
+      },
+      {
+        "in": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "ok": false
+      }
+    ]
+  }
+}

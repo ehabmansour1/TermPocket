@@ -31,7 +31,8 @@ export function normalizeRelayUrl(value) {
   return `${u.protocol}//${u.host}`;
 }
 
-function validKey(key) {
+/** A relay key the app accepts (relay.set): 32–256 characters, no white space. Exported for the vectors test. */
+export function validKey(key) {
   return typeof key === 'string' && key.length >= 32 && key.length <= 256 && !/\s/.test(key);
 }
 
@@ -48,6 +49,9 @@ const forbidden = () => codedError('only TermPocket on this PC can do that', 'E_
  * @param {() => void} [opts.invalidateHosts]            the Host policy forgets its relay-host cache
  * @param {() => void} [opts.onChanged]                  devices changed (relayKeyShared)
  * @param {object} [opts.log]
+ * @param {() => boolean} [opts.delegated]               desktop app M6 (PROTOCOL.md §10.19): the host's door runs
+ *                                                       the relay; relay.* are then forwarded to it (callDoor)
+ * @param {(m: string, p: object, client: object) => Promise<object>} [opts.callDoor]
  */
 export function createRelayAdmin({
   configDir = null,
@@ -58,8 +62,12 @@ export function createRelayAdmin({
   invalidateHosts = () => {},
   onChanged = () => {},
   log,
+  delegated = () => false,
+  callDoor = null,
 } = {}) {
   const logger = log ?? { info() {}, warn() {}, error() {}, debug() {} };
+  /** The door runs the relay: forward (it owns relay.json, the key and the client). */
+  const viaDoor = () => typeof callDoor === 'function' && delegated() === true;
 
   function requireLocal(client) {
     if (client?.local !== true) throw forbidden();
@@ -101,6 +109,7 @@ export function createRelayAdmin({
         // Phones, browsers and master-token sockets never get the key (a key holder can register as any PC).
         if (!device || device.kind !== 'computer') throw forbidden();
       }
+      if (viaDoor()) return shareViaDoor(_p, client, device);
       const relay = getRelay();
       if (!relay || typeof relay.url !== 'string' || typeof relay.key !== 'string') throw codedError('this PC does not use a relay', 'E_RELAY');
       if (device) {
@@ -115,6 +124,7 @@ export function createRelayAdmin({
 
     'relay.set': async (p, client) => {
       requireLocal(client);
+      if (viaDoor()) return callDoor('relay.set', p, client);
       if (!configDir) throw codedError('this PC has no config folder', 'E_RELAY');
       if (p.url === null) {
         const file = currentFile();
@@ -162,12 +172,24 @@ export function createRelayAdmin({
 
     'relay.makeDefault': (_p, client) => {
       requireLocal(client);
+      if (viaDoor()) return callDoor('relay.makeDefault', _p, client);
       if (!getRelay()) throw codedError('this PC does not use a relay', 'E_RELAY');
       makeDefault();
       logger.info('asked the relay to open old phone links on this PC');
       return { sent: true };
     },
   };
+
+  /** relay.share through the door; this engine keeps devices.json, so it records who got the key. */
+  async function shareViaDoor(p, client, device) {
+    const r = await callDoor('relay.share', p, client);
+    if (device) {
+      devices.markRelayShared(device.id);
+      onChanged();
+      logger.info(`relay key shared with ${device.name}`);
+    }
+    return r;
+  }
 
   return { methods };
 }

@@ -116,6 +116,8 @@ pub struct Core {
     /// A presence push is scheduled (see [`touch_recent`]).
     pub(crate) recent_pending: AtomicBool,
     pub(crate) stopping: AtomicBool,
+    /// Wakes the in-process links (link.rs) when the services stop.
+    pub(crate) stop_notify: tokio::sync::Notify,
     /// Upload / Get (M4): the sync key, the net bridge, the local sync store.
     pub(crate) sync: crate::syncstore::SyncCore,
     /// GitHub (git.github.*): the host's keychain, the saved token, the last status.
@@ -147,6 +149,7 @@ impl Core {
             recent_gate: Mutex::new(()),
             recent_pending: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            stop_notify: tokio::sync::Notify::new(),
             sync: crate::syncstore::SyncCore::new(),
             github: crate::github::GhState::default(),
             auto: Mutex::default(),
@@ -311,9 +314,10 @@ impl Core {
         lock(&self.rooms).drop_link(id)
     }
 
-    /// Shutting down: the maintenance thread exits.
+    /// Shutting down: the maintenance thread exits, the in-process links end.
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
     }
 
     pub fn is_stopping(&self) -> bool {

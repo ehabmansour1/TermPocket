@@ -99,6 +99,15 @@ Start with the **tray icon** (green / amber / red, hover for the reason) and the
 
 See [relay.md → Troubleshooting](relay.md#troubleshooting-the-relay).
 
+- **Where the relay lines are (desktop app).** From M6 the app runs the relay client itself: its `[relay]`
+  and `[sync]` lines are in the app's `engine.log` (`%LOCALAPPDATA%\TermPocketData\logs\`, macOS
+  `~/Library/Application Support/TermPocket/data/logs/`), and the dashboard's log shows them too, as before.
+- **`nodeFallback` (desktop app 1.x only).** If the app's relay client misbehaves and the old one worked, add
+  `"nodeFallback": ["relay"]` to `config.json` (`%APPDATA%\TermPocket\config.json`, macOS
+  `~/Library/Application Support/TermPocket/config.json`) and restart the app: the bundled Node engine then
+  connects to the relay and runs Upload/Get, as before M6. The app never writes this setting; remove it again
+  after the diagnosis and report what you saw. Desktop app 2.x (M7) ignores it.
+
 ## Logs and reporting a bug
 
 - Agent: `%APPDATA%\TermPocket\agent.log` (autostart) or its console; `TERMPOCKET_DEBUG=1` for verbose logs.

@@ -3,6 +3,7 @@
 // stage-resources.mjs), run in CI on each OS before the app is built:
 //
 //   node apps/desktop/scripts/smoke-engine.mjs [--engine <dir>] [--pty-gate auto|strict|warn]
+//   node apps/desktop/scripts/smoke-engine.mjs --host <target/release/TermPocket(.exe)> [--engine <dir>]
 //
 //   1. layout: node(.exe), agent/, web/, VERSION, and every file matches MANIFEST.sha256;
 //   2. PTY gate, direct: the bundled Node loads @lydell/node-pty from the staged node_modules and
@@ -24,10 +25,18 @@
 // alone); elsewhere it fails the run. Results go to stdout and, in GitHub Actions, to the job summary.
 // Exit code 1 when a required check failed.
 //
+// --host (desktop app M6, m67-spec §12.2, review RC7): instead of the steps above, run the built app's hidden
+// `engine` subcommand (`TermPocket engine --managed --home <tmp> --data <tmp> --engine-dir <engine>`: tp-services,
+// the door in its Proxy mode, then the staged Node engine behind it) with a relay.json that points at a stand-in
+// relay this script starts on 127.0.0.1, and check: a `ready` line; /healthz; /ws auth; exactly one
+// `/agent?m=<machineId>` connection at the stand-in, WITHOUT Sec-WebSocket-Extensions (the door's Rust client,
+// not Node's `ws`); a `relay` line `connected`; a phone socket opened through the stand-in reaches `auth`;
+// stdin EOF → exit 0 within 10 s and the Node engine gone. Nothing else in CI runs that host glue.
+//
 // Node built-ins only (ws is loaded from the staged engine's node_modules).
 
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import net from 'node:net';
@@ -47,6 +56,8 @@ const optValue = (name, def) => {
   return i >= 0 && i + 1 < args.length ? args[i + 1] : def;
 };
 const ENGINE = resolve(optValue('--engine', join(DESKTOP, 'resources', 'engine')));
+/** --host: the built app (TermPocket.exe / TermPocket), whose `engine` subcommand is checked instead. */
+const HOST = optValue('--host', null) ? resolve(optValue('--host', null)) : null;
 const PTY_GATE = optValue('--pty-gate', 'auto');
 if (!['auto', 'strict', 'warn'].includes(PTY_GATE)) {
   console.error(`smoke-engine: --pty-gate must be auto, strict or warn (got ${PTY_GATE})`);
@@ -231,7 +242,8 @@ async function ptyHostGate() {
 // ------------------------------------------------------------------------------------------------
 
 class Engine {
-  constructor(home, port) {
+  /** `spawnSpec`: {file, args, cwd} (the host's engine subcommand); default: the staged Node engine. */
+  constructor(home, port, spawnSpec = null) {
     this.lines = []; // parsed {"t":...} objects from stdout
     this.junk = []; // stdout lines that are not JSON objects with "t"
     this.stderr = [];
@@ -240,7 +252,8 @@ class Engine {
     for (const k of Object.keys(env)) if (/^(TERMPOCKET|VSCONTROL)_/i.test(k)) delete env[k];
     env.TERMPOCKET_HOME = home;
     env.TERMPOCKET_PORT = String(port);
-    this.child = spawn(NODE, [join(AGENT, 'src', 'index.js'), '--managed'], { cwd: AGENT, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const sp = spawnSpec ?? { file: NODE, args: [join(AGENT, 'src', 'index.js'), '--managed'], cwd: AGENT };
+    this.child = spawn(sp.file, sp.args, { cwd: sp.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     this.exited = new Promise((r) => this.child.once('exit', (code, signal) => r({ code, signal })));
     this.child.once('error', (err) => this.stderr.push(`spawn error: ${err.message}`));
     let buf = '';
@@ -491,6 +504,171 @@ async function removeDir(dir) {
 }
 
 // ------------------------------------------------------------------------------------------------
+// --host: the app's engine subcommand with the door (M6)
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * A stand-in relay on 127.0.0.1 (PROTOCOL.md §10.14): records the /agent upgrades (path, headers), says hello
+ * (relay 1.2, multi), answers pings, and opens one phone session on request. {url, port, key, agents, phone(id)}.
+ */
+async function startStandInRelay() {
+  const { WebSocketServer } = createRequire(join(AGENT, 'package.json'))('ws');
+  const key = randomBytes(32).toString('base64url');
+  const agents = [];
+  const datas = new Map();
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: true });
+  const server = http.createServer((req, res) => {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end('{"ok":false}');
+  });
+  server.on('upgrade', (req, sock, head) => {
+    const u = new URL(req.url, 'http://x');
+    if (req.headers.authorization !== `Bearer ${key}` || (u.pathname !== '/agent' && u.pathname !== '/agent/data')) {
+      sock.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+    wss.handleUpgrade(req, sock, head, (ws) => {
+      if (u.pathname === '/agent/data') {
+        datas.set(u.searchParams.get('id'), ws);
+        return;
+      }
+      const a = { ws, path: req.url, headers: req.headers, machine: u.searchParams.get('m') };
+      agents.push(a);
+      ws.on('message', (d) => {
+        try {
+          const m = JSON.parse(String(d));
+          if (m.t === 'ping') ws.send(JSON.stringify({ t: 'pong', at: m.at }));
+        } catch {
+          /* ignore */
+        }
+      });
+      ws.on('error', () => {});
+      ws.send(JSON.stringify({ t: 'hello', relay: '1.2.0', multi: true, machine: a.machine, isDefault: true }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  return {
+    url: `ws://127.0.0.1:${port}`,
+    http: `http://127.0.0.1:${port}`,
+    key,
+    agents,
+    /** Open a phone session through agent `a`; resolves the data socket once the relay client opened it. */
+    async phone(a) {
+      const id = randomBytes(9).toString('base64url');
+      a.ws.send(JSON.stringify({ t: 'open', id, ip: '203.0.113.7', ua: 'smoke' }));
+      const end = Date.now() + 15_000;
+      while (!datas.has(id)) {
+        if (Date.now() > end) throw new Error('the relay client did not open the data socket');
+        await delay(50);
+      }
+      return datas.get(id);
+    },
+    close() {
+      for (const a of agents) a.ws.terminate();
+      for (const d of datas.values()) d.terminate();
+      return new Promise((r) => server.close(() => r()));
+    },
+  };
+}
+
+const pidAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+};
+
+async function runHost() {
+  const base = mkdtempSync(join(os.tmpdir(), 'tp-smoke-host-'));
+  const home = join(base, 'home');
+  const data = join(base, 'data');
+  const port = await freePort();
+  const relay = await startStandInRelay();
+  const machineId = `01SMOKEHOST${randomBytes(8).toString('hex').toUpperCase().slice(0, 15)}`;
+  const token = randomBytes(32).toString('base64url');
+  let engine = null;
+  try {
+    for (const d of [home, data]) mkdirSync(d, { recursive: true });
+    writeFileSync(join(home, 'config.json'), `${JSON.stringify({ port, host: '127.0.0.1', token, machineId }, null, 2)}\n`);
+    writeFileSync(join(home, 'relay.json'), `${JSON.stringify({ url: relay.url, key: relay.key }, null, 2)}\n`);
+    const args = ['engine', '--managed', '--home', home, '--data', data, '--engine-dir', ENGINE];
+    console.log(`smoke-engine --host: ${HOST} ${args.join(' ')}`);
+    engine = new Engine(home, port, { file: HOST, args, cwd: base });
+    const ready = await engine.waitLine((l) => l.t === 'ready' || l.t === 'fatal', READY_TIMEOUT_MS, '{"t":"ready"}').catch((err) => err);
+    if (!record('host: ready line', ready && ready.t === 'ready' && ready.port === port, ready instanceof Error ? `${ready.message}\n${engine.tail()}` : JSON.stringify(ready))) return;
+    record('host: ready machineId = config.json', ready.machineId === machineId, `${ready.machineId}`);
+    const health = await httpGet(port, '/healthz');
+    record('host: GET /healthz', health.status === 200, `${health.status} ${health.body.slice(0, 120)}`);
+    const ws = await openWs(port);
+    try {
+      const auth = await ws.request('auth', { token, client: 'smoke' });
+      record('host: /ws auth', auth?.machineId === machineId, `machineId ${auth?.machineId}`);
+    } finally {
+      await ws.close();
+    }
+    const line = await engine.waitLine((l) => l.t === 'relay' && l.state === 'connected', 30_000, '{"t":"relay","state":"connected"}').catch((err) => err);
+    record('host: relay line connected', !(line instanceof Error), line instanceof Error ? `${line.message}\n${engine.tail()}` : JSON.stringify(line));
+    await delay(3000);
+    const mine = relay.agents.filter((a) => a.machine === machineId);
+    record('host: exactly one /agent?m=<machineId> connection at the relay', mine.length === 1 && relay.agents.length === 1, `${relay.agents.length} connection(s): ${relay.agents.map((a) => a.path).join(', ')}`);
+    const ext = mine.map((a) => a.headers['sec-websocket-extensions']).filter(Boolean);
+    record('host: the control socket is the door\'s Rust client (no Sec-WebSocket-Extensions)', mine.length > 0 && ext.length === 0, ext.length ? `offered: ${ext.join('; ')} (Node ran the relay)` : 'none offered');
+    if (mine.length) {
+      const phone = await relay.phone(mine[0]).catch((err) => err);
+      if (phone instanceof Error) record('host: a phone through the relay reaches auth', false, phone.message);
+      else {
+        const res = await withTimeout(
+          new Promise((r) => {
+            phone.on('message', (d, isBinary) => {
+              if (isBinary) return;
+              try {
+                const m = JSON.parse(String(d));
+                if (m.t === 'res' && m.id === 1) r(m);
+              } catch {
+                /* not JSON */
+              }
+            });
+            const send = () => phone.send(JSON.stringify({ t: 'req', id: 1, m: 'auth', p: { token, client: 'smoke-phone' } }));
+            if (phone.readyState === 1) send();
+            else phone.once('open', send);
+          }),
+          15_000,
+          'phone auth',
+        ).catch((err) => ({ ok: false, e: err.message }));
+        record('host: a phone through the relay reaches auth', res.ok === true && res.r?.machineId === machineId, JSON.stringify(res).slice(0, 200));
+        phone.close();
+      }
+    }
+    const st = await httpGet(port, '/status').catch(() => null);
+    let nodePid = null;
+    try {
+      nodePid = JSON.parse(st?.body ?? '{}').pid ?? null;
+    } catch {
+      /* no status */
+    }
+    engine.child.stdin.end();
+    const exit = await engine.waitExit(10_000);
+    record('host: exits 0 on stdin EOF within 10 s', !!exit && exit.code === 0, exit ? `code ${exit.code}, signal ${exit.signal}` : `still running\n${engine.tail()}`);
+    if (Number.isInteger(nodePid)) {
+      const end = Date.now() + 5000;
+      while (pidAlive(nodePid) && Date.now() < end) await delay(100);
+      record('host: no Node engine left', !pidAlive(nodePid), `node pid ${nodePid}`);
+    } else {
+      record('host: no Node engine left', false, 'the engine pid was not in /status');
+    }
+    record('host: stdout carries JSON status lines only', engine.junk.length === 0, engine.junk.length ? `first: ${engine.junk[0].slice(0, 200)}` : `${engine.lines.length} line(s)`);
+    record('host: the relay key is not on stdout', !JSON.stringify(engine.lines).includes(relay.key), '');
+  } finally {
+    engine?.kill();
+    await relay.close();
+    await removeDir(base);
+  }
+}
+
+// ------------------------------------------------------------------------------------------------
 
 function summary() {
   const hard = results.filter((r) => !r.ok && !r.soft);
@@ -512,6 +690,11 @@ function summary() {
 }
 
 async function main() {
+  if (HOST) {
+    console.log(`smoke-engine --host: ${HOST} (engine ${ENGINE})`);
+    await runHost();
+    process.exit(summary() ? 0 : 1);
+  }
   console.log(`smoke-engine: ${ENGINE} (pty gate: ${PTY_GATE}${PTY_SOFT ? ', failures are warnings' : ''})`);
   if (checkLayout()) {
     ptyDirect();

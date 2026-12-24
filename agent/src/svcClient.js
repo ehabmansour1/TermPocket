@@ -29,6 +29,14 @@
 //
 // The engine checks the host's proof first (an impostor on the pipe learns nothing); a wrong proof stops
 // the forwarder for good. Otherwise it reconnects with a 1 s → 10 s backoff.
+//
+// The door (desktop app M6, PROTOCOL.md §10.19): the host may be the door, which runs parts of the engine in
+// Rust. Its `ready` line carries `"door":["relay",…]` (the parts it offers); the engine delegates what it
+// may (`delegable` minus config.json `nodeFallback`) once, at the first ready, and says so in its `engine` op
+// (`delegate`, plus `port`, `host`, `pid` once it listens). While `relay` is delegated the engine never
+// sends `sync.net` / `sync.push` (the door's transport owns tp-services' sync state), forwards `relay.*` and
+// `syncnet.*` with callDoor() (no per-client cap, its own timeouts), sends `{"op":"relay.tags"}` after every
+// `engine` op and on every change, and gets `{"t":"relay"}`, `{"t":"door"}` and `{"t":"log"}` lines back.
 
 import crypto from 'node:crypto';
 import net from 'node:net';
@@ -82,6 +90,34 @@ export const SVC_SYNC_STATUS_TIMEOUT_MS = 60_000;
 const SYNC_LONG = new Set([
   'sync.upload', 'sync.apply', 'sync.undo', 'sync.export', 'sync.import', 'sync.auto',
 ]);
+
+/** Parts of the engine a door may run (M6a: the relay client and the Upload/Get transport). */
+export const DOOR_PARTS = ['relay'];
+/** Namespaces of the door's own methods (forwarded with callDoor(), never with call()). */
+const DOOR_HELPER_NS = new Set(['sys', 'proc', 'clip', 'screen', 'input']);
+/** relay.* (except relay.set) and the default for door calls. */
+export const DOOR_RELAY_TIMEOUT_MS = 30_000;
+/** syncnet.* and the helper-backed methods (helper cold start 45 s + the longest operation, 20 s). */
+export const DOOR_LONG_TIMEOUT_MS = 70_000;
+/** input.text: 60 s + 5 ms per character. */
+export const DOOR_TEXT_TIMEOUT_MS = 60_000;
+
+/** How long the engine waits for the door to answer `m` (PROTOCOL.md §10.19; m67 §4.8). */
+export function doorTimeoutFor(m, p) {
+  if (typeof m !== 'string') return DOOR_RELAY_TIMEOUT_MS;
+  if (m === 'input.text') {
+    const n = typeof p?.text === 'string' ? p.text.length : 0;
+    return DOOR_TEXT_TIMEOUT_MS + 5 * n;
+  }
+  if (m.startsWith('syncnet.')) return DOOR_LONG_TIMEOUT_MS;
+  if (m === 'power' || m === 'door.clipFormats') return DOOR_LONG_TIMEOUT_MS;
+  const dot = m.indexOf('.');
+  if (dot > 0 && DOOR_HELPER_NS.has(m.slice(0, dot))) return DOOR_LONG_TIMEOUT_MS;
+  return DOOR_RELAY_TIMEOUT_MS;
+}
+
+/** A device kind as the door expects it in `client.kind`: computer | phone | browser | "". */
+const KINDS = new Set(['computer', 'phone', 'browser']);
 
 /** How long the engine waits for the services to answer method `m` (the workbench waits 10 s longer). */
 export function timeoutFor(m) {
@@ -144,7 +180,14 @@ function clientInfo(client) {
     device: typeof client?.device === 'string' ? client.device : '',
     local: !!client?.local,
     deviceId: typeof client?.deviceId === 'string' ? client.deviceId : '',
+    // The paired device's kind (M6, the door's relay.share / syncnet.enroll guards); "" for others.
+    kind: KINDS.has(client?.deviceKind) ? client.deviceKind : '',
   };
+}
+
+/** The door parts a `ready` line offers (`door` array), or [] (a host without a door). */
+function doorOfferOf(msg) {
+  return Array.isArray(msg?.door) ? msg.door.filter((x) => typeof x === 'string') : [];
 }
 
 /** The dynamic features a host advertises (its `features` array) that the engine passes on. */
@@ -185,9 +228,41 @@ function callOptions(m, opts) {
  * @param {object|null} [opts.syncNet]  the relay transport for Upload/Get (syncNet.js); null: every `net`
  *                                      request is answered "sync is not available in this engine"
  * @param {object} [opts.ptyTap]   see setPtyTap()
+ * @param {string[]} [opts.delegable]  door parts this engine may delegate (DOOR_PARTS)
+ * @param {string[]} [opts.fallback]   config.json `nodeFallback`: parts this engine keeps (never delegated)
+ * @param {(parts: string[]) => void} [opts.onDelegate]  the delegated parts, once decided and on every change
+ *                                      (they can only shrink: a later host that no longer offers a part)
+ * @param {{relay?, door?, log?}} [opts.doorTap]  `{"t":"relay"|"door"|"log"}` lines of the door
  */
-export function createSvcForwarder({ log, registry, hostname = '', machineId = null, version = '', syncNet = null, ptyTap = null } = {}) {
+export function createSvcForwarder({
+  log,
+  registry,
+  hostname = '',
+  machineId = null,
+  version = '',
+  syncNet: syncNetOpt = null,
+  ptyTap = null,
+  delegable = [],
+  fallback = [],
+  onDelegate = null,
+  doorTap = null,
+} = {}) {
   const logger = log ?? quiet;
+  /** The relay transport (syncNet.js) once this engine runs it (setSyncNet), or null. */
+  let syncNet = syncNetOpt;
+  /** Door parts delegated to the host (decided at the first ready, or locked by lockDelegate). */
+  let delegate = [];
+  let decided = false;
+  let decidedNotified = false;
+  const decidedWaiters = [];
+  /** {port, host, pid} once the engine listens (setEngineInfo), sent in the `engine` op. */
+  let engineInfo = null;
+  /** The relay rendezvous tags of the live pairing codes (relay.tags, while `relay` is delegated). */
+  let pairTags = [];
+  /** The door's last `{"t":"door"}` line (its relay / helper status for /status), or null. */
+  let doorStatus = null;
+  const doorHandlers = doorTap && typeof doorTap === 'object' ? doorTap : {};
+  const relayDelegated = () => delegate.includes('relay');
   /** The dynamic features (`sync`, `pty2`) the connected host advertises. */
   let hostFeatures = new Set();
   /** The host's terminal host as it describes it (optional), or null. */
@@ -310,6 +385,7 @@ export function createSvcForwarder({ log, registry, hostname = '', machineId = n
         since = null;
         hostFeatures = new Set();
         hostPty = null;
+        doorStatus = null;
         connGen += 1;
         for (const [, entry] of [...pending]) entry.done(noSvc());
         pending.clear();
@@ -424,12 +500,96 @@ export function createSvcForwarder({ log, registry, hostname = '', machineId = n
       hostFeatures = dynamicFeatures(msg.features);
       hostPty = ptyInfoOf(msg.pty);
       logger.info(`services: connected (protocol ${msg.protocol ?? '?'}${hostFeatures.size ? `, ${[...hostFeatures].join(', ')}` : ''})`);
-      send({ op: 'engine', machineId: machineId ?? null, hostname: String(hostname || ''), version: String(version || '') });
-      // Upload/Get: what the engine knows about the relay's sync API, after every ready.
-      if (hostSync()) sendSyncNet(syncNet ? syncNet.state() : null);
+      // The door (M6): decide what to delegate before anything else is sent (a `sync.net` of an engine that
+      // delegates the relay would overwrite the door's sync state in the services).
+      const offer = doorOfferOf(msg);
+      if (offer.length) logger.info(`services: the host is the door (offers ${offer.join(', ')})`);
+      decideDelegate(offer);
+      sendEngine();
+      // Upload/Get: what the engine knows about the relay's sync API, after every ready (not while delegated).
+      if (hostSync() && !relayDelegated()) sendSyncNet(syncNet ? syncNet.state() : null);
       changed();
       tapCall('connected');
     }
+  }
+
+  // ---- the door (M6, PROTOCOL.md §10.19) -----------------------------------------------------------
+
+  /** Settle the delegation: at the first ready from the offer, later only shrinking to what is offered. */
+  function decideDelegate(offer) {
+    const before = delegate.join(',');
+    if (!decided) {
+      delegate = delegable.filter((p) => offer.includes(p) && !fallback.includes(p));
+      decided = true;
+      for (const w of decidedWaiters.splice(0)) w(delegate.slice());
+    } else {
+      delegate = delegate.filter((p) => offer.includes(p));
+    }
+    notifyDelegate(before);
+  }
+
+  /** onDelegate() after a decision (always the first time) or a change. */
+  function notifyDelegate(before) {
+    const after = delegate.join(',');
+    if (before !== after || !decidedNotified) {
+      decidedNotified = true;
+      if (after) logger.info(`services: the host runs ${after} for this engine`);
+      else if (before) logger.warn(`services: the host no longer runs ${before}; this engine takes it over`);
+      try {
+        onDelegate?.(delegate.slice());
+      } catch (err) {
+        logger.warn(`services: delegation handler failed: ${err.message}`);
+      }
+    }
+  }
+
+  /** The `engine` op: identity, and (M6) where the engine listens and what it delegates. */
+  function sendEngine() {
+    const out = { op: 'engine', machineId: machineId ?? null, hostname: String(hostname || ''), version: String(version || '') };
+    if (engineInfo) Object.assign(out, engineInfo);
+    out.delegate = delegate.slice();
+    send(out);
+    if (relayDelegated()) send({ op: 'relay.tags', tags: pairTags.slice() });
+  }
+
+  /** `{t:"relay"|"door"|"log"}` from the door. */
+  function onDoorLine(msg) {
+    if (msg.t === 'door') doorStatus = msg;
+    const fn = doorHandlers[msg.t];
+    if (typeof fn !== 'function') return;
+    try {
+      fn(msg);
+    } catch (err) {
+      logger.warn(`services: door ${msg.t} handler failed: ${err.message}`);
+    }
+  }
+
+  /** A door call (relay.*, syncnet.*, helper namespaces): no per-client cap, the door's own timeouts. */
+  function callDoor(m, p, client) {
+    if (!connected) return Promise.reject(noSvc());
+    const timeoutMs = doorTimeoutFor(m, p);
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        done(svcError(`services timeout: ${m}`, 'E_TIMEOUT'));
+      }, timeoutMs);
+      timer.unref?.();
+      function done(err, r) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve(r);
+      }
+      pending.set(id, { done });
+      const params = p !== null && typeof p === 'object' && !Array.isArray(p) ? p : {};
+      if (!send({ id, op: 'call', m, p: params, client: clientInfo(client) })) {
+        pending.delete(id);
+        done(noSvc());
+      }
+    });
   }
 
   // ---- Upload/Get transport (feature sync) ---------------------------------------------------------
@@ -481,12 +641,16 @@ export function createSvcForwarder({ log, registry, hostname = '', machineId = n
     if (msg.pty !== undefined) hostPty = ptyInfoOf(msg.pty);
     if (same) return;
     logger.info(`services: features now ${[...SVC_FEATURES, ...next].join(', ')}`);
-    if (!hadSync && hostSync()) sendSyncNet(syncNet ? syncNet.state() : null);
+    if (!hadSync && hostSync() && !relayDelegated()) sendSyncNet(syncNet ? syncNet.state() : null);
     changed();
   }
 
   /** A message on an open connection; true for a `res`. */
   function onMessage(msg) {
+    if (msg.t === 'relay' || msg.t === 'door' || msg.t === 'log') {
+      onDoorLine(msg);
+      return false;
+    }
     if (msg.t === 'net') {
       onNet(msg);
       return false;
@@ -598,7 +762,7 @@ export function createSvcForwarder({ log, registry, hostname = '', machineId = n
 
     /** syncNet's state changed (index.js wires syncNet.onState here): tell a host that has `sync`. */
     syncState(s) {
-      if (!connected || !hostSync()) return false;
+      if (!connected || !hostSync() || relayDelegated()) return false;
       return sendSyncNet(s && typeof s === 'object' ? s : syncNet ? syncNet.state() : null);
     },
 
@@ -607,12 +771,82 @@ export function createSvcForwarder({ log, registry, hostname = '', machineId = n
      * onSync passes it: `{seq, tags, epoch?}` or `{reset:true, epoch}`.
      */
     pushSync(msg) {
-      if (!connected || !hostSync() || !msg || typeof msg !== 'object') return false;
+      if (!connected || !hostSync() || relayDelegated() || !msg || typeof msg !== 'object') return false;
       if (msg.reset === true) return send({ op: 'sync.push', reset: true, epoch: msg.epoch });
       const out = { op: 'sync.push', seq: msg.seq, tags: Array.isArray(msg.tags) ? msg.tags : null };
       if (typeof msg.epoch === 'string') out.epoch = msg.epoch;
       return send(out);
     },
+
+    // ---- the door (M6) -------------------------------------------------------------------------
+
+    /** The relay transport this engine runs itself (not while `relay` is delegated); reported at once. */
+    setSyncNet(sn) {
+      syncNet = sn && typeof sn === 'object' ? sn : null;
+      if (connected && hostSync() && !relayDelegated()) sendSyncNet(syncNet ? syncNet.state() : null);
+    },
+
+    /** Where the engine listens: `{port, host, pid}` (sent in the `engine` op, now and after every ready). */
+    setEngineInfo(info) {
+      engineInfo = {
+        port: Number.isInteger(info?.port) ? info.port : null,
+        host: typeof info?.host === 'string' ? info.host : null,
+        pid: Number.isInteger(info?.pid) ? info.pid : process.pid,
+      };
+      if (connected) sendEngine();
+    },
+
+    /** The relay rendezvous tags of the live pairing codes (≤ 3); sent to the door while `relay` is delegated. */
+    setPairTags(tags) {
+      pairTags = Array.isArray(tags) ? tags.filter((t) => typeof t === 'string').slice(0, 3) : [];
+      if (connected && relayDelegated()) send({ op: 'relay.tags', tags: pairTags.slice() });
+    },
+
+    /** Settle the delegation now (no host answered in time, or no services pipe): `parts` (usually []). */
+    lockDelegate(parts = []) {
+      if (decided) return delegate.slice();
+      const before = delegate.join(',');
+      delegate = delegable.filter((p) => Array.isArray(parts) && parts.includes(p) && !fallback.includes(p));
+      decided = true;
+      for (const w of decidedWaiters.splice(0)) w(delegate.slice());
+      notifyDelegate(before);
+      return delegate.slice();
+    },
+
+    /** Resolves with the delegated parts once decided (the first ready), or null after `timeoutMs`. */
+    whenDecided(timeoutMs = 10_000) {
+      if (decided) return Promise.resolve(delegate.slice());
+      return new Promise((resolve) => {
+        const t = setTimeout(() => {
+          const i = decidedWaiters.indexOf(waiter);
+          if (i !== -1) decidedWaiters.splice(i, 1);
+          resolve(null);
+        }, timeoutMs);
+        t.unref?.();
+        const waiter = (parts) => {
+          clearTimeout(t);
+          resolve(parts);
+        };
+        decidedWaiters.push(waiter);
+      });
+    },
+
+    /** The door parts delegated to the host. */
+    delegated() {
+      return delegate.slice();
+    },
+
+    /** The door's last `{"t":"door"}` line (`relay`, `helper`, `screen`, `streaming`), or null. */
+    doorStatus() {
+      return doorStatus;
+    },
+
+    /** Has start() been given an endpoint? */
+    isStarted() {
+      return !!endpoint;
+    },
+
+    callDoor,
 
     /** The handler for a forwarded method (`fn(p, client)`), or null. */
     forward(m) {
