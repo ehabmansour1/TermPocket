@@ -549,7 +549,9 @@ fn gc_with(runtime_dir: &Path, busy: &[PathBuf]) -> Vec<String> {
             continue;
         }
         if busy.iter().any(|exe| ptyd::inside(exe, &path)) {
-            lines.push(format!("runtime: kept {name} (a terminal host still runs from it)"));
+            lines.push(format!(
+                "runtime: kept {name} (a terminal host still runs from it)"
+            ));
             continue;
         }
         match remove_copy(&path) {
@@ -669,7 +671,10 @@ mod tests {
             "--engine-dir",
             &web,
         ]);
-        assert!(parse_engine_args(&m6).is_none(), "--engine-dir is gone (M7)");
+        assert!(
+            parse_engine_args(&m6).is_none(),
+            "--engine-dir is gone (M7)"
+        );
         assert!(parse_engine_args(&args(&[])).is_none());
     }
 
