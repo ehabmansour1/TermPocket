@@ -284,7 +284,7 @@ export function installWelcome(wb, bridge) {
   let autostart = null;     // null = unknown
   let updatesAuto = null;   // "Check for updates automatically"; null = unknown
   let mirrorFollow = null;  // "Mirror folder changes from other devices"; null = unknown
-  let recent = null;       // RecentEntry[] | null (not loaded)
+  let recent = null;        // RecentEntry[] | null (not loaded)
   let recentError = '';
   let recentSeq = 0;
   let relayBusy = false;    // a relay action of the This PC card is running

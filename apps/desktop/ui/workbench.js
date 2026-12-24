@@ -85,10 +85,11 @@ const FOLLOW_DEBOUNCE_MS = 1500;
 const FOLLOW_IDLE_MS = 3000;
 const FOLLOW_RETRY_MS = 1000;
 /**
- * Open while this device is being used: a dialog, quick pick or menu, a pairing (Add a PC waiting
- * for Allow, a computer code shown: pcs.js, welcome.js).
+ * Open while this device is being used: a dialog, quick pick or menu (base.js; the Command Palette
+ * and Quick Open are palette.js .wbc-qi, c-common.js menus .wbc-menu), a pairing (the Add a PC
+ * form, a computer code shown: pcs.js, welcome.js).
  */
-const FOLLOW_BUSY_SELECTOR = '.wb-dialog, .wb-qi, .wb-menu, .tpw-waiting:not([hidden]), .tpw-computer-code .tpw-code-big';
+const FOLLOW_BUSY_SELECTOR = '.wb-dialog, .wb-qi, .wb-menu, .wbc-qi, .wbc-menu, .tpw-add .tpw-form, .tpw-waiting:not([hidden]), .tpw-computer-code .tpw-code-big';
 const READY_WAIT_MS = 4000;
 const FEATURES_WAIT_MS = 10000;
 /** Features the engine advertises while the file services are connected (PROTOCOL §10.6). */
@@ -245,6 +246,18 @@ async function boot() {
   let lastInputAt = 0;
   for (const ev of ['keydown', 'pointerdown', 'wheel']) {
     window.addEventListener(ev, () => { lastInputAt = Date.now(); }, { capture: true, passive: true });
+  }
+  /** Native folder dialogs open now (they send the page no input events): a follow waits. */
+  let nativeDialogs = 0;
+  /** invoke('pick_folder') (the OS folder dialog); its close counts as input (the folder opens next). */
+  async function pickFolderNative() {
+    nativeDialogs++;
+    try {
+      return await invoke('pick_folder');
+    } finally {
+      nativeDialogs--;
+      lastInputAt = Date.now();
+    }
   }
   try { installWindowFrame({ root: rootEl, getWindow: currentWindow, titleBar: BOOT.titleBar }); } catch (err) { console.warn('[termpocket] window frame', err); }
 
@@ -830,7 +843,7 @@ async function boot() {
    */
   function createThisComputer() {
     const pickLocalFolder = async () => {
-      const p = await invoke('pick_folder');
+      const p = await pickFolderNative();
       return typeof p === 'string' && p ? p : null;
     };
     if (machine.local) {
@@ -955,7 +968,7 @@ async function boot() {
   /** The folder dialog of the machine this window shows: native on This PC, remote otherwise. */
   async function pickFolder() {
     if (machine.local) {
-      const p = await invoke('pick_folder');
+      const p = await pickFolderNative();
       return typeof p === 'string' && p ? p : null;
     }
     return pickRemoteFolder({ conn, quickPick: (items, o) => wb.quickPick(items, o), notify: (m, o) => wb.notify(m, o) });
@@ -976,7 +989,7 @@ async function boot() {
   }
   /** Open Folder on This Mac / This PC… (from any window): the native dialog, then switch to it. */
   async function openLocalFolder() {
-    const p = await invoke('pick_folder');
+    const p = await pickFolderNative();
     if (typeof p !== 'string' || !p) return;
     const opened = await invoke('folder_open', { path: p });
     if (!opened || typeof opened.ws !== 'string') throw new Error('This computer did not open that folder.');
@@ -1360,7 +1373,7 @@ async function boot() {
   let followNotice = null;  // the [Follow] [Stay] notification of a follow that could not back up
   const deviceOf = (by) => (by && typeof by.device === 'string' && by.device.trim() ? by.device.trim().slice(0, 64) : 'Another device');
   /** This device is being used: input in the last 3 s, or a dialog, quick pick, menu or pairing open. */
-  const usedNow = () => Date.now() - lastInputAt < FOLLOW_IDLE_MS || !!document.querySelector(FOLLOW_BUSY_SELECTOR);
+  const usedNow = () => Date.now() - lastInputAt < FOLLOW_IDLE_MS || nativeDialogs > 0 || !!document.querySelector(FOLLOW_BUSY_SELECTOR);
 
   /** A Focus {ws, rev, at, by} (event or workspace.focused): follow it when it is another device's and new. */
   function takeFocus(f) {
@@ -1463,8 +1476,10 @@ async function boot() {
   /** Publish (once), then ask what this window missed. */
   const syncFocus = () => publishFocus().then(() => pullFocus());
   conn.on('workspace.focus', (f) => takeFocus(f));
-  conn.on('ready', () => { syncFocus(); });
+  // wsFocus comes with the file services (PROTOCOL §10.6): a reconnect (the engine restarted) may
+  // carry it only with a later features.changed, so each auth result resets what was seen.
   let hadFocusFeature = canMirror();
+  conn.on('ready', () => { hadFocusFeature = canMirror(); syncFocus(); });
   conn.on('features.changed', () => {
     const has = canMirror();
     if (has && !hadFocusFeature) syncFocus();
