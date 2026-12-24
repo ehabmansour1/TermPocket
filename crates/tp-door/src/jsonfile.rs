@@ -1,7 +1,9 @@
 //! Order-preserving JSON for the engine's files (m67 §3.5, D12): read (a UTF-8 BOM stripped, key
 //! order kept, a repeated key keeps its first place and its last value, as `JSON.parse`), write in
 //! `JSON.stringify(v, null, 2) + "\n"` form, and replace a file atomically the way config.js does
-//! (`<file>.<pid>.tmp`, 0600 on unix, rename retried on a locked target).
+//! (`<file>.<pid>.tmp`, 0600 on unix, rename retried on a locked target). Also: compact
+//! `JSON.stringify(v)` of a `serde_json::Value` in the key order JavaScript built it in
+//! ([`Shape`]; `/status` and the self-test result).
 
 use std::fmt;
 use std::io::Write;
@@ -259,6 +261,100 @@ fn write_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
+/// The key order of a JSON value as JavaScript built it, for [`to_compact`]: serde_json's `Value`
+/// sorts object keys (no `preserve_order`, m67 §3.5), `JSON.stringify` keeps insertion order.
+pub(crate) enum Shape {
+    /// No order of its own (an object inside keeps the value's order).
+    Any,
+    /// An object: these keys first, in this order; their values have no order of their own.
+    Keys(&'static [&'static str]),
+    /// An object: these keys first, in this order, each value with its own shape.
+    Obj(&'static [(&'static str, Shape)]),
+    /// An array whose items all have this shape.
+    Arr(&'static Shape),
+}
+
+impl Shape {
+    /// `key` is one this shape puts first.
+    fn names(&self, key: &str) -> bool {
+        match *self {
+            Shape::Keys(keys) => keys.contains(&key),
+            Shape::Obj(fields) => fields.iter().any(|(name, _)| *name == key),
+            Shape::Any | Shape::Arr(_) => false,
+        }
+    }
+}
+
+/// `JSON.stringify(v)` (compact) with the objects' keys in `shape`'s order: the keys it names
+/// first, in its order (one the value lacks is skipped), then every other key in the value's own
+/// order, so nothing is dropped. Numbers and strings are written as in [`to_text`].
+pub(crate) fn to_compact(v: &Value, shape: &Shape) -> String {
+    let mut out = String::new();
+    write_compact(&mut out, v, shape);
+    out
+}
+
+fn write_compact(out: &mut String, v: &Value, shape: &Shape) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&number_text(n)),
+        Value::String(s) => write_string(out, s),
+        Value::Array(items) => {
+            let item_shape = match *shape {
+                Shape::Arr(item) => item,
+                _ => &Shape::Any,
+            };
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_compact(out, item, item_shape);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut count = 0;
+            out.push('{');
+            match *shape {
+                Shape::Keys(keys) => {
+                    for key in keys {
+                        if let Some(item) = map.get(*key) {
+                            write_member(out, &mut count, key, item, &Shape::Any);
+                        }
+                    }
+                }
+                Shape::Obj(fields) => {
+                    for (key, key_shape) in fields {
+                        if let Some(item) = map.get(*key) {
+                            write_member(out, &mut count, key, item, key_shape);
+                        }
+                    }
+                }
+                Shape::Any | Shape::Arr(_) => {}
+            }
+            for (key, item) in map {
+                if !shape.names(key) {
+                    write_member(out, &mut count, key, item, &Shape::Any);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// One `"key":value` of an object, after a comma unless it is the first.
+fn write_member(out: &mut String, count: &mut usize, key: &str, v: &Value, shape: &Shape) {
+    if *count > 0 {
+        out.push(',');
+    }
+    *count += 1;
+    write_string(out, key);
+    out.push(':');
+    write_compact(out, v, shape);
+}
+
 /// A number as JavaScript prints it (`String(n)`): integers without `.0`, `1e+21`, `1e-7`.
 pub(crate) fn number_text(n: &Number) -> String {
     const SAFE: u64 = 1 << 53;
@@ -377,6 +473,7 @@ fn retryable(e: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn temp(name: &str) -> PathBuf {
         let pid = std::process::id();
@@ -441,6 +538,59 @@ mod tests {
         let back = to_value(&v);
         assert_eq!(back["a"], 2);
         assert_eq!(from_value(&back).get("z"), v.get("z"));
+    }
+
+    #[test]
+    fn compact_follows_the_shape() {
+        const ROW: Shape = Shape::Keys(&["z", "a"]);
+        const SHAPE: Shape = Shape::Obj(&[
+            ("b", Shape::Any),
+            ("rows", Shape::Arr(&ROW)),
+            ("inner", Shape::Keys(&["y", "x"])),
+            ("absent", Shape::Any),
+            ("a", Shape::Any),
+        ]);
+        let v = json!({"a": 1, "extra2": true, "extra1": null, "b": "two",
+            "inner": {"x": 1, "y": 2, "w": 0},
+            "rows": [{"a": 1, "z": 2, "m": {"q": 1, "p": 2}}, {"a": [], "z": {}}]});
+        // The named keys first (one the value lacks is skipped), then the others in the value's
+        // order; nested objects and an array's items by their own shapes.
+        let want = concat!(
+            r#"{"b":"two","rows":[{"z":2,"a":1,"m":{"p":2,"q":1}},{"z":{},"a":[]}],"#,
+            r#""inner":{"y":2,"x":1,"w":0},"a":1,"extra1":null,"extra2":true}"#
+        );
+        assert_eq!(to_compact(&v, &SHAPE), want);
+        // No shape, or one that does not fit the value: serde_json's own (sorted) order.
+        assert_eq!(to_compact(&v, &Shape::Any), v.to_string());
+        assert_eq!(to_compact(&v, &Shape::Arr(&ROW)), v.to_string());
+        let list = json!([{"b": 1, "z": 2, "a": 3}, {}, []]);
+        let rows = to_compact(&list, &Shape::Arr(&ROW));
+        assert_eq!(rows, r#"[{"z":2,"a":3,"b":1},{},[]]"#);
+        assert_eq!(to_compact(&list, &SHAPE), list.to_string());
+        assert_eq!(to_compact(&json!({}), &SHAPE), "{}");
+    }
+
+    #[test]
+    fn compact_numbers_and_strings_as_json_stringify() {
+        let floats = [1.5, 2.0, 0.0, -0.0, 1e21, 0.1 + 0.2, 1e-7, -2.5e30];
+        let v = Value::Array(floats.into_iter().map(Value::from).collect());
+        assert_eq!(
+            to_compact(&v, &Shape::Any),
+            "[1.5,2,0,0,1e+21,0.30000000000000004,1e-7,-2.5e+30]"
+        );
+        let ints = json!([0, -3, 42, 9_007_199_254_740_993_u64]);
+        let text = to_compact(&ints, &Shape::Any);
+        assert_eq!(text, "[0,-3,42,9007199254740992]");
+        let s = "q\"\\\u{1}\u{1f}\u{8}\u{c}\t\r\n/\u{7f}\u{e9}\u{2028}\u{1f600}";
+        let want = concat!(
+            r#""q\"\\\u0001\u001f\b\f\t\r\n/"#,
+            "\u{7f}\u{e9}\u{2028}\u{1f600}\""
+        );
+        assert_eq!(to_compact(&json!(s), &Shape::Any), want);
+        let odd = json!({"k\"\u{1}": null, "t": [true, false], "e": {}});
+        let want = r#"{"e":{},"k\"\u0001":null,"t":[true,false]}"#;
+        assert_eq!(to_compact(&odd, &Shape::Any), want);
+        assert_eq!(to_compact(&Value::Null, &Shape::Any), "null");
     }
 
     #[test]

@@ -679,6 +679,7 @@ async function phoneTests(token) {
     return `${r.os} ${r.release}, ${r.cpuCount} CPUs, load ${r.cpuLoad}%, ${r.monitors.length} monitor(s)`;
   });
   await step('proc.list sort/limit', async () => {
+    if (!isWin) throw new SkipError('Windows only (the process list comes from the windows helper, D14)');
     const r = await phone.request('proc.list', { sort: 'mem', limit: 10 });
     assert(Array.isArray(r) && r.length > 0 && r.length <= 10, `length ${r.length}`);
     for (const p of r) assert(Number.isInteger(p.pid) && typeof p.name === 'string' && typeof p.memMB === 'number' && 'cpuSec' in p && typeof p.title === 'string', JSON.stringify(p));
@@ -810,7 +811,10 @@ async function phoneTests(token) {
     const rz = phone.waitEvent('pty.changed', (p) => p.sessions.some((x) => x.id === s.id && x.cols === 90 && x.rows === 25));
     assert((await phone.request('pty.resize', { id: s.id, cols: 90, rows: 25 })) === true, 'resize');
     await rz;
+    // pty.list answers from the engine's cache, fed by pty.changed (D22; the services coalesce it for 50 ms).
+    const named = phone.waitEvent('pty.changed', (p) => p.sessions.some((x) => x.id === s.id && x.title === 'e2e renamed'));
     assert((await phone.request('pty.rename', { id: s.id, title: 'e2e renamed' })) === true, 'rename');
+    await named;
     const list = await phone.request('pty.list');
     const me = list.find((x) => x.id === s.id);
     assert(me && me.title === 'e2e renamed' && me.cols === 90, JSON.stringify(me));

@@ -517,7 +517,8 @@ async fn handle_monitor(
             return send_text(head, 403, text, TEXT, &[]);
         }
         let result = front.monitor.selftest().await;
-        return send_text(head, 200, &result.to_string(), JSON, &[]);
+        let body = monitor::selftest_body(&result);
+        return send_text(head, 200, &body, JSON, &[]);
     }
     if !get {
         return not_allowed(head, "GET, HEAD");

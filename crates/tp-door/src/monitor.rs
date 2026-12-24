@@ -9,6 +9,7 @@ use tokio::sync::watch;
 
 use crate::config::RuntimeConfig;
 use crate::devices::Devices;
+use crate::jsonfile::{self, Shape};
 use crate::log::Log;
 use crate::pairing::Pairing;
 use crate::selftest::{self, Markers, SELFTEST_BUDGET_MS};
@@ -174,6 +175,112 @@ fn pty_host_block(ph: Option<&Value>) -> Value {
     })
 }
 
+// ---- key order ----
+//
+// serde_json's `Value` sorts object keys (no `preserve_order`, m67 §3.5), where Node's
+// `JSON.stringify` keeps the order the object was built in (84-monitor compares `Object.keys`).
+// `/status` and the self-test result are written through `jsonfile::to_compact` in Node's order.
+
+/// `/status` (server.js `buildStatus`, :853-876).
+const STATUS: Shape = Shape::Obj(&[
+    ("ok", Shape::Any),
+    ("version", Shape::Any),
+    ("pid", Shape::Any),
+    ("startedAt", Shape::Any),
+    ("uptimeSec", Shape::Any),
+    ("now", Shape::Any),
+    ("listen", Shape::Keys(&["host", "port"])),
+    ("publicUrl", Shape::Any),
+    ("relay", RELAY),
+    ("phones", Shape::Arr(&PHONE)),
+    ("vscode", Shape::Arr(&VSCODE_WINDOW)),
+    ("terminals", Shape::Arr(&TERMINAL)),
+    ("screen", Shape::Keys(&["streams"])),
+    ("helper", HELPER),
+    ("ptyHost", PTY_HOST),
+    ("security", SECURITY),
+    ("devices", DEVICES),
+    ("log", Shape::Arr(&LOG_ENTRY)),
+]);
+
+/// server.js:819-827.
+const RELAY: Shape = Shape::Keys(&[
+    "configured",
+    "url",
+    "connected",
+    "since",
+    "sessions",
+    "lastError",
+    "reconnects",
+]);
+
+/// server.js `describePhone` (:791-801).
+const PHONE: Shape = Shape::Keys(&[
+    "id",
+    "ip",
+    "client",
+    "device",
+    "deviceId",
+    "via",
+    "connectedAt",
+    "attached",
+    "streaming",
+]);
+
+/// vscodeHub.js `monitorStatus` (:252-257).
+const VSCODE_WINDOW: Shape = Shape::Keys(&["windowId", "name", "folders", "connectedAt"]);
+
+/// ptyFacade.js `monitorStatus` (:714-722).
+const TERMINAL: Shape = Shape::Keys(&[
+    "id",
+    "title",
+    "pid",
+    "exited",
+    "dormant",
+    "mirror",
+    "attachedClients",
+]);
+
+/// server.js:832-837.
+const HELPER: Shape = Shape::Keys(&["running", "pid", "restarts", "lastError"]);
+
+/// server.js:840-850.
+const PTY_HOST: Shape = Shape::Keys(&[
+    "mode",
+    "running",
+    "pid",
+    "sessions",
+    "live",
+    "dormant",
+    "startedAt",
+    "version",
+    "lastError",
+]);
+
+/// server.js:869-873; `lastAuthFailure` as :1034 records it.
+const SECURITY: Shape = Shape::Obj(&[
+    ("authFailures", Shape::Any),
+    ("rateLimitedIps", Shape::Any),
+    ("lastAuthFailure", Shape::Keys(&["ip", "at"])),
+]);
+
+/// server.js:874.
+const DEVICES: Shape = Shape::Keys(&["count", "legacyEnabled", "pending"]);
+
+/// monitor.js `createLogRing` (:105, :119).
+const LOG_ENTRY: Shape = Shape::Keys(&["at", "level", "scope", "msg"]);
+
+/// The self-test result (monitor.js `runSelftest`, :329).
+const SELFTEST: Shape = Shape::Obj(&[("ok", Shape::Any), ("steps", Shape::Arr(&STEP))]);
+
+/// A self-test step (monitor.js `timedStep`, :181; the skipped public step, :326).
+const STEP: Shape = Shape::Keys(&["name", "ok", "ms", "detail"]);
+
+/// The `POST /status/selftest` body: `JSON.stringify` of the result, keys in monitor.js's order.
+pub(crate) fn selftest_body(result: &Value) -> String {
+    jsonfile::to_compact(result, &SELFTEST)
+}
+
 impl Monitor {
     pub(crate) fn new(
         cfg: Arc<RuntimeConfig>,
@@ -263,13 +370,15 @@ impl Monitor {
         })
     }
 
-    /// The `/status` body: every known secret scrubbed from the final text (literals only).
+    /// The `/status` body (`JSON.stringify` of the snapshot, keys in Node's order): every known
+    /// secret scrubbed from the final text (literals only).
     pub(crate) fn status_json(&self) -> String {
-        self.log.redact_literals(&self.build().to_string())
+        let text = jsonfile::to_compact(&self.build(), &STATUS);
+        self.log.redact_literals(&text)
     }
 
     /// `POST /status/selftest`: one run at a time; concurrent callers share it. The result is
-    /// redacted (literals only).
+    /// redacted (literals only; written with [`selftest_body`]).
     pub(crate) async fn selftest(&self) -> Value {
         let (mut rx, start) = {
             let mut slot = lock(&self.running);
@@ -339,7 +448,9 @@ impl Monitor {
                 me.log
                     .warn(&format!("self-test failed: {}", failed.join("; ")));
             }
-            let text = me.log.redact_literals(&result.to_string());
+            // Redacted in the text the client gets (`selftest_body` writes the value read back
+            // here as the same text).
+            let text = me.log.redact_literals(&selftest_body(&result));
             let redacted = serde_json::from_str(&text).unwrap_or(result);
             *lock(&me.running) = None;
             let _ = tx.send(Some(redacted));
@@ -350,6 +461,166 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Clock, ServeKnobs};
+    use crate::jsonfile::OValue;
+    use crate::routes::Routes;
+
+    /// A literal secret that `/status` must scrub.
+    const SECRET: &str = "sekrit-device-name-0123";
+
+    /// The rest of a door as `/status` reads it (objects in serde_json's sorted key order).
+    struct Fake;
+
+    impl StatusSources for Fake {
+        fn listen(&self) -> (String, u16) {
+            ("127.0.0.1".to_string(), 8765)
+        }
+
+        fn relay(&self) -> (bool, Option<Value>) {
+            let status = json!({"url": "wss://pc.example.com", "connected": true});
+            (true, Some(status))
+        }
+
+        fn phones(&self) -> Vec<Value> {
+            let row = json!({"id": 1, "ip": "127.0.0.1", "client": "app", "device": SECRET,
+                "deviceId": "d_1", "via": "direct", "connectedAt": 1, "attached": ["t1"],
+                "streaming": false});
+            vec![row]
+        }
+
+        fn vscode(&self) -> Value {
+            json!([{"windowId": "w1", "name": "a", "folders": ["C:/a"], "connectedAt": 1}])
+        }
+
+        fn terminals(&self) -> Value {
+            json!([{"id": "t1", "title": "pwsh", "pid": 7, "exited": false, "dormant": false,
+                "mirror": false, "attachedClients": 1}])
+        }
+
+        fn screen(&self) -> Value {
+            json!({"streams": 1})
+        }
+
+        fn helper(&self) -> Option<Value> {
+            Some(json!({"running": true, "pid": 42, "restarts": 0}))
+        }
+
+        fn pty_host(&self) -> Option<Value> {
+            Some(json!({"mode": "ptyd", "running": true, "pid": 7, "sessions": 1}))
+        }
+
+        fn security(&self) -> Value {
+            json!({"authFailures": 1, "rateLimitedIps": 1,
+                "lastAuthFailure": {"ip": "198.51.100.84", "at": 1}})
+        }
+
+        fn has_system(&self) -> bool {
+            true
+        }
+    }
+
+    fn fixture() -> Arc<Monitor> {
+        let log = Log::with_debug(Arc::new(|_l: &str| {}), false);
+        let clock = Clock::default();
+        let cfg = Arc::new(RuntimeConfig {
+            config_dir: std::env::temp_dir(),
+            config_path: std::env::temp_dir().join("config.json"),
+            data_dir: std::env::temp_dir(),
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: "t".repeat(43),
+            machine_id: String::new(),
+            allowed_hosts: Vec::new(),
+            user_public_url: None,
+            version: "1.0.0".to_string(),
+            hostname: "DEV-PC".to_string(),
+            user: "you".to_string(),
+            platform: "win32",
+            knobs: ServeKnobs::default(),
+            routes: Arc::new(Routes::new(None, "127.0.0.1", 8765)),
+            on_line: Arc::new(|_l: &str| {}),
+            clock: clock.clone(),
+        });
+        let devices = Devices::new(None, log.clone(), clock);
+        let pairing = Pairing::new(Arc::clone(&cfg), Arc::clone(&devices), log.clone());
+        Monitor::new(cfg, log, devices, pairing, 4242, None)
+    }
+
+    /// The keys of an object (or of an array's first item), in order, space-separated.
+    fn keys_of(v: Option<&OValue>) -> String {
+        match v {
+            Some(OValue::Obj(fields)) => {
+                let keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+                keys.join(" ")
+            }
+            Some(OValue::Arr(items)) => keys_of(items.first()),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn status_in_node_key_order() {
+        let m = fixture();
+        m.log.info("started");
+        m.log.add_secret(SECRET);
+        let src: Arc<dyn StatusSources> = Arc::new(Fake);
+        m.set_sources(Some(src));
+        // Nothing lost or changed on the way: the text reads back as the value.
+        let v = m.build();
+        let text = jsonfile::to_compact(&v, &STATUS);
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), v);
+        // The body is still redacted (its final text).
+        let body = m.status_json();
+        assert!(body.contains("[redacted]") && !body.contains(SECRET));
+        let st = jsonfile::parse(&body).unwrap();
+        let keys = |k: &str| keys_of(st.get(k));
+        let top = concat!(
+            "ok version pid startedAt uptimeSec now listen publicUrl relay phones vscode ",
+            "terminals screen helper ptyHost security devices log"
+        );
+        assert_eq!(keys_of(Some(&st)), top);
+        assert_eq!(keys("listen"), "host port");
+        assert_eq!(
+            keys("relay"),
+            "configured url connected since sessions lastError reconnects"
+        );
+        assert_eq!(
+            keys("phones"),
+            "id ip client device deviceId via connectedAt attached streaming"
+        );
+        assert_eq!(keys("vscode"), "windowId name folders connectedAt");
+        assert_eq!(
+            keys("terminals"),
+            "id title pid exited dormant mirror attachedClients"
+        );
+        assert_eq!(keys("screen"), "streams");
+        assert_eq!(keys("helper"), "running pid restarts lastError");
+        assert_eq!(
+            keys("ptyHost"),
+            "mode running pid sessions live dormant startedAt version lastError"
+        );
+        assert_eq!(
+            keys("security"),
+            "authFailures rateLimitedIps lastAuthFailure"
+        );
+        let security = st.get("security").unwrap();
+        assert_eq!(keys_of(security.get("lastAuthFailure")), "ip at");
+        assert_eq!(keys("devices"), "count legacyEnabled pending");
+        assert_eq!(keys("log"), "at level scope msg");
+    }
+
+    #[test]
+    fn selftest_result_in_node_key_order() {
+        let result = json!({"steps": [{"detail": "x", "ms": 3, "name": "a", "ok": true}],
+            "ok": true});
+        let want = r#"{"ok":true,"steps":[{"name":"a","ok":true,"ms":3,"detail":"x"}]}"#;
+        assert_eq!(selftest_body(&result), want);
+        // Read back after redaction, the value is written as the same text.
+        let back: Value = serde_json::from_str(want).unwrap();
+        assert_eq!(selftest_body(&back), want);
+        let empty = json!({"ok": false, "steps": []});
+        assert_eq!(selftest_body(&empty), r#"{"ok":false,"steps":[]}"#);
+    }
 
     #[test]
     fn assets_and_blocks() {

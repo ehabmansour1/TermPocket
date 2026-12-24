@@ -1,9 +1,9 @@
 //! Our own WebSocket server side (RFC 6455; m67 D8, §6.5), with the rules Node's `ws` 8 applies
 //! to the engine's sockets: the handshake checks and their refusals, masks required (1002), RSV
 //! and opcode rules (1002), UTF-8 text and close reasons (1007), 16 MiB per message (1009),
-//! close codes, the echo of a peer's close, a 30 s close timeout, permessage-deflate on `/ws`
-//! (wsdeflate.rs) and the 25 s liveness ping (a socket that did not answer the last one is
-//! terminated).
+//! close codes, the echo of a peer's close, a 30 s close timeout, the drain of what a peer still
+//! sends after a protocol failure, permessage-deflate on `/ws` (wsdeflate.rs) and the 25 s
+//! liveness ping (a socket that did not answer the last one is terminated).
 //!
 //! A socket is a [`WsTransport`]: an [`OutQueue`] (sends, close, terminate, buffered amount) and
 //! a stream of [`Inbound`] messages that always ends with exactly one `Closed`. conn.rs runs the
@@ -17,8 +17,9 @@ use std::time::Duration;
 use bytes::{Buf, Bytes, BytesMut};
 use futures_util::StreamExt;
 use http::{HeaderMap, Method};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::codec::{Decoder, FramedRead};
 
@@ -28,8 +29,11 @@ use crate::wsdeflate::{self, Deflater, InflateError, Inflater, Params};
 pub(crate) const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 /// The liveness ping period (server.js HEARTBEAT_MS).
 pub(crate) const PING_EVERY: Duration = Duration::from_secs(25);
-/// How long a close we sent waits for the peer's (ws `closeTimeout`).
+/// How long a close we sent waits for the peer's, and how long a socket that failed keeps
+/// draining (ws `closeTimeout`).
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The buffer a socket that failed reads (and drops) the rest of its input with.
+const DRAIN_CHUNK: usize = 16 * 1024;
 /// Inbound messages waiting for the connection's reader.
 const INBOUND_QUEUE: usize = 64;
 /// A close reason is at most 123 bytes (RFC 6455 §5.5).
@@ -61,7 +65,8 @@ pub(crate) enum Out {
     Pong(Bytes),
     /// The peer's close arrived: echo it unless we sent ours, then end the socket.
     PeerClose(Option<(u16, String)>),
-    /// A protocol failure: send a close with this code and end the socket.
+    /// A protocol failure: send a close with this code and end the socket's write side (its
+    /// read side drains, read_loop).
     Fail(u16),
     /// The peer ended its side without a close frame (ws `socketOnEnd`): write what is queued,
     /// then end the socket.
@@ -280,24 +285,34 @@ where
     let queue = end.queue.clone();
     let rx = end.rx;
     let ping = opts.ping;
-    tokio::spawn(async move {
+    let writing = tokio::spawn(async move {
         let mut kill = queue.kill_signal();
-        tokio::select! {
-            _ = writer.run(rx, ping) => {}
-            _ = killed(&mut kill) => {}
+        let clean = tokio::select! {
+            clean = writer.run(rx, ping) => clean,
+            _ = killed(&mut kill) => false,
+        };
+        // A clean end wrote our last frame and shut the write side down, and the read side may
+        // still drain (a protocol failure, read_loop). Anything else destroys the socket.
+        if !clean {
+            queue.terminate();
         }
-        queue.terminate();
     });
-    tokio::spawn(read_loop(read, dec, end.queue, end.inbound));
+    tokio::spawn(read_loop(read, dec, end.queue, end.inbound, writing));
     transport
 }
 
-async fn read_loop<R>(io: R, dec: Receiver, queue: OutQueue, tx: mpsc::Sender<Inbound>)
-where
-    R: AsyncRead + Unpin,
-{
+/// Reads the socket's messages; after a protocol failure, drains its input (`Closed` first).
+/// The inbound stream ends (`None`) once the read side is done.
+async fn read_loop<R: AsyncRead + Unpin>(
+    io: R,
+    dec: Receiver,
+    queue: OutQueue,
+    tx: mpsc::Sender<Inbound>,
+    writing: JoinHandle<()>,
+) {
     let mut kill = queue.kill_signal();
     let mut frames = FramedRead::with_capacity(io, dec, 16 * 1024);
+    let mut drain_until = None;
     let (code, reason) = loop {
         let item = tokio::select! {
             biased;
@@ -317,9 +332,11 @@ where
                 queue.terminate();
                 break (1006, String::new());
             }
+            // ws `receiverOnError`: our close goes out, then the socket drains (below).
             Some(Err(ReadErr::Proto(code))) => {
                 queue.mark_closing();
                 queue.control(Out::Fail(code));
+                drain_until = Some(Instant::now() + CLOSE_TIMEOUT);
                 break (code, String::new());
             }
             Some(Ok(m)) => m,
@@ -353,6 +370,45 @@ where
     };
     queue.mark_closed();
     let _ = tx.send(Inbound::Closed(code, reason)).await;
+    if let Some(deadline) = drain_until {
+        drain(frames.into_inner(), &queue, &mut kill, writing, deadline).await;
+    }
+}
+
+/// ws `receiverOnError`: after a protocol failure nothing more is parsed, but the socket is still
+/// read and what arrives is dropped (its data listener removed, the socket resumed) until the peer
+/// ends its side, the socket fails or the close timeout passes. A socket closed with unread input
+/// is reset by the OS, and a peer still sending (a frame over 16 MiB) loses our close frame: it
+/// saw 1006, not 1009.
+async fn drain<R: AsyncRead + Unpin>(
+    mut io: R,
+    queue: &OutQueue,
+    kill: &mut watch::Receiver<bool>,
+    writing: JoinHandle<()>,
+    deadline: Instant,
+) {
+    let mut buf = vec![0u8; DRAIN_CHUNK];
+    let timer = tokio::time::sleep_until(deadline);
+    tokio::pin!(timer);
+    let ended = loop {
+        let read = tokio::select! {
+            biased;
+            _ = killed(kill) => return,
+            _ = &mut timer => break false,
+            r = io.read(&mut buf) => r,
+        };
+        match read {
+            Ok(0) => break true,
+            Ok(_) => {}
+            Err(_) => break false,
+        }
+    };
+    // The peer ended its side: what we queued (our close first) is still written, within the close
+    // timeout (ws `socketOnEnd` ends the socket after its writes; the close timer destroys it).
+    if ended && tokio::time::timeout_at(deadline, writing).await.is_ok() {
+        return;
+    }
+    queue.terminate();
 }
 
 /// A frame header, already checked.
@@ -664,7 +720,9 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         Ok(Flow::Go)
     }
 
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Out>, ping: bool) {
+    /// Writes until the socket ends: true when it ended cleanly (the last frame written, then the
+    /// write side shut down), false when the socket must be destroyed.
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Out>, ping: bool) -> bool {
         let mut ticker = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -674,17 +732,17 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
                 o = rx.recv() => o,
                 _ = ticker.tick(), if ping && !self.close_sent => {
                     if !self.queue.shared.alive.swap(false, Ordering::SeqCst) {
-                        return;
+                        return false;
                     }
                     if self.frame(9, false, &[]).await.is_err() || self.w.flush().await.is_err() {
-                        return;
+                        return false;
                     }
                     continue;
                 }
-                _ = tokio::time::sleep_until(until), if self.deadline.is_some() => return,
+                _ = tokio::time::sleep_until(until), if self.deadline.is_some() => return false,
             };
             let Some(mut out) = first else {
-                return;
+                return false;
             };
             loop {
                 match self.handle(out).await {
@@ -692,9 +750,9 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
                     Ok(Flow::Done) => {
                         let _ = self.w.flush().await;
                         let _ = self.w.shutdown().await;
-                        return;
+                        return true;
                     }
-                    Err(_) => return,
+                    Err(_) => return false,
                 }
                 match rx.try_recv() {
                     Ok(next) => out = next,
@@ -702,7 +760,7 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
                 }
             }
             if self.w.flush().await.is_err() {
-                return;
+                return false;
             }
         }
     }
@@ -844,7 +902,8 @@ pub(crate) fn accept_response(a: &Accept) -> http::response::Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, DuplexStream};
+    use tokio::io::DuplexStream;
+    use tokio::net::{TcpListener, TcpStream};
 
     fn rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -1015,6 +1074,72 @@ mod tests {
         });
     }
 
+    /// A frame over the limit (ws `receiverOnError`): our 1009 goes out and what the peer still
+    /// sends is read and dropped until it ends. Before, the socket was closed with that input
+    /// unread, the OS reset the connection and the peer lost our close frame (it saw 1006).
+    #[test]
+    fn a_failed_socket_drains_what_the_peer_still_sends() {
+        let limit = Duration::from_secs(10);
+        // Over TCP, where a close with unread input is a reset: the peer announces a text frame of
+        // MAX_PAYLOAD + 1 bytes and sends 4 MiB of it, then ends its side.
+        rt().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = TcpStream::connect(addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let opts = Opts {
+                deflate: None,
+                ping: false,
+                max: MAX_PAYLOAD,
+            };
+            let mut t = serve(server, opts);
+            let (mut rd, mut wr) = client.into_split();
+            let mut head = vec![0x81, 0x80 | 127];
+            head.extend_from_slice(&(MAX_PAYLOAD as u64 + 1).to_be_bytes());
+            head.extend_from_slice(&MASK);
+            let sending = tokio::spawn(async move {
+                wr.write_all(&head).await?;
+                let chunk = vec![b'x'; 64 * 1024];
+                for _ in 0..64 {
+                    wr.write_all(&chunk).await?;
+                }
+                wr.shutdown().await
+            });
+            let mut got = Vec::new();
+            let read = tokio::time::timeout(limit, rd.read_to_end(&mut got)).await;
+            assert!(read.expect("our side ends").is_ok(), "no reset");
+            assert_eq!(got, [0x88, 0x02, 0x03, 0xf1], "our close frame, 1009");
+            let closed = Some(Inbound::Closed(1009, String::new()));
+            assert_eq!(t.inbound.recv().await, closed);
+            let sent = tokio::time::timeout(limit, sending).await;
+            let sent = sent.expect("the peer sent it all").unwrap();
+            assert!(sent.is_ok(), "every byte was taken, no reset");
+            // The peer ended its side: the socket is gone, well before the close timeout.
+            let gone = tokio::time::timeout(limit, t.inbound.recv()).await;
+            assert_eq!(gone.expect("the socket ends"), None);
+        });
+        // More than the pipe holds is drained too; terminate() during the drain destroys the
+        // socket at once.
+        rt().block_on(async {
+            let (mut t, mut c) = start(None, 10);
+            c.write_all(&cframe(0x81, b"12345678901")).await.unwrap();
+            let fail = (0x88, 1009u16.to_be_bytes().to_vec());
+            assert_eq!(sframe(&mut c).await, fail);
+            let closed = Some(Inbound::Closed(1009, String::new()));
+            assert_eq!(t.inbound.recv().await, closed);
+            let more = vec![0u8; 2 << 20];
+            let wrote = tokio::time::timeout(limit, c.write_all(&more)).await;
+            assert!(wrote.expect("drained").is_ok());
+            t.out.terminate();
+            let gone = tokio::time::timeout(limit, t.inbound.recv()).await;
+            assert_eq!(gone.expect("the socket ends"), None);
+            assert!(c.write_all(b"late").await.is_err(), "the socket is gone");
+            let mut rest = Vec::new();
+            assert!(c.read_to_end(&mut rest).await.is_ok());
+            assert!(rest.is_empty());
+        });
+    }
+
     /// Many compressed messages each way with context takeover (Autobahn 12.1.x): every one
     /// round-trips and nothing waits in the queue once it was written.
     #[test]
@@ -1034,7 +1159,11 @@ mod tests {
                 assert_eq!(got, text);
                 // The inflate buffer grows by doubling from its first guess, never past that.
                 let room = got.capacity();
-                assert!(room <= 2 * got.len() + 1024, "message {i}: {room} for {}", got.len());
+                assert!(
+                    room <= 2 * got.len() + 1024,
+                    "message {i}: {room} for {}",
+                    got.len()
+                );
                 assert!(t.out.text(Bytes::from(got)));
                 let (b0, p) = sframe(&mut c).await;
                 assert_eq!(b0, 0xc1);

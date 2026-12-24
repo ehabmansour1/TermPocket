@@ -1085,8 +1085,10 @@ impl StatusSources for Sources {
         list.iter()
             .filter(|c| !c.selftest)
             .map(|c| {
+                // server.js describePhone: `id` is the client's number (`client.num`), not `c<n>`.
+                let num = c.id.trim_start_matches('c').parse::<u64>().ok();
                 json!({
-                    "id": c.id, "ip": c.remote, "client": c.client_name, "device": c.device,
+                    "id": num, "ip": c.remote, "client": c.client_name, "device": c.device,
                     "deviceId": c.device_id, "via": c.via, "connectedAt": c.connected_at,
                     "attached": s.pty.describe_client(&c.id),
                     "streaming": streaming.contains(&c.id),
