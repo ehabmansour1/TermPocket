@@ -126,7 +126,7 @@ export function createCodeTab(panel, app) {
   // A follow waiting for its view: {ws} (null ws: {removed} was removed), or undefined.
   let wbFollow;
   let wbFollowTimer = 0;
-  let wbFollowAsking = false; // [Switch] [Stay] is shown
+  let followAsk = null;       // the follow being asked about (backup, then [Switch] [Stay]): {w, target, close}
   let classicFollow;
   let classicFollowTimer = 0;
   let migrationNote = false;  // the one-time notice of migrateMode, not shown yet
@@ -270,7 +270,12 @@ export function createCodeTab(panel, app) {
     if (!wantWorkspaceSource()) {
       const source = (host) => {
         const s = vscodeMod.createVscodeSource(host);
-        s.switchWindow = () => chooseWbPlace().catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
+        // A PC without folders keeps the source's own switcher: the window changes in place (no
+        // rebuild, and no 'vscode' choice written for the other PCs of this device).
+        const own = s.switchWindow;
+        s.switchWindow = () => Promise.resolve()
+          .then(() => (hasFolders() || typeof own !== 'function' ? chooseWbPlace() : own()))
+          .catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
         return s;
       };
       return { kind: 'vscode', ws: null, opts: { source } };
@@ -472,7 +477,11 @@ export function createCodeTab(panel, app) {
     lsSet(SOURCE_PREF, null);
     if (hasFocus()) {
       await withTimeout(refreshFocus(), 5000).catch(() => null);
-      if (focusWs) lsSet(wsPrefKey(), focusWs);
+      if (focusWs) {
+        lsSet(wsPrefKey(), focusWs);
+        classicFollow = { ws: focusWs }; // the classic view (phone layout) of this device too
+        runClassicFollow();
+      }
     }
     wbFollow = undefined;
     await rebuildWb();
@@ -786,6 +795,7 @@ export function createCodeTab(panel, app) {
     focusEvent = null;
     wbFollow = undefined;
     classicFollow = undefined;
+    endFollowAsk();
     if (!hasFocus() || !conn.online || !validWs(ws)) return;
     conn.request('workspace.focus', { ws, origin: originId() }, { timeout: 15000 }).then((f) => {
       const rev = f && typeof f === 'object' ? Number(f.rev) || 0 : 0;
@@ -811,22 +821,28 @@ export function createCodeTab(panel, app) {
     const t = wbFollow;
     if (t === undefined) return false;
     if (!mirrorOn()) { wbFollow = undefined; return false; }
-    if (!wb) {
-      // Not built yet (or being built): the build takes the stored folder.
+    if (!wb || wbKind !== 'workspace') {
+      // Not built yet (or being built), or on the VS Code source for a moment (the mode changed and
+      // its rebuild comes): the next build of the folders takes the stored folder.
       if (t.ws || lsGet(wsPrefKey()) === t.removed) {
         lsSet(wsPrefKey(), t.ws);
-        if (wbLoading) wbPrefMoved = true;
+        if (!wb && wbLoading) wbPrefMoved = true;
       }
       wbFollow = undefined;
       return false;
     }
-    if (wbKind !== 'workspace') { wbFollow = undefined; return false; }
     if (t.ws ? t.ws === wbWs : t.removed !== wbWs) {
       if (t.ws) lsSet(wsPrefKey(), t.ws);
       wbFollow = undefined;
+      endFollowAsk(); // nothing to ask any more
       return false;
     }
-    if (!visible || !wbActive() || !conn.online || wbFollowAsking) return false;
+    if (followAsk) {
+      // Still asked about this folder (its backup, then [Switch] [Stay]): the answer decides.
+      if (followAsk.w === wb && followAsk.target.ws === t.ws && followAsk.target.removed === t.removed) return false;
+      endFollowAsk(); // another folder since, or another workbench: asked again
+    }
+    if (!visible || !wbActive() || !conn.online) return false;
     if (wbBusy()) { wbFollowTimer = setTimeout(runWbFollow, 1000); return false; }
     if (dirtyCount(wb)) { followDirty(); return false; }
     switchFollow(t.ws);
@@ -844,33 +860,49 @@ export function createCodeTab(panel, app) {
   /** A follow with unsaved editors: backed up on the PC (hot exit) and switched, else [Switch] [Stay]. */
   async function followDirty() {
     const w = wb;
-    wbFollowAsking = true;
+    const target = wbFollow;
+    const ask = { w, target, close: () => {} };
+    followAsk = ask;
     let ok = false;
     try { ok = w.can('buffers') && (await w.editors.backupAll({ timeoutMs: 2500 })) === true; } catch { ok = false; }
-    if (w !== wb || wbFollow === undefined) { wbFollowAsking = false; return; }
-    if (ok) { wbFollowAsking = false; switchFollow(wbFollow.ws); return; }
-    const target = wbFollow;
+    if (followAsk !== ask) return; // another folder (or a choice here) since: that one decides
+    if (w !== wb || wbFollow === undefined) { followAsk = null; return; }
+    if (ok) {
+      followAsk = null;
+      // Backed up. The user may have started working again meanwhile: then it waits until idle.
+      if (wbBusy()) wbFollowTimer = setTimeout(runWbFollow, 1000);
+      else switchFollow(wbFollow.ws);
+      return;
+    }
     const name = target.ws ? await folderLabel(target.ws) : '';
-    if (w !== wb || wbFollow === undefined) { wbFollowAsking = false; return; } // chosen here meanwhile
-    let answered = false;
+    if (followAsk !== ask) return;
+    if (w !== wb || wbFollow === undefined) { followAsk = null; return; } // chosen here meanwhile
     let timer = 0;
+    let note = null;
     const answer = (go) => {
-      if (answered) return;
-      answered = true;
+      if (followAsk !== ask) return; // superseded (another question, or none any more)
+      followAsk = null;
       clearTimeout(timer);
-      wbFollowAsking = false;
       const t = wbFollow;
       wbFollow = undefined;
       if (go && t !== undefined && w === wb) switchFollow(t.ws);
     };
     const who = focusBy || 'Another device';
     const lost = 'Your unsaved changes here could not be backed up on the PC: switching loses them.';
-    const note = w.notify(target.ws ? `${who} opened ${name}. ${lost}` : `${who} removed this folder. ${lost}`, {
+    note = w.notify(target.ws ? `${who} opened ${name}. ${lost}` : `${who} removed this folder. ${lost}`, {
       severity: 'warning', timeout: 60000,
       actions: [{ label: 'Switch', run: () => answer(true) }, { label: 'Stay', run: () => answer(false) }],
     });
-    // Dismissed without an answer: stay.
+    ask.close = () => { clearTimeout(timer); try { if (note) note.close(); } catch { /* gone */ } };
+    // Dismissed without an answer: stay (a later folder change asks again).
     timer = setTimeout(() => { try { note.close(); } catch { /* gone */ } answer(false); }, 61000);
+  }
+
+  /** The question about a follow is over (superseded, or nothing to ask any more): its notice goes. */
+  function endFollowAsk() {
+    const a = followAsk;
+    followAsk = null;
+    if (a) a.close();
   }
 
   /** The name of folder `ws` for a notice (workspace.recent). */
