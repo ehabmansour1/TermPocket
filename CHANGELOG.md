@@ -8,6 +8,13 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 
 ### Added
 
+- **Work continues when the PC is off (step 2: the website uses the Mac).** The website lists every computer the
+  browser is paired with (Menu › Computers: online/offline, switch, *Add a computer…* without leaving the current
+  one). When the PC is off it no longer retries every few seconds: it checks the relay's `/healthz` and reconnects
+  when the PC is back, and offers *Use <Mac>*. In the Code tab, when the PC has been offline for 30 s and another
+  computer keeps a copy of the open folder, the website opens that copy there (asks about unsaved edits first, never
+  while you type, once per outage); *<PC> is back · Open on <PC>* brings you back. The pairing screen now refuses
+  Upload/Get and computer codes, so a sync key is never sent as a token.
 - **Work continues when the PC is off (step 1: the Mac keeps everything).** Welcome › PCs › *Keep a copy of every
   project*: the other computer clones every project (with the saved GitHub token) and keeps it in step through
   auto-sync, both ways, new projects included; unsaved editors travel too (as unsaved buffers, never written over
