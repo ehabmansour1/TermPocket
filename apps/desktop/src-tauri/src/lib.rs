@@ -13,6 +13,7 @@ pub mod hoststatus;
 pub mod machines;
 pub mod migrate;
 pub mod paths;
+pub mod power;
 pub mod ptyd;
 pub mod synckey;
 

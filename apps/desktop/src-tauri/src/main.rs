@@ -23,22 +23,24 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_window_state::StateFlags;
 use termpocket_desktop_core::frontdoor::{self, DoorControl, DoorSetup};
 use termpocket_desktop_core::ghtoken;
 use termpocket_desktop_core::hoststatus::{self, HostMode, HostStatus};
 use termpocket_desktop_core::machines::{self, Machine, LOCAL_ID};
 use termpocket_desktop_core::paths::{self, Paths};
+use termpocket_desktop_core::power::{self, QUIT_ANYWAY, WAIT};
 use termpocket_desktop_core::ptyd;
 use termpocket_desktop_core::synckey;
 use termpocket_desktop_core::{append_log, autostart, migrate, migration_info, Mode};
-use tp_services::OpenedFolder;
+use tp_services::{FlushKind, LinkOptions, LocalLink, OpenedFolder};
 
 /// The event every window gets when host-status changes.
 pub const STATUS_EVENT: &str = "host-status";
@@ -47,10 +49,10 @@ pub const STATUS_EVENT: &str = "host-status";
 pub const BEFORE_QUIT_EVENT: &str = "tp-before-quit";
 /// How long Quit waits for those backups when a folder window is open.
 const BACKUP_GRACE: Duration = Duration::from_millis(1500);
-/// At quit, how long the terminals' last copies may take to reach the relay (PROTOCOL §10.15.1).
-const SHELF_FLUSH: Duration = Duration::from_secs(3);
-/// Then how long the server copy's dirty trees may take (PROTOCOL §10.15.2).
-const WEB_FLUSH: Duration = Duration::from_secs(5);
+/// How often the tray tooltip asks for the safe line (2.4, C4.5).
+const TIP_EVERY: Duration = Duration::from_secs(30);
+/// The tray icon's id (tray.rs `TRAY_ID`).
+const TRAY_ID: &str = "main";
 
 pub const NO_SERVICES: &str = "File services are not running. Restart TermPocket from the tray.";
 const NOT_MOVED: &str = "Move TermPocket into the app first (Welcome page) to open folders.";
@@ -80,10 +82,13 @@ pub struct Host {
     pub tray_model: Mutex<Option<tray::Model>>,
     autostart_on: Mutex<Option<bool>>,
     pc_name: String,
-    /// Quitting: status changes no longer reach the tray or the windows.
+    /// Quitting: status changes no longer reach the tray or the windows, and the exit flush is
+    /// not needed (Quit or the end of the session flushed).
     exiting: AtomicBool,
     /// Pairing requests already announced (dialog shown, or left to a focused window's toast).
     pub pair_shown: Mutex<HashSet<String>>,
+    /// The tray tooltip's safe line (2.4, C14), None while handoff is off.
+    safe_line: Mutex<Option<String>>,
 }
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -104,6 +109,7 @@ impl Host {
             pc_name: machines::this_pc_name(),
             exiting: AtomicBool::new(false),
             pair_shown: Mutex::new(HashSet::new()),
+            safe_line: Mutex::new(None),
         }
     }
 
@@ -302,16 +308,50 @@ pub fn decline_migration(app: &AppHandle) {
 /// Quits the host. Terminals keep running unless `end_terminals`.
 ///
 /// Runs off the main thread (the tray's background action, the `app_quit` command): it waits for
-/// the windows' backups, then for the front door.
+/// the Quit warning, the windows' backups, then for the front door. [Wait] in the warning cancels
+/// the quit; "Quit and end all terminals" has its own confirmation and no warning.
 pub fn quit(app: &AppHandle, end_terminals: bool) -> Result<(), String> {
+    if !end_terminals && !quit_anyway(app) {
+        return Ok(());
+    }
     prepare_exit(app, end_terminals);
     app.exit(0);
     Ok(())
 }
 
+/// The Quit warning (2.4, C4.5) while projects are not all on the server yet: "Not everything is
+/// on your server yet (3 projects)." [Quit anyway] [Wait]. Closing it waits. True: quit. Blocks
+/// (off the main thread).
+fn quit_anyway(app: &AppHandle) -> bool {
+    let Some(host) = app.try_state::<Host>() else {
+        return true;
+    };
+    let services = host.services.as_ref();
+    let pending = services.map_or(0, |s| s.handoff_pending());
+    let Some(text) = power::quit_warning(pending) else {
+        return true;
+    };
+    let (tx, rx) = mpsc::channel();
+    let buttons = MessageDialogButtons::OkCancelCustom(QUIT_ANYWAY.into(), WAIT.into());
+    app.dialog()
+        .message(text)
+        .title("TermPocket")
+        .kind(MessageDialogKind::Warning)
+        .buttons(buttons)
+        .show(move |anyway| {
+            let _ = tx.send(anyway);
+        });
+    let anyway = rx.recv().unwrap_or(false);
+    if !anyway {
+        host.log(&format!("quit: waits for the upload ({pending} projects)"));
+    }
+    anyway
+}
+
 /// Everything Quit does before the process exits: the windows back up their unsaved files, the
-/// front door and the file services stop; the terminal host (and its terminals) keeps running
-/// unless `end_terminals`. Also run before an update installs (updater.rs). Off the main thread.
+/// last uploads go, the front door and the file services stop; the terminal host (and its
+/// terminals) keeps running unless `end_terminals`. Also run before an update installs
+/// (updater.rs), without the Quit warning. Off the main thread.
 pub fn prepare_exit(app: &AppHandle, end_terminals: bool) {
     let host = app.state::<Host>();
     // `app.exit` never fires the windows' close handlers: ask them to back up first, while the
@@ -322,11 +362,12 @@ pub fn prepare_exit(app: &AppHandle, end_terminals: bool) {
         thread::sleep(BACKUP_GRACE);
     }
     host.exiting.store(true, Ordering::Relaxed);
-    // A last copy of the terminals whose output moved, while the front door still carries it to
-    // the relay.
+    // The last uploads (C4.4, ≤ 8 s) while the front door still carries them to the relay: the
+    // most active projects, the terminals' and Claude's last copies, then the full scrollback
+    // and the server copy's dirty trees.
     if let Some(services) = &host.services {
-        services.flush_shelf(SHELF_FLUSH);
-        services.flush_web(WEB_FLUSH);
+        let (done, left) = services.flush_all(power::budget(FlushKind::Quit));
+        host.log(&format!("flush at quit: {done} done, {left} left"));
     }
     // The front door first (its sockets close with 1001, the relay client and the helper stop;
     // at most 5 s), then the services.
@@ -523,6 +564,9 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
     let reopen = updater::take_reopen(&host.paths.data_dir);
     updater::init(app.handle(), host.paths.data_dir.clone());
     tray::create(app.handle())?;
+    // On the main thread: macOS registers its NSWorkspace observers here.
+    install_power_hooks(app.handle(), &host);
+    start_tray_tip(app.handle());
     match mode {
         Mode::Window => wins::open_any(app.handle()),
         Mode::Open(dir) => {
@@ -657,6 +701,126 @@ fn log_git(host: &Host) {
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Flushes at shutdown and sleep, the tray's safe line (2.4 handoff, C4.5; power.rs)
+// ------------------------------------------------------------------------------------------------
+
+/// Windows: the end-session window (shut down, restart, log-off, suspend). macOS: the will-sleep
+/// and will-power-off observers. Each flush is logged to host.log.
+fn install_power_hooks(app: &AppHandle, host: &Host) {
+    let Some(services) = host.services.clone() else {
+        return;
+    };
+    let paths = host.paths.clone();
+    let flush: power::FlushFn = Arc::new(move |budget: Duration, kind: FlushKind| {
+        let (done, left) = services.flush_all_kind(budget, kind);
+        let line = format!("flush ({kind:?}): {done} done, {left} left");
+        host_log(&paths, &line);
+        (done, left)
+    });
+    let handle = app.clone();
+    let end: power::EndFn = Arc::new(move || end_session(&handle));
+    power::install(power::Hooks { flush, end });
+}
+
+/// Windows ends the session (after its flush): the front door stops, then the services, as at
+/// exit.
+fn end_session(app: &AppHandle) {
+    let Some(host) = app.try_state::<Host>() else {
+        return;
+    };
+    host.exiting.store(true, Ordering::Relaxed);
+    host.log("the session ends: stopping the front door and the services");
+    host.door.stop();
+    if let Some(services) = &host.services {
+        services.shutdown();
+    }
+}
+
+/// `RunEvent::Exit` without Quit: the last uploads within 3 s.
+fn exit_flush(host: &Host) {
+    let Some(services) = &host.services else {
+        return;
+    };
+    let kind = FlushKind::Exit;
+    let (done, left) = services.flush_all_kind(power::budget(kind), kind);
+    host.log(&format!("flush at exit: {done} done, {left} left"));
+}
+
+/// The tray tooltip: the status line and, while handoff is on, the safe line (C14).
+pub fn tray_tooltip(host: &Host, status_line: &str) -> String {
+    let safe = lock(&host.safe_line).clone();
+    power::tooltip(status_line, safe.as_deref())
+}
+
+/// The safe line comes from `sync.handoff.get` every 30 s, over an in-process link of the
+/// tray's own (one link for the host's lifetime, so services.log gets no line per call).
+fn start_tray_tip(app: &AppHandle) {
+    let handle = app.clone();
+    let spawned = thread::Builder::new()
+        .name("tray-tip".into())
+        .spawn(move || tray_tip_loop(&handle));
+    if let (Err(e), Some(host)) = (spawned, app.try_state::<Host>()) {
+        host.log(&format!("tray: no safe line: {e}"));
+    }
+}
+
+/// Until Quit, or until the services stop.
+fn tray_tip_loop(app: &AppHandle) {
+    let Some(host) = app.try_state::<Host>() else {
+        return;
+    };
+    let Some(services) = host.services.clone() else {
+        return;
+    };
+    let opts = LinkOptions { serves_net: false };
+    let Ok((mut link, _ready)) = services.attach_local(opts) else {
+        return;
+    };
+    let mut id = 0;
+    while !host.exiting.load(Ordering::Relaxed) {
+        id += 1;
+        let Some(answer) = handoff_get(&mut link, id) else {
+            return;
+        };
+        // An error (handoff unknown to these services, a failure) shows no safe line.
+        let now = machines::now_ms();
+        let line = answer.ok().and_then(|get| power::safe_line(&get, now));
+        show_safe_line(app, &host, line);
+        thread::sleep(TIP_EVERY);
+    }
+}
+
+/// `sync.handoff.get` over the tray's link: its answer (`Err`: the error code), or None once the
+/// services stopped. The events the link also gets meanwhile are skipped.
+fn handoff_get(link: &mut LocalLink, id: u64) -> Option<Result<Value, String>> {
+    link.send(&power::get_call(id));
+    tauri::async_runtime::block_on(async {
+        while let Some(line) = link.recv().await {
+            if let Some(answer) = power::res_of(&line, id) {
+                return Some(answer);
+            }
+        }
+        None
+    })
+}
+
+/// Keeps the safe line for the next menu rebuild (tray.rs) and shows it now when it changed.
+fn show_safe_line(app: &AppHandle, host: &Host, line: Option<String>) {
+    {
+        let mut shown = lock(&host.safe_line);
+        if *shown == line {
+            return;
+        }
+        *shown = line;
+    }
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let status = hoststatus::status_line(&host.status());
+    let _ = tray.set_tooltip(Some(tray_tooltip(host, &status)));
+}
+
 /// A second launch: show the editor window here, unless it is the autostart one. `open <folder>`
 /// switches it to that folder. Runs on the main thread: the work goes to other threads.
 fn second_launch(app: &AppHandle, args: Vec<String>, cwd: String) {
@@ -733,7 +897,12 @@ fn on_event(app: &AppHandle, event: RunEvent) {
         RunEvent::ExitRequested { api, code, .. } if code.is_none() => api.prevent_exit(),
         RunEvent::Exit => {
             if let Some(host) = app.try_state::<Host>() {
-                host.exiting.store(true, Ordering::Relaxed);
+                let exiting = host.exiting.swap(true, Ordering::Relaxed);
+                // An exit without Quit (the system ends the app): a short last upload, unless an
+                // end-of-session flush just ran.
+                if power::exit_flush_wanted(exiting, power::end_session_age()) {
+                    exit_flush(&host);
+                }
                 host.door.stop();
                 if let Some(services) = &host.services {
                     services.shutdown();

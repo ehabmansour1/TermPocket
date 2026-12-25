@@ -57,13 +57,18 @@ const SVC_EXEMPT: [&str; 5] = [
 ];
 const MAX_INFLIGHT: usize = 16;
 const MAX_EXEMPT_INFLIGHT: usize = 256;
-const SYNC_LONG: [&str; 6] = [
+/// The `sync.*` calls with 150 s instead of 30 s. 2.4 handoff: Continue and Take back wait for the
+/// catch-up (≤ 120 s) and the conversation download; a flush may take 15 s.
+const SYNC_LONG: [&str; 9] = [
     "sync.upload",
     "sync.apply",
     "sync.undo",
     "sync.export",
     "sync.import",
     "sync.auto",
+    "sync.handoff.continue",
+    "sync.handoff.takeBack",
+    "sync.handoff.flush",
 ];
 /// The ids of a VS Code window's pseudo client (`vs:<windowId>`).
 const PSEUDO_PREFIX: &str = "vs:";
@@ -692,6 +697,23 @@ mod tests {
         assert_eq!(timeout_for("sync.auto"), Duration::from_secs(150));
         assert_eq!(timeout_for("sync.preview"), Duration::from_secs(60));
         assert_eq!(timeout_for("fs.read"), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn handoff_calls_that_wait_get_the_long_timeout() {
+        let long = [
+            "sync.handoff.continue",
+            "sync.handoff.takeBack",
+            "sync.handoff.flush",
+        ];
+        for m in long {
+            assert!(SYNC_LONG.contains(&m), "{m}");
+            assert_eq!(timeout_for(m), Duration::from_secs(150), "{m}");
+        }
+        // The other handoff calls answer from caches: the default.
+        for m in ["sync.handoff.get", "sync.handoff.map"] {
+            assert_eq!(timeout_for(m), Duration::from_secs(30), "{m}");
+        }
     }
 
     #[test]
