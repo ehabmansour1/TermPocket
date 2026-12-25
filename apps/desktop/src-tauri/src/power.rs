@@ -126,11 +126,13 @@ pub fn exit_flush_wanted(exiting: bool, end_age: Option<Duration>) -> bool {
 
 /// The Quit warning while `pending` projects are not all on the server (C14); None when they are.
 pub fn quit_warning(pending: u32) -> Option<String> {
-    match pending {
-        0 => None,
-        1 => Some("Not everything is on your server yet (1 project).".to_string()),
-        n => Some(format!("Not everything is on your server yet ({n} projects).")),
-    }
+    let noun = match pending {
+        0 => return None,
+        1 => "project",
+        _ => "projects",
+    };
+    let text = format!("Not everything is on your server yet ({pending} {noun}).");
+    Some(text)
 }
 
 /// The safe line (C14) from a `sync.handoff.get` answer at `now_ms`: "Everything is on your
