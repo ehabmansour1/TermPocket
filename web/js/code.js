@@ -97,6 +97,8 @@ export function createCodeTab(panel, app) {
   app.publishRepo = (p) => publishRepoWb(p).catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
   /** Always-on: the open folder of computer `id` as last seen here (its path), or null — the offline bar's [Use <Mac>]. */
   app.codeFolder = (id) => aoFolderPath(id);
+  /** Always-on: back up the workbench before app.js switches the page to another computer (Menu › Computers, [Use <Mac>]). */
+  app.beforeSwitch = () => aoSettle();
   /** The PC can open folders without VS Code (its file services are connected). */
   const hasFolders = () => {
     const f = (conn.info && Array.isArray(conn.info.features)) ? conn.info.features : [];
@@ -2241,7 +2243,10 @@ export function createCodeTab(panel, app) {
       if (still && !still()) return;
       if (ready) ready();
       ssSet(WEB_OPEN_KEY, { ...note, to, at: Date.now() });
-      const r = await m.switchTo(to, hint);
+      // app.js's switch asks first about unsaved edits that are not backed up (a reload drops them).
+      const viaApp = typeof app.switchComputer === 'function';
+      const r = viaApp ? await app.switchComputer(to, hint) : await m.switchTo(to, hint);
+      if (r === false && viaApp) { ssDel(WEB_OPEN_KEY); return; } // kept here: app.js said why
       if (r === false) throw new Error('this browser is not paired with it');
     } catch (err) {
       ssDel(WEB_OPEN_KEY);

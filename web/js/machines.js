@@ -174,6 +174,8 @@ function writeRegistry(storage, reg) {
  * @param {() => Promise<{machineId: string, name?: string}|null>} [deps.openAdd]
  *        the pairing screen in "add" mode (stores the token, does not re-point the page)
  * @param {(text: string, opts?: {action?: {label: string, onClick: Function}}) => void} [deps.notify]
+ * @param {(id: string, hint: object) => any} [deps.switchComputer]
+ *        the app's switch (backs up and asks about unsaved edits first); default: switchTo
  */
 export function createMachines({
   storage = safe(() => globalThis.localStorage),
@@ -187,6 +189,7 @@ export function createMachines({
   location = safe(() => globalThis.location),
   openAdd = null,
   notify = null,
+  switchComputer = null,
 } = {}) {
   const listeners = new Set();
   /** id → {online, lastSeen, since}: since = when this page first saw the current `online` value. */
@@ -435,7 +438,10 @@ export function createMachines({
       const name = api.name(id) || 'the computer';
       if (typeof notify === 'function') {
         if (id === cur()) notify(`Paired with ${name} again.`);
-        else notify(`Paired with ${name}.`, { action: { label: 'Switch to it', onClick: () => api.switchTo(id, { reason: 'user' }) } });
+        else {
+          const go = () => (typeof switchComputer === 'function' ? switchComputer(id, { reason: 'user' }) : api.switchTo(id, { reason: 'user' }));
+          notify(`Paired with ${name}.`, { action: { label: 'Switch to it', onClick: go } });
+        }
       }
       if (id !== connectedId && !relayless) check(id);
       return { machineId: id, name };

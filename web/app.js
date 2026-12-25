@@ -3,7 +3,10 @@
 // pairing flow, service worker and viewport handling.
 // app.machines (js/machines.js): the computers this browser is paired with, their health and the
 // switch to another one (Menu › Computers, the offline bar's "Use <Mac>"). The Code tab may set
-// app.codeFolder = (machineId, targetId?) => path|null: the folder "Use <Mac>" carries along.
+// app.codeFolder = (machineId, targetId?) => path|null: the folder "Use <Mac>" carries along (that
+// computer's own path; the computer switched to finds its copy), and app.beforeSwitch() (back up
+// its editors). Every switch goes through switchComputer (also app.switchComputer for the Code tab):
+// unsaved edits that are not backed up ask first.
 
 import { Conn, STATUS } from './js/conn.js';
 import { deviceName } from './js/device.js';
@@ -92,6 +95,7 @@ const machines = createMachines({
     showPairScreen({ mode: 'add', onPaired: (r) => resolve(r || null), onCancel: () => resolve(null) });
   }),
   notify: (text, opts = {}) => toast(text, { type: 'ok', ...(opts.action ? { action: opts.action, timeout: 10000 } : {}) }),
+  switchComputer: (id, hint) => switchComputer(id, hint),
 });
 app.machines = machines;
 // The relay closed the socket with 4503 (the computer is off): watch /healthz instead of retrying.
@@ -224,8 +228,30 @@ function useOtherComputer() {
   switchComputer(other.id, { reason: 'offline', from, ...(typeof path === 'string' && path ? { path } : {}) });
 }
 
-/** Switch the page to another computer (reload); unsaved edits in the phone editor ask first. */
-async function switchComputer(id, hint) {
+/**
+ * Switch the page to another computer (reload). The Code tab backs up its editors first
+ * (app.beforeSwitch, at most 2.5 s; settled: it did already); unsaved edits that are still not
+ * backed up (the phone editor, an offline PC) ask first. → true when the page is going.
+ */
+let switching = false;
+async function switchComputer(id, hint, { settled = false } = {}) {
+  if (switching) return false;
+  switching = true;
+  try {
+    return await switchComputerNow(id, hint, settled);
+  } finally {
+    switching = false;
+  }
+}
+// The Code tab's [Open] and its move by itself (code.js) back up first, then come here.
+app.switchComputer = (id, hint) => switchComputer(id, hint, { settled: true });
+
+async function switchComputerNow(id, hint, settled) {
+  if (!settled && typeof app.beforeSwitch === 'function') {
+    try {
+      await Promise.race([Promise.resolve(app.beforeSwitch()), new Promise((resolve) => { setTimeout(resolve, 2500); })]);
+    } catch { /* best effort */ }
+  }
   if (anyEditorDirty()) {
     const ok = await confirmDialog({
       title: 'Switch and lose unsaved edits?',

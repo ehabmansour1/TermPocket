@@ -45,6 +45,22 @@ function remove(key) {
 }
 const validMachine = (m) => (typeof m === 'string' && MACHINE_RE.test(m) ? m : null);
 
+// Another tab of this origin may move to another computer (machines.js writes termpocket.machine
+// just before its reload, a pairing there writes it too). This page stays on its own computer: its
+// socket keeps its address, so its token (and "forget the rejected token") must not follow the other
+// tab. Only another tab's write fires a 'storage' event here: the value this page had is kept.
+let pinnedMachine; // undefined: termpocket.machine as stored
+try {
+  const w = globalThis.window;
+  if (w && typeof w.addEventListener === 'function') {
+    w.addEventListener('storage', (e) => {
+      if (!e || e.key !== MACHINE_KEY || pinnedMachine !== undefined) return;
+      try { if (e.storageArea && e.storageArea !== globalThis.localStorage) return; } catch { /* ignore */ }
+      pinnedMachine = validMachine(e.oldValue);
+    });
+  }
+} catch { /* no window */ }
+
 /** The machine id in the address bar (?m=…), or null. */
 export function urlMachine() {
   try { return validMachine(new URLSearchParams(location.search || '').get('m')); } catch { return null; }
@@ -52,7 +68,7 @@ export function urlMachine() {
 
 /** The PC this page talks to: ?m= from the address, else the stored machine, else null (not known yet). */
 export function currentMachine() {
-  return urlMachine() || validMachine(read(MACHINE_KEY));
+  return urlMachine() || (pinnedMachine !== undefined ? pinnedMachine : validMachine(read(MACHINE_KEY)));
 }
 
 /**
@@ -92,6 +108,7 @@ export function rememberMachine(id) {
   const legacy = read(TOKEN_KEY);
   if (legacy) write(TOKEN_PREFIX + m, legacy);
   write(MACHINE_KEY, m);
+  pinnedMachine = undefined;
   setUrlMachine(m);
   return true;
 }
@@ -146,6 +163,7 @@ export function storePairing({ token, machineId } = {}, { add = false } = {}) {
   if (m) {
     write(TOKEN_PREFIX + m, token);
     write(MACHINE_KEY, m);
+    pinnedMachine = undefined;
     setUrlMachine(m);
   } else {
     write(TOKEN_KEY, token);
@@ -157,6 +175,7 @@ export function storePairing({ token, machineId } = {}, { add = false } = {}) {
 /** A token pasted or opened through a #token= link: for the PC in the address, else as the legacy token. */
 function storeLinkToken(token) {
   const m = urlMachine();
+  pinnedMachine = undefined;
   if (m) { write(TOKEN_PREFIX + m, token); write(MACHINE_KEY, m); return; }
   // An old-style link reaches whatever PC this origin serves: forget the stored machine so the next
   // auth learns it again.
@@ -242,6 +261,8 @@ export function parseTokenInput(text) {
 const RAW_TOKEN_RE = /^[A-Za-z0-9_~+/=-]{16,512}$/;
 /** Text shown like an Upload/Get or computer code: 5+ groups of code characters ("XXXX-XXXX-…"). */
 const CODE_GROUPS_RE = /^[0-9A-Za-z]{4,5}(?:[-\s\u00b7]+[0-9A-Za-z]{2,5}){4,}$/;
+/** A master token as the PC makes it: 32 random bytes, base64url (43 characters). */
+const MASTER_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
 export const SYNC_CODE_REFUSED = 'This is an Upload/Get code. Use it on a computer, not here.';
 
 /**
@@ -251,6 +272,10 @@ export const SYNC_CODE_REFUSED = 'This is an Upload/Get code. Use it on a comput
 export function isSyncCodeLike(text) {
   const s = String(text ?? '').trim();
   if (!s) return false;
+  // A master token with exactly 5 "-" and no "_" or "u" would read as a 38-character computer code
+  // (about 1 in 13,000 of them). Codes are shown in capitals: a mixed-case 43-character text is a
+  // master token, never a code typed in.
+  if (MASTER_TOKEN_RE.test(s) && /[a-z]/.test(s) && /[A-Z]/.test(s)) return false;
   if (splitCode(s).sync) return true;
   return CODE_GROUPS_RE.test(s) && normalizeAnyCode(s) != null;
 }

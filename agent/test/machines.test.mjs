@@ -42,7 +42,8 @@ globalThis.history = {
     loc.hash = u.hash;
   },
 };
-globalThis.window = { addEventListener() {} };
+const winListeners = {};
+globalThis.window = { addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); } };
 globalThis.document = { visibilityState: 'visible', addEventListener() {} };
 
 class FakeSocket {
@@ -526,6 +527,10 @@ test('pair: Upload/Get codes (28) and computer codes (38) are refused, never tak
   assert.deepEqual(pair.classifyPairInput(MASTER, here), { type: 'token', token: MASTER });
   assert.equal(pair.isSyncCodeLike(MASTER), false);
   assert.equal(pair.isSyncCodeLike('7KQ2M-X9PDA'), false);
+  // A master token with 5 "-" and no "_" or "u" splits into 38 code characters: still a token.
+  const MASTER5 = 'k3J9xQ2mV7-pL0aZsT8wE-4rY6iI1oN5-bCdF-gH-Kp';
+  assert.equal(pair.isSyncCodeLike(MASTER5), false);
+  assert.deepEqual(pair.classifyPairInput(MASTER5, here), { type: 'token', token: MASTER5 });
 
   // A #token= link carrying a code is not stored either.
   local.clear();
@@ -626,6 +631,27 @@ test('conn: without the hook (the desktop app) a 4503 is retried with the backof
     console.error = err;
     e.stop();
   }
+});
+
+test('pair: another tab moving to another computer does not move this page (its token stays its own)', () => {
+  local.clear();
+  loc.search = '';
+  local.setItem('termpocket.machine', PC);
+  local.setItem(`termpocket.token.${PC}`, `tok-${PC}`);
+  local.setItem(`termpocket.token.${MAC}`, `tok-${MAC}`);
+  assert.equal(pair.currentMachine(), PC);
+  // Another tab: Computers › the Mac (switchTo writes termpocket.machine, then reloads there).
+  local.setItem('termpocket.machine', MAC);
+  for (const fn of winListeners.storage || []) fn({ key: 'termpocket.machine', oldValue: PC, newValue: MAC, storageArea: local });
+  assert.equal(pair.currentMachine(), PC, 'this page stays on its computer');
+  assert.equal(pair.getToken(), `tok-${PC}`);
+  pair.forgetToken(); // the PC refused the token
+  assert.equal(local.getItem(`termpocket.token.${MAC}`), `tok-${MAC}`, 'the other computer\'s token is kept');
+  // A pairing made in this page follows the stored machine again.
+  assert.equal(pair.storePairing({ token: DEVICE, machineId: LAPTOP }), true);
+  loc.search = '';
+  assert.equal(pair.currentMachine(), LAPTOP);
+  local.clear();
 });
 
 /* ---------------------------------------------------------------------- wiring */
