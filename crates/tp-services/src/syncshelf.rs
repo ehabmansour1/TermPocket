@@ -89,6 +89,8 @@ const STALE: &str = "the copy on your server changed meanwhile";
 const DAMAGED: &str = "the shelf copy on your server could not be read";
 const NO_KEY: &str = "Upload/Get has no sync key on this computer";
 const NO_SCREEN: &str = "the terminal host sent no screen";
+/// The detail of a copy (or the index) that could not be put.
+const NOTE: &str = "a copy could not be put: ";
 
 /// A put's answer: Ok(Ok(ver)) stored, Ok(Err(current)) when `expect` was not the current version.
 type Put = Result<Result<u64, u64>, SvcError>;
@@ -650,10 +652,7 @@ fn tick(core: &Core, sh: &Shelf, flush: bool) {
         set_status(core, sh, "nohost", "");
         return;
     }
-    let Some(key) = key_for(core, sh, now) else {
-        set_status(core, sh, "nokey", "");
-        return;
-    };
+    // The relay before the key: without a relay the keychain is not asked.
     if net.state != "ok" {
         let state = match net.state.as_str() {
             "unreachable" => "offline",
@@ -663,6 +662,10 @@ fn tick(core: &Core, sh: &Shelf, flush: bool) {
         set_status(core, sh, state, "");
         return;
     }
+    let Some(key) = key_for(core, sh, now) else {
+        set_status(core, sh, "nokey", "");
+        return;
+    };
     let machine = match core.machine_id() {
         Ok(m) => m,
         Err(e) => {
@@ -712,7 +715,11 @@ fn settle(core: &Core, sh: &Shelf, result: Result<(), SvcError>, on: bool) {
         st.offline = 0;
         st.halt = None;
         if on {
-            let detail = st.status.detail.clone();
+            // A copy's failure is still said; the error of an earlier look is over.
+            let mut detail = st.status.detail.clone();
+            if !detail.starts_with(NOTE) {
+                detail.clear();
+            }
             status_to(core, &mut st, "on", &detail);
         }
         return;
@@ -770,7 +777,7 @@ fn status_to(core: &Core, st: &mut State, state: &'static str, detail: &str) {
 
 /// A copy (or the index) could not be put: the shelf works on, the detail says why.
 fn note(core: &Core, st: &mut State, why: &str) {
-    let detail = format!("a copy could not be put: {why}");
+    let detail = format!("{NOTE}{why}");
     let state = match st.status.state {
         "" => "on",
         s => s,
@@ -846,13 +853,18 @@ fn adopt(cx: &Ctx) -> Result<(), SvcError> {
     let vault = cx.vault;
     let tag = vault.tag(&index_label(cx.machine));
     let found = vault.get(&tag)?;
-    let listed = match &found {
-        Some((_, sealed)) => {
-            let plain = vault.open(&tag, sealed).ok();
-            let index = plain.and_then(|p| parse_index(&p, cx.machine));
-            index.map(|i| i.terms).unwrap_or_default()
+    let index = found.as_ref().and_then(|(_, sealed)| {
+        let plain = vault.open(&tag, sealed).ok()?;
+        parse_index(&plain, cx.machine)
+    });
+    // An index that lists what this computer would list is not put again (a hello comes after
+    // every reconnect).
+    let (listed, sig) = match index {
+        Some(i) => {
+            let sig = entries_sig(&i.terms);
+            (i.terms, sig)
         }
-        None => Vec::new(),
+        None => (Vec::new(), String::new()),
     };
     let mut st = lock(&cx.shelf.st);
     let f = &mut st.file;
@@ -868,7 +880,7 @@ fn adopt(cx: &Ctx) -> Result<(), SvcError> {
         None => {}
     }
     f.idx_tag = tag;
-    f.idx_sig.clear();
+    f.idx_sig = sig;
     let known: HashSet<String> = f.refs.values().map(|r| r.tag.clone()).collect();
     for e in listed {
         if !known.contains(&e.tag) {
@@ -1070,7 +1082,7 @@ fn put_index(cx: &Ctx, now: Instant, flush: bool) -> Result<(), SvcError> {
         let st = lock(&cx.shelf.st);
         let f = &st.file;
         let entries = index_entries(&f.refs);
-        let sig = hex(&sha256(&json_bytes(&json!(entries))));
+        let sig = entries_sig(&entries);
         let refresh = f.idx > 0 && ms.saturating_sub(f.idx_at) >= KEEPALIVE_MS;
         if (sig == f.idx_sig && !refresh) || (f.idx == 0 && entries.is_empty()) {
             return Ok(());
@@ -1127,6 +1139,11 @@ fn index_entries(refs: &BTreeMap<String, RefRec>) -> Vec<Entry> {
     }
     list.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)));
     list
+}
+
+/// A hash of what an index lists.
+fn entries_sig(entries: &[Entry]) -> String {
+    hex(&sha256(&json_bytes(&json!(entries))))
 }
 
 /// Turned off: the index and every terminal's ref are deleted (a few per look).
@@ -2084,6 +2101,39 @@ mod tests {
         pass(&t, t0, true).unwrap();
         assert_eq!(t.vault.count(), 2, "the copy and the index again");
         let _ = std::fs::remove_dir_all(&t.base);
+    }
+
+    #[test]
+    fn a_new_hello_reads_the_index_without_putting_it_again() {
+        let t = rig("shelf-hello", vec![term("p1", 10, 5)]);
+        let t0 = Instant::now();
+        pass(&t, t0, true).unwrap();
+        let tag = t.vault.tag(&index_label(TEST_MACHINE));
+        let ver = t.vault.refs.lock().unwrap()[&tag].0;
+        lock(&t.sh.st).adopted = false;
+        pass(&t, t0, true).unwrap();
+        assert_eq!(t.vault.refs.lock().unwrap()[&tag].0, ver, "the same list");
+        let _ = std::fs::remove_dir_all(&t.base);
+    }
+
+    #[test]
+    fn an_error_is_not_kept_once_the_shelf_works_again() {
+        let (core, base) = test_core("shelf-settle");
+        let sh = Shelf::default();
+        let off = SvcError::new("E_SYNC_OFFLINE", "your server cannot be reached");
+        settle(&core, &sh, Err(off), true);
+        assert_eq!(lock(&sh.st).status.state, "offline");
+        settle(&core, &sh, Ok(()), true);
+        let on = Status {
+            state: "on",
+            detail: String::new(),
+        };
+        assert_eq!(lock(&sh.st).status, on);
+        note(&core, &mut lock(&sh.st), "refused");
+        settle(&core, &sh, Ok(()), true);
+        let detail = lock(&sh.st).status.detail.clone();
+        assert!(detail.ends_with("refused"), "a copy's failure stays");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
