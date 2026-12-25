@@ -1493,7 +1493,8 @@ relay. `DELETE /sync/v1/vault/:tag {expect}` (or `?expect=`) → `{ok:true}`; re
 `expect` 0 succeeds. `ver` is a number above every earlier `ver` of the relay (milliseconds or more), never reused.
 `PUT /sync/v1/pins/:id` (Content-Length, any content type): a pin set, the sorted unique object ids, each 64
 lowercase hex + `"\n"`, at most 65,536; `id` = sha256 (hex) of the body → `{stored}`; every listed object must be on
-the relay (409 `E_MISSING {missing (the first 1,024, sorted), count}`), and each PUT renews them. Errors add 404
+the relay (409 `E_MISSING {missing (the first 1,024, sorted), count}`), and a PUT renews them (one within the TTL of
+the set's last proof changes nothing: they cannot have expired since). Errors add 404
 `E_NOREF`, 409 `E_STALE {ver}` (the current `ver`, 0 when there is no ref), 409 `E_MISSING {missing}` (objects or pin
 sets not on the relay; a pin set is accepted when the current version lists it already or it was PUT within the TTL,
 else PUT it again), 409 `E_TOOMANY` (256 refs made by one device), 413 `E_TOOBIG`, 507 `E_FULL {vault:true, used,

@@ -444,8 +444,9 @@ encryption on the computer (the relay never sees what a record says) and `SYNC=0
 - Each record has a random-looking name (32 hex characters) and a version number; a change names the version
   it replaces, so two computers can never overwrite each other unseen. The relay keeps the current version
   and the 9 before it.
-- What a kept version lists (encrypted pieces, and lists of pieces) **does not expire**, unlike uploads; it
-  goes `SYNC_TTL_DAYS` after no kept version lists it any more. The vault may keep at most `VAULT_QUOTA_MB`
+- What a kept version lists (encrypted pieces, and lists of pieces) **does not expire**, unlike uploads. Once
+  no kept version lists it, it expires like an upload: at the first sweep after nothing has referred to it for
+  `SYNC_TTL_DAYS` (so often at the next sweep). The vault may keep at most `VAULT_QUOTA_MB`
   (256 MB, part of `SYNC_QUOTA_MB`); a full vault refuses changes that keep more (`507`), uploads still work.
   Each computer may have at most 256 records.
 - What the relay **can** see in addition: how many records there are, their size, when and from which
@@ -553,8 +554,9 @@ app on your computers:
 Relay 1.3 adds the [vault](#the-vault-relay-13); Upload/Get and every older app work as before, so update the
 relay **before** the app on your computers:
 
-1. Back up `relay/.env`, `relay/server.js` and `relay/sync.js` (rolling back = copying them back and
-   restarting; relay 1.2 ignores `data/sync/vault/`).
+1. Back up `relay/.env`, `relay/server.js`, `relay/sync.js`, `relay/package.json` and
+   `relay/package-lock.json` (rolling back = copying them back and restarting; relay 1.2 ignores
+   `data/sync/vault/`).
 2. Upload `relay/server.js`, `relay/sync.js`, `relay/package.json` and `relay/package-lock.json` (from a
    desktop release: all in `termpocket-relay-<version>.tar.gz`, see [Updating](#updating)). There is no new
    file and no new dependency.
@@ -562,9 +564,10 @@ relay **before** the app on your computers:
 4. nginx: raise `client_max_body_size` to `5m` (see [nginx](#nginx)) and reload it.
 5. Restart the relay; its log shows `sync: ready (…, vault 0 ref(s), ≤ 256 MB)`. Check
    `curl https://pc.example.com/healthz` → `"relay":"1.3.0"`, `"sync":1`.
-6. Then update the app on your computers. Rollback: restore the three files and restart; the app then says
-   the server needs relay 1.3 for what uses the vault, and everything else works as before.
-   `data/sync/vault/` can stay or be deleted.
+6. Then update the app on your computers. Rollback: restore the backed-up files and restart; the app then
+   says the server needs relay 1.3 for what uses the vault, and everything else works as before. Relay 1.2
+   does not keep what the vault lists (its sweep expires those pieces like uploads), so delete
+   `data/sync/vault/` after a rollback; your computers write their records again once the relay is 1.3.
 
 ## Security notes
 
@@ -626,7 +629,7 @@ More: [security.md](security.md).
 | `/healthz` says `"sync":0`, or the app says the server has no Upload/Get | The relay log line `sync: off: …` says why: `SYNC=0` in `.env`, or `RELAY_DATA` is not writable or lies inside `WEB_ROOT`. A relay older than 1.2 has no `"sync"` field at all: update it ([Updating to relay 1.2](#updating-to-relay-12-uploadget)). |
 | Upload: "your server's proxy refuses 1 MB uploads" / `413` | The proxy caps request bodies: nginx `client_max_body_size 5m;`, or set `SYNC_MAX_OBJ=524288` and restart the relay. |
 | Upload: the server is full (`507`) | `SYNC_QUOTA_MB` is used up, or the disk has less than `SYNC_MIN_FREE_MB` free. Raise the quota, free disk space, or wait: uploads expire after `SYNC_TTL_DAYS`. |
-| The vault is full (`507` with `"vault":true`) | `VAULT_QUOTA_MB` is used up (relay 1.3). Raise it (within `SYNC_QUOTA_MB`) and restart the relay. What old versions alone kept is freed `SYNC_TTL_DAYS` after the change. |
+| The vault is full (`507` with `"vault":true`) | `VAULT_QUOTA_MB` is used up (relay 1.3). Raise it (within `SYNC_QUOTA_MB`) and restart the relay. What only removed records or versions older than the 10 kept listed is freed by the sweep once nothing has referred to it for `SYNC_TTL_DAYS`. |
 | Relay log: `sync: bad credential from …` | A removed computer, or an old credential. After 10 in 10 minutes that address waits (`429`). In the app: Welcome › Upload/Get › "this computer was removed: Set up again". |
 | Connections drop after about a minute | The proxy's idle timeout is too short; set `proxy_read_timeout 3600s` (nginx) or the panel's equivalent. |
 | Desktop app: `relay refused the connection` | Same causes as with the agent: the key (`401`), the address waiting after bad keys (`429`), or the proxy (`502`). The app's log (`engine.log`) has the `[relay]` lines. |

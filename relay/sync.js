@@ -81,7 +81,8 @@ const MAX_REFS_PER_DEVICE = 256;
 const VAULT_HIST = 10;                                        // versions kept per ref, the current one included
 const MAX_MISSING = 1024;                                     // ids listed in one E_MISSING answer of PUT /pins
 const PIN_BATCH = 1024;                                       // pin set objects refreshed per hold of the log mutex
-const RECOUNT_MS = 60_000;                                    // a full vault is counted again at most this often
+const RECOUNT_MS = 600_000;                                   // a full vault is counted again at most this often
+                                                              // (a count is a sweep: it walks the whole store)
 const BODY_CAP = { devices: 4096, self: 4096, have: 80 * 1024, log: MiB, ack: 16 * 1024, reset: 4096, vault: 128 * 1024, vdel: 4096 };
 
 /** An answer other than 2xx: {ok:false, code, e, ...data}. */
@@ -307,9 +308,11 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   let vaultPinned = 0;
   /** While a sweep counts the vault: pinned bytes added meanwhile. */
   let sweepPinned = null;
-  /** When the vault was last counted (the time its kept set was read), and when a ref was last removed. */
+  /** When the vault was last counted (the time its kept set was read), when a ref was last removed, and when a
+   *  ref version was last written (a count that nothing changed since cannot free anything). */
   let countedAt = 0;
   let shrunkAt = 0;
+  let changedAt = 0;
   let sweeping = false;
   /** pin set id → bytes of its objects, as PUT /pins found them (since the start). */
   const pinSizes = new Map();
@@ -1614,8 +1617,9 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   async function checkVault(files, pinned) {
     if (vaultFiles + vaultPinned + files + pinned > VAULT_QUOTA) {
       // Between sweeps the kept bytes are an estimate that only grows: have them counted again (at once when
-      // a ref was removed since the last count).
-      if (shrunkAt >= countedAt || Date.now() - countedAt > RECOUNT_MS) sweepSoon();
+      // a ref was removed since the last count; else at most every RECOUNT_MS, and only when a ref changed
+      // since: refusals in a row must not walk the whole store again and again).
+      if (shrunkAt >= countedAt || (changedAt >= countedAt && Date.now() - countedAt > RECOUNT_MS)) sweepSoon();
       throw vaultFullError();
     }
     await checkSpace(files);
@@ -1765,6 +1769,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       vaultPinned += pinned;
       if (sweepPinned !== null) sweepPinned += pinned;
       refs.set(tag, { ver, prev: current, at, dev: dev.id, own, bytes, size, histSize, histLines });
+      changedAt = at;
       bumpGen(ver);
       scheduleVaultPush(tag, ver, dev);
       return ver;
