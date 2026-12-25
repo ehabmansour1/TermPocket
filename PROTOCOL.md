@@ -1465,6 +1465,48 @@ Services pipe: the host may send `{"t":"net","id","req":{method, path, query?, j
 `/sync/v1` path; the engine answers `{"op":"net.res","id","status","json"|"b64"|"e"}` and reports
 `{"op":"sync.net","state","dev","epoch","limits","push"}` and `{"op":"sync.push",…}`.
 
+#### 10.15.1 Terminal shelf (feature `syncShelf`)
+
+With the sync key, a relay 1.3 (its vault, §10.16) and the setting on, each computer keeps a sealed copy of the last
+output of each live or dormant terminal (at most 32, newest output first) in the relay's vault, so another computer
+of the same key can read it while this one is off. Read-only: nothing on the shelf can be typed into.
+
+```
+sync.shelf.list {machineId} → {machineId, at|null, terms:[{id, ws|null, title, cwd, cols, rows, at}]}
+                                                 that computer's index on the relay (kept in memory
+                                                 30 s); no index: at null, terms []
+sync.shelf.get {machineId, id} → {id, ws|null, title, cwd, cols, rows, at, vt}
+                                                 one terminal's copy; E_NOTFOUND when it is not on
+                                                 that computer's shelf
+sync.shelf.set {on} → {on, state, detail?}      this computer's setting (default on); state starting |
+                                                 on | off | nohistory | nohost | nokey | noserver |
+                                                 offline | old | full | error
+Event sync.shelf.changed {machineId}            a shelf this computer has read changed (a vault push
+                                                 for one of its refs; 500 ms coalesced per computer)
+```
+
+`machineId` is the engine's machineId of that computer (as in `sync.link`); without the sync key → `E_SYNC_NOKEY`,
+an unreadable copy → `E_SYNC_DAMAGED`, a relay older than 1.3 → `E_RELAY_OLD`. `at` is when the terminal's output
+last moved (ms); `title` is the user's name for it, else the program's title, else the shell; `ws` its folder.
+
+Refs (vault labels, each sealed with the key): terminal `"shelf\n" + machineId + "\n" + id`, body
+`{v:1, id, ws, title, cwd, cols, rows, at, vt}`; index `"shelfidx\n" + machineId`, body
+`{v:1, machine, at, terms:[{id, tag, ws, title, cwd, cols, rows, at}]}` (`tag`: the terminal's ref). `vt` redraws the
+terminal on a reset xterm.js of `cols`×`rows`: the terminal host's snapshot with 200 lines of history; when the sealed
+body is over 64 KiB, with 100, then the screen alone (the pen and link of the dropped history carried over). A host
+without a screen model gives the end of the raw output instead.
+
+A copy is put only when the output moved: after 15 s of quiet, at least 60 s after the terminal's last copy, at most
+5 minutes late while the output goes on, and at once on exit, dormant and app quit (`Services::flush_shelf`, called
+before the engine link goes); a copy that did not change is put again after 7 days. A closed terminal, or one outside
+the newest 32, loses its ref and its index entry. The setting is off while `terminalHistoryOnDisk` is false; turning
+it off deletes the index and every ref. What was put is kept in `<data>/sync/shelf.json`; another key or machineId
+deletes the old refs. `E_RELAY_OLD` pauses the shelf 30 minutes (state `old`), an unreachable relay 1, then 5 minutes.
+
+Services pipe: the engine passes the relay's vault push as `{"op":"sync.vault","tag","ver","dev"}` and the vault
+generation of its hello as `{"op":"sync.vault","gen"}` (a new generation: every shelf is read again). `syncShelf` is
+advertised after `wsFocus`.
+
 ### 10.16 Relay 1.2: /sync/v1
 
 Authorization: `"TP-Sync <deviceId>.<secret>"` (devices) or `"Bearer <RELAY_KEY>"` (registration, device list,
