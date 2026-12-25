@@ -11,12 +11,13 @@ name: Package check
 # (`gh workflow run desktop.yml --ref <branch>`).
 #
 # Steps, as desktop.yml runs them:
+#   - tools/check-ptyd-version.mjs --ci (D28: a change to crates/ptyd or crates/tp-ipc raises
+#     PTYD_VERSION; it needs the full history and the tags, hence fetch-depth 0). First, on the
+#     committed tree: it compares the working tree, which the fmt diff step below rewrites;
 #   - cargo fmt --all --check; on failure the Windows job uploads the diff `cargo fmt --all` would apply
 #     (artifact cargo-fmt-diff), to apply as is (nobody on this project has a local Rust toolchain);
 #   - clippy -D warnings (--all-targets) and the unit tests of tp-services, tp-door, tp-ipc and
 #     termpocket-ptyd;
-#   - tools/check-ptyd-version.mjs --ci (D28: a change to crates/ptyd or crates/tp-ipc raises
-#     PTYD_VERSION; it needs the full history and the tags, hence fetch-depth 0);
 #   - the agent unit tests (`npm ci` in agent/ also vendors xterm.js and Monaco into web/vendor; the relay
 #     tests start the real relay/server.js, so relay/ gets its dependencies too);
 #   - the PWA static check (web/tools/check-refs.mjs --strict, which needs web/vendor).
@@ -64,6 +65,12 @@ jobs:
             agent/package-lock.json
             relay/package-lock.json
 
+      # Before cargo runs: the fmt diff step rewrites the working tree, which this check compares.
+      - name: PTYD_VERSION raised (D28)
+        id: ptyd
+        continue-on-error: true
+        run: node tools/check-ptyd-version.mjs --ci
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -104,11 +111,6 @@ jobs:
         id: test
         continue-on-error: true
         run: cargo test -p tp-services -p tp-door -p tp-ipc -p termpocket-ptyd
-
-      - name: PTYD_VERSION raised (D28)
-        id: ptyd
-        continue-on-error: true
-        run: node tools/check-ptyd-version.mjs --ci
 
       - name: npm ci - agent (postinstall vendors xterm.js and Monaco into web/vendor)
         working-directory: agent
