@@ -286,7 +286,11 @@ test('alwayson web: the Code tab and app.js reach the server copy only through a
   }
   assert.ok(!/syncKey|sync\.code|syncnet\./.test(app), 'app.js never handles the key or a code itself');
   const sw = read('web/sw.js');
+  const swList = (name) => (new RegExp(`const ${name}\\s*=\\s*\\[([\\s\\S]*?)\\];`).exec(sw) || ['', ''])[1];
+  const installed = swList('CORE') + swList('OPTIONAL');
+  const lazy = swList('LAZY');
   for (const f of ['srvcopy.js', 'source-server.js', 'srvterm.js', 'vaultkey.js', 'vaultdb.js', 'vaultnet.js', 'syncfmt-web.js', 'vaultkey-ui.js']) {
-    assert.ok(!sw.includes(`'js/wb/${f}'`), `sw.js CORE: no ${f} (cached on first use)`);
+    assert.ok(!installed.includes(`'js/wb/${f}'`), `sw.js CORE/OPTIONAL: no ${f} (cached on first use)`);
+    assert.ok(lazy.includes(`'js/wb/${f}'`), `sw.js LAZY: ${f}`);
   }
 });
