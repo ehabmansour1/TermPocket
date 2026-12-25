@@ -1653,9 +1653,10 @@ than 20% of their ids are no longer kept; the rest goes in `objs` (≤ 256), the
 Puts: 60 s after the last change, at most 5 minutes late, 10 s after a HEAD move or an applied web edit, at least
 60 s apart per tree, at most 20 vault writes a minute, one build at a time; the first copy one project at a time at
 ≤ 150 KB/s and at least 250 ms between object PUTs, one `have` (≤ `limits.have` ids) for each batch of objects before
-it is uploaded. A HEAD with more than 20,000 files is listed once (state `too-big` until HEAD moves). A repository
-that is gone (24 h), a turned-off Server copy, another key or machineId delete the refs; a computer missing from
-`GET /vault machines` for 7 days loses its index and trees.
+it is uploaded. A pass stops after 5 minutes (an upload goes on in the next one, so edits and acks are not held up).
+A HEAD with more than 20,000 files is listed once (state `too-big` until HEAD moves). A repository that is gone
+(24 h), a turned-off Server copy, another key or machineId delete the refs; a computer missing from `GET /vault
+machines` for 7 days loses its index and trees.
 E_STALE: the relay's `ver`, 3 tries; E_MISSING: upload, then once more; 507: state `full` for 15 minutes.
 
 **Edits.** A browser writes one `webedits` ref per tree it edits (no pins; ≤ 128 files, ≤ 256 ids, `objs` = every
@@ -1668,17 +1669,19 @@ entry passes `valid_entry`. A ref of a device that is neither in `GET /devices` 
 `machines[].dev`), such as a browser this computer never saw, is an edit of the `web_` id in its body only when the
 ref's tag is `vault_tag("webedits\n" + stream.machine + "\n" + target.tree)` (only a holder of the sync key can make
 that tag), else it is ignored; at most 4 such refs are read a pass, each version once while the app runs. A pass reads
-at most 16 refs (turning off and a key rotation read all): the ones never read first, then the one read longest ago,
-so refs that stay unfinished here (another owner's, `orphan`, `waiting`) never take every pass. A browser's
-ref that cannot be opened or fails a check is `unreadable` and never deleted; when its `seq` can be read, the ack
-lists every path it names as `waiting` with why `unreadable`. A lower `seq` than seen is ignored, the same `seq`
-retries only waiting paths, a newer `seq` that sends a path exactly as this computer applied it from the body before
-(same op, mode, oid, base and orig) keeps that outcome (so does the first body of a new tag that sends a path exactly
-as this computer applied it from the same browser with the key before a rotation, kept 30 days, at most 32), and a
-path another computer already acked with the same oid is skipped. Get applies the body as a stream (`source:"web"`)
-with the choice `copy` for every path: clean → `saved`, a clean merge → `merged`, the same → `same`; a conflict,
-binary file, missing base, unsaved editor, case collision or another branch → `copy`: theirs is written next to the
-file as `<stem> (website YYYY-MM-DD
+at most 16 refs (turning off and a key rotation read all): the ones never read at their version first, then the one
+read longest ago, so refs that stay unfinished here (another owner's, `orphan`, `waiting`) never take every pass. A
+vault push of a ref that a browser device wrote, or any device that is not a computer's, brings a look at once (else
+every 10 minutes). A browser's ref that cannot be opened or fails a check is `unreadable` and never deleted (what was
+applied of the body before stays with it); when its `seq` can be read, the ack lists every path it names as `waiting`
+with why `unreadable`. A lower `seq` than seen is ignored, the same `seq` retries only waiting paths, a newer `seq`
+that sends a path exactly as this computer applied it from the body before (same op, mode, oid, base and orig) keeps
+that outcome (so does the first body of a new tag that sends a path exactly as this computer applied it for the same
+browser and checkout with the key before a rotation; those outcomes, and the ones of edits forgotten here a day after
+their ref went, are kept 30 days, at most 32), and a path another computer already acked with the same oid is skipped.
+Get applies the body as a stream (`source:"web"`) with the choice `copy` for every path: clean → `saved`, a clean
+merge → `merged`, the same → `same`; a conflict, binary file, missing base, unsaved editor, case collision or another
+branch → `copy`: theirs is written next to the file as `<stem> (website YYYY-MM-DD
 HHMM)<ext>` (`… HHMM 2)` when taken, up to 99; the edit's time in this computer's local time), through the apply log;
 the local file is untouched. A delete of a file changed here is `kept`; gone objects, a folder or link in the way, a
 path outside the sparse checkout or no matching checkout stay `waiting` (`missing`, `odd`, `sparse`, `orphan`). The ack

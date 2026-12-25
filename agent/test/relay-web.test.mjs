@@ -384,6 +384,16 @@ test('2 a browser may not list or register devices, use the log, acks, reset or 
   assert.equal(again.id, gone.id);
   assert.equal((await vlist(relay, gone)).status, 401);
   assert.equal((await vput(relay, again, tag, made.json.ver)).status, 200, 'its ref');
+  // A ref of it that a computer wrote while it was removed is the computer's, also once it is set up again.
+  const t2 = randTag();
+  const m2 = await vput(relay, again, t2, 0);
+  assert.equal(m2.status, 200, JSON.stringify(m2.json));
+  assert.equal((await request(relay, 'DELETE', `/sync/v1/devices/${again.id}`, { auth: devAuth(a) })).status, 200);
+  const took = await vput(relay, a, t2, m2.json.ver);
+  assert.equal(took.status, 200, JSON.stringify(took.json));
+  const back = await browser(relay, 3, b);
+  assert.equal(back.id, gone.id);
+  forbidden(await vput(relay, back, t2, took.json.ver), 'a computer wrote it while it was removed');
   assert.equal((await browser(relay, 2, a)).id, v.id, 'removed by a computer');
   assert.equal((await browser(relay, 1, a)).id, w.id, 'removed itself');
   assert.notEqual((await browser(relay, 4, a)).id, gone.id, 'another browser');

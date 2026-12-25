@@ -789,6 +789,19 @@ export function openSrvCopy({
     } catch (err) { throw cryptoError(err); }
   }
 
+  /** Content of a blob of tree `t` when this browser holds every part of it (memory or IndexedDB), else null: nothing is fetched. */
+  async function heldBlob(t, oid, size) {
+    const plan = await planOf(oid, size, t.chunk);
+    const get = async (a) => {
+      const id = typeof a === 'string' ? a : plan.ids[a];
+      if (memObjs.has(id)) return memObjs.get(id);
+      const rec = await dbGet('objs', id);
+      if (rec && rec.bytes instanceof Uint8Array) return rec.bytes;
+      throw srvError('E_NET', 'This part of the file is not in this browser.');
+    };
+    try { return await fmt.openBlob(await key(), plan, get, { oid, hash: t.hash }); } catch { return null; }
+  }
+
   const notFound = (rel) => srvError('E_NOTFOUND', `${rel || 'The folder'} was not found in the server copy`);
 
   async function read(tag, rel) {
@@ -955,7 +968,9 @@ export function openSrvCopy({
     for (const [, q] of pairs) if (!validPath(q)) throw srvError('E_BADPATH', `${q} cannot be used in the server copy`);
     const fresh = pairs.filter(([p]) => !isPending(liveRec(tag, p))).length;
     if (pendingCount(tag) + fresh > L.MAX_FILES) throw srvError('E_TOOMANY', SRV_TOOMANY_TEXT);
-    for (const [p, q] of pairs) await renameOne(t, v, p, q);
+    // One file: its text is fetched if needed (at most 1 MiB). A folder: only the texts this browser holds.
+    const fetchText = pairs.length === 1;
+    for (const [p, q] of pairs) await renameOne(t, v, p, q, fetchText);
     // Local empty folders move along.
     for (const r of [...recsOf(tag).values()]) {
       if (r.op !== 'dir') continue;
@@ -965,7 +980,7 @@ export function openSrvCopy({
     changed(tag);
     schedule(tag);
   }
-  async function renameOne(t, v, from, to) {
+  async function renameOne(t, v, from, to, fetchText = true) {
     const tag = t.tag;
     const f = v.files.get(from);
     const prev = liveRec(tag, from);
@@ -973,8 +988,11 @@ export function openSrvCopy({
     const baseF = eff.get(from) || null;
     let bytes = prev && prev.bytes instanceof Uint8Array ? prev.bytes : f.layer === 'done' ? doneBytes(tag, f.oid) : null;
     // The text goes with the rename, as with a put: the relay may drop the tree's objects of the file before
-    // the rename is sent (10 newer trees), and then only this browser can send them again.
-    if (!bytes && f.flag === 'k' && int(f.size) <= L.MAX_TEXT) bytes = await blobOf(t, f.oid, f.size).catch(() => null);
+    // the rename is sent (10 newer trees), and then only this browser can send them again. A folder of up to
+    // 128 files is not downloaded for that: only the texts held here go with it.
+    if (!bytes && f.flag === 'k' && int(f.size) <= L.MAX_TEXT) {
+      bytes = fetchText ? await blobOf(t, f.oid, f.size).catch(() => null) : await heldBlob(t, f.oid, f.size);
+    }
     // The new name is kept first, then the old one goes: a failed write never loses the text.
     if (prev && prev.op === 'rename' && !prev.sentSeq) {
       // Renamed again before it was sent: one rename from the first name (or none, back to it).
@@ -1028,8 +1046,8 @@ export function openSrvCopy({
   }
 
   /* ------------------------------------------------------------ upload */
-  const ups = new Map(); // tree tag → {cancel, due, soon, inflight, again, lastPut, state, error, goneAt}
-  const upOf = (tag) => { if (!ups.has(tag)) ups.set(tag, { cancel: null, due: 0, soon: false, inflight: null, again: false, lastPut: 0, state: null, error: '', goneAt: 0 }); return ups.get(tag); };
+  const ups = new Map(); // tree tag → {cancel, due, soon, flushing, inflight, again, lastPut, state, error, goneAt}
+  const upOf = (tag) => { if (!ups.has(tag)) ups.set(tag, { cancel: null, due: 0, soon: false, flushing: 0, inflight: null, again: false, lastPut: 0, state: null, error: '', goneAt: 0 }); return ups.get(tag); };
   const vers = new Map(); // webedits tag → last ver
 
   function schedule(tag, ms = L.DEBOUNCE_MS) {
@@ -1045,7 +1063,13 @@ export function openSrvCopy({
 
   /** A save waits for its send, or is on its way: closing the page now would leave it in this browser only. */
   function unsent() {
-    for (const u of ups.values()) if (u.inflight || (u.cancel && u.soon)) return true;
+    for (const [tag, u] of ups) {
+      if (!(u.inflight || u.flushing > 0 || (u.cancel && u.soon))) continue;
+      // Records stay 'local' until their PUT succeeds. A send with nothing to send (a save back to the
+      // tree's text, a new file deleted before it went) is not a reason to ask.
+      const m = editsBy.get(tag);
+      if (m && [...m.values()].some((r) => isPending(r) && r.state === 'local')) return true;
+    }
     return false;
   }
 
@@ -1303,17 +1327,23 @@ export function openSrvCopy({
   async function flush(tag, { timeoutMs = 5000 } = {}) {
     await loadEdits();
     const u = upOf(tag);
-    const deadline = now() + timeoutMs;
-    if (u.cancel) { u.cancel(); u.cancel = null; u.due = 0; }
-    const wait = u.lastPut + L.SPACING_MS - now();
-    const hasLocal = () => [...recsOf(tag).values()].some((r) => isPending(r) && r.state === 'local');
-    if (hasLocal() && wait <= timeoutMs) {
-      if (wait > 0) await new Promise((res) => { setTimer(res, wait); });
-      const run = upload(tag);
-      const left = Math.max(0, deadline - now());
-      await Promise.race([run.catch(() => {}), new Promise((res) => { setTimer(res, left); })]);
-    } else if (hasLocal()) schedule(tag, wait);
-    return status(tag);
+    // While it waits out the 10 s gap no send timer is set: unsent() still counts these changes.
+    u.flushing += 1;
+    try {
+      const deadline = now() + timeoutMs;
+      if (u.cancel) { u.cancel(); u.cancel = null; u.due = 0; }
+      const wait = u.lastPut + L.SPACING_MS - now();
+      const hasLocal = () => [...recsOf(tag).values()].some((r) => isPending(r) && r.state === 'local');
+      if (hasLocal() && wait <= timeoutMs) {
+        if (wait > 0) await new Promise((res) => { setTimer(res, wait); });
+        const run = upload(tag);
+        const left = Math.max(0, deadline - now());
+        await Promise.race([run.catch(() => {}), new Promise((res) => { setTimer(res, left); })]);
+      } else if (hasLocal()) schedule(tag, wait);
+      return status(tag);
+    } finally {
+      u.flushing -= 1;
+    }
   }
 
   /* ------------------------------------------------------------ acks */
@@ -1394,6 +1424,9 @@ export function openSrvCopy({
           if (!t) { try { t = await tree(tag); } catch { t = null; } }
           if (t) {
             let again = false;
+            // The seq of the newest body this browser put under that tag.
+            const lastPut = await dbGet('meta', `seq\n${wtag}`);
+            const lastSeq = int(lastPut && lastPut.v);
             for (const r of left) {
               const f = t.base.get(r.path);
               const same = r.op === 'delete' ? !f : !!f && f.oid === r.sentOid;
@@ -1401,7 +1434,10 @@ export function openSrvCopy({
               // newest): a body sent more than a day ago to this same vault was applied, and its ack is
               // gone. Sent again, it would be applied a second time (the computer forgets it a day after
               // applying it). A new epoch (the vault was reset) dropped the ref unread: that one goes again.
-              const old = now() - int(r.sentSeq) > L.SENT_OLD_MS && epoch !== null && r.sentEpoch === epoch;
+              // So does a record left out of the newest body (128 files, 256 ids, 64 KiB): that body
+              // replaced the one that had it, so the deleted ref may never have carried it.
+              const newest = lastSeq > 0 && int(r.sentSeq) === lastSeq;
+              const old = newest && now() - int(r.sentSeq) > L.SENT_OLD_MS && epoch !== null && r.sentEpoch === epoch;
               if (same || old) {
                 await saveState({ ...r, state: 'done', how: 'saved', by: machineName(t.owner), doneAt: now(), bytes: null });
                 done.push({ path: r.path, how: 'saved', by: machineName(t.owner) });

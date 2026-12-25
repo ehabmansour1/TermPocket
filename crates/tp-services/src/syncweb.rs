@@ -97,6 +97,9 @@ const RATE: u64 = 150 * 1024;
 /// At least this long between two object PUTs of a normal pass: the relay counts requests per
 /// device, and Upload/Get and the mirror use the same one.
 const PUT_GAP: Duration = Duration::from_millis(250);
+/// A normal pass stops after this (an upload goes on in the next one): the edits and the index
+/// get their turn.
+const PASS_MAX: Duration = Duration::from_secs(300);
 const KEY_RETRY: Duration = Duration::from_secs(600);
 const DEVICES_TTL: Duration = Duration::from_secs(600);
 const USAGE_TTL: Duration = Duration::from_secs(600);
@@ -141,8 +144,8 @@ struct WebFile {
     browsers: BTreeMap<String, BrowserRec>,
     seqs: BTreeMap<String, u64>,
     edits: BTreeMap<String, EditRec>,
-    /// The edits applied with the key before the last rotation (30 days, at most 32): what a
-    /// browser sends again with the new key keeps that outcome.
+    /// The edits applied here that were forgotten or left with the key before the last rotation
+    /// (30 days, at most 32): what a browser sends again with the new key keeps that outcome.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     carried: Vec<EditRec>,
     acks: Vec<Ack>,
@@ -404,8 +407,12 @@ struct State {
     /// The refs read of devices never seen in `GET /devices`: tag → (ver, it is an edit of the
     /// browser its body names).
     strays: HashMap<String, (u64, bool)>,
-    /// When each edit ref was last read: the ones never read, then the oldest, go first.
-    looked: HashMap<String, Instant>,
+    /// When each edit ref was last read, at which version: the ones never read at their version,
+    /// then the oldest, go first.
+    looked: HashMap<String, (u64, Instant)>,
+    /// The sync devices of the computers (`GET /vault` machines): a push of another device's write
+    /// brings a look for edits.
+    computers: HashSet<String>,
     usage: Option<(Instant, Value)>,
     /// The budget of this computer (the last pass worked it out).
     limit: u64,
@@ -695,8 +702,8 @@ pub(crate) fn after_fetch(core: &Core) {
     web.wake.notify_all();
 }
 
-/// `{"op":"sync.vault", gen?, tag?, dev?}` from the engine: a new vault generation or a ref a
-/// browser wrote brings a look for edits.
+/// `{"op":"sync.vault", gen?, tag?, dev?}` from the engine: a new vault generation, or a ref a
+/// browser (any device that is not a computer's) wrote, brings a look for edits.
 pub(crate) fn on_vault(core: &Arc<Core>, msg: &Value) {
     let Some(web) = find(core) else {
         return;
@@ -713,8 +720,13 @@ pub(crate) fn on_vault(core: &Arc<Core>, msg: &Value) {
                 due = true;
             }
         }
+        // A browser's write (also one of a device it had before), or one of a device that is not
+        // a computer's: a browser not in `GET /devices` yet, or one this computer never saw.
         let dev = str_of(msg, "dev");
-        if !dev.is_empty() && st.file.browsers.values().any(|b| b.dev == dev) {
+        let had = |b: &BrowserRec| b.dev == dev || b.old.iter().any(|o| o == dev);
+        let known = st.file.browsers.values().any(had);
+        let other = !st.computers.is_empty() && !st.computers.contains(dev);
+        if !dev.is_empty() && (known || other) {
             due = true;
         }
         if due {
@@ -867,6 +879,12 @@ fn tick(core: &Arc<Core>, web: &Web, mode: Mode, deadline: Option<Instant>) {
     let vault = Relay {
         core,
         key: Arc::clone(&key),
+    };
+    // A normal pass stops after 5 minutes: a long upload goes on in the next pass, so the edits
+    // and the index are not held up meanwhile.
+    let deadline = match (mode, deadline) {
+        (Mode::Normal, None) => Some(Instant::now() + PASS_MAX),
+        _ => deadline,
     };
     let cx = Ctx {
         core,
@@ -1046,8 +1064,21 @@ impl Ctx<'_> {
 /// index, the deletions. Err: the relay cannot be used now.
 fn run_pass(cx: &Ctx, work: &mut Work) -> Result<(), SvcError> {
     rebase(cx, work);
-    let listing = cx.vault.listing()?;
+    // The edits flag is taken before the listing (a push while it is read brings another pass),
+    // and given back when this pass does not look for edits.
+    let flagged = std::mem::take(&mut lock(&cx.web.st).edits_due);
+    let give_back = || {
+        lock(&cx.web.st).edits_due |= flagged;
+    };
+    let listing = match cx.vault.listing() {
+        Ok(l) => l,
+        Err(e) => {
+            give_back();
+            return Err(e);
+        }
+    };
     if !listing.web {
+        give_back();
         return Err(SvcError::new("E_RELAY_OLD", OLD));
     }
     note_peers(cx, &listing);
@@ -1056,13 +1087,16 @@ fn run_pass(cx: &Ctx, work: &mut Work) -> Result<(), SvcError> {
         (st.file.on, st.file.off_at.is_some())
     };
     if !on {
+        give_back();
         if off {
             off_pass(cx, work, &listing)?;
         }
         return drop_gone(cx, DROPS_PER_PASS);
     }
-    if cx.mode != Mode::Flush {
-        edits_pass(cx, &listing, cx.mode == Mode::Reset)?;
+    if cx.mode == Mode::Flush {
+        give_back();
+    } else {
+        edits_pass(cx, &listing, cx.mode == Mode::Reset, flagged)?;
     }
     if cx.mode == Mode::Reset {
         return idx_pass(cx, &listing);
@@ -1116,15 +1150,23 @@ fn retire_all(f: &mut WebFile) {
 /// The edits applied with the old key are kept 30 days (at most 32): the browsers send again
 /// what is left after a key rotation, under new tags, and what this computer applied stays.
 fn carry(f: &mut WebFile, ms: u64) {
-    for e in f.edits.values() {
-        if !e.marks.is_empty() && !f.carried.contains(e) {
-            f.carried.push(e.clone());
+    let edits: Vec<EditRec> = f.edits.values().cloned().collect();
+    carry_these(&mut f.carried, edits, ms);
+}
+
+/// Keeps what was applied of these edits (the ones with a final how and marks) in `list`: once
+/// each, 30 days, at most 32, the oldest first.
+fn carry_these(list: &mut Vec<EditRec>, edits: Vec<EditRec>, ms: u64) {
+    let done = |f: &AckFile| !matches!(f.how.as_str(), "" | "waiting");
+    for e in edits {
+        if e.files.iter().any(done) && !e.marks.is_empty() && !list.contains(&e) {
+            list.push(e);
         }
     }
-    f.carried.retain(|e| !past(e.at, ACK_KEEP_MS, ms));
-    f.carried.sort_by_key(|e| e.at);
-    let extra = f.carried.len().saturating_sub(ACKS_MAX);
-    f.carried.drain(..extra);
+    list.retain(|e| !past(e.at, ACK_KEEP_MS, ms));
+    list.sort_by_key(|e| e.at);
+    let extra = list.len().saturating_sub(ACKS_MAX);
+    list.drain(..extra);
 }
 
 fn add_gone(f: &mut WebFile, tag: String, ver: u64) {
@@ -1232,7 +1274,7 @@ fn off_pass(cx: &Ctx, work: &mut Work, listing: &VaultListing) -> Result<(), Svc
         deadline: Some(cx.deadline.map_or(local, |d| d.min(local))),
         ..*cx
     };
-    edits_pass(&sub, listing, true)?;
+    edits_pass(&sub, listing, true, false)?;
     {
         let mut st = lock(&cx.web.st);
         let trees = std::mem::take(&mut st.file.trees);
@@ -1253,12 +1295,14 @@ fn off_pass(cx: &Ctx, work: &mut Work, listing: &VaultListing) -> Result<(), Svc
     Ok(())
 }
 
-/// The other computers `GET /vault` lists (their last sighting, for the 7-day cleanup), and
-/// the vault generation seen (a push of the same one brings no new look).
+/// The other computers `GET /vault` lists (their last sighting, for the 7-day cleanup), their
+/// sync devices, and the vault generation seen (a push of the same one brings no new look).
 fn note_peers(cx: &Ctx, listing: &VaultListing) {
     let ms = now_ms();
     let mut st = lock(&cx.web.st);
     st.vault_gen = Some(listing.gen);
+    let devs = listing.machines.iter().map(|m| m.dev.clone());
+    st.computers = devs.filter(|d| !d.is_empty()).collect();
     for m in &listing.machines {
         if m.machine_id != cx.machine && syncfmt::valid_machine(&m.machine_id) {
             st.file.peers.insert(m.machine_id.clone(), ms);
@@ -2738,12 +2782,16 @@ fn waiting(path: &str, oid: Option<String>, why: &str) -> AckFile {
     }
 }
 
-/// Looks for the website's edits: the refs that browser devices wrote (when due, or `force`).
-fn edits_pass(cx: &Ctx, listing: &VaultListing, force: bool) -> Result<(), SvcError> {
-    // The flag is taken now: a push during the pass brings another one, with a new listing.
+/// Looks for the website's edits: the refs that browser devices wrote (when due: `flagged` by a
+/// push before the listing was read, 10 minutes after the last look, or `force`).
+fn edits_pass(
+    cx: &Ctx,
+    listing: &VaultListing,
+    force: bool,
+    flagged: bool,
+) -> Result<(), SvcError> {
     let due = {
-        let mut st = lock(&cx.web.st);
-        let flagged = std::mem::take(&mut st.edits_due);
+        let st = lock(&cx.web.st);
         let every = st.edits_at.is_none_or(|t| t.elapsed() >= EDITS_EVERY);
         force || flagged || every
     };
@@ -2772,8 +2820,10 @@ fn edits_run(cx: &Ctx, listing: &VaultListing, force: bool) -> Result<(), SvcErr
             break;
         }
         let result = edit_one(cx, listing, &devs, tag, &mut peers);
-        let now = Instant::now();
-        lock(&cx.web.st).looked.insert(tag.clone(), now);
+        // Read at the version listed: a newer one counts as never read.
+        let listed = listing.refs.iter().find(|r| r.tag == *tag);
+        let look = (listed.map_or(0, |r| r.ver), Instant::now());
+        lock(&cx.web.st).looked.insert(tag.clone(), look);
         match result {
             Ok(()) => {}
             Err(e) if relay_wide(&e) => return Err(e),
@@ -2789,22 +2839,35 @@ fn edits_run(cx: &Ctx, listing: &VaultListing, force: bool) -> Result<(), SvcErr
     st.edits_at = Some(Instant::now());
     st.strays.retain(|t, _| present.contains(t.as_str()));
     st.looked.retain(|t, _| present.contains(t.as_str()));
-    let before = st.file.edits.len() + st.file.carried.len();
-    st.file.edits.retain(|tag, e| {
-        let recent = e.state == "applied" && !past(e.at, EDIT_SHOW_MS, ms);
-        present.contains(tag.as_str()) || recent
-    });
-    st.file.carried.retain(|e| !past(e.at, ACK_KEEP_MS, ms));
-    if st.file.edits.len() + st.file.carried.len() != before {
+    if forget_edits(&mut st.file, &present, ms) {
         save(cx.core, &st.file);
     }
     Ok(())
 }
 
+/// Forgets the edits whose ref is gone (an applied one is shown a day first). What was applied
+/// of them is carried 30 days (at most 32), as at a key rotation: a browser that never saw the
+/// ack sends it again under the new key, and that outcome stays. True: something changed.
+fn forget_edits(f: &mut WebFile, present: &HashSet<&str>, ms: u64) -> bool {
+    let before = (f.edits.len(), f.carried.len());
+    let mut left: Vec<EditRec> = Vec::new();
+    f.edits.retain(|tag, e| {
+        let recent = e.state == "applied" && !past(e.at, EDIT_SHOW_MS, ms);
+        let keep = present.contains(tag.as_str()) || recent;
+        if !keep {
+            left.push(e.clone());
+        }
+        keep
+    });
+    carry_these(&mut f.carried, left, ms);
+    (f.edits.len(), f.carried.len()) != before
+}
+
 /// The refs to read in a pass (at most `cap`): the edits of browser devices not finished at their
 /// version, and the refs of devices never seen in `GET /devices` that are not a computer's: each
-/// version read once, at most 4 new ones a pass. The refs never read go first, then the one read
-/// longest ago: refs that stay unfinished here (another computer's, orphans) never take them all.
+/// version read once, at most 4 new ones a pass. The refs never read at their version go first,
+/// then the one read longest ago: refs that stay unfinished here (another computer's, orphans)
+/// never take them all.
 fn edit_refs(
     st: &State,
     listing: &VaultListing,
@@ -2834,7 +2897,9 @@ fn edit_refs(
             false
         };
         if read {
-            out.push((st.looked.get(&r.tag).copied(), r.tag.as_str()));
+            // Read before at another version (a newer body): as if never read.
+            let look = st.looked.get(&r.tag).filter(|l| l.0 == r.ver);
+            out.push((look.map(|l| l.1), r.tag.as_str()));
         }
     }
     out.sort_by_key(|x| x.0);
@@ -3342,14 +3407,18 @@ fn record_unreadable(
     let ms = now_ms();
     let ack = v.and_then(|body| unreadable_ack(body, &found.tag, ms));
     let mut st = lock(&cx.web.st);
+    // What was applied of the body before stays with it: a newer body that sends it again keeps
+    // that outcome (applied_before), and a key rotation carries it.
+    let prev = st.file.edits.remove(&found.tag).unwrap_or_default();
     let rec = EditRec {
         ver: found.ver,
-        seq: ack.as_ref().map_or(0, |a| a.seq),
+        seq: ack.as_ref().map_or(prev.seq, |a| a.seq),
         state: "unreadable".to_string(),
         at: ms,
         browser: machine.to_string(),
         name: browser.to_string(),
-        ..EditRec::default()
+        free: false,
+        ..prev
     };
     st.file.edits.insert(found.tag.clone(), rec);
     if let Some(ack) = ack {
@@ -4605,6 +4674,24 @@ mod tests {
         assert_eq!(f.carried, vec![old]);
         carry(&mut f, at + ACK_KEEP_MS);
         assert!(f.carried.is_empty());
+        // A ref that is gone: its edit is forgotten (an applied one a day later), and what was
+        // applied of it is carried, so a body sent again after a rotation keeps that outcome.
+        let applied = EditRec {
+            state: "applied".into(),
+            at: 1_000,
+            ..prev
+        };
+        let mut f = WebFile::default();
+        f.edits.insert("t1".into(), applied.clone());
+        f.edits.insert("t2".into(), EditRec::default());
+        let none: HashSet<&str> = HashSet::new();
+        assert!(forget_edits(&mut f, &none, 1_000));
+        assert_eq!(f.edits.keys().collect::<Vec<_>>(), ["t1"]);
+        assert!(f.carried.is_empty());
+        assert!(!forget_edits(&mut f, &none, 2_000));
+        assert!(forget_edits(&mut f, &none, 1_000 + EDIT_SHOW_MS));
+        assert!(f.edits.is_empty());
+        assert_eq!(f.carried, vec![applied]);
     }
 
     #[test]
@@ -4724,8 +4811,23 @@ mod tests {
             machines: vec![pc],
             ..VaultListing::default()
         };
+        // What was applied of the body before the one that cannot be read stays with it.
+        let applied = AckFile {
+            path: "a.txt".to_string(),
+            how: "copy".to_string(),
+            ..AckFile::default()
+        };
+        let before = EditRec {
+            seq: 4,
+            state: "applied".to_string(),
+            files: vec![applied.clone()],
+            marks: BTreeMap::from([("a.txt".to_string(), "put".to_string())]),
+            free: true,
+            ..EditRec::default()
+        };
+        lock(&web.st).file.edits.insert(odd.clone(), before);
         let cx = cx(&core, &web, &fake, &key);
-        edits_pass(&cx, &listing, false).unwrap();
+        edits_pass(&cx, &listing, false, false).unwrap();
         let st = lock(&web.st);
         // Its tag is the one its ids give: an edit of that browser (no checkout here: orphan).
         let e = &st.file.edits[&good];
@@ -4736,7 +4838,11 @@ mod tests {
         assert!(!st.file.edits.contains_key(&wrong));
         assert_eq!(st.strays[&wrong], (1, false));
         // A body that cannot be read: kept, and every path it names is acked as waiting.
-        assert_eq!(st.file.edits[&odd].state, "unreadable");
+        let rec = &st.file.edits[&odd];
+        assert_eq!((rec.state.as_str(), rec.seq), ("unreadable", 9));
+        assert!(!rec.free);
+        assert_eq!(rec.files, [applied]);
+        assert_eq!(rec.marks.len(), 1);
         let ack = st.file.acks.iter().find(|a| a.tag == odd).unwrap();
         assert_eq!((ack.seq, ack.done), (9, false));
         assert_eq!(ack.files, [waiting("git~1", None, "unreadable")]);
@@ -4763,8 +4869,11 @@ mod tests {
         assert_eq!(picked, ["t1", "t2", "t3", "t4", "t5", "known"]);
         assert_eq!(edit_refs(&st, &listing, &devs, 2), ["t1", "t2"]);
         // The ref read longest ago goes last: the same unfinished ones never take every pass.
-        st.looked.insert("t1".to_string(), Instant::now());
+        st.looked.insert("t1".to_string(), (1, Instant::now()));
         assert_eq!(edit_refs(&st, &listing, &devs, 2), ["t2", "t3"]);
+        // Read at another version (a newer body came since): as if never read.
+        st.looked.insert("t1".to_string(), (0, Instant::now()));
+        assert_eq!(edit_refs(&st, &listing, &devs, 2), ["t1", "t2"]);
         let _ = std::fs::remove_dir_all(&base);
     }
 

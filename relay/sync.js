@@ -629,6 +629,14 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     }
   }
 
+  /** True: `id` is a browser device's, or a removed browser's that is kept (it comes back when that browser is set up again). */
+  function browserId(id) {
+    const d = devices.get(id);
+    if (d) return d.kind === 'browser';
+    for (const g of goneBrowsers.values()) if (g === id) return true;
+    return false;
+  }
+
   /** A removed browser device: its id is kept for its machineId (the newest GONE_BROWSERS). */
   function rememberGone(d) {
     if (d.kind !== 'browser' || !WEB_ID_RE.test(d.machineId)) return;
@@ -1870,8 +1878,8 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       for (const id of pins) if (!oldPins.has(id)) pinned += pinSizes.get(id) || 0;
       const bytes = body.bytes + objs.reduce((n, id) => n + (sizes.get(id) || 0), 0);
       // Relay 1.4: a computer that writes a ref a browser owns becomes its owner (the browser can no longer
-      // change it).
-      const own = !head ? dev.id : !web && head.own !== dev.id && devices.get(head.own)?.kind === 'browser' ? dev.id : head.own;
+      // change it), also when that browser was removed: set up again, it gets its id back (goneBrowsers).
+      const own = !head ? dev.id : !web && head.own !== dev.id && browserId(head.own) ? dev.id : head.own;
       const line = (v, at) => `${JSON.stringify({ v: 1, tag, ver: v, prev: current, at, dev: dev.id, own, bytes, objs, pins, body: body.text })}\n`;
       const lineBytes = Buffer.byteLength(line(Number.MAX_SAFE_INTEGER, Date.now()), 'utf8');
       if (web) {

@@ -589,6 +589,36 @@ test('srvcopy: a ref gone long after its body went up was applied (its ack is go
   }
 });
 
+test('srvcopy: a record left out of the newest body is sent again when the ref goes, however long ago it went up', async () => {
+  const { copy, relay, clock, db, keys, wtag } = await setup();
+  await copy.refresh();
+  await copy.edits.put(T1, 'a.txt', enc.encode('mine\n'));
+  await clock.advance(2000);
+  await copy.edits.put(T1, 'src/b.js', enc.encode('two\n'));
+  await clock.advance(10000);
+  assert.equal(relay.st.bodies.length, 2);
+  const first = relay.st.bodies[0].seq;
+  copy.dispose();
+  // a.txt did not fit in the second body (256 ids, say): its record is still of the first one, and the ref
+  // the computer applied and deleted (the second body) never had it.
+  const k = JSON.stringify([T1, 'a.txt']);
+  const rec = db.stores.get('edits').get(k);
+  db.stores.get('edits').set(k, { ...rec, sentSeq: first });
+  relay.del(wtag);
+  await clock.advance(SRV_LIMITS.SENT_OLD_MS + 1000);
+  const again = openSrvCopy({ keys, db, fmt, net: relay.net, now: clock.now, setTimer: clock.setTimer, visible: () => true });
+  await again.refresh();
+  await clock.advance(SRV_LIMITS.FALLBACK_MS + 1000);
+  await again.refresh();
+  await clock.advance(20000);
+  const recs = await again.edits.list(T1);
+  assert.equal(recs.find((x) => x.path === 'src/b.js').state, 'done', 'in the newest body: applied');
+  assert.equal(recs.find((x) => x.path === 'a.txt').state, 'sent', 'left out of it: sent again');
+  assert.equal(relay.st.bodies.length, 3);
+  assert.deepEqual(relay.st.bodies[2].files.map((f) => f.path), ['a.txt']);
+  again.dispose();
+});
+
 test('srvcopy: a rename keeps the text, so it can go up after the relay lost the tree\'s objects of the file', async () => {
   const { copy, relay, clock } = await setup();
   await copy.refresh();
@@ -612,6 +642,15 @@ test('srvcopy: a rename keeps the text, so it can go up after the relay lost the
   assert.equal((await s2.copy.edits.list(T1)).find((x) => x.path === 'src/c.js').state, 'local');
   await s2.clock.advance(20000);
   assert.equal(s2.relay.st.bodies.length, 1, 'no body every 10 s for it');
+  // A folder: only the texts this browser holds go with it (up to 128 files are not downloaded for that).
+  const s3 = await setup({ files: { ...FILES, 'src/d.js': 'let d = 2;\n' } });
+  await s3.copy.refresh();
+  await s3.copy.read(T1, 'a.txt'); // the tree is read
+  const gets = () => s3.relay.calls.filter((c) => c === 'obj').length;
+  const before = gets();
+  await s3.copy.edits.rename(T1, 'src', 'lib');
+  assert.equal(gets(), before, 'nothing fetched');
+  assert.equal((await s3.copy.edits.list(T1)).find((x) => x.path === 'lib/b.js').op, 'rename');
 });
 
 test('srvcopy: a save waiting for its send is unsent; a hidden page sends it at once, 10 s after the last PUT at the earliest', async () => {
@@ -640,6 +679,26 @@ test('srvcopy: a save waiting for its send is unsent; a hidden page sends it at 
   copy.edits.hurry();
   await clock.advance(1000);
   assert.equal(relay.st.bodies.length, 2);
+  // Nothing to send (a new text saved back to the tree's before it went): no reason to ask.
+  const s2 = await setup();
+  await s2.copy.refresh();
+  await s2.copy.edits.put(T1, 'a.txt', enc.encode('new\n'));
+  await s2.copy.edits.put(T1, 'a.txt', enc.encode('hello\n'));
+  assert.equal(s2.copy.edits.pending(T1), 0);
+  assert.equal(s2.copy.edits.unsent(), false, 'back to the tree\'s text');
+  // Send Changes Now waits out the 10 s after the last PUT with no send timer: the change still counts.
+  await s2.copy.edits.put(T1, 'a.txt', enc.encode('again\n'));
+  await s2.clock.advance(2000);
+  assert.equal(s2.relay.st.bodies.length, 1);
+  await s2.clock.advance(6000);
+  await s2.copy.edits.put(T1, 'a.txt', enc.encode('more\n'));
+  const flushed = s2.copy.edits.flush(T1);
+  await s2.clock.advance(0);
+  assert.equal(s2.copy.edits.unsent(), true, 'while Send Changes Now waits');
+  await s2.clock.advance(5000);
+  await flushed;
+  assert.equal(s2.relay.st.bodies.length, 2);
+  assert.equal(s2.copy.edits.unsent(), false);
 });
 
 /* ------------------------------------------------------------------ polling, epoch */
