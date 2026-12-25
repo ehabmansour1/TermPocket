@@ -4,14 +4,17 @@
 //   * source-vscode.js  — a VS Code window on the PC, relayed through vsc.call (the PWA's Code tab,
 //                         and the desktop app's "Open through a VS Code window");
 //   * backend.js        — createWorkspaceSource: the PC's own backend (the durable pty.* terminals of
-//                         the machine; with a folder also fs/git/workspace/state/buffer, PROTOCOL §10).
+//                         the machine; with a folder also fs/git/workspace/state/buffer, PROTOCOL §10);
+//   * source-server.js  — createServerSource: the server copy of a project (always-on step 3: the
+//                         encrypted copy on the relay, edited while every computer is off; Git is
+//                         read only there: CAPS.GIT_READONLY).
 //
 // A source is created by a factory `(host) => source`. The host is what the shell hands it:
 //   { conn, vs, app, S(key, def), W(key, value), notify, quickPick,
 //     emitWindow(id), emitWorkspace(), renderTitle() }
 //
 // A source has:
-//   kind                       'vscode' | 'workspace'
+//   kind                       'vscode' | 'workspace' | 'server'
 //   caps                       capabilities, read through wb.can(cap) (see CAPS)
 //   windowId / window / windowKey / workspace
 //                              getters; wb.windowId & co. stay aliases of these, so every
@@ -29,6 +32,9 @@
 //                                load() → Promise<{rev, doc}>
 //                                patch(set, del) → Promise<{rev}>   (set: {key: value}, del: [key])
 //                                onChanged(fn(p)) → off             (p = state.changed {ws, rev, keys, by})
+//   hostName?() → string       where the files are, for the editor's texts ("changed on <host>")
+//   remote?                    the status bar's remote item: {text, tooltip, menu() → [{label, run}]}
+//                              (getters; the event 'remote.changed' says when to read them again)
 //   start() · onShow() · dispose()
 
 /** Capabilities a source can advertise (wb.can). */
@@ -42,7 +48,13 @@ export const CAPS = Object.freeze({
   PTY: 'pty',                 // the machine's durable terminals (pty.*), listed in the terminal panel
   STATE: 'state',             // a shared state document per folder (wb.state: tabs, view state, terminals)
   BUFFERS: 'buffers',         // hot exit: unsaved editor contents backed up on the PC (buffer.*)
+  GIT_READONLY: 'gitReadOnly', // git.status / git.show only: no commit, stage, discard, publish, init or graph
 });
+
+/** The workbench's Git is read only (the server copy): Source Control shows changes, never acts on them. */
+export function gitReadOnly(wb) {
+  try { return !!wb && typeof wb.can === 'function' && wb.can(CAPS.GIT_READONLY); } catch { return false; }
+}
 
 /** Error for a call the current source does not support (wb.call). */
 export function unsupported(m) {

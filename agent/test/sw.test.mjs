@@ -118,3 +118,22 @@ test('sw: caches from before the rename (vscontrol-*) are removed; their Monaco 
   assert.equal(await r.response.text(), 'old monaco chunk');
   assert.equal(env.fetched.length, 0);
 });
+
+test('sw: v23 never answers the relay\'s /sync/ API; CORE has no step 3 module', async () => {
+  const src = fs.readFileSync(SW, 'utf8');
+  assert.match(src, /const VERSION = 'v23';/);
+  // BYPASS: never even a navigation (index.html) for the relay's API.
+  const bypass = new Function(`return ${src.match(/const BYPASS = (\/.+\/);/)[1]}`)();
+  for (const p of ['/sync/v1/vault', '/sync/v1/obj/abc', '/sync', '/ws', '/healthz']) assert.ok(bypass.test(p), p);
+  for (const p of ['/syncthing', '/js/wb/sync.js', '/index.html']) assert.ok(!bypass.test(p), p);
+  const env = makeScope();
+  for (const p of ['/sync/v1/vault', '/sync/v1/ref/0123456789abcdef0123456789abcdef', '/sync', '/healthz']) {
+    const r = await dispatchFetch(env, `${ORIGIN}${p}`);
+    assert.equal(r.responded, false, p);
+  }
+  assert.equal(env.fetched.length, 0);
+  const shell = await dispatchFetch(env, `${ORIGIN}/js/wb/srvcopy.js`);
+  assert.equal(shell.responded, true, 'a workbench module is still cached on first use');
+  const core = src.slice(src.indexOf('const CORE = ['), src.indexOf('];', src.indexOf('const CORE = [')));
+  for (const f of ['srvcopy', 'source-server', 'srvterm', 'vault', 'syncfmt-web']) assert.ok(!core.includes(f), `CORE: no ${f}`);
+});

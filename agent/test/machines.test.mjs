@@ -664,7 +664,7 @@ test('machines: app.js, sw.js and the README know the new module', () => {
   assert.match(app, /app\.codeFolder\(from, other\.id\)/);
   assert.ok(app.indexOf('app.machines = machines;') < app.indexOf('for (const t of TABS)'), 'set before the tabs start');
   const sw = read('web/sw.js');
-  assert.match(sw, /const VERSION = 'v22';/);
+  assert.match(sw, /const VERSION = 'v23';/);
   for (const f of ['js/machines.js', 'js/wb/sync.js', 'js/routes.js']) assert.ok(sw.includes(`'${f}'`), `sw.js CORE: ${f}`);
   assert.match(read('web/README.md'), /js\/machines\.js/);
   assert.match(read('web/js/pair.js'), /from '\.\/wb\/sync\.js'/);

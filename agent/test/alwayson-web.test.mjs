@@ -16,6 +16,9 @@ import {
   slimLinks, samePath, findCopy, readSwitch, bootTargets, offlineAction, backOffer,
   offerText, onCopyText, backOnText, notFoundText, openOnText, ASK_FIRST_TEXT, moveOnText, updatedAgo, webPairHint,
   moveKey, backText,
+  SRV_KEY, SRV_OFFER_KEY, SRV_HINT_KEY, SRV_FLAG_KEY, SRV_OPEN_TEXT, SRV_PICK_TEXT, SRV_EMPTY_TEXT, SRV_TOOBIG_TEXT,
+  SRV_TOOMANY_TEXT, SRV_SCM_TEXT, SRV_PHONE_TEXT, SRV_TERM_NOTE, SRV_OLD_TEXT, SRV_STATUS_SUFFIX,
+  srvOfferText, srvSetupNote, srvPickDetail, srvBackText, srvLeftText, srvKeptBothText, srvFlagText, srvStatusText,
 } from '../../web/js/wb/alwayson.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -227,4 +230,63 @@ test('alwayson web: the Code tab uses app.machines and the step-2 names; no key,
   const pcs = read('web/js/wb/pcs.js');
   assert.ok(pcs.includes('webPairHint(') && pcs.includes('bridge.pairDevice()'), 'pcs.js: the Mac hint links to Pair a device');
   assert.ok(read('web/sw.js').includes("'js/wb/alwayson.js'"), 'sw.js CORE has alwayson.js (no new module)');
+});
+
+test('alwayson web: the server copy texts (step 3)', () => {
+  assert.deepEqual([SRV_KEY, SRV_OFFER_KEY, SRV_HINT_KEY, SRV_FLAG_KEY], ['termpocket.srv', 'termpocket.vault.offer', 'termpocket.vault.hint', 'termpocket.vault']);
+  assert.equal(srvOfferText(['WINDOWS-PC', 'MACBOOK']), 'WINDOWS-PC and MACBOOK are offline. You can edit the server copy of your files.');
+  assert.equal(srvOfferText(['WINDOWS-PC']), 'WINDOWS-PC is offline. You can edit the server copy of your files.');
+  assert.equal(srvOfferText(['WINDOWS-PC', 'MACBOOK', 'LINUX-BOX']), 'Your computers are offline. You can edit the server copy of your files.');
+  assert.equal(SRV_OPEN_TEXT, 'Open the server copy');
+  assert.equal(srvSetupNote(), 'To edit while your computers are off, set up this browser while your PC or Mac is on.');
+  assert.equal(SRV_PICK_TEXT, 'Choose a project to open from the server copy');
+  const now = new Date(2026, 11, 25, 12, 0).getTime();
+  assert.equal(srvPickDetail(now - 5 * 60000, 'WINDOWS-PC', now), 'updated 5 min ago on WINDOWS-PC');
+  assert.equal(SRV_EMPTY_TEXT, 'There is no server copy yet. Your computers make one while they are on.');
+  const info = { project: 'my-app', at: now - 5 * 60000, pc: 'WINDOWS-PC' };
+  assert.deepEqual(srvStatusText({ state: 'idle' }, info, now), {
+    text: '$(cloud) Server copy',
+    tooltip: 'The server copy of my-app, updated 5 min ago on WINDOWS-PC. No terminals, Git or Claude here: they come back when a computer is on.',
+  });
+  assert.equal(srvStatusText({ state: 'uploading', local: 1 }, info, now).text, '$(sync~spin) Saving to the server copy\u2026');
+  assert.equal(srvStatusText({ state: 'waiting', waitFor: ['WINDOWS-PC', 'MACBOOK'] }, info, now).text, '$(cloud-upload) Saved to the server copy \u00b7 waiting for WINDOWS-PC or MACBOOK');
+  assert.equal(srvStatusText({ state: 'applied', by: 'WINDOWS-PC' }, info, now).text, '$(check) Saved to the server copy \u00b7 on WINDOWS-PC');
+  assert.equal(srvStatusText({ state: 'local', local: 2 }, info, now).text, '$(cloud-offline) 2 changes not sent yet');
+  assert.equal(srvStatusText({ state: 'full', local: 2 }, info, now).text, '$(warning) The server has no room \u00b7 2 changes kept in this browser');
+  assert.ok(srvStatusText({ state: 'idle' }, { ...info, old: true }, now).tooltip.endsWith(` ${SRV_OLD_TEXT}`));
+  assert.equal(SRV_OLD_TEXT, 'Your server sent an older copy than expected.');
+  assert.ok(srvStatusText({ state: 'waiting', waitFor: ['WINDOWS-PC'], needs: ['MACBOOK'] }, info, now).tooltip.endsWith(' MACBOOK needs TermPocket 2.3 to take your changes.'));
+  assert.equal(srvKeptBothText('src/a.js', 'WINDOWS-PC', 'src/a (website 2026-12-25 1200).js'), "'a.js' was also changed on WINDOWS-PC. Both versions are kept there: yours is in 'a (website 2026-12-25 1200).js'.");
+  const why = { binary: 'binary', large: 'over 1 MB', secret: 'a secret file like .env', lfs: 'Git LFS', link: 'a symbolic link', module: 'a submodule', name: 'its name is not allowed here', quota: 'your server has no room' };
+  for (const [flag, w] of Object.entries(why)) assert.equal(srvFlagText(flag), `This file is not in the server copy (${w}). Open it when a computer is on.`);
+  assert.equal(SRV_TOOBIG_TEXT, "Files over 1 MB can't be saved in the server copy.");
+  assert.equal(SRV_TOOMANY_TEXT, 'Too many unsent changes in this project. Wait until a computer has applied them.');
+  assert.equal(srvBackText('WINDOWS-PC'), 'WINDOWS-PC is on again.');
+  assert.equal(srvBackText('WINDOWS-PC', 3), 'WINDOWS-PC is on again. It is applying your 3 changes.');
+  assert.equal(srvBackText('WINDOWS-PC', 1), 'WINDOWS-PC is on again. It is applying your change.');
+  assert.equal(srvLeftText('WINDOWS-PC'), 'Your changes from the server copy are on WINDOWS-PC now.');
+  assert.equal(SRV_SCM_TEXT, 'Server copy: read-only. Commit and push on a computer.');
+  assert.equal(SRV_PHONE_TEXT, 'The server copy opens on a larger screen for now. Use a tablet or computer browser.');
+  assert.equal(SRV_TERM_NOTE, 'Terminals run on your computers. This is the last output they saved.');
+  assert.equal(SRV_STATUS_SUFFIX, ' You are on the server copy.');
+});
+
+test('alwayson web: the Code tab and app.js reach the server copy only through app.srvCopy; no key or code', () => {
+  const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
+  const code = read('web/js/code.js');
+  for (const s of ["'termpocket.srv.open'", "'Open the Server Copy of a Project\u2026'", "'termpocket.srv.leave'", "'Leave the Server Copy'",
+    "import('./wb/source-server.js')", "import('./wb/srvterm.js')", 'app.srvCopy()', "wbKind = 'server'", 'flush(tag, { timeoutMs: 5000 })', 'SRV_KEY']) {
+    assert.ok(code.includes(s), `code.js: ${s}`);
+  }
+  assert.ok(!/syncKey|sync\.code|\/sync\/v1|syncnet\./.test(code), 'code.js never handles a sync key, a sync code or a /sync/v1 secret');
+  const app = read('web/app.js');
+  for (const s of ['app.srvCopy = ', 'app.srvKeys = ', "'sync.web.get'", "'sync.web.changed'", 'SRV_SETUP_ITEM', 'SRV_MENU_ITEM', 'SRV_HINT_KEY',
+    'SRV_OFFER_KEY', 'SRV_STATUS_SUFFIX', "import('./js/wb/vaultkey-ui.js')", 'showServerCopy(']) {
+    assert.ok(app.includes(s), `app.js: ${s}`);
+  }
+  assert.ok(!/syncKey|sync\.code|syncnet\./.test(app), 'app.js never handles the key or a code itself');
+  const sw = read('web/sw.js');
+  for (const f of ['srvcopy.js', 'source-server.js', 'srvterm.js', 'vaultkey.js', 'vaultdb.js', 'vaultnet.js', 'syncfmt-web.js', 'vaultkey-ui.js']) {
+    assert.ok(!sw.includes(`'js/wb/${f}'`), `sw.js CORE: no ${f} (cached on first use)`);
+  }
 });

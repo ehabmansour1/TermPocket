@@ -6,8 +6,9 @@
  *   works when the PC is unreachable) and refreshed in the background
  *   (stale-while-revalidate) so the next launch picks up agent-side updates even
  *   without a version bump.
- * - Never intercepts the WebSocket endpoints (/ws, /vscode), /healthz, /pair or the
- *   PC-local monitor (/status, /monitor/ — served by the agent, never cached here).
+ * - Never intercepts the WebSocket endpoints (/ws, /vscode), /healthz, /pair, the relay's
+ *   /sync/ API (the server copy) or the PC-local monitor (/status, /monitor/ — served by the
+ *   agent, never cached here).
  * - Monaco (vendor/monaco/, ~25 MB, desktop Code tab only) is NOT pre-cached: its files are cached
  *   at runtime the first time the workbench loads them (cache-first; content-hashed chunk names
  *   never change, the few fixed names are refreshed in the background).
@@ -20,7 +21,10 @@
 
 // v22: always-on step 2, the website uses the Mac: + js/machines.js (Computers, switch, health), and
 // js/wb/sync.js + js/routes.js (pair.js refuses Upload/Get codes with sync.js splitCode()).
-const VERSION = 'v22';
+// v23: always-on step 3, the server copy: no new CORE files (js/wb/srvcopy.js, source-server.js,
+// srvterm.js and the vault*.js modules are cached on first use, WB_PATH); /sync/ is never served
+// from a cache (the relay's encrypted copy, its answers change all the time).
+const VERSION = 'v23';
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
@@ -102,7 +106,7 @@ const SCOPE = new URL(self.registration.scope);
 const toUrl = (p) => new URL(p, SCOPE).href;
 const SHELL = new Set([...CORE, ...OPTIONAL].map(toUrl));
 const INDEX_URL = toUrl('index.html');
-const BYPASS = /^\/(?:ws|vscode|healthz|pair|status|monitor)(?:[/?#]|$)/;
+const BYPASS = /^\/(?:ws|vscode|healthz|pair|status|monitor|sync)(?:[/?#]|$)/;
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {

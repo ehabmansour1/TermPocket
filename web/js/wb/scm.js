@@ -25,6 +25,9 @@
 // (diffWith rangeRef(), both sides read-only through git.show). The Graph, Amend and the
 // network actions need the PC's file services with git.log: a VS Code window or an older PC
 // ("unknown method") has no Graph section.
+// A read-only Git (the server copy, source.js CAPS.GIT_READONLY): the changes are listed and open
+// their diff, nothing more — no commit box, Stage, Discard, Publish, Initialize or Graph; the files
+// this browser changed say "edited here", and a line says where to commit.
 
 import { h, copyText, clamp } from '../ui.js';
 import {
@@ -33,6 +36,8 @@ import {
 } from './c-common.js';
 import { repoSupported } from './newrepo.js';
 import { quickPickMany } from './base.js';
+import { gitReadOnly } from './source.js';
+import { SRV_SCM_TEXT, SRV_EDITED_TEXT } from './alwayson.js';
 import {
   toViewModels, graphShapes, placeholderShapes, historyItemOf, graphColorMap, badgesOf, commitTooltip, laneColor,
   filterLabel as filterText, normalizeFilter, shortRefName, SWIMLANE_HEIGHT, LABEL_FOREGROUND,
@@ -83,7 +88,7 @@ const PUBLISH_HIDDEN_KEY = 'scmPublishHidden'; // repo roots whose "not on GitHu
 /** Publish to GitHub… is offered: the PC's own services with git, a host that publishes, a PC that knows how. */
 function canPublish(wb) {
   try {
-    return !isVsc(wb) && wb.can('git') && !!wb.windowId && !!wb.app && typeof wb.app.publishRepo === 'function' && repoSupported(wb.app.conn);
+    return !isVsc(wb) && wb.can('git') && !gitReadOnly(wb) && !!wb.windowId && !!wb.app && typeof wb.app.publishRepo === 'function' && repoSupported(wb.app.conn);
   } catch { return false; }
 }
 /** Publish the repository at `root` of the open folder (newrepo.js through the host). */
@@ -708,6 +713,8 @@ function trashReason(message) {
 
 function mountScm(wb, container, model, ctx, sx) {
   ensureScmCss();
+  // Read-only Git (the server copy): changes and their diffs only.
+  const RO = gitReadOnly(wb);
   let visible = false;
   let busy = 0;
   const drafts = new Map(); // repo root → message typed here (survives refreshes)
@@ -731,6 +738,8 @@ function mountScm(wb, container, model, ctx, sx) {
   const upSplit = h('div', { class: 'wbc-scm-split', hidden: true }, upMain, upDrop);
   const top = h('div', { class: 'wbc-side-top scm' }, input, h('div', { class: 'wbc-scm-commit' }, commitSplit, upSplit));
   const msg = h('div', { class: 'wbc-message', hidden: true });
+  // "Server copy: read-only. Commit and push on a computer." (read-only Git only).
+  const roMsg = h('div', { class: 'wbc-scm-sync-msg wbc-scm-readonly', hidden: !RO }, h('div', { class: 'wbc-scm-sync-line dim' }, SRV_SCM_TEXT));
   const syncMsg = h('div', { class: 'wbc-scm-sync-msg', hidden: true });
   const banner = h('div', { class: 'wbc-scm-banner', hidden: true, role: 'status' });
   const pubMsg = h('div', { class: 'wbc-scm-sync-msg wbc-scm-publish', hidden: true });
@@ -767,11 +776,11 @@ function mountScm(wb, container, model, ctx, sx) {
   }
 
   const changesHead = paneHeader('Changes', [
-    actionBtn('check', 'Commit (Ctrl+Enter)', () => commit()),
+    RO ? null : actionBtn('check', 'Commit (Ctrl+Enter)', () => commit()),
     actionBtn('refresh', 'Refresh', refreshAll),
-  ], () => { changesOpen = !changesOpen; savePanes(); applyLayout(); });
+  ].filter(Boolean), () => { changesOpen = !changesOpen; savePanes(); applyLayout(); });
   const changesPane = h('section', { class: 'wbc-scm-pane changes', 'aria-label': 'Changes' }, changesHead.el,
-    h('div', { class: 'wbc-scm-pane-body' }, top, msg, syncMsg, pubMsg, banner, scroller));
+    h('div', { class: 'wbc-scm-pane-body' }, top, roMsg, msg, syncMsg, pubMsg, banner, scroller));
 
   // The history item reference filter of each repository (VS Code's scm.graphView.referencesFilter):
   // 'auto' (the current branch, its upstream and its base) | 'all' | [full ref names]. An older
@@ -897,6 +906,7 @@ function mountScm(wb, container, model, ctx, sx) {
         fileIcon(wb, n.base),
         h('span', { class: ['wbc-label', cls] }, n.base),
         n.dir ? h('span', { class: 'wbc-desc' }, n.dir) : null,
+        RO && c.edited ? h('span', { class: 'wbc-desc wbc-scm-edited', title: 'Changed in this browser, in the server copy' }, SRV_EDITED_TEXT) : null,
         h('span', { class: 'wbc-row-end' },
           h('span', { class: 'wbc-hover-actions wbc-actions' }, ...fileActions(n)),
           syncDeco(n),
@@ -926,7 +936,7 @@ function mountScm(wb, container, model, ctx, sx) {
       else if (n.kind === 'stream-commits') streamCommitsMenu(n, e.clientX, e.clientY);
     },
     onKey: (n, e) => {
-      if (n.kind !== 'file') return false;
+      if (n.kind !== 'file' || RO) return false;
       if (e.key === 'Delete') { discard([n]); return true; }
       return false;
     },
@@ -1305,10 +1315,11 @@ function mountScm(wb, container, model, ctx, sx) {
   function renderTop() {
     const r = currentRepo();
     const show = !!(model.status && model.status.available && r && !repoError(r));
-    top.hidden = !show;
+    // Read-only Git: no commit box; "..." keeps Refresh and Collapse All.
+    top.hidden = !show || RO;
     titleActions.hidden = !show;
-    renderPublish(show ? r : null);
-    if (!show) return;
+    renderPublish(show && !RO ? r : null);
+    if (!show || RO) return;
     const branch = r.branch || (r.commit ? r.commit.slice(0, 8) : '');
     input.placeholder = `Message (Ctrl+Enter to commit on "${branch || 'HEAD'}")`;
     if (!drafts.has(r.root) && r.message && !input.value) { input.value = r.message; autoGrow(); }
@@ -1319,9 +1330,9 @@ function mountScm(wb, container, model, ctx, sx) {
   }
 
   /** Commit (Amend) is offered: the PC's services know it (they have git.log) and there is a commit. */
-  const canAmend = (r) => !isVsc(wb) && graph.supported === true && !!(r && r.commit);
+  const canAmend = (r) => !isVsc(wb) && !RO && graph.supported === true && !!(r && r.commit);
   /** Fetch / Pull / Push / Sync are offered (the same services). */
-  const canNet = () => !isVsc(wb) && graph.supported === true;
+  const canNet = () => !isVsc(wb) && !RO && graph.supported === true;
 
   /** "This branch is not on GitHub yet." under the commit box: a branch with commits and no upstream. */
   function renderPublish(r) {
@@ -1354,7 +1365,7 @@ function mountScm(wb, container, model, ctx, sx) {
         : String(model.status.reason || 'Git is not available.'); // the services' reason, verbatim
     } else if (!model.repos.length) {
       text = 'The folder currently open doesn\'t have a Git repository.';
-      init = !vsc && wb.can('git');
+      init = !vsc && !RO && wb.can('git');
     }
     msg.hidden = !text;
     // Every state ends in data, a message, or an error with Retry (never an endless blank / spinner).
@@ -1386,6 +1397,7 @@ function mountScm(wb, container, model, ctx, sx) {
 
   function fileActions(n) {
     const acts = [actionBtn('goToFile', 'Open File', () => openFile(n))];
+    if (RO) return acts;
     if (n.group === 'index') acts.push(actionBtn('remove', 'Unstage Changes', () => unstage([n])));
     else {
       acts.push(actionBtn('discard', 'Discard Changes', () => discard([n])));
@@ -1402,6 +1414,7 @@ function mountScm(wb, container, model, ctx, sx) {
   }
 
   function groupActions(g) {
+    if (RO) return [];
     if (g.group === 'index') return [actionBtn('remove', 'Unstage All Changes', () => unstage(g.children))];
     if (g.group === 'merge') return [actionBtn('add', 'Stage All Merge Changes', () => stage(g.children))];
     const acts = [
@@ -1448,6 +1461,7 @@ function mountScm(wb, container, model, ctx, sx) {
   }
 
   async function stage(list) {
+    if (RO) return undefined;
     const paths = list.map((n) => n.c.path);
     if (!paths.length) return undefined;
     // Staging a conflicted file marks the conflict resolved (VS Code asks first as well).
@@ -1463,12 +1477,14 @@ function mountScm(wb, container, model, ctx, sx) {
   }
 
   function unstage(list) {
+    if (RO) return undefined;
     const paths = list.map((n) => n.c.path);
     if (!paths.length) return undefined;
     return runOp('Git: could not unstage', () => callT(wb, 'git.unstage', { paths }, opTimeout(wb)));
   }
 
   async function discard(list) {
+    if (RO) return;
     const files = list.filter((n) => n.kind === 'file' && n.group !== 'index');
     if (!files.length) return;
     const untracked = files.filter((n) => n.c.status === 'U');
@@ -1521,6 +1537,7 @@ function mountScm(wb, container, model, ctx, sx) {
   async function commit({ all: forceAll = false, amend = false, stageAll = false, then = null } = {}) {
     const r = currentRepo();
     if (!r || busy) return;
+    if (RO) { notify(SRV_SCM_TEXT, 'info'); return; }
     const message = input.value.trim();
     if (!message) {
       notify('Please provide a commit message.', 'warning');
@@ -1607,7 +1624,7 @@ function mountScm(wb, container, model, ctx, sx) {
   /** git.log of the current repository → graph.*; `more`: the next page. */
   async function loadGraph({ force = false, more = false } = {}) {
     const r = currentRepo();
-    const usable = !isVsc(wb) && graph.supported !== false && !!(model.status && model.status.available && r && !repoError(r));
+    const usable = !isVsc(wb) && !RO && graph.supported !== false && !!(model.status && model.status.available && r && !repoError(r));
     if (!usable) {
       graph.seq++;
       graph.commits = [];
@@ -1886,7 +1903,7 @@ function mountScm(wb, container, model, ctx, sx) {
 
   function renderGraph() {
     const r = currentRepo();
-    const show = !isVsc(wb) && graph.supported !== false && !!(model.status && model.status.available && r && !repoError(r));
+    const show = !isVsc(wb) && !RO && graph.supported !== false && !!(model.status && model.status.available && r && !repoError(r));
     if (graphPane.hidden === show) { graphPane.hidden = !show; applyLayout(); }
     const filter = r ? filterFor(r.root) : 'auto';
     const names = Array.isArray(filter)
@@ -2086,6 +2103,12 @@ function mountScm(wb, container, model, ctx, sx) {
       { label: 'Open File', onSelect: () => openFile(n) },
       'sep',
     ];
+    if (RO) {
+      contextMenu(x, y, [...items,
+        { label: 'Copy Path', kbd: 'Shift+Alt+C', onSelect: () => copy(n.c.path) },
+        { label: 'Copy Relative Path', onSelect: () => copy(n.rel) }]);
+      return;
+    }
     if (n.group === 'index') items.push({ label: 'Unstage Changes', onSelect: () => unstage([n]) });
     else {
       items.push({ label: 'Stage Changes', onSelect: () => stage([n]) });
@@ -2105,6 +2128,7 @@ function mountScm(wb, container, model, ctx, sx) {
   }
 
   function groupMenu(g, x, y) {
+    if (RO) return;
     const items = g.group === 'index'
       ? [{ label: 'Unstage All Changes', onSelect: () => unstage(g.children) }]
       : [{ label: 'Stage All Changes', onSelect: () => stage(g.children) }, { label: 'Discard All Changes', onSelect: () => discard(g.children) }];
@@ -2122,6 +2146,15 @@ function mountScm(wb, container, model, ctx, sx) {
     const r = anchor.getBoundingClientRect();
     const repo = currentRepo();
     const changes = repo && Array.isArray(repo.changes) ? repo.changes : [];
+    if (RO) {
+      contextMenu(r.left, r.bottom + 2, [
+        { label: SRV_SCM_TEXT, disabled: true, onSelect: () => {} },
+        'sep',
+        { label: 'Refresh', onSelect: refreshAll },
+        { label: 'Collapse All', onSelect: () => tree.expandAll(false) },
+      ]);
+      return;
+    }
     const items = [
       { label: 'Commit Staged', disabled: !changes.some((c) => c.staged), onSelect: () => commit() },
       { label: 'Commit All', disabled: !changes.length, onSelect: () => commit({ all: true }) },
@@ -2286,7 +2319,7 @@ function registerImpl(wb) {
     wb.activity.show('scm', { focus: true });
   }, { keybinding: 'ctrl+shift+g', category: 'View', terminal: true });
   registerCommand(wb, 'termpocket.scm.refreshView', 'Refresh Source Control View', () => model.refresh(), { category: 'Source Control' });
-  if (!isVsc(wb) && wb.can('git')) {
+  if (!isVsc(wb) && wb.can('git') && !gitReadOnly(wb)) {
     // Hidden: the hosts' "Git: Publish to GitHub..." runs it (it knows the active repository).
     registerCommand(wb, 'termpocket.scm.publish', 'Publish to GitHub…', () => {
       let a = null;
