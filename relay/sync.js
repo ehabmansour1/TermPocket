@@ -1,23 +1,33 @@
-// TermPocket relay 1.2: /sync/v1, the encrypted storage behind Upload / Get (PROTOCOL.md §10.16).
+// TermPocket relay 1.3: /sync/v1, the encrypted storage behind Upload / Get and the vault (PROTOCOL.md §10.16).
 //
 // Computers upload ciphertext objects (≤ SYNC_MAX_OBJ bytes each) and small records whose readable header
 // holds only repository tags, the device id, a per-device counter (dseq) and object ids. Everything is
 // encrypted on the computers with a key the relay never sees; the relay only stores, indexes, expires and
 // announces. Layout under RELAY_DATA/sync/ (folders 0700, files 0600):
 //
-//   meta.json            {v, epoch, created, used, head}     tmp + rename; epoch changes only on reset
-//   devices.json         {v, devices:[{id, machineId, name, kid, secretHash, createdAt, createdBy, lastSeen,
+//   meta.json            {v, epoch, created, used, head, gen, pinned}   tmp + rename; epoch changes only on reset
+//   devices.json         {v, devices:[{id, machineId, name, kind, kid, secretHash, createdAt, createdBy, lastSeen,
 //                          last:{dseq, seqs}, acks}]}
 //   log/<YYYYMMDD>.jsonl one record per line, append-only (UTC day); expired by unlinking whole days
 //   idx/<tag>.idx        "<seq> <YYYYMMDD> <offset> <len>\n", append-only; compacted by the sweep
 //   obj/<id[0:2]>/<id>   immutable ciphertext; mtime = last time a record referred to it (the TTL clock)
 //   tmp/                 *.part uploads and *.tmp atomic writes; emptied at start and in each sweep
 //
-// No index is held in memory, no child process, no dependency. server.js calls createSync() (which touches
-// no file), routes /sync/v1/* to handle(), and calls start() once the port is ours.
+// Relay 1.3 adds the vault: mutable named refs, changed by compare-and-set on their version, whose objects
+// are kept as long as a kept version of the ref lists them (directly or through a pin set):
+//
+//   vault/refs/<tag>.json        the current version of a ref, one JSON line; tmp + rename
+//   vault/refs/<tag>.hist.jsonl  its superseded versions, append-only; the newest VAULT_HIST - 1 are kept
+//   vault/pins/<id>              a pin set: sorted object ids, each followed by "\n"; id = sha256 of the file;
+//                                mtime = when its objects were last proven present (its TTL clock)
+//
+// No index is held in memory (the vault keeps one small header per ref), no child process, no dependency.
+// server.js calls createSync() (which touches no file), routes /sync/v1/* to handle(), and calls start() once
+// the port is ours.
 //
 // Config (env / relay/.env): SYNC (0 = off), SYNC_QUOTA_MB (512), SYNC_TTL_DAYS (30), SYNC_MIN_FREE_MB (500),
-// SYNC_MAX_OBJ (1048576), SYNC_SWEEP_MS (21600000), SYNC_MAX_DEVICES (32). See docs/relay.md.
+// SYNC_MAX_OBJ (1048576), SYNC_SWEEP_MS (21600000), SYNC_MAX_DEVICES (32), VAULT_QUOTA_MB (256, a share of
+// SYNC_QUOTA_MB). See docs/relay.md.
 
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -37,6 +47,8 @@ const SEG_RE = /^(\d{8})\.jsonl$/;
 const IDX_FILE_RE = /^([0-9a-f]{32})\.idx$/;
 const IDX_LINE_RE = /^(\d{1,16}) (\d{8}) (\d{1,15}) (\d{1,9})$/;
 const SHARD_RE = /^[0-9a-f]{2}$/;
+const REF_FILE_RE = /^([0-9a-f]{32})\.json$/;
+const HIST_FILE_RE = /^([0-9a-f]{32})\.hist\.jsonl$/;
 const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/g;
 
 const MiB = 1024 * 1024;
@@ -59,7 +71,19 @@ const FLUSH_MS = 60_000;
 const STATFS_MS = 30_000;
 const PUSH_MS = 1000;
 const TMP_MAX_AGE_MS = 3_600_000;
-const BODY_CAP = { devices: 4096, self: 4096, have: 80 * 1024, log: MiB, ack: 16 * 1024, reset: 4096 };
+// The vault (relay 1.3).
+const MAX_VAULT_BODY = 65_536;                                // sealed bytes of one ref body
+const MAX_VAULT_CHARS = Math.ceil((MAX_VAULT_BODY * 4) / 3);  // the same as base64url: 87,382 characters
+const MAX_REF_PINS = 16;
+const MAX_PIN_IDS = 65_536;
+const PIN_LINE = 65;                                          // 64 hex + "\n"
+const MAX_REFS_PER_DEVICE = 256;
+const VAULT_HIST = 10;                                        // versions kept per ref, the current one included
+const MAX_MISSING = 1024;                                     // ids listed in one E_MISSING answer of PUT /pins
+const PIN_BATCH = 1024;                                       // pin set objects refreshed per hold of the log mutex
+const RECOUNT_MS = 600_000;                                   // a full vault is counted again at most this often
+                                                              // (a count is a sweep: it walks the whole store)
+const BODY_CAP = { devices: 4096, self: 4096, have: 80 * 1024, log: MiB, ack: 16 * 1024, reset: 4096, vault: 128 * 1024, vdel: 4096 };
 
 /** An answer other than 2xx: {ok:false, code, e, ...data}. */
 class HttpError extends Error {
@@ -206,11 +230,13 @@ function intSetting(env, name, def, min, max, log) {
 /**
  * @param {{dataDir: string|null, env: object, keyMatches: (k: string) => boolean, clientIp: (req) => string,
  *          makeLimiter: (o: {windowMs: number, max: number}) => {blocked(k): boolean, hit(k): void},
- *          log: (lvl: string, ...a: any[]) => void, notify: (msg: object, exceptMachine: string|null) => void}} o
+ *          log: (lvl: string, ...a: any[]) => void, notify: (msg: object, exceptMachine: string|null) => void,
+ *          isOnline?: (machineId: string) => boolean, lastSeen?: (machineId: string) => number|null}} o
+ *          isOnline / lastSeen: the relay's view of a PC's control socket (GET /sync/v1/vault `machines`).
  * @returns {{readonly enabled: boolean, handle(req, res): Promise<void>, hello(): object|null, start(): Promise<void>,
  *            flush(): Promise<void>}}
  */
-export function createSync({ dataDir, env = process.env, keyMatches, clientIp, makeLimiter, log, notify }) {
+export function createSync({ dataDir, env = process.env, keyMatches, clientIp, makeLimiter, log, notify, isOnline = () => false, lastSeen: lastSeenOf = () => null }) {
   const switchedOff = String(env.SYNC ?? '').trim() === '0';
   let enabled = !!dataDir && !switchedOff;
   if (!enabled) {
@@ -224,6 +250,12 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   const MAX_OBJ = intSetting(env, 'SYNC_MAX_OBJ', MiB, 65_536, MiB, log);
   const SWEEP_MS = intSetting(env, 'SYNC_SWEEP_MS', 21_600_000, 100, 7 * DAY_MS, log);
   const MAX_DEVICES = intSetting(env, 'SYNC_MAX_DEVICES', 32, 1, 256, log);
+  // The vault's share of the store: its own files plus the objects its refs keep (they count in QUOTA too).
+  const VAULT_SETTING = intSetting(env, 'VAULT_QUOTA_MB', 256, 1, 65_536, log) * MiB;
+  const VAULT_QUOTA = Math.min(VAULT_SETTING, QUOTA);
+  if (String(env.VAULT_QUOTA_MB ?? '').trim() && VAULT_SETTING > QUOTA) {
+    log('WARN', `sync: VAULT_QUOTA_MB is a share of SYNC_QUOTA_MB; using ${QUOTA / MiB}`);
+  }
   const LIMITS = { obj: MAX_OBJ, log: MAX_BODY, have: MAX_HAVE, records: MAX_RECORDS, objs: MAX_OBJS };
 
   const root = dataDir ? path.resolve(dataDir) : '';
@@ -232,13 +264,16 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     idx: path.join(root, 'idx'),
     obj: path.join(root, 'obj'),
     tmp: path.join(root, 'tmp'),
+    vault: path.join(root, 'vault'),
+    refs: path.join(root, 'vault', 'refs'),
+    pins: path.join(root, 'vault', 'pins'),
     meta: path.join(root, 'meta.json'),
     devices: path.join(root, 'devices.json'),
   };
 
   let started = false;
   let starting = false;
-  let meta = { v: 1, epoch: '', created: 0, used: 0, head: 0 };
+  let meta = { v: 1, epoch: '', created: 0, used: 0, head: 0, gen: 0, pinned: 0 };
   /** Last seq written; `committed` = last seq whose idx lines are written (GET /log never returns newer). */
   let head = 0;
   let committed = 0;
@@ -261,10 +296,38 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   const pushes = new Map(); // author dev id → {machine, tags: Set}
   let pushTimer = null;
 
-  const logLock = makeMutex();     // POST /log, idx compaction, reset
+  // The vault (relay 1.3). `gen` moves with every change of a ref, at the moment the change becomes visible
+  // (GET /vault's ETag); a new version takes its number from `verClock` (above every earlier one, ≥ now in ms).
+  let gen = 0;
+  let verClock = 0;
+  /** tag → {ver, prev, at, dev, own, bytes, size, histSize, histLines (null = not counted yet)} */
+  const refs = new Map();
+  /** Bytes of the vault's own files (refs, their histories, pin sets); in `used` too. */
+  let vaultFiles = 0;
+  /** Bytes of the objects kept by kept ref versions: exact after each sweep, estimated (never less) between. */
+  let vaultPinned = 0;
+  /** While a sweep counts the vault: pinned bytes added meanwhile. */
+  let sweepPinned = null;
+  /** When the vault was last counted (the time its kept set was read), when a ref was last removed, and when a
+   *  ref version was last written (a count that nothing changed since cannot free anything). */
+  let countedAt = 0;
+  let shrunkAt = 0;
+  let changedAt = 0;
+  let sweeping = false;
+  /** pin set id → bytes of its objects, as PUT /pins found them (since the start). */
+  const pinSizes = new Map();
+  const vpushes = new Map(); // tag → {ver, dev, machine}
+  let vpushTimer = null;
+  /** Vault operations in progress; a reset waits for them (vaultHold keeps new ones out meanwhile). */
+  let vaultBusy = 0;
+  let vaultHold = null;
+  let vaultIdle = null;
+
+  const logLock = makeMutex();     // POST /log, idx compaction, reset; the vault's proofs that objects exist
   const maintLock = makeMutex();   // sweep and reset (never both)
   const writeLock = makeMutex();   // meta.json / devices.json, one at a time
   const objLocks = new Map();      // id → tail promise (finalising one object at a time)
+  const refLocks = new Map();      // vault tag → tail promise (one change or read of a ref at a time)
 
   const syncFailLimiter = makeLimiter({ windowMs: 600_000, max: 10 });
   const deviceLimiter = makeLimiter({ windowMs: 60_000, max: 600 });
@@ -274,17 +337,53 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   const segPath = (day) => path.join(D.log, `${day}.jsonl`);
   const idxPath = (tag) => path.join(D.idx, `${tag}.idx`);
   const tmpName = (base) => path.join(D.tmp, `${base}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  const refPath = (tag) => path.join(D.refs, `${tag}.json`);
+  const histPath = (tag) => path.join(D.refs, `${tag}.hist.jsonl`);
+  const pinPath = (id) => path.join(D.pins, id);
   const short = (id) => `…${String(id).slice(-6)}`;
 
-  function withObjLock(id, fn) {
-    const prev = objLocks.get(id) ?? Promise.resolve();
+  /** Serialises fn per key of `locks` (key → tail promise). */
+  function keyedLock(locks, key, fn) {
+    const prev = locks.get(key) ?? Promise.resolve();
     const run = prev.then(() => fn());
     const tail = run.then(() => {}, () => {});
-    objLocks.set(id, tail);
+    locks.set(key, tail);
     tail.then(() => {
-      if (objLocks.get(id) === tail) objLocks.delete(id);
+      if (locks.get(key) === tail) locks.delete(key);
     });
     return run;
+  }
+  const withObjLock = (id, fn) => keyedLock(objLocks, id, fn);
+  const withRefLock = (tag, fn) => keyedLock(refLocks, tag, fn);
+
+  /** A vault operation: waits while a reset empties the vault. */
+  async function vaultOp(fn) {
+    while (vaultHold) await vaultHold;
+    vaultBusy++;
+    try {
+      return await fn();
+    } finally {
+      vaultBusy--;
+      if (vaultBusy === 0 && vaultIdle) {
+        const idle = vaultIdle;
+        vaultIdle = null;
+        idle();
+      }
+    }
+  }
+
+  /** Runs fn with no vault operation under way: the running ones finish first, new ones wait for fn. */
+  async function vaultExclusive(fn) {
+    while (vaultHold) await vaultHold;
+    let open;
+    vaultHold = new Promise((r) => { open = r; });
+    try {
+      if (vaultBusy > 0) await new Promise((r) => { vaultIdle = r; });
+      return await fn();
+    } finally {
+      vaultHold = null;
+      open();
+    }
   }
 
   // ------------------------------------------------------------------------------------------- answers
@@ -351,28 +450,44 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
 
   // ------------------------------------------------------------------------------------------- state files
 
+  /** rename(2), tried again a few times while Windows says the target is in use. */
+  async function renameRetry(from, to) {
+    for (let i = 0; ; i++) {
+      try {
+        await fsp.rename(from, to);
+        return;
+      } catch (e) {
+        if (i >= 4 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+        await new Promise((r) => setTimeout(r, 25 * (i + 1)));
+      }
+    }
+  }
+
+  /** Atomic write of a string (UTF-8) or a Buffer: tmp + fsync + rename, 0600. */
+  async function atomicWrite(file, data) {
+    const tmp = tmpName(path.basename(file));
+    let fh = null;
+    try {
+      fh = await fsp.open(tmp, 'wx', 0o600);
+      await fh.writeFile(data);
+      await fh.sync();
+      await fh.close();
+      fh = null;
+      await renameRetry(tmp, file);
+    } catch (e) {
+      if (fh) await fh.close().catch(() => {});
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      throw e;
+    }
+  }
+
   /** Atomic JSON write (tmp + fsync + rename, 0600); writes never overlap. */
   function writeJson(file, obj) {
-    return writeLock(async () => {
-      const tmp = tmpName(path.basename(file));
-      let fh = null;
-      try {
-        fh = await fsp.open(tmp, 'wx', 0o600);
-        await fh.writeFile(`${JSON.stringify(obj, null, 1)}\n`, 'utf8');
-        await fh.sync();
-        await fh.close();
-        fh = null;
-        await fsp.rename(tmp, file);
-      } catch (e) {
-        if (fh) await fh.close().catch(() => {});
-        await fsp.rm(tmp, { force: true }).catch(() => {});
-        throw e;
-      }
-    });
+    return writeLock(() => atomicWrite(file, `${JSON.stringify(obj, null, 1)}\n`));
   }
 
   const devicesDoc = () => ({ v: 1, devices: [...devices.values()] });
-  const metaDoc = () => ({ v: 1, epoch: meta.epoch, created: meta.created, used, head });
+  const metaDoc = () => ({ v: 1, epoch: meta.epoch, created: meta.created, used, head, gen, pinned: vaultPinned });
 
   async function saveDevices() {
     await writeJson(D.devices, devicesDoc());
@@ -436,11 +551,11 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     const now = Date.now();
     const okNum = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
     if (raw && typeof raw === 'object' && EPOCH_RE.test(raw.epoch)) {
-      meta = { v: 1, epoch: raw.epoch, created: okNum(raw.created) || now, used: okNum(raw.used), head: okNum(raw.head) };
+      meta = { v: 1, epoch: raw.epoch, created: okNum(raw.created) || now, used: okNum(raw.used), head: okNum(raw.head), gen: okNum(raw.gen), pinned: okNum(raw.pinned) };
       return false;
     }
     if (raw !== null) setAside(D.meta, 'is not valid (a new epoch makes every computer fetch again)');
-    meta = { v: 1, epoch: crypto.randomBytes(8).toString('hex'), created: now, used: 0, head: 0 };
+    meta = { v: 1, epoch: crypto.randomBytes(8).toString('hex'), created: now, used: 0, head: 0, gen: 0, pinned: 0 };
     return true;
   }
 
@@ -459,6 +574,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       id: d.id,
       machineId: d.machineId,
       name: typeof d.name === 'string' ? cleanName(d.name) || d.machineId : d.machineId,
+      kind: d.kind === 'browser' ? 'browser' : 'computer', // a device of relay 1.2 is a computer
       kid: typeof d.kid === 'string' && KID_RE.test(d.kid) ? d.kid : null,
       secretHash: d.secretHash,
       createdAt: num(d.createdAt),
@@ -480,6 +596,79 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       const c = cleanDevice(d);
       if (c && !devices.has(c.id)) devices.set(c.id, c);
     }
+  }
+
+  /** A ref version as stored (vault/refs), checked; null when it is not one. */
+  function cleanRef(r, tag) {
+    if (!r || typeof r !== 'object' || r.tag !== tag) return null;
+    const ids = (a, max) => (Array.isArray(a) && a.length <= max && a.every((x) => typeof x === 'string' && OBJ_RE.test(x)) ? a : null);
+    const objs = ids(r.objs, MAX_OBJS);
+    const pins = ids(r.pins, MAX_REF_PINS);
+    const num = (v, min) => Number.isSafeInteger(v) && v >= min;
+    if (!objs || !pins || !num(r.ver, 1) || !num(r.prev, 0) || !num(r.at, 0) || !DEV_RE.test(r.dev)) return null;
+    if (typeof r.body !== 'string' || r.body.length > MAX_VAULT_CHARS || !B64URL_RE.test(r.body)) return null;
+    return {
+      tag,
+      ver: r.ver,
+      prev: r.prev,
+      at: r.at,
+      dev: r.dev,
+      own: typeof r.own === 'string' && DEV_RE.test(r.own) ? r.own : r.dev,
+      bytes: num(r.bytes, 0) ? r.bytes : 0,
+      objs,
+      pins,
+      body: r.body,
+    };
+  }
+
+  /** The header of a ref kept in memory. */
+  const headOf = (rec, size, histSize, histLines) => ({
+    ver: rec.ver, prev: rec.prev, at: rec.at, dev: rec.dev, own: rec.own, bytes: rec.bytes, size, histSize, histLines,
+  });
+
+  /** Reads the refs' headers, drops histories without a ref and counts the vault's files. */
+  async function loadVault() {
+    const names = await readdirOrEmpty(D.refs);
+    const present = new Set(names);
+    let files = 0;
+    let top = 0;
+    for (const name of names) {
+      const tag = REF_FILE_RE.exec(name)?.[1];
+      if (!tag) {
+        const orphan = HIST_FILE_RE.exec(name)?.[1];
+        if (orphan && !present.has(`${orphan}.json`)) await fsp.rm(path.join(D.refs, name), { force: true }).catch(() => {});
+        continue;
+      }
+      const file = path.join(D.refs, name);
+      let rec = null;
+      let size = 0;
+      try {
+        const text = await fsp.readFile(file, 'utf8');
+        size = Buffer.byteLength(text, 'utf8');
+        rec = cleanRef(JSON.parse(text), tag);
+      } catch {
+        rec = null;
+      }
+      if (!rec) {
+        setAside(file, 'is not a valid vault ref');
+        continue;
+      }
+      const hist = await statOrNull(histPath(tag));
+      refs.set(tag, headOf(rec, size, hist ? hist.size : 0, null));
+      files += size + (hist ? hist.size : 0);
+      top = Math.max(top, rec.ver);
+    }
+    for (const name of await readdirOrEmpty(D.pins)) {
+      if (!OBJ_RE.test(name)) continue;
+      const st = await statOrNull(path.join(D.pins, name));
+      if (st) files += st.size;
+    }
+    vaultFiles = files;
+    vaultPinned = meta.pinned;
+    // Never below an earlier gen or version, and new after every start (a change just before a crash may
+    // not be in meta.json): pollers read the list once more.
+    gen = Math.max(meta.gen, top, Date.now());
+    verClock = gen;
   }
 
   /** Cuts a crash-torn last line (no "\n") off `file`; returns the file's size afterwards. */
@@ -535,11 +724,12 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     if (!enabled || started || starting) return;
     starting = true;
     try {
-      for (const d of [root, D.log, D.idx, D.obj, D.tmp]) await fsp.mkdir(d, { recursive: true, mode: 0o700 });
+      for (const d of [root, D.log, D.idx, D.obj, D.tmp, D.vault, D.refs, D.pins]) await fsp.mkdir(d, { recursive: true, mode: 0o700 });
       await fsp.access(root, fs.constants.W_OK);
       for (const n of await readdirOrEmpty(D.tmp)) await fsp.rm(path.join(D.tmp, n), { recursive: true, force: true });
       const fresh = loadMeta();
       loadDevices();
+      await loadVault();
       used = meta.used;
       for (const n of await readdirOrEmpty(D.idx)) if (IDX_FILE_RE.test(n)) await repairTail(path.join(D.idx, n));
       head = Math.max(meta.head, await recoverHead());
@@ -548,7 +738,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       started = true;
       if (fresh) await saveMeta();
       scheduleSweep(Math.min(30_000, SWEEP_MS));
-      log('INFO', `sync: ready (epoch ${meta.epoch.slice(0, 6)}…, ${devices.size} device(s), quota ${QUOTA / MiB} MB, uploads kept ${TTL_DAYS} days, objects ≤ ${MAX_OBJ} bytes)`);
+      log('INFO', `sync: ready (epoch ${meta.epoch.slice(0, 6)}…, ${devices.size} device(s), quota ${QUOTA / MiB} MB, uploads kept ${TTL_DAYS} days, objects ≤ ${MAX_OBJ} bytes, vault ${refs.size} ref(s), ≤ ${VAULT_QUOTA / MiB} MB)`);
       // A PC that connected while the store was starting got `hello.sync: null`: it fetches now.
       try {
         notify({ t: 'sync', seq: committed, tags: null, epoch: meta.epoch }, null);
@@ -574,6 +764,10 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       clearTimeout(pushTimer);
       firePush();
     }
+    if (vpushTimer) {
+      clearTimeout(vpushTimer);
+      fireVaultPush();
+    }
     try {
       await flushState();
     } catch (e) {
@@ -589,7 +783,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   }
 
   function hello() {
-    return enabled && started ? { api: 1, epoch: meta.epoch, head: committed } : null;
+    return enabled && started ? { api: 1, epoch: meta.epoch, head: committed, vault: gen } : null;
   }
 
   // ------------------------------------------------------------------------------------------- routing
@@ -614,6 +808,15 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     if (rest.length === 1 && a === 'ack') return { name: 'ack', methods: ['POST'] };
     if (rest.length === 1 && a === 'usage') return { name: 'usage', methods: ['GET'] };
     if (rest.length === 1 && a === 'reset') return { name: 'reset', methods: ['POST'] };
+    if (rest.length === 1 && a === 'vault') return { name: 'vault', methods: ['GET'] };
+    if (rest.length === 2 && a === 'vault') {
+      if (!STAG_RE.test(b)) throw badRequest('vault tags are 32 lowercase hex characters');
+      return { name: 'vref', methods: ['GET', 'PUT', 'DELETE'], id: b };
+    }
+    if (rest.length === 2 && a === 'pins') {
+      if (!OBJ_RE.test(b)) throw badRequest('pin set ids are 64 lowercase hex characters');
+      return { name: 'pins', methods: ['PUT'], id: b };
+    }
     throw new HttpError(404, 'E_NOTFOUND', 'not found');
   }
 
@@ -707,7 +910,8 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     if (!r.methods.includes(req.method)) {
       throw new HttpError(405, 'E_METHOD', `${req.method} is not allowed here`, {}, { Allow: r.methods.join(', ') });
     }
-    if ((req.method === 'GET' || req.method === 'DELETE') && hasBody(req)) {
+    // DELETE /vault/<tag> carries {expect} (or ?expect=); no other GET or DELETE has a body.
+    if ((req.method === 'GET' || (req.method === 'DELETE' && r.name !== 'vref')) && hasBody(req)) {
       throw new HttpError(405, 'E_METHOD', `a ${req.method} request has no body`, {}, { Allow: r.methods.join(', ') });
     }
     const auth = authenticate(req, ip, KEY_ALLOWED.has(`${r.name}:${req.method}`));
@@ -730,6 +934,11 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       case 'ack:POST': return postAck(req, res, auth);
       case 'usage:GET': return getUsage(req, res, auth);
       case 'reset:POST': return postReset(req, res, auth);
+      case 'vault:GET': return listVault(req, res);
+      case 'vref:GET': return getRef(req, res, r.id);
+      case 'vref:PUT': return putRef(req, res, auth, r.id);
+      case 'vref:DELETE': return deleteRef(req, res, auth, r.id);
+      case 'pins:PUT': return putPins(req, res, auth, r.id);
       default: throw new HttpError(404, 'E_NOTFOUND', 'not found');
     }
   }
@@ -741,7 +950,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   }
 
   function publicDevice(d) {
-    return { id: d.id, machineId: d.machineId, name: d.name, kid: d.kid, createdAt: d.createdAt, createdBy: d.createdBy, lastSeen: d.lastSeen };
+    return { id: d.id, machineId: d.machineId, name: d.name, kind: d.kind, kid: d.kid, createdAt: d.createdAt, createdBy: d.createdBy, lastSeen: d.lastSeen };
   }
 
   function newDeviceId() {
@@ -758,6 +967,8 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     const name = cleanName(b.name);
     if (!name) throw badRequest('name');
     if (b.kid !== undefined && b.kid !== null && !(typeof b.kid === 'string' && KID_RE.test(b.kid))) throw badRequest('kid');
+    // Relay 1.3: what the device is (absent: unchanged, a new device is a computer).
+    if (b.kind !== undefined && b.kind !== null && b.kind !== 'computer' && b.kind !== 'browser') throw badRequest('kind (computer or browser)');
     const existing = [...devices.values()].find((d) => d.machineId === b.machineId) ?? null;
     if (auth.kind === 'device' && existing && existing.id !== auth.dev.id && existing.createdBy !== auth.dev.id) {
       throw new HttpError(403, 'E_FORBIDDEN', 'only the relay key can change that device');
@@ -772,12 +983,14 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       dev.secretHash = hashSecret(secret);
       dev.name = name;
       if (b.kid !== undefined) dev.kid = b.kid;
+      if (b.kind) dev.kind = b.kind;
       dev.lastSeen = now;
     } else {
       dev = {
         id: newDeviceId(),
         machineId: b.machineId,
         name,
+        kind: b.kind || 'computer',
         kid: b.kid ?? null,
         secretHash: hashSecret(secret),
         createdAt: now,
@@ -989,15 +1202,15 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     return segment;
   }
 
-  /** Appends `text` to idx/<tag>.idx; returns {file, size before} so the caller can roll it back. */
-  async function appendIdx(tag, text) {
-    const file = idxPath(tag);
+  /** Appends `text` to `file` (then datasync when `sync`); returns {file, size before} so the caller can roll it back. */
+  async function appendTo(file, text, sync = false) {
     const fh = await fsp.open(file, 'a', 0o600);
     let before = 0;
     try {
       ({ size: before } = await fh.stat());
       try {
         await writeAll(fh, Buffer.from(text, 'utf8'));
+        if (sync) await fh.datasync();
       } catch (e) {
         await fh.truncate(before).catch(() => {});
         throw e;
@@ -1007,6 +1220,9 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     }
     return { file, size: before };
   }
+
+  /** Appends `text` to idx/<tag>.idx; returns {file, size before} so the caller can roll it back. */
+  const appendIdx = (tag, text) => appendTo(idxPath(tag), text);
 
   async function truncateTo(file, size) {
     try {
@@ -1252,40 +1468,480 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       ttlDays: TTL_DAYS,
       oldestDay: await oldestDay(),
       limits: LIMITS,
+      vault: { used: vaultFiles + vaultPinned, quota: VAULT_QUOTA, refs: refs.size },
     });
   }
 
   async function postReset(req, res, auth) {
     const b = await readJson(req, BODY_CAP.reset);
     if (typeof b.epoch !== 'string') throw badRequest('epoch');
-    const epoch = await maintLock(() => logLock(async () => {
+    // The vault goes too (no vault operation runs meanwhile: the running ones finish first).
+    const epoch = await vaultExclusive(() => maintLock(() => logLock(async () => {
       if (b.epoch !== meta.epoch) throw new HttpError(409, 'E_STALE', 'the relay was reset meanwhile: read the epoch again', { epoch: meta.epoch });
       if (segment) {
         const s = segment;
         segment = null;
         await s.fh.close().catch(() => {});
       }
-      for (const d of [D.log, D.idx, D.obj]) {
+      for (const d of [D.log, D.idx, D.obj, D.vault]) {
         await fsp.rm(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
         await fsp.mkdir(d, { recursive: true, mode: 0o700 });
       }
+      for (const d of [D.refs, D.pins]) await fsp.mkdir(d, { recursive: true, mode: 0o700 });
       shards.clear();
       for (const d of devices.values()) {
         d.last = { dseq: 0, seqs: [] };
         d.acks = {};
       }
       used = 0;
+      refs.clear();
+      pinSizes.clear();
+      vpushes.clear();
+      vaultFiles = 0;
+      vaultPinned = 0;
+      bumpGen();
       meta.epoch = crypto.randomBytes(8).toString('hex');
       dirty = false;
       await saveDevices();
       await saveMeta();
       return meta.epoch;
-    }));
+    })));
     log('INFO', `sync: reset by ${auth.kind === 'key' ? 'the relay key' : `device ${short(auth.dev.id)}`}; new epoch ${epoch.slice(0, 6)}…`);
     try {
       notify({ t: 'sync', reset: true, epoch }, auth.dev ? auth.dev.machineId : null);
     } catch { /* push is best effort */ }
     reply(req, res, 200, { ok: true, epoch });
+  }
+
+  // ------------------------------------------------------------------------------------------- vault
+
+  /** A new ref version number: above every earlier version and every gen, at least the time in ms. */
+  const newVer = () => (verClock = Math.max(verClock + 1, gen + 1, Date.now()));
+
+  /** A change of the vault is visible from now on: GET /vault's ETag moves. */
+  function bumpGen(ver = 0) {
+    gen = Math.max(gen + 1, ver);
+  }
+
+  const staleRef = (ver) => new HttpError(409, 'E_STALE', `the ref is at version ${ver} now: read it again`, { ver });
+
+  /** Does an If-None-Match header name `etag` (weak or strong), or `*`? */
+  function etagMatches(h, etag) {
+    if (typeof h !== 'string') return false;
+    return h.split(',').some((t) => {
+      const v = t.trim();
+      return v === '*' || v.replace(/^W\//, '') === etag;
+    });
+  }
+
+  /** A ref body: base64url of at most MAX_VAULT_BODY sealed bytes → {text, bytes}. */
+  function vaultBody(v) {
+    if (typeof v !== 'string' || v.length < 2 || v.length % 4 === 1 || !B64URL_RE.test(v)) throw badRequest('body (base64url of the sealed bytes)');
+    if (v.length > MAX_VAULT_CHARS) throw new HttpError(413, 'E_TOOBIG', `a ref body is at most ${MAX_VAULT_BODY} bytes`);
+    return { text: v, bytes: Math.floor((v.length * 3) / 4) };
+  }
+
+  /** A list of object or pin set ids (absent: none); duplicates are dropped. */
+  function idList(v, max, what) {
+    if (v === undefined || v === null) return [];
+    if (!Array.isArray(v) || v.length > max || !v.every((id) => typeof id === 'string' && OBJ_RE.test(id))) {
+      throw badRequest(`${what} (at most ${max} ids of 64 lowercase hex characters)`);
+    }
+    return [...new Set(v)];
+  }
+
+  /** The current version of a ref, from its file: {rec, text (its line)}. */
+  async function readRef(tag) {
+    const text = await fsp.readFile(refPath(tag), 'utf8');
+    let rec = null;
+    try {
+      rec = cleanRef(JSON.parse(text), tag);
+    } catch {
+      rec = null;
+    }
+    if (!rec) throw new Error(`the vault ref ${short(tag)} is damaged`);
+    return { rec, text: text.endsWith('\n') ? text : `${text}\n` };
+  }
+
+  /** The kept superseded versions of a ref, oldest first (at most VAULT_HIST - 1). */
+  async function readHist(tag) {
+    let text = '';
+    try {
+      text = await fsp.readFile(histPath(tag), 'utf8');
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+    const out = [];
+    for (const line of text.split('\n').filter(Boolean).slice(-(VAULT_HIST - 1))) {
+      let r = null;
+      try {
+        r = cleanRef(JSON.parse(line), tag);
+      } catch {
+        r = null; // a torn line
+      }
+      if (r) out.push(r);
+    }
+    return out;
+  }
+
+  /** The number of lines of a file (0 when it is not there). */
+  async function countLines(file) {
+    let buf;
+    try {
+      buf = await fsp.readFile(file);
+    } catch (e) {
+      if (e.code === 'ENOENT') return 0;
+      throw e;
+    }
+    let n = 0;
+    for (let i = buf.indexOf(0x0a); i >= 0; i = buf.indexOf(0x0a, i + 1)) n++;
+    return n;
+  }
+
+  /** Rewrites a ref's history with its newest VAULT_HIST - 1 lines → {size, lines}. */
+  async function compactHist(tag) {
+    const file = histPath(tag);
+    const lines = (await fsp.readFile(file, 'utf8')).split('\n').filter(Boolean).slice(-(VAULT_HIST - 1));
+    const text = lines.map((l) => `${l}\n`).join('');
+    await atomicWrite(file, text);
+    return { size: Buffer.byteLength(text, 'utf8'), lines: lines.length };
+  }
+
+  function vaultFullError() {
+    const v = vaultFiles + vaultPinned;
+    const mb = (n) => Math.round(n / MiB);
+    return new HttpError(507, 'E_FULL', `the relay's vault is full (${mb(v)} of ${mb(VAULT_QUOTA)} MB, VAULT_QUOTA_MB)`, { vault: true, used: v, quota: VAULT_QUOTA });
+  }
+
+  /** 507 unless `files` more bytes of vault files and `pinned` more kept bytes fit the vault (and `files` the store). */
+  async function checkVault(files, pinned) {
+    if (vaultFiles + vaultPinned + files + pinned > VAULT_QUOTA) {
+      // Between sweeps the kept bytes are an estimate that only grows: have them counted again (at once when
+      // a ref was removed since the last count; else at most every RECOUNT_MS, and only when a ref changed
+      // since: refusals in a row must not walk the whole store again and again).
+      if (shrunkAt >= countedAt || (changedAt >= countedAt && Date.now() - countedAt > RECOUNT_MS)) sweepSoon();
+      throw vaultFullError();
+    }
+    await checkSpace(files);
+  }
+
+  /** Runs the next sweep (which counts the vault) now, unless one is running or none is scheduled. */
+  function sweepSoon() {
+    if (sweeping || !sweepTimer) return;
+    clearTimeout(sweepTimer);
+    sweepTimer = null;
+    scheduleSweep(0);
+  }
+
+  /**
+   * Under the log mutex (the sweep deletes under it too): every object of `objs` is on the relay (its TTL clock
+   * refreshed as by POST /log, its size read); every pin set of `pins` is there and either kept by the ref
+   * already (`inherited`) or proven within the TTL (its objects' clocks were refreshed then). → {sizes, missing}
+   */
+  function provePresent(objs, pins, inherited) {
+    return logLock(async () => {
+      const now = new Date();
+      const sizes = new Map();
+      const missing = [];
+      await mapLimit(objs, PARALLEL_STAT, async (id) => {
+        const p = objPath(id);
+        try {
+          await fsp.utimes(p, now, now);
+          sizes.set(id, (await fsp.stat(p)).size);
+        } catch (e) {
+          if (e.code === 'ENOENT' || e.code === 'ENOTDIR') missing.push(id);
+          else throw e;
+        }
+      });
+      const keep = new Set(inherited);
+      const fresh = now.getTime() - TTL_MS;
+      for (const id of pins) {
+        const st = await statOrNull(pinPath(id));
+        if (!st || (!keep.has(id) && st.mtimeMs < fresh)) missing.push(id);
+      }
+      return { sizes, missing };
+    });
+  }
+
+  function listVault(req, res) {
+    const etag = `"${gen}"`;
+    if (etagMatches(req.headers['if-none-match'], etag)) {
+      if (!res.headersSent) {
+        res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-store' });
+        res.end();
+      }
+      return;
+    }
+    const list = [...refs.keys()].sort().map((tag) => {
+      const r = refs.get(tag);
+      return { tag, ver: r.ver, at: r.at, dev: r.dev, bytes: r.bytes };
+    });
+    // The computers that use this relay for sync, with the relay's view of their control socket.
+    const seen = new Set();
+    const machines = [];
+    for (const d of devices.values()) {
+      if (d.kind !== 'computer' || seen.has(d.machineId)) continue;
+      seen.add(d.machineId);
+      const online = !!isOnline(d.machineId);
+      const last = lastSeenOf(d.machineId);
+      machines.push({ machineId: d.machineId, online, lastSeen: Number.isFinite(last) ? last : null });
+    }
+    reply(req, res, 200, { ok: true, epoch: meta.epoch, gen, refs: list, machines }, { ETag: etag });
+  }
+
+  async function getRef(req, res, tag) {
+    const q = new URL(req.url, 'http://x').searchParams.get('ver');
+    if (q !== null && (!/^\d{1,16}$/.test(q) || !Number.isSafeInteger(Number(q)))) throw badRequest('ver');
+    const want = q === null ? null : Number(q);
+    const rec = await vaultOp(() => withRefLock(tag, async () => {
+      const head = refs.get(tag);
+      if (!head || (want !== null && want > head.ver)) return null;
+      if (want === null || want === head.ver) return (await readRef(tag)).rec;
+      return (await readHist(tag)).find((r) => r.ver === want) ?? null;
+    }));
+    if (!rec) throw new HttpError(404, 'E_NOREF', want === null ? 'no such ref' : 'no such ref, or that version is not kept');
+    reply(req, res, 200, { ok: true, tag, ver: rec.ver, prev: rec.prev, at: rec.at, dev: rec.dev, body: rec.body, objs: rec.objs, pins: rec.pins });
+  }
+
+  async function putRef(req, res, auth, tag) {
+    const b = await readJson(req, BODY_CAP.vault);
+    if (!Number.isSafeInteger(b.expect) || b.expect < 0) throw badRequest('expect (the current ver; 0 for a new ref)');
+    const body = vaultBody(b.body);
+    const objs = idList(b.objs, MAX_OBJS, 'objs');
+    const pins = idList(b.pins, MAX_REF_PINS, 'pins');
+    const dev = auth.dev;
+    const ver = await vaultOp(() => withRefLock(tag, async () => {
+      const head = refs.get(tag) ?? null;
+      const current = head ? head.ver : 0;
+      if (b.expect !== current) throw staleRef(current);
+      if (!head) {
+        let mine = 0;
+        for (const r of refs.values()) if (r.own === dev.id) mine++;
+        if (mine >= MAX_REFS_PER_DEVICE) throw new HttpError(409, 'E_TOOMANY', `this device already made ${MAX_REFS_PER_DEVICE} vault refs: remove one first`);
+      }
+      const old = head ? await readRef(tag) : null;
+      const { sizes, missing } = await provePresent(objs, pins, old ? old.rec.pins : []);
+      if (missing.length) throw new HttpError(409, 'E_MISSING', `${missing.length} object(s) or pin set(s) are not on the relay`, { missing });
+      // The bytes this version keeps that the current one does not (pin sets: as PUT /pins found them).
+      const oldObjs = new Set(old ? old.rec.objs : []);
+      const oldPins = new Set(old ? old.rec.pins : []);
+      let pinned = 0;
+      for (const id of objs) if (!oldObjs.has(id)) pinned += sizes.get(id) || 0;
+      for (const id of pins) if (!oldPins.has(id)) pinned += pinSizes.get(id) || 0;
+      const bytes = body.bytes + objs.reduce((n, id) => n + (sizes.get(id) || 0), 0);
+      const own = head ? head.own : dev.id;
+      const line = (v, at) => `${JSON.stringify({ v: 1, tag, ver: v, prev: current, at, dev: dev.id, own, bytes, objs, pins, body: body.text })}\n`;
+      await checkVault(Buffer.byteLength(line(Number.MAX_SAFE_INTEGER, Date.now()), 'utf8'), pinned);
+
+      // The superseded version goes to the history first, then the new one replaces the ref (atomically).
+      const hist = histPath(tag);
+      let histSize = 0;
+      let histLines = 0;
+      let appended = null;
+      if (old) {
+        histLines = head.histLines ?? (await countLines(hist));
+        appended = await appendTo(hist, old.text, true);
+        histSize = appended.size + Buffer.byteLength(old.text, 'utf8');
+        histLines++;
+      } else {
+        await fsp.rm(hist, { force: true }); // left by a removed ref of this tag
+      }
+      const ver = newVer();
+      const at = Date.now();
+      const text = line(ver, at);
+      try {
+        await atomicWrite(refPath(tag), text);
+      } catch (e) {
+        if (appended) await truncateTo(hist, appended.size);
+        throw e;
+      }
+      if (histLines > 2 * (VAULT_HIST - 1)) {
+        try {
+          ({ size: histSize, lines: histLines } = await compactHist(tag));
+        } catch (e) {
+          log('WARN', `sync: cannot shorten the history of vault ref ${short(tag)} (${e.code || e.message}); trying again with its next version`);
+        }
+      }
+      const size = Buffer.byteLength(text, 'utf8');
+      const delta = size - (head ? head.size : 0) + histSize - (head ? head.histSize : 0);
+      vaultFiles += delta;
+      used += delta;
+      vaultPinned += pinned;
+      if (sweepPinned !== null) sweepPinned += pinned;
+      refs.set(tag, { ver, prev: current, at, dev: dev.id, own, bytes, size, histSize, histLines });
+      changedAt = at;
+      bumpGen(ver);
+      scheduleVaultPush(tag, ver, dev);
+      return ver;
+    }));
+    reply(req, res, 200, { ok: true, ver });
+  }
+
+  async function deleteRef(req, res, auth, tag) {
+    let expect;
+    if (hasBody(req)) {
+      expect = (await readJson(req, BODY_CAP.vdel)).expect;
+    } else {
+      const q = new URL(req.url, 'http://x').searchParams.get('expect');
+      expect = q !== null && /^\d{1,16}$/.test(q) ? Number(q) : undefined;
+    }
+    if (!Number.isSafeInteger(expect) || expect < 0) throw badRequest('expect (the current ver)');
+    await vaultOp(() => withRefLock(tag, async () => {
+      const head = refs.get(tag) ?? null;
+      const current = head ? head.ver : 0;
+      if (expect !== current) throw staleRef(current);
+      if (!head) return; // not there, as the caller expected
+      await fsp.rm(refPath(tag), { force: true, maxRetries: 3, retryDelay: 100 });
+      refs.delete(tag);
+      const freed = head.size + head.histSize;
+      vaultFiles = Math.max(0, vaultFiles - freed);
+      used = Math.max(0, used - freed);
+      shrunkAt = Date.now(); // what it kept is counted at the next sweep
+      bumpGen();
+      scheduleVaultPush(tag, 0, auth.dev);
+      // Its history too (when that fails, the next start or the next ref of this tag removes it).
+      await fsp.rm(histPath(tag), { force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
+    }));
+    reply(req, res, 200, { ok: true });
+  }
+
+  /** The ids of a pin set body: "<64 lowercase hex>\n" each, strictly increasing (one id per set of ids). */
+  function parsePins(buf) {
+    const text = buf.toString('latin1');
+    const ids = [];
+    let prev = '';
+    for (let off = 0; off < text.length; off += PIN_LINE) {
+      const id = text.slice(off, off + 64);
+      if (text.charCodeAt(off + 64) !== 0x0a || !OBJ_RE.test(id) || id <= prev) {
+        throw badRequest('a pin set is sorted unique object ids, each followed by "\\n"');
+      }
+      ids.push(id);
+      prev = id;
+    }
+    return ids;
+  }
+
+  async function putPins(req, res, auth, id) {
+    const cl = req.headers['content-length'];
+    if (cl === undefined || !/^\d{1,12}$/.test(cl)) throw new HttpError(411, 'E_LENGTH', 'Content-Length is required');
+    const len = Number(cl);
+    if (len > MAX_PIN_IDS * PIN_LINE) throw new HttpError(413, 'E_TOOBIG', `a pin set lists at most ${MAX_PIN_IDS} object ids`);
+    if (len === 0 || len % PIN_LINE !== 0) throw badRequest('a pin set is sorted unique object ids, each followed by "\\n"');
+    const devId = auth.dev.id;
+    if (uploadsGlobal >= UPLOADS_GLOBAL || (uploadsPer.get(devId) || 0) >= UPLOADS_PER_DEVICE) {
+      throw new HttpError(503, 'E_BUSY', 'too many uploads at once: try again in a moment', {}, { 'Retry-After': '2' });
+    }
+    if (used + reserved + len > QUOTA) throw fullError(false);
+    if (vaultFiles + vaultPinned + len > VAULT_QUOTA) throw vaultFullError();
+    // Reserved before anything is read, as for objects.
+    uploadsGlobal++;
+    uploadsPer.set(devId, (uploadsPer.get(devId) || 0) + 1);
+    reserved += len;
+    req.setTimeout(60_000, () => req.destroy());
+    let stored = false;
+    try {
+      await checkSpace(0);
+      const chunks = [];
+      const got = await consume(req, (c, total) => {
+        if (total > len) throw badRequest('more bytes than Content-Length');
+        chunks.push(c);
+      });
+      if (got !== len) throw badRequest('fewer bytes than Content-Length');
+      const buf = Buffer.concat(chunks, len);
+      if (crypto.createHash('sha256').update(buf).digest('hex') !== id) throw badRequest('a pin set id is the sha256 (hex) of its body');
+      const ids = parsePins(buf);
+      stored = await vaultOp(() => storePins(id, ids, buf));
+    } catch (e) {
+      throw diskError(e);
+    } finally {
+      uploadsGlobal--;
+      const n = (uploadsPer.get(devId) || 1) - 1;
+      if (n > 0) uploadsPer.set(devId, n);
+      else uploadsPer.delete(devId);
+      reserved -= len;
+    }
+    reply(req, res, 200, { ok: true, stored });
+  }
+
+  /** Stores (or renews) a pin set once all its objects are proven present → stored (false: it was there). */
+  async function storePins(id, ids, buf) {
+    const file = pinPath(id);
+    // Proven within the TTL: its objects' clocks were refreshed then, so none of them can have expired.
+    const st = await statOrNull(file);
+    if (st && st.mtimeMs >= Date.now() - TTL_MS) return false;
+    // Every object's TTL clock refreshed (as POST /log does), a batch at a time under the log mutex.
+    let bytes = 0;
+    const missing = [];
+    for (let i = 0; i < ids.length; i += PIN_BATCH) {
+      const batch = ids.slice(i, i + PIN_BATCH);
+      await logLock(async () => {
+        const now = new Date();
+        await mapLimit(batch, PARALLEL_STAT, async (oid) => {
+          const p = objPath(oid);
+          try {
+            await fsp.utimes(p, now, now);
+            bytes += (await fsp.stat(p)).size;
+          } catch (e) {
+            if (e.code === 'ENOENT' || e.code === 'ENOTDIR') missing.push(oid);
+            else throw e;
+          }
+        });
+      });
+    }
+    if (missing.length) {
+      missing.sort();
+      throw new HttpError(409, 'E_MISSING', `${missing.length} object(s) are not on the relay`, { missing: missing.slice(0, MAX_MISSING), count: missing.length });
+    }
+    const stored = await logLock(async () => {
+      if (await statOrNull(file)) {
+        const now = new Date();
+        await fsp.utimes(file, now, now);
+        return false;
+      }
+      await atomicWrite(file, buf);
+      used += buf.length;
+      vaultFiles += buf.length;
+      return true;
+    });
+    pinSizes.set(id, bytes);
+    return stored;
+  }
+
+  /**
+   * What the vault keeps: every object and pin set listed by a kept version of a ref (the current one and the
+   * newest VAULT_HIST - 1 superseded ones), and every object those pin sets list. → {objs: Set, pins: Set}
+   */
+  async function vaultLive() {
+    const objs = new Set();
+    const pins = new Set();
+    for (const tag of [...refs.keys()]) {
+      await withRefLock(tag, async () => {
+        if (!refs.has(tag)) return;
+        let versions;
+        try {
+          versions = [(await readRef(tag)).rec, ...(await readHist(tag))];
+        } catch (e) {
+          if (e && typeof e.code === 'string' && e.code !== 'ENOENT') throw e; // not readable now: no deletions
+          log('WARN', `sync: ${e.message || e}; its objects are not kept`);
+          return;
+        }
+        for (const r of versions) {
+          for (const id of r.objs) objs.add(id);
+          for (const id of r.pins) pins.add(id);
+        }
+      });
+    }
+    for (const id of pins) {
+      let text;
+      try {
+        text = await fsp.readFile(pinPath(id), 'latin1');
+      } catch (e) {
+        if (e.code === 'ENOENT') continue;
+        throw e;
+      }
+      for (let off = 0; off + 64 <= text.length; off += PIN_LINE) objs.add(text.slice(off, off + 64));
+    }
+    return { objs, pins };
   }
 
   // ------------------------------------------------------------------------------------------- push
@@ -1316,12 +1972,40 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     }
   }
 
+  /** After a ref PUT (ver) or DELETE (ver 0): one {t:'vault'} per tag, the newest change, 1 s later. */
+  function scheduleVaultPush(tag, ver, dev) {
+    vpushes.set(tag, { ver, dev: dev.id, machine: dev.machineId });
+    if (vpushTimer) return;
+    vpushTimer = setTimeout(fireVaultPush, PUSH_MS);
+    vpushTimer.unref();
+  }
+
+  function fireVaultPush() {
+    vpushTimer = null;
+    const all = [...vpushes.entries()];
+    vpushes.clear();
+    for (const [tag, p] of all) {
+      try {
+        notify({ t: 'vault', tag, ver: p.ver, dev: p.dev }, p.machine);
+      } catch (e) {
+        log('WARN', `sync: push failed (${e.message})`);
+      }
+    }
+  }
+
   // ------------------------------------------------------------------------------------------- sweep
 
   function scheduleSweep(ms) {
     sweepTimer = setTimeout(() => {
       sweepTimer = null;
-      maintLock(() => sweep())
+      maintLock(async () => {
+        sweeping = true;
+        try {
+          await sweep();
+        } finally {
+          sweeping = false;
+        }
+      })
         .catch((e) => log('WARN', `sync: sweep failed (${e.code || e.message})`))
         .finally(() => {
           if (enabled && started) scheduleSweep(SWEEP_MS);
@@ -1444,12 +2128,19 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       if (tag) await compactIdx(tag, cutoff);
     }
 
-    // 3. objects nobody referred to for TTL + 1 day; count the rest
+    // 3. objects nobody referred to for TTL + 1 day, unless the vault keeps them; count the rest. What the vault
+    // keeps is read first: a ref version written meanwhile lists only objects whose TTL clocks it refreshed
+    // and pin sets that are kept already or were proven within the TTL (see provePresent).
     const objCutoff = now - TTL_MS - DAY_MS;
     let objBytes = 0;
+    let pinnedBytes = 0;
     let removedObjs = 0;
+    let removedPins = 0;
     sweepStored = new Map();
+    sweepPinned = 0; // from here on (an object a ref began to keep meanwhile may be counted twice until next time)
+    const liveAt = Date.now();
     try {
+      const live = await vaultLive();
       for (const shard of await readdirOrEmpty(D.obj)) {
         if (!SHARD_RE.test(shard)) continue;
         let dir;
@@ -1464,6 +2155,11 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
           const file = path.join(D.obj, shard, ent.name);
           const st = await statOrNull(file);
           if (!st) continue;
+          if (live.objs.has(ent.name)) {
+            pinnedBytes += st.size;
+            objBytes += st.size;
+            continue;
+          }
           if (st.mtimeMs < objCutoff) {
             // Checked again and removed under the log mutex: POST /log refreshes (utimes + stat) the objects a
             // record refers to under that mutex, so an object proven present for a record that is being
@@ -1483,6 +2179,33 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
         }
       }
 
+      // 3b. pin sets no kept ref version lists, not proven for TTL + 1 day (checked again under the log mutex,
+      // which PUT /pins and the ref checks hold while they look at a pin set)
+      let pinFiles = 0;
+      for (const name of await readdirOrEmpty(D.pins)) {
+        if (!OBJ_RE.test(name)) continue;
+        const file = path.join(D.pins, name);
+        const st = await statOrNull(file);
+        if (!st) continue;
+        if (live.pins.has(name) || st.mtimeMs >= objCutoff) {
+          pinFiles += st.size;
+          continue;
+        }
+        pinFiles += await logLock(async () => {
+          const again = await statOrNull(file);
+          if (!again) return 0;
+          if (again.mtimeMs >= objCutoff || !(await removeSoft(file))) return again.size;
+          removedPins++;
+          pinSizes.delete(name);
+          return 0;
+        });
+      }
+      let refFiles = 0;
+      for (const name of await readdirOrEmpty(D.refs)) {
+        const st = await statOrNull(path.join(D.refs, name));
+        if (st && st.isFile()) refFiles += st.size;
+      }
+
       // 4. leftovers in tmp/
       for (const name of await readdirOrEmpty(D.tmp)) {
         const file = path.join(D.tmp, name);
@@ -1490,7 +2213,8 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
         if (st && now - st.mtimeMs > TMP_MAX_AGE_MS) await fsp.rm(file, { recursive: true, force: true }).catch(() => {});
       }
 
-      // 5. `used` from scratch: objects walked + objects stored meanwhile + every log segment now
+      // 5. `used` from scratch: objects walked + objects stored meanwhile + every log segment now + the vault's
+      // files; the vault's share: its files + the objects it keeps (+ what refs began to keep meanwhile)
       await logLock(async () => {
         let logBytes = 0;
         for (const name of await readdirOrEmpty(D.log)) {
@@ -1500,12 +2224,18 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
         }
         let storedMeanwhile = 0;
         for (const n of sweepStored.values()) storedMeanwhile += n;
-        used = objBytes + storedMeanwhile + logBytes;
+        vaultFiles = refFiles + pinFiles;
+        vaultPinned = pinnedBytes + sweepPinned;
+        used = objBytes + storedMeanwhile + logBytes + vaultFiles;
+        countedAt = liveAt;
       });
     } finally {
       sweepStored = null;
+      sweepPinned = null;
     }
-    if (removedDays || removedObjs) log('INFO', `sync: sweep removed ${removedDays} day(s) of records and ${removedObjs} object(s) older than ${TTL_DAYS} days`);
+    if (removedDays || removedObjs || removedPins) {
+      log('INFO', `sync: sweep removed ${removedDays} day(s) of records, ${removedObjs} object(s) and ${removedPins} pin set(s) older than ${TTL_DAYS} days`);
+    }
     await flushState();
   }
 

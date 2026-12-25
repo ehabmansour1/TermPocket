@@ -1480,6 +1480,33 @@ created; `RELAY_KEY` may do both for any device. Errors `{ok:false, code, e}`: 4
 `{t:"sync", seq, tags, dev}` to the other PCs' control sockets; `hello` gains `sync:{api:1, epoch, head}`.
 `/healthz` gains `sync:1|0`.
 
+**Relay 1.3: the vault** (same credentials: device only, the relay key gets 403; Upload/Get above is unchanged, `api`
+stays 1). Named, mutable, encrypted refs changed by compare-and-set; a tag is 32 lowercase hex, a ref's body is the
+base64url of ≤ 64 KiB of sealed bytes the relay never reads.
+`GET /sync/v1/vault` → `{epoch, gen, refs:[{tag, ver, at, dev, bytes}], machines:[{machineId, online, lastSeen}]}`
+with `ETag: "<gen>"`; `If-None-Match` with that tag (or `W/`, or `*`) → 304, no body. `gen` grows with every change
+of the vault and is above every `ver`; `machines` lists the devices of kind `computer` with the relay's view of their
+control socket. `GET /sync/v1/vault/:tag[?ver=]` → `{tag, ver, prev, at, dev, body, objs, pins}` (the current version,
+or one of the newest 10 kept); 404 `E_NOREF`. `PUT /sync/v1/vault/:tag {expect, body, objs?, pins?}` → `{ver}`:
+`expect` is the current `ver` (0: a new ref); objs ≤ 256 object ids, pins ≤ 16 pin set ids, every one already on the
+relay. `DELETE /sync/v1/vault/:tag {expect}` (or `?expect=`) → `{ok:true}`; removing a ref that is not there with
+`expect` 0 succeeds. `ver` is a number above every earlier `ver` of the relay (milliseconds or more), never reused.
+`PUT /sync/v1/pins/:id` (Content-Length, any content type): a pin set, the sorted unique object ids, each 64
+lowercase hex + `"\n"`, at most 65,536; `id` = sha256 (hex) of the body → `{stored}`; every listed object must be on
+the relay (409 `E_MISSING {missing (the first 1,024, sorted), count}`), and a PUT renews them (one within the TTL of
+the set's last proof changes nothing: they cannot have expired since). Errors add 404
+`E_NOREF`, 409 `E_STALE {ver}` (the current `ver`, 0 when there is no ref), 409 `E_MISSING {missing}` (objects or pin
+sets not on the relay; a pin set is accepted when the current version lists it already or it was PUT within the TTL,
+else PUT it again), 409 `E_TOOMANY` (256 refs made by one device), 413 `E_TOOBIG`, 507 `E_FULL {vault:true, used,
+quota}` (`VAULT_QUOTA_MB`, default 256, a share of `SYNC_QUOTA_MB`). Retention: the objects and pin sets listed by a
+ref's current version and its 9 previous ones, and the objects of those pin sets, never expire; everything else
+expires as Upload/Get objects do. After a change the relay sends `{t:"vault", tag, ver, dev}` (`ver` 0: removed) to
+the other PCs' control sockets, once per tag per second (the newest change); `hello.sync` gains `vault` (the current
+`gen`). `POST /sync/v1/devices` takes `kind:"computer"|"browser"` (absent: unchanged; a new device and every device
+of relay 1.2 is a computer) and the device list shows it; `GET /sync/v1/usage` gains
+`vault:{used, quota, refs}`. Reset empties the vault too (the push is `{t:"sync", reset:true, epoch}` only).
+A relay before 1.3 answers these routes 404 `E_NOTFOUND` (a 1.3 relay never does).
+
 ### 10.17 Terminals v2 (feature `pty2`)
 
 The engine advertises `pty2` while the app's terminal host (termpocket-ptyd) is connected. Without it,
