@@ -352,7 +352,11 @@ pub(crate) fn read_one(core: &Core, w: &Workspace, path: &str) -> Option<Stored>
     };
     let content = stored.get("content")?.as_str()?.to_string();
     let base = stored.get("baseHash").and_then(Value::as_str);
-    Some((content, base.map(str::to_string), str_of(&stored, "origin").to_string()))
+    Some((
+        content,
+        base.map(str::to_string),
+        str_of(&stored, "origin").to_string(),
+    ))
 }
 
 /// Another computer's unsaved buffer, as auto-sync restores it.

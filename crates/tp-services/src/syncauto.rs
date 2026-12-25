@@ -1413,7 +1413,10 @@ fn buffers_up(core: &Arc<Core>, rec: &LinkRec, o: &Opened) {
     let limits = match crate::sync::require_server(core) {
         Ok(limits) => limits,
         Err(e) => {
-            core.log(&format!("sync-auto: unsaved buffers not uploaded: {}", e.message));
+            core.log(&format!(
+                "sync-auto: unsaved buffers not uploaded: {}",
+                e.message
+            ));
             return;
         }
     };
@@ -1422,7 +1425,10 @@ fn buffers_up(core: &Arc<Core>, rec: &LinkRec, o: &Opened) {
             let mut st = lock(&core.auto);
             st.runtime.entry(key).or_default().bufs_sent = Some(fp);
         }
-        Err(e) => core.log(&format!("sync-auto: unsaved buffers not uploaded: {}", e.message)),
+        Err(e) => core.log(&format!(
+            "sync-auto: unsaved buffers not uploaded: {}",
+            e.message
+        )),
     }
 }
 
@@ -1499,7 +1505,9 @@ fn restore_buffers(core: &Core, rec: &LinkRec, o: &Opened, theirs: &[StreamState
             Ok(None) => continue,
             Err(e) => {
                 let why = e.message;
-                core.log(&format!("sync-auto: a buffer from {device} was not restored: {why}"));
+                core.log(&format!(
+                    "sync-auto: a buffer from {device} was not restored: {why}"
+                ));
                 done = false;
                 continue;
             }
@@ -1515,7 +1523,9 @@ fn restore_buffers(core: &Core, rec: &LinkRec, o: &Opened, theirs: &[StreamState
         };
         if let Err(e) = buffer::put_foreign(core, &o.w, &b) {
             let why = e.message;
-            core.log(&format!("sync-auto: a buffer from {device} was not restored: {why}"));
+            core.log(&format!(
+                "sync-auto: a buffer from {device} was not restored: {why}"
+            ));
         }
     }
     for path in buffer::foreign_paths(core, &o.w, machine) {
@@ -1883,7 +1893,10 @@ fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState
         } else {
             "fetched"
         };
-        core.log(&format!("sync-auto: {how} {} for {}", rec.top, rec.peer_name));
+        core.log(&format!(
+            "sync-auto: {how} {} for {}",
+            rec.top, rec.peer_name
+        ));
     }
     fetched
 }

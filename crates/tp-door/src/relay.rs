@@ -876,7 +876,10 @@ fn on_hello(sh: &Arc<Shared>, m: &Value) {
         );
     }
     // Relay 1.3: the vault generation, so the services read again what changed while away.
-    let vault_gen = m.get("sync").and_then(|s| s.get("vault")).and_then(Value::as_u64);
+    let vault_gen = m
+        .get("sync")
+        .and_then(|s| s.get("vault"))
+        .and_then(Value::as_u64);
     if let Some(gen) = vault_gen {
         emit_sync(sh, json!({"vault": true, "gen": gen}));
     }

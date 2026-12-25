@@ -551,7 +551,10 @@ fn put_failed(core: &Core, e: &SvcError, now: Instant) {
     }
     drop(st);
     if !told {
-        core.log(&format!("sync-mirror: the catalogue was not put: {}", e.message));
+        core.log(&format!(
+            "sync-mirror: the catalogue was not put: {}",
+            e.message
+        ));
     }
     if old && !told {
         emit_changed(core);
@@ -620,7 +623,10 @@ fn build_catalog(core: &Core) -> Result<Catalog, SvcError> {
         }
         let (branch, head) = match heads.get(&e.top) {
             Some(seen) => seen.clone(),
-            None => (e.branch.clone(), syncgit::rev_parse(top, "HEAD").ok().flatten()),
+            None => (
+                e.branch.clone(),
+                syncgit::rev_parse(top, "HEAD").ok().flatten(),
+            ),
         };
         let raw = syncgit::remote_url(top, branch.as_deref()).ok().flatten();
         let remote = raw.map(|url| catalog_remote(&url));
@@ -728,7 +734,9 @@ fn publish(core: &Core, key: &SyncKey, force: bool) -> Result<(), SvcError> {
                 };
                 save(core, &st);
                 drop(st);
-                core.log(&format!("sync-mirror: put the catalogue ({count} repositories)"));
+                core.log(&format!(
+                    "sync-mirror: put the catalogue ({count} repositories)"
+                ));
                 return Ok(());
             }
             Err(ver) => expect = ver,
@@ -1247,10 +1255,22 @@ mod tests {
     #[test]
     fn catalogue_remotes_carry_no_password() {
         let cases = [
-            ("https://me:tok@github.com/o/r.git", "https://github.com/o/r.git"),
-            ("https://tok@github.com/o/r.git", "https://github.com/o/r.git"),
-            ("ssh://git:pw@host.example:2222/o/r.git", "ssh://git@host.example:2222/o/r.git"),
-            ("ssh://git@github.com/o/r.git", "ssh://git@github.com/o/r.git"),
+            (
+                "https://me:tok@github.com/o/r.git",
+                "https://github.com/o/r.git",
+            ),
+            (
+                "https://tok@github.com/o/r.git",
+                "https://github.com/o/r.git",
+            ),
+            (
+                "ssh://git:pw@host.example:2222/o/r.git",
+                "ssh://git@host.example:2222/o/r.git",
+            ),
+            (
+                "ssh://git@github.com/o/r.git",
+                "ssh://git@github.com/o/r.git",
+            ),
             ("ssh://:pw@host.example/r.git", "ssh://host.example/r.git"),
             ("git@github.com:o/r.git", "git@github.com:o/r.git"),
             ("/srv/git/r.git", "/srv/git/r.git"),

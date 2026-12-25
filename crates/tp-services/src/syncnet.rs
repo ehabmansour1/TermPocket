@@ -1035,8 +1035,10 @@ mod tests {
             ("GET", p) if p == mine => {
                 let body = URL_SAFE_NO_PAD.encode(b"sealed");
                 let pins = ["f".repeat(64)];
-                ok(json!({"tag": tag, "ver": 4, "prev": 3, "at": 9, "dev": "s_x", "body": body,
-                          "objs": [], "pins": pins}))
+                ok(
+                    json!({"tag": tag, "ver": 4, "prev": 3, "at": 9, "dev": "s_x", "body": body,
+                          "objs": [], "pins": pins}),
+                )
             }
             ("GET", p) if p.starts_with("/sync/v1/vault/") => {
                 Some(json!({"status": 404, "json": {"ok": false, "code": "E_NOREF"}}))

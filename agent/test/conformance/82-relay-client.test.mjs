@@ -106,10 +106,17 @@ describe('82 the relay client against a stand-in relay', { skip, timeout: 600_00
   ktest('3 pairing tags: at most 3, sent again after a reconnect', STEP, async () => {
     for (let i = 0; i < 4; i++) await local.call('pair.begin', {});
     const a = sr.live()[0];
-    const tags = await waitFor(() => {
-      const m = a.msgs.filter((x) => x.t === 'pair').at(-1);
-      return m && m.tags.length === 3 ? m.tags : null;
-    }, 10_000, 'three tags');
+    const pairs = () => a.msgs.filter((x) => x.t === 'pair');
+    await waitFor(() => pairs().at(-1)?.tags.length === 3 || null, 10_000, 'three tags');
+    // Each pair.begin sends the tags again, and the last one may still be on its way: wait until
+    // they stop changing for 1 s, then compare against the newest.
+    let seen = -1;
+    while (pairs().length !== seen) {
+      seen = pairs().length;
+      await delay(1000);
+    }
+    const tags = pairs().at(-1).tags;
+    assert.equal(tags.length, 3, JSON.stringify(tags));
     assert.ok(tags.every((t) => /^[0-9a-f]{32}$/.test(t)), JSON.stringify(tags));
     sr.closeAgents(1011, 'test reconnect');
     const b = await sr.waitAgent((x) => x !== a && x.query.get('m') === A_ID, 20_000, 'a new control socket');

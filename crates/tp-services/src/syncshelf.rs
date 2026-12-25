@@ -699,7 +699,10 @@ fn key_for(core: &Core, sh: &Shelf, now: Instant) -> Option<Arc<SyncKey>> {
     }
     {
         let mut st = lock(&sh.st);
-        if st.key_try.is_some_and(|t| now.duration_since(t) < KEY_RETRY) {
+        if st
+            .key_try
+            .is_some_and(|t| now.duration_since(t) < KEY_RETRY)
+        {
             return None;
         }
         st.key_try = Some(now);
@@ -2209,7 +2212,11 @@ mod tests {
         ], "nextId": 5});
         let terms = terms_of(&sessions, &fresh);
         let listed: Vec<&str> = terms.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(listed, ["p1", "p2"], "p3 is not in the host, p4 not in the services");
+        assert_eq!(
+            listed,
+            ["p1", "p2"],
+            "p3 is not in the host, p4 not in the services"
+        );
         assert_eq!(terms[0].seq, 12);
         assert_eq!(terms[0].title, "zsh", "the user's name");
         assert_eq!(terms[0].cwd, "/b");
@@ -2259,7 +2266,8 @@ mod tests {
         {
             let mut st = lock(&sh.st);
             remember(&mut st, TAG, PEER);
-            st.lists.insert(PEER.to_string(), (Instant::now(), json!({})));
+            st.lists
+                .insert(PEER.to_string(), (Instant::now(), json!({})));
         }
         let push = json!({"op": "sync.vault", "tag": TAG, "ver": 3, "dev": "s_0"});
         on_vault(&core, &push);
