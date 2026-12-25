@@ -4,6 +4,13 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 [vscode-extension/CHANGELOG.md](vscode-extension/CHANGELOG.md); the wire protocol is in
 [PROTOCOL.md](PROTOCOL.md).
 
+## 2.3.1 — 2026-12-26
+
+### Changed
+
+- With a folder open, the terminal panel lists only that folder's terminals, as in VS Code. To list the PC's
+  other terminals under them again, turn on **Show Other Terminals on This PC** in the panel's **…** menu.
+
 ## 2.3.0 — 2026-12-25
 
 ### Highlights
