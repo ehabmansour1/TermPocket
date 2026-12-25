@@ -248,6 +248,10 @@ For users coming from TermPocket 1.0.0:
 
 ### Fixed
 
+- **VS Code terminals are no longer closed when VS Code reconnects right after TermPocket starts.** The
+  terminal list could be read before the terminal host was back, so a quick re-bind was told "no such
+  session"; the app now waits for the host and asks again. Output of a VS Code terminal can no longer
+  arrive before VS Code has opened it.
 - **Windows 10 terminals no longer show a block cursor hopping** after the last thing a program redrew
   (Claude Code's pickers): the ConPTY built into Windows 10 hides the cursor with `CSI 25 l` instead of
   `CSI ? 25 l`, which xterm.js and the terminal model ignored. Both now read it as a cursor hide.

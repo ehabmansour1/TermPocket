@@ -47,6 +47,9 @@ const MIRROR_EXIT_FALLBACK: Duration = Duration::from_millis(3000);
 const LIST_LOAD_WAIT: Duration = Duration::from_millis(2000);
 /// `mirror.rebind` from a window that reconnected to a new door waits at most this long.
 const REBIND_LOAD_WAIT: Duration = Duration::from_millis(10_000);
+/// A re-bound terminal missing from the list: how long to wait for the terminal host to connect
+/// before asking tp-services again (an app that has just started).
+const REBIND_HOST_WAIT: Duration = Duration::from_millis(5_000);
 /// The services already wait up to 3 s for the pid of a new terminal.
 const PID_WAIT: Duration = Duration::from_millis(3000);
 const PSEUDO_PREFIX: &str = "vs:";
@@ -906,6 +909,9 @@ impl PtyFacade {
     /// session, buffer}` or `{ptyId, ok:false, gone, e}`; an error while tp-services are down.
     pub(crate) async fn rebind_mirror(&self, window: &str, id: &str) -> Reply {
         self.when_listed(REBIND_LOAD_WAIT, true).await;
+        if lock(&self.st).find(id).is_none() {
+            self.refresh_for(id, REBIND_HOST_WAIT).await;
+        }
         let owner = {
             let st = lock(&self.st);
             let Some(s) = st.find(id) else {
@@ -974,6 +980,27 @@ impl PtyFacade {
         self.release_held(id, window, seq);
         let buffer = r.get("buffer").and_then(Value::as_str).unwrap_or_default();
         Ok(json!({"ptyId": id, "ok": true, "session": session, "buffer": buffer}))
+    }
+
+    /// A terminal the cached list does not hold: right after a start that list can predate the
+    /// terminal host (tp-services answered before termpocket-ptyd was connected, and the
+    /// `pty.changed` that brings the terminals back is still coalescing). Waits up to `wait` for
+    /// the host (`pty2`), then asks tp-services again and takes their list when it has `id` and
+    /// no `pty.changed` came meanwhile (that one is at least as new).
+    async fn refresh_for(&self, id: &str, wait: Duration) {
+        let deadline = tokio::time::Instant::now() + wait;
+        while !self.has_pty2() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let before = lock(&self.st).changed_seen;
+        let Ok(Value::Array(sessions)) = self.forward("pty.list", json!({}), None).await else {
+            return;
+        };
+        let unchanged = lock(&self.st).changed_seen == before;
+        if unchanged && sessions.iter().any(|s| s["id"] == id) {
+            self.replace_all(&sessions);
+            self.emit_changed();
+        }
     }
 
     /// The caller of a mirror call: the window's pseudo client, else the door itself.
