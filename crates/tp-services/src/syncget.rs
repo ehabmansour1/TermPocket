@@ -1628,7 +1628,9 @@ fn free_copy_name(repo: &RepoRef, rel: &str, at_ms: u64) -> Option<String> {
     let free = |c: &String| {
         syncfmt::valid_path(c) && std::fs::symlink_metadata(repo.abs(c)).is_err()
     };
-    (1..=COPY_NAMES).map(|n| copy_name(rel, &stamp, n)).find(free)
+    (1..=COPY_NAMES)
+        .map(|n| copy_name(rel, &stamp, n))
+        .find(free)
 }
 
 /// `<stem> (website <stamp>)<ext>` next to `rel`, `<stem> (website <stamp> <n>)<ext>` from 2 on.

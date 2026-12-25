@@ -1682,7 +1682,10 @@ the ack put got 507). Before a key rotation every waiting edit is applied with c
    machineId)` → `{url, id, secret, epoch, kid}`. The door asks `sync.web.proof`; a wrong proof → `E_SYNC_KEY {kid}`
    (the computers' kid); 5 wrong proofs from one paired device within 10 minutes → `E_RATE`; an unknown or old nonce →
    `E_NONCE` "That took too long. Try again.". Then `POST /sync/v1/devices {machineId, name, kind:"browser", kid}`
-   with this PC's own credential; the browser device this PC made before for that paired device is deleted;
+   with this PC's own credential (a known `web_` id, also one another computer registered, keeps its device id and
+   gets a new secret). The relay's 409 `E_TOOMANY {web:true}` (more than `SYNC_MAX_BROWSERS` browser devices) or
+   409 `E_LIMIT` is passed on. Only after a successful POST is the browser device this PC made before for that
+   paired device deleted (never when it is the same id), so on a relay with 8 browsers one must be removed first;
    `sync.json` keeps `web: {"<paired id>": {machineId, id, name, at}}`; event `syncnet.web {kind:"enrolled", name, id}`
    to this PC's windows. `name` defaults to the paired device's name (≤ 64 characters).
 
@@ -1738,7 +1741,7 @@ unless a row says so.
 
 | Route | computer device | browser device |
 |---|---|---|
-| POST /devices | as 1.3; `kind:"browser"` needs a `web_` id; a computer may not use one (400 `E_BADREQ`); a stored kind changes only with the relay key (403); more than `SYNC_MAX_BROWSERS` browsers → 409 `E_TOOMANY {web:true}` | 403 `E_FORBIDDEN {web:true}` |
+| POST /devices | as 1.3, except that any computer may register an existing browser device again (same id, new secret); `kind:"browser"` needs a `web_` id; a computer may not use one (400 `E_BADREQ`); a stored kind changes only with the relay key (403); more than `SYNC_MAX_BROWSERS` browsers → 409 `E_TOOMANY {web:true}` | 403 `E_FORBIDDEN {web:true}` |
 | GET /devices | yes | 403 |
 | POST /devices/self | yes | yes |
 | DELETE /devices/:id | itself, devices it created, any browser device | itself only |

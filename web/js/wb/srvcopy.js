@@ -36,7 +36,7 @@ export const SRV_LIMITS = Object.freeze({
   MAX_TEXT: 1048576,
   MAX_SIZE: 8 * 1048576,
   HAVE_MAX: 1024,
-  OBJ_CACHE: 64 * 1048576,
+  OBJ_TOUCH_MS: 10 * 60000,
   DONE_KEEP_MS: 3600000,
   CHUNK_MIN: 64512,
   CHUNK_MAX: 1047552,
@@ -60,7 +60,23 @@ export function srvError(code, message, data) {
 
 /* ------------------------------------------------------------------ pure helpers */
 
-/** syncfmt::valid_path: a relative '/' path; no '\', control characters, empty, '.', '..' or '.git' segments. */
+/** Code points HFS+ ignores in names (syncfmt::hfs_ignorable). */
+const HFS_IGNORABLE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+
+/**
+ * syncfmt::is_git_name: a name that is (or that Windows or macOS treat as) `.git`, or its NTFS 8.3
+ * form `git~N`: without the HFS+ ignorable code points, in lower case, trailing '.' and ' ' cut.
+ */
+export function isGitName(seg) {
+  const t = String(seg).replace(HFS_IGNORABLE, '').toLowerCase().replace(/[. ]+$/, '');
+  return t === '.git' || /^git~[0-9]+$/.test(t);
+}
+
+/**
+ * syncfmt::valid_path (the computers' receiver check, so one edit never makes a whole webedits body
+ * unreadable): a relative '/' path of at most 4096 UTF-8 bytes; no leading '/', no '\', no control
+ * characters, no empty, '.' or '..' segment, and no segment that is a git name (isGitName).
+ */
 export function validPath(rel) {
   if (typeof rel !== 'string' || !rel || rel.length > 4096) return false;
   if (utf8.encode(rel).length > 4096) return false;
@@ -68,7 +84,7 @@ export function validPath(rel) {
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f]/.test(rel)) return false;
   for (const seg of rel.split('/')) {
-    if (!seg || seg === '.' || seg === '..' || seg.toLowerCase() === '.git') return false;
+    if (!seg || seg === '.' || seg === '..' || isGitName(seg)) return false;
   }
   return true;
 }
@@ -293,7 +309,6 @@ export function openSrvCopy({
     vers.clear();
     memObjs.clear();
     memBytes = 0;
-    objTotal = null;
     etag = null;
   }
 
@@ -391,7 +406,6 @@ export function openSrvCopy({
         // A new vault: its vers start again, so no ref or object kept from the old one is used.
         dropAll();
         if (typeof db.clear === 'function') { try { await db.clear(['refs', 'objs', 'seen']); } catch { /* vaultkey.observe drops them too */ } }
-        await dbPut('meta', { k: 'objBytes', v: 0 });
       }
       epoch = body.epoch ?? null;
       etag = r.etag || null;
@@ -408,6 +422,7 @@ export function openSrvCopy({
         try { await keys.observe(body, { webidx: outcomes }); } catch (err) { console.warn('[srvcopy] keys.observe', err && err.message); }
       }
       lastOk = now();
+      try { await retarget(); } catch (err) { console.warn('[srvcopy] edits of a rotated key', err && err.message); }
       // A tree whose ref moved is read again when it is next used.
       const moved = [];
       for (const [tag, t] of trees) { const ref = refIndex.get(tag); if (!ref || ref.ver !== t.ver) { trees.delete(tag); moved.push(tag); } }
@@ -453,7 +468,9 @@ export function openSrvCopy({
       const projects = Array.isArray(i.body.projects) ? i.body.projects : [];
       for (const p of projects) {
         if (!p || !TAG_RE.test(str(p.tag))) continue;
-        if (p.state === 'too-big' || p.state === 'error') continue;
+        // 'error' is the last put that failed (or was put off, at quit): the tree put before it is
+        // still there and readable (C3: `why` is only the reason). Hidden only with no tree at all.
+        if (p.state === 'too-big' || (p.state === 'error' && !(int(p.ver) > 0 && refIndex.has(p.tag)))) continue;
         out.push({
           key: str(p.key), tag: p.tag, name: str(p.name), remote: str(p.remote), tags: Array.isArray(p.tags) ? p.tags.filter((x) => typeof x === 'string') : [],
           ws: str(p.ws), top: str(p.top), branch: str(p.branch), head: str(p.head), changed: int(p.changed), at: int(p.at), n: int(p.n),
@@ -503,23 +520,21 @@ export function openSrvCopy({
     return plans.get(k);
   }
 
-  /* ---- objects: memory, IndexedDB `objs` (LRU 64 MiB), then the relay */
+  /* ---- objects: memory, IndexedDB `objs` (vaultdb.js keeps it below 64 MiB, least recently used first), then the relay */
   const memObjs = new Map(); // id → bytes (small)
   let memBytes = 0;
-  let objTotal = null;
-  let trimming = null;
   async function objBytes(id) {
     if (memObjs.has(id)) { const b = memObjs.get(id); memObjs.delete(id); memObjs.set(id, b); return b; }
     const rec = await dbGet('objs', id);
     let bytes = rec && rec.bytes instanceof Uint8Array ? rec.bytes : null;
     if (bytes) {
-      dbPut('objs', { id, bytes, size: bytes.length, used: now() });
+      // Marked as used again at most every 10 min: each put rewrites the object, and vaultdb.js counts it again.
+      if (now() - int(rec.used) > L.OBJ_TOUCH_MS) dbPut('objs', { id, bytes, size: bytes.length, used: now() });
     } else {
       const got = await net().obj(id);
       bytes = got instanceof Uint8Array ? got : got && got.bytes instanceof Uint8Array ? got.bytes : null;
       if (!bytes) throw srvError('E_NET', 'The server did not send a part of this file.');
       await dbPut('objs', { id, bytes, size: bytes.length, used: now() });
-      await countObj(bytes.length);
     }
     memObjs.set(id, bytes);
     memBytes += bytes.length;
@@ -529,25 +544,6 @@ export function openSrvCopy({
       memBytes -= v.length;
     }
     return bytes;
-  }
-  async function countObj(n) {
-    if (objTotal === null) { const m = await dbGet('meta', 'objBytes'); objTotal = m ? int(m.v) : 0; }
-    objTotal += n;
-    await dbPut('meta', { k: 'objBytes', v: objTotal });
-    if (objTotal > L.OBJ_CACHE && !trimming) trimming = trimObjs().finally(() => { trimming = null; });
-  }
-  async function trimObjs() {
-    const all = (await dbAll('objs')).filter((o) => o && str(o.id));
-    all.sort((a, b) => int(a.used) - int(b.used));
-    let total = all.reduce((n, o) => n + int(o.size), 0);
-    for (const o of all) {
-      if (total <= L.OBJ_CACHE * 0.75) break;
-      await dbDel('objs', o.id);
-      memObjs.delete(o.id);
-      total -= int(o.size);
-    }
-    objTotal = total;
-    await dbPut('meta', { k: 'objBytes', v: objTotal });
   }
   const getter = (plan) => (a) => objBytes(typeof a === 'string' ? a : plan.ids[a]);
 
@@ -652,7 +648,18 @@ export function openSrvCopy({
   // The user's own changes (save, delete, rename, new folder): kept in IndexedDB first, or the save
   // fails (an edit that lives only in memory would be lost with the tab).
   const storeError = () => srvError('E_STORE', 'This browser could not keep the change: its storage is full or blocked.');
-  async function saveRec(r) {
+  /**
+   * A record also names its tree by machine and repo key (`owner`, `repoKey`): a key rotation puts
+   * every tree under a new tag (C2), and retarget() moves the record there.
+   */
+  function stamp(r) {
+    if (str(r.owner) && typeof r.repoKey === 'string') return r;
+    const t = trees.get(r.tree);
+    const e = t ? t.entry : entryOf(r.tree);
+    return e ? { ...r, owner: e.machine.id, repoKey: str(e.key) } : r;
+  }
+  async function saveRec(rec) {
+    const r = stamp(rec);
     try { await db.put('edits', r); } catch (err) { console.warn('[srvcopy] db.put edits', err && err.message); throw storeError(); }
     recsOf(r.tree).set(r.path, r);
   }
@@ -661,7 +668,8 @@ export function openSrvCopy({
     recsOf(tag).delete(path);
   }
   // Their progress (sent, done, the reason it waits): best effort, a lost write is found again.
-  async function saveState(r) {
+  async function saveState(rec) {
+    const r = stamp(rec);
     recsOf(r.tree).set(r.path, r);
     await dbPut('edits', r);
   }
@@ -689,10 +697,11 @@ export function openSrvCopy({
     if (channel) safe(() => channel.postMessage({ t: 'edits', tree: tag }));
     emit('edits', { tag, ...(extra || {}) });
   }
+  let onMsg = null;
   if (channel) {
-    const onMsg = async (ev) => {
+    onMsg = async (ev) => {
       const d = ev && ev.data;
-      if (!d || d.t !== 'edits' || !TAG_RE.test(str(d.tree))) return;
+      if (disposed || !d || d.t !== 'edits' || !TAG_RE.test(str(d.tree))) return;
       const m = recsOf(d.tree);
       m.clear();
       for (const r of await dbAll('edits')) if (r && r.tree === d.tree) m.set(r.path, r);
@@ -1042,15 +1051,23 @@ export function openSrvCopy({
 
   const verOf = (wtag) => (vers.has(wtag) ? vers.get(wtag) : refIndex.has(wtag) ? int(refIndex.get(wtag).ver) : 0);
 
-  async function entryFor(t, r) {
+  /**
+   * One FileEntry of a webedits body (C5). `noBase`: object ids the relay said it no longer has; a
+   * base made of one of them goes without `objs` (syncfmt BaseRef objs: None, "not uploaded"), and the
+   * owner reads it from its own git (or makes a copy).
+   */
+  async function entryFor(t, r, noBase = null) {
     const chunk = t.chunk;
     const ids = [];
     let content = null;
     let basePart;
     if (r.base) {
       const bp = await planOf(r.base.oid, r.base.size, chunk);
-      basePart = { oid: r.base.oid, size: r.base.size, objs: bp.ids };
-      ids.push(...bp.ids);
+      if (noBase && bp.ids.some((id) => noBase.has(id))) basePart = { oid: r.base.oid, size: r.base.size };
+      else {
+        basePart = { oid: r.base.oid, size: r.base.size, objs: bp.ids };
+        ids.push(...bp.ids);
+      }
     }
     if (r.op === 'delete') {
       if (!basePart) return null;
@@ -1128,6 +1145,7 @@ export function openSrvCopy({
     const me = await webId();
     let retriedMissing = false;
     let retriedStale = false;
+    const noBase = new Set();
     for (let attempt = 0; attempt < 4; attempt++) {
       const recs = [...recsOf(tag).values()].filter(isPending).sort((a, b) => int(a.at) - int(b.at));
       if (!recs.length) { u.state = null; emit('edits', { tag }); return; }
@@ -1137,7 +1155,7 @@ export function openSrvCopy({
       const contents = [];
       for (const r of recs) {
         if (files.length >= L.MAX_FILES) break;
-        const x = await entryFor(t, r);
+        const x = await entryFor(t, r, noBase);
         if (!x) continue;
         const more = x.ids.filter((id) => !idSet.has(id));
         if (idSet.size + more.length > L.MAX_IDS) continue;
@@ -1169,8 +1187,8 @@ export function openSrvCopy({
       const sentIds = new Set();
       for (const f of files) { for (const id of f.objs || []) sentIds.add(id); for (const id of (f.base && f.base.objs) || []) sentIds.add(id); }
       const usedContents = contents.filter((x) => used.some((r) => r.bytes === x.bytes));
+      const contentIds = [...new Set(usedContents.flatMap((x) => x.plan.ids))];
       try {
-        const contentIds = [...new Set(usedContents.flatMap((x) => x.plan.ids))];
         if (contentIds.length) {
           const missing = await haveMissing(contentIds);
           if (missing.length) await putMissing(usedContents, missing);
@@ -1194,7 +1212,11 @@ export function openSrvCopy({
         if (code === 'E_MISSING' && !retriedMissing) {
           retriedMissing = true;
           const miss = Array.isArray(err.data && err.data.missing) ? err.data.missing : [];
-          try { await putMissing(usedContents, miss); } catch (e2) { return failed(tag, u, e2); }
+          const ours = new Set(contentIds);
+          // Only content can be uploaded from here. A base the relay no longer has (the owner's
+          // sweep or a newer tree removed it) goes without its objects in the next body.
+          for (const id of miss) if (!ours.has(id)) noBase.add(id);
+          try { await putMissing(usedContents, miss.filter((id) => ours.has(id))); } catch (e2) { return failed(tag, u, e2); }
           continue;
         }
         return failed(tag, u, err);
@@ -1231,6 +1253,8 @@ export function openSrvCopy({
     // vaultnet.js: Retry-After (ms) of a 429 / 503 is in data.retryAfter.
     const after = int(err && err.data && err.data.retryAfter, 0);
     if (code === 'E_FULL') { u.state = 'full'; schedule(tag, Math.max(after, L.FULL_RETRY_MS)); }
+    // 64 refs of this browser on the relay (relay 1.4): kept here until the computers take some.
+    else if (code === 'E_TOOMANY' && err.data && err.data.web === true) { u.state = 'local'; schedule(tag, Math.max(after, L.FULL_RETRY_MS)); }
     else if (code === 'E_RATE' || code === 'E_BUSY') { u.state = 'local'; schedule(tag, Math.max(after, L.RATE_RETRY_MS)); }
     else if (code === 'E_NET') { u.state = 'local'; schedule(tag, Math.max(after, L.NET_RETRY_MS)); }
     else if (code === 'E_AUTH') { u.state = 'error'; u.error = err.message; emit('auth', { state: 'revoked' }); }
@@ -1357,6 +1381,54 @@ export function openSrvCopy({
       changed(tag, { done });
       // Room in the next body for what did not fit in the last one.
       if ([...recs.values()].some((r) => isPending(r) && r.state === 'local')) schedule(tag);
+    }
+  }
+
+  /**
+   * After a key rotation the computers put every tree under a new tag (C2: tags are keyed), and the
+   * acks of the old webidx are gone. This browser's edits kept under a tag that no webidx lists move
+   * to the tree of the same machine and repo key, and go up again: C6.9, what the rotation left is
+   * sent again after the new code. Base oids are content hashes, so they still hold.
+   */
+  async function retarget() {
+    if (!idx.size) return;
+    await loadEdits();
+    const listed = new Set();
+    for (const i of idx.values()) {
+      for (const p of Array.isArray(i.body.projects) ? i.body.projects : []) if (p && TAG_RE.test(str(p.tag))) listed.add(p.tag);
+    }
+    let live = null;
+    for (const [oldTag, m] of [...editsBy]) {
+      if (listed.has(oldTag) || !m.size) continue;
+      const recs = [...m.values()];
+      const named = recs.find((r) => str(r.owner) && str(r.repoKey));
+      if (!named) continue;
+      if (!live) live = entries();
+      const e = live.find((x) => x.machine.id === named.owner && x.key === named.repoKey && x.tag !== oldTag);
+      if (!e) continue;
+      const u = ups.get(oldTag);
+      if (u && u.cancel) { u.cancel(); u.cancel = null; u.due = 0; }
+      const dest = recsOf(e.tag);
+      let moved = 0;
+      for (const r of recs) {
+        if (r.state !== 'done') {
+          const cur = dest.get(r.path);
+          if (!(cur && cur.state !== 'done' && int(cur.at) >= int(r.at))) {
+            // What was sent goes again: its ack (if any) was in the old webidx.
+            const next = {
+              ...r, tree: e.tag, owner: e.machine.id, repoKey: e.key, state: 'local', why: undefined,
+              sentSeq: 0, sentOp: null, sentOid: null, sentSize: null, sentFrom: 0,
+            };
+            if (r.op === 'dir') next.state = r.state;
+            try { await saveRec(next); } catch { continue; } // stays under the old tag: tried on the next read
+            moved++;
+          }
+        }
+        await dropState(oldTag, r.path);
+      }
+      if (!recsOf(oldTag).size) editsBy.delete(oldTag);
+      changed(oldTag);
+      if (moved) { changed(e.tag); schedule(e.tag); }
     }
   }
 
@@ -1517,19 +1589,50 @@ export function openSrvCopy({
     if (pollCancel) { pollCancel(); pollCancel = null; }
     for (const u of ups.values()) if (u.cancel) { u.cancel(); u.cancel = null; }
     for (const s of Object.values(listeners)) s.clear();
+    if (typeof offKeys === 'function') { safe(() => offKeys()); offKeys = null; }
+    if (channel && onMsg) {
+      if (typeof channel.removeEventListener === 'function') safe(() => channel.removeEventListener('message', onMsg));
+      else if (channel.onmessage === onMsg) channel.onmessage = null;
+      onMsg = null;
+    }
   }
 
-  // A new key or credential (rekey, forget, another tab): the cached tags and bodies go.
+  // A new key or credential (rekey, forget, another tab): the cached tags, bodies and plans go. A new
+  // key, or the browser set up again, reads the vault again at once: the webidx tags of a new key are
+  // new, and the 304s of an unchanged vault would keep the old key's (empty) project list until a
+  // computer writes. Changes a revocation stopped go up again (resumeOnce).
+  const stateOf = () => safe(() => { const s = keys.state(); return s && typeof s === 'object' ? s : null; }, null);
+  let lastKid = (stateOf() || {}).kid || null;
+  let lastState = (stateOf() || {}).state || null;
+  let offKeys = null;
   if (typeof keys.onChange === 'function') {
-    safe(() => keys.onChange((st) => {
+    offKeys = safe(() => keys.onChange((st) => {
+      if (disposed) return;
       keyP = null;
       credP = null;
       tags.clear();
       bodies.clear();
       trees.clear();
       const s = st && typeof st === 'object' ? st.state : null;
+      const kid = st && typeof st === 'object' && st.kid ? st.kid : null;
+      const newKey = kid !== lastKid;
+      const back = s === 'ready' && lastState !== 'ready';
+      lastKid = kid;
+      lastState = s;
+      if (newKey) {
+        plans.clear(); // object ids are keyed
+        memObjs.clear();
+        memBytes = 0;
+        etag = null;
+      }
+      if (s === 'ready' && (newKey || back)) {
+        resumed = false;
+        const again = () => { if (!disposed) refresh({ force: true }).catch((err) => console.warn('[srvcopy] refresh after a new key', err && err.message)); };
+        if (refreshing) refreshing.then(again, again);
+        else again();
+      }
       if (s === 'revoked' || s === 'rotated' || s === 'none') emit('auth', { state: s });
-    }));
+    }), null);
   }
 
   return {

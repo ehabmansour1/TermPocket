@@ -104,6 +104,8 @@ const DROPS_PER_PASS: usize = 8;
 const DROP_RETRY_MS: u64 = 60_000;
 const DROP_RETRY_MAX_MS: u64 = 1_800_000;
 const NAME_MAX: usize = 64;
+/// The devices a browser had before, remembered with it (their edits still apply).
+const OLD_DEVS_MAX: usize = 8;
 const OLD: &str = "Your server needs relay 1.4 for the server copy.";
 const STALE: &str = "the copy on your server changed meanwhile";
 const TOO_MANY: &str = "too many copies";
@@ -200,6 +202,9 @@ struct BrowserRec {
     dev: String,
     name: String,
     seen: u64,
+    /// The devices it had before (set up again after Remove): their edits still apply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    old: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -218,6 +223,10 @@ struct EditRec {
     top: String,
     /// The ref is deleted once the ack that says `done` is on the relay.
     free: bool,
+    /// What the body said of each path (`entry_mark`): a newer body that says the same of a
+    /// path applied here keeps that outcome.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    marks: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -2609,6 +2618,30 @@ fn oid_in(body: &EditBody, path: &str) -> Option<String> {
     found.and_then(|f| f.oid.clone())
 }
 
+/// What an edit says of `path` (op, mode, oid, base, orig); None: not in it.
+fn entry_mark(body: &EditBody, path: &str) -> Option<String> {
+    let f = body.files.iter().find(|f| f.path == path)?;
+    let mode = f.mode.as_deref().unwrap_or_default();
+    let oid = f.oid.as_deref().unwrap_or_default();
+    let base = f.base.as_ref().map_or("", |b| b.oid.as_str());
+    let orig = f.orig.as_deref().unwrap_or_default();
+    Some(format!("{} {mode} {oid} {base} {orig}", f.op))
+}
+
+/// What a newer edit sends again just as this computer applied it from the one before (the same
+/// entry, a final how): that outcome is kept, nothing is applied twice.
+fn applied_before(prev: Option<&EditRec>, body: &EditBody) -> Vec<AckFile> {
+    let Some(prev) = prev else {
+        return Vec::new();
+    };
+    let again = |f: &&AckFile| {
+        let mark = entry_mark(body, &f.path);
+        let done = !matches!(f.how.as_str(), "" | "waiting");
+        done && mark.is_some_and(|m| prev.marks.get(&f.path) == Some(&m))
+    };
+    prev.files.iter().filter(again).cloned().collect()
+}
+
 fn waiting(path: &str, oid: Option<String>, why: &str) -> AckFile {
     AckFile {
         path: path.to_string(),
@@ -2672,7 +2705,8 @@ fn edits_pass(cx: &Ctx, listing: &VaultListing, force: bool) -> Result<(), SvcEr
 }
 
 /// The browser devices: dev id → (web machine id, name). `GET /devices` at most every 10
-/// minutes; the browsers seen are remembered 90 days (a removed browser's edits still apply).
+/// minutes; the browsers seen are remembered 90 days with the devices they had before (a removed
+/// browser's edits still apply, also once it is set up again).
 fn browsers(cx: &Ctx) -> Result<HashMap<String, (String, String)>, SvcError> {
     let cached = {
         let st = lock(&cx.web.st);
@@ -2696,12 +2730,18 @@ fn browsers(cx: &Ctx) -> Result<HashMap<String, (String, String)>, SvcError> {
             if str_of(d, "kind") != "browser" || id.is_empty() || !valid_web_id(machine) {
                 continue;
             }
-            let rec = BrowserRec {
-                dev: id.chars().take(64).collect(),
-                name: clean_text(str_of(d, "name"), NAME_MAX),
-                seen: ms,
-            };
-            st.file.browsers.insert(machine.to_string(), rec);
+            let dev: String = id.chars().take(64).collect();
+            let rec = st.file.browsers.entry(machine.to_string()).or_default();
+            // Set up again (a new device): the one before is kept, its edits still apply.
+            let before = std::mem::replace(&mut rec.dev, dev);
+            if !before.is_empty() && before != rec.dev {
+                rec.old.retain(|o| *o != before);
+                rec.old.push(before);
+                let extra = rec.old.len().saturating_sub(OLD_DEVS_MAX);
+                rec.old.drain(..extra);
+            }
+            rec.name = clean_text(str_of(d, "name"), NAME_MAX);
+            rec.seen = ms;
         }
         let known = &mut st.file.browsers;
         known.retain(|_, b| !past(b.seen, BROWSER_KEEP_MS, ms));
@@ -2709,6 +2749,9 @@ fn browsers(cx: &Ctx) -> Result<HashMap<String, (String, String)>, SvcError> {
     }
     let mut out = HashMap::new();
     for (m, b) in &st.file.browsers {
+        for old in &b.old {
+            out.insert(old.clone(), (m.clone(), b.name.clone()));
+        }
         out.insert(b.dev.clone(), (m.clone(), b.name.clone()));
     }
     Ok(out)
@@ -2839,7 +2882,13 @@ fn edit_one(
     let Some(mut paths) = edit_paths(body.seq, last, prev.as_ref(), &all) else {
         return Ok(());
     };
-    // Paths that a computer already acked with the same content are done.
+    // A newer body sends again what was applied here from the one before: that outcome stays.
+    let again = match last {
+        Some(l) if body.seq > l => applied_before(prev.as_ref(), &body),
+        _ => Vec::new(),
+    };
+    paths.retain(|p| !again.iter().any(|f| f.path == *p));
+    // Paths that another computer already acked with the same content are done.
     let mut covered: HashMap<String, Option<String>> = HashMap::new();
     for m in &listing.machines {
         if m.machine_id == cx.machine {
@@ -2861,7 +2910,7 @@ fn edit_one(
             files.insert(f.path.clone(), f.clone());
         }
     }
-    for f in results {
+    for f in again.into_iter().chain(results) {
         files.insert(f.path.clone(), f);
     }
     let files: Vec<AckFile> = files.into_values().collect();
@@ -3046,6 +3095,10 @@ fn record(
 ) {
     let ms = now_ms();
     let done = all_done(&files);
+    let marks: BTreeMap<String, String> = files
+        .iter()
+        .filter_map(|x| Some((x.path.clone(), entry_mark(body, &x.path)?)))
+        .collect();
     let state = match place {
         None => "orphan",
         Some(_) if done => "applied",
@@ -3068,6 +3121,7 @@ fn record(
             project: place.map(|p| p.name.clone()).unwrap_or_default(),
             top: place.map(|p| p.top.clone()).unwrap_or_default(),
             free: done,
+            marks,
         },
     );
     f.acks.retain(|a| a.tag != found.tag);
@@ -3800,7 +3854,10 @@ mod tests {
             }],
             &|_: &str| true,
         );
-        assert_eq!(rows[0], json!(["gone.txt", "delete", null, null, null, null]));
+        assert_eq!(
+            rows[0],
+            json!(["gone.txt", "delete", null, null, null, null])
+        );
     }
 
     #[test]
@@ -4042,6 +4099,57 @@ mod tests {
         assert_eq!(copy.as_deref(), Some("src/a (website 2024-12-25 1400).js"));
         let copy = copy_rel("a.js", "/r/a (website S).js");
         assert_eq!(copy.as_deref(), Some("a (website S).js"));
+    }
+
+    #[test]
+    fn a_body_sent_again_keeps_what_was_applied() {
+        let entry = |path: &str, oid: &str, base: &str| -> FileEntry {
+            let v = json!({"path": path, "op": "put", "mode": "100644", "oid": oid, "size": 6,
+                           "base": {"oid": base, "size": 5}});
+            serde_json::from_value(v).unwrap()
+        };
+        let (o1, o2) = ("1".repeat(40), "2".repeat(40));
+        let first = EditBody {
+            seq: 5,
+            files: vec![entry("a", A_OID, &o1), entry("b", A_OID, &o1)],
+            ..EditBody::default()
+        };
+        let mark = |p: &str| (p.to_string(), entry_mark(&first, p).unwrap());
+        let prev = EditRec {
+            seq: 5,
+            files: vec![
+                AckFile {
+                    path: "a".into(),
+                    how: "saved".into(),
+                    oid: Some(A_OID.into()),
+                    ..AckFile::default()
+                },
+                waiting("b", Some(A_OID.into()), "missing"),
+            ],
+            marks: BTreeMap::from([mark("a"), mark("b")]),
+            ..EditRec::default()
+        };
+        // Sent again as it was: kept. Still waiting, new here, or on another base (changed again
+        // after the computer's newer text came back): applied.
+        let again = EditBody {
+            seq: 6,
+            files: vec![
+                entry("a", A_OID, &o1),
+                entry("b", A_OID, &o1),
+                entry("c", A_OID, &o1),
+            ],
+            ..EditBody::default()
+        };
+        let kept = applied_before(Some(&prev), &again);
+        assert_eq!(kept, vec![prev.files[0].clone()]);
+        let rebased = EditBody {
+            seq: 6,
+            files: vec![entry("a", A_OID, &o2)],
+            ..EditBody::default()
+        };
+        assert!(applied_before(Some(&prev), &rebased).is_empty());
+        assert!(applied_before(None, &again).is_empty());
+        assert_eq!(entry_mark(&again, "d"), None);
     }
 
     /// A `webedits` body as a browser writes it (one new file).

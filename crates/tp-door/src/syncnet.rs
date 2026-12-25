@@ -162,8 +162,13 @@ struct WebDevs {
 }
 
 impl WebDevs {
-    /// The browser device of `paired`; true when it replaces one (that one waits for deletion).
+    /// The browser device of `paired`; true when it replaces another one (that one waits for
+    /// deletion). The same browser enrolled again keeps its id on the relay: that device stays
+    /// (it no longer waits for deletion) and the newest paired device owns it.
     fn put(&mut self, paired: &str, dev: WebDev) -> bool {
+        let id = dev.id.clone();
+        self.remove_later.retain(|x| *x != id);
+        self.by_paired.retain(|(d, w)| d == paired || w.id != id);
         let found = self.by_paired.iter_mut().find(|(d, _)| d == paired);
         let old = match found {
             Some(e) => std::mem::replace(&mut e.1, dev).id,
@@ -172,6 +177,9 @@ impl WebDevs {
                 return false;
             }
         };
+        if old == id {
+            return false;
+        }
         self.later(&old);
         true
     }
@@ -1870,14 +1878,15 @@ impl Inner {
         self.http(ask).await
     }
 
-    /// `GET /sync/v1/vault` says `web:1` (relay 1.4), else `E_RELAY_OLD`.
+    /// `GET /sync/v1/vault` says `web:1` (relay 1.4), else `E_RELAY_OLD` (a relay before 1.3
+    /// has no such route: 404 or 405, with its own code or not).
     async fn check_web_relay(self: &Arc<Self>, cred: &Cred) -> Result<(), DoorError> {
         let r = self.own_http(cred, "GET", "/sync/v1/vault", None).await;
         let web = r.json.as_ref().and_then(|j| j.get("web"));
         if r.status == 200 && web.and_then(Value::as_u64) == Some(1) {
             return Ok(());
         }
-        if r.status == 200 || r.is_old_relay() {
+        if matches!(r.status, 200 | 404 | 405) {
             return Err(coded("E_RELAY_OLD", RELAY_OLD));
         }
         Err(req::relay_error(&r))
@@ -2428,6 +2437,8 @@ mod tests {
         assert!(!web.put(PAIRED, dev(&a)));
         // One browser device per paired device: the one before waits for deletion.
         assert!(web.put(PAIRED, dev(&b)));
+        // The same browser enrolled again: the relay kept its id, which stays.
+        assert!(!web.put(PAIRED, dev(&b)));
         assert!(!web.put(other, dev(&c)));
         assert_eq!(web.remove_later, vec![a.clone()]);
         assert_eq!(web.paired_of(&b), Some(PAIRED));
@@ -2435,6 +2446,11 @@ mod tests {
         assert!(web.revoke(other));
         assert!(!web.revoke(other));
         assert_eq!(web.remove_later, vec![a.clone(), c.clone()]);
+        // That browser enrolled again before the relay could be reached: the relay answered the
+        // same id, which no longer waits.
+        assert!(!web.put(other, dev(&c)));
+        assert_eq!(web.remove_later, vec![a.clone()]);
+        assert!(web.revoke(other));
         web.drop_id(&a);
         assert_eq!(web.remove_later, vec![c.clone()]);
         // Written and read back, after the other fields.
@@ -2450,6 +2466,13 @@ mod tests {
         let text = jsonfile::to_text(&doc);
         let (w, r) = (text.find("\"web\""), text.find("\"removeLater\""));
         assert!(text.find("\"how\"") < w && w < r, "{text}");
+        // The same browser through another paired device: the newest owns it.
+        let mut two = WebDevs::default();
+        assert!(!two.put(PAIRED, dev(&a)));
+        assert!(!two.put(other, dev(&a)));
+        assert_eq!(two.paired_of(&a), Some(other));
+        assert!(!two.revoke(PAIRED));
+        assert!(two.remove_later.is_empty());
     }
 
     #[test]

@@ -116,22 +116,47 @@ const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private
 let srvKeysP = null;
 let srvCopyP = null;
 let srvWebOn = null; // the connected computer answers sync.web.get().on (null: not asked yet)
+const srvChannels = new WeakMap(); // copy → the BroadcastChannel made for it (closed with it)
+
+/** The page's globals without IndexedDB: vaultkey.js's probe then says 'unsupported' (it cannot keep data). */
+function noStoreEnv() {
+  const w = window;
+  let localStorage = null;
+  try { localStorage = w.localStorage; } catch { localStorage = null; }
+  return {
+    isSecureContext: w.isSecureContext, crypto: w.crypto, DecompressionStream: w.DecompressionStream,
+    location: w.location, navigator: w.navigator, localStorage, indexedDB: null,
+  };
+}
 
 /** The browser's key and credential (vaultkey.js on vaultdb.js): opened on first use only. */
 function loadSrvKeys() {
   if (!srvKeysP) {
     srvKeysP = (async () => {
       const [dbm, keym, netm] = await Promise.all([import('./js/wb/vaultdb.js'), import('./js/wb/vaultkey.js'), import('./js/wb/vaultnet.js')]);
-      const db = await dbm.openVaultDb({ indexedDB: window.indexedDB });
+      // vaultkey.js calls makeNet(cred, opts): (null, {}) for the bare /healthz client, (cred, {onAuthFailed}) after.
+      const makeNet = (cred, opts) => netm.createVaultNet({ cred, ...opts });
+      let db = null;
+      try {
+        db = await dbm.openVaultDb({ indexedDB: window.indexedDB });
+      } catch (err) {
+        console.warn('[termpocket] server copy: this browser could not open its store', err && err.message);
+      }
+      if (!db) {
+        // IndexedDB refused (some private modes): the panel still opens and says why (C10 Unsupported).
+        // Not kept: the next open tries the store again.
+        srvKeysP = null;
+        return { db: null, keys: keym.createVaultKeys({ db: async () => null, makeNet, channel: null, env: noStoreEnv() }) };
+      }
       const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('termpocket-vault') : null;
-      const keys = keym.createVaultKeys({ db, makeNet: (o) => netm.createVaultNet(o), channel });
+      const keys = keym.createVaultKeys({ db, makeNet, channel });
       if (typeof keys.onChange === 'function') {
         keys.onChange((st) => {
           // Forgotten (or set up again): the next app.srvCopy() starts from the new state.
           if (st && st.state !== 'none') return;
           const p = srvCopyP;
           srvCopyP = null;
-          if (p) p.then((c) => { try { if (c) c.dispose(); } catch { /* ignore */ } }, () => {});
+          if (p) p.then((c) => { if (c) disposeSrvCopy(c); }, () => {});
         });
       }
       return { db, keys };
@@ -139,6 +164,12 @@ function loadSrvKeys() {
     srvKeysP.catch(() => { srvKeysP = null; });
   }
   return srvKeysP;
+}
+function disposeSrvCopy(c) {
+  try { c.dispose(); } catch { /* ignore */ }
+  const ch = srvChannels.get(c);
+  srvChannels.delete(c);
+  if (ch) { try { ch.close(); } catch { /* closed */ } }
 }
 app.srvKeys = async () => (await loadSrvKeys()).keys;
 /** The server copy (srvcopy.js) once this browser is set up; null when it is not. */
@@ -150,9 +181,17 @@ app.srvCopy = () => {
       // vaultkey.js reads IndexedDB on first use: `await keys.state()` waits for that load (the plain
       // snapshot says 'none' until then).
       const st = typeof keys.state === 'function' ? await keys.state() : null;
-      if (!st || st.state === 'none' || st.state === 'unsupported') return null;
+      if (!db || !st || st.state === 'none' || st.state === 'unsupported') return null;
       const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('termpocket-vault') : null;
-      return sc.openSrvCopy({ keys, db, fmt, machines, channel });
+      let copy;
+      try {
+        copy = sc.openSrvCopy({ keys, db, fmt, machines, channel });
+      } catch (err) {
+        if (channel) { try { channel.close(); } catch { /* closed */ } }
+        throw err;
+      }
+      if (channel) srvChannels.set(copy, channel);
+      return copy;
     })();
     const p = srvCopyP;
     p.then((c) => { if (!c && srvCopyP === p) srvCopyP = null; }, () => { if (srvCopyP === p) srvCopyP = null; });

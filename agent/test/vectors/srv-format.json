@@ -1,0 +1,326 @@
+{
+  "source": "web/js/wb/srvcopy.js (reader of C3/C4, writer of C5), web/js/wb/syncfmt-web.js (tags, object ids); crates/tp-services/src/syncweb.rs (manifest_json, overlay_rows, idx_body, parse_edit), syncfmt.rs (valid_path)",
+  "notes": "Shared by agent/test/srv-copy.test.mjs and the Rust tests of syncweb.rs / syncfmt.rs (include_str!(\"../../../agent/test/vectors/srv-format.json\")). Tags and ids are hex(HMAC-SHA256(HKDF-SHA256(k, salt \"termpocket-sync v1\", info \"index\"), label)); tags keep the first 32 hex. The edits are made at clock+0..3 ms; the body is written at clock+2003.",
+  "cases": {
+    "k": "000102030405060708090a0b0c0d0e0f",
+    "machine": "01JF0000000000000000000000",
+    "web": "web_0123456789abcdef0123",
+    "repoKey": "0123456789abcdef",
+    "nonce": "00112233445566778899aabbccddeeff",
+    "chunk": 1047552,
+    "clock": 1766656800000,
+    "pcDev": "s_00000000000000000000000a",
+    "browserName": "Test browser",
+    "labels": {
+      "webidx": "webidx\n01JF0000000000000000000000",
+      "tree": "tree\n01JF0000000000000000000000\n0123456789abcdef",
+      "webedits": "webedits\nweb_0123456789abcdef0123\nc62bf643c9a85875dfd9b65b5e897206",
+      "webEnroll": "web-enroll\n00112233445566778899aabbccddeeff\nweb_0123456789abcdef0123"
+    },
+    "tags": {
+      "webidx": "a6d310008bbdd2cd8850eed2336cc87a",
+      "tree": "c62bf643c9a85875dfd9b65b5e897206",
+      "webedits": "15f38f083484530d8f915dd7ef8ef20d",
+      "webEnroll": "a49ca31192d7dfd443b30f02f28d7868"
+    },
+    "manifest": "{\"v\":1,\"kind\":\"manifest\",\"hash\":\"sha1\",\"commit\":\"1111111111111111111111111111111111111111\",\"tree\":\"2222222222222222222222222222222222222222\",\"chunk\":1047552,\"files\":[[\"a.txt\",\"100644\",\"ce013625030ba8dba906f756967f9e9ca394464a\",6,\"k\"],[\"gone.txt\",\"100644\",\"286c5f5776916d7d7d5849988ca9d83e722cf9c2\",5,\"k\"],[\"old.txt\",\"100644\",\"3367afdbbf91e638efe983616377c60477cc6612\",4,\"k\"],[\"src/b.js\",\"100644\",\"6fee4946d23a38677699043176ff59f55bc8002e\",11,\"k\"]]}",
+    "manifestO": "manifest:fe4b49b06f5141e7ef4e4b492286071498b442e00f05d0dc7e4e8aba72f8ebf9",
+    "manifestObj": "88f5d993750c413aef9162a54a2164d8882456ff3014be0d12fe70d65cc7c026",
+    "files": {
+      "a.txt": "hello\n",
+      "gone.txt": "gone\n",
+      "old.txt": "old\n",
+      "src/b.js": "let b = 1;\n"
+    },
+    "disk": {
+      "a.txt": "hello, saved on disk\n"
+    },
+    "root": {
+      "v": 1,
+      "kind": "tree",
+      "n": 3,
+      "at": 1766656740000,
+      "changed": 1766656740000,
+      "machine": {
+        "id": "01JF0000000000000000000000",
+        "name": "WINDOWS-PC"
+      },
+      "repo": {
+        "name": "app",
+        "hash": "sha1",
+        "tags": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "remote": "",
+        "top": "C:\\src\\app",
+        "ws": "0123456789abcdef",
+        "key": "0123456789abcdef"
+      },
+      "branch": "main",
+      "head": "1111111111111111111111111111111111111111",
+      "treeOid": "2222222222222222222222222222222222222222",
+      "chunk": 1047552,
+      "base": {
+        "o": "manifest:fe4b49b06f5141e7ef4e4b492286071498b442e00f05d0dc7e4e8aba72f8ebf9",
+        "size": 448,
+        "files": 4,
+        "kept": 4,
+        "bytes": 26
+      },
+      "overlay": {
+        "files": [
+          [
+            "a.txt",
+            "put",
+            "100644",
+            "2b6b1fceaec63f937572d62a22685644de7ae348",
+            21,
+            "k"
+          ],
+          [
+            "gone.txt",
+            "delete",
+            null,
+            null,
+            null,
+            null
+          ]
+        ]
+      }
+    },
+    "webidx": {
+      "v": 1,
+      "kind": "webidx",
+      "n": 7,
+      "at": 1766656770000,
+      "on": true,
+      "machine": {
+        "id": "01JF0000000000000000000000",
+        "name": "WINDOWS-PC",
+        "os": "windows"
+      },
+      "budget": {
+        "limit": 67108864,
+        "used": 4096,
+        "files": 4
+      },
+      "projects": [
+        {
+          "key": "0123456789abcdef",
+          "tag": "c62bf643c9a85875dfd9b65b5e897206",
+          "name": "app",
+          "remote": "",
+          "tags": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "ws": "0123456789abcdef",
+          "top": "C:\\src\\app",
+          "branch": "main",
+          "head": "1111111111111111111111111111111111111111",
+          "changed": 1766656740000,
+          "at": 1766656740000,
+          "ver": 1,
+          "n": 3,
+          "files": 4,
+          "kept": 4,
+          "bytes": 26,
+          "state": "ok",
+          "links": []
+        }
+      ],
+      "acks": []
+    },
+    "edits": [
+      {
+        "op": "put",
+        "path": "a.txt",
+        "text": "hello from the website\n"
+      },
+      {
+        "op": "rename",
+        "from": "src/b.js",
+        "to": "src/c.js"
+      },
+      {
+        "op": "delete",
+        "path": "old.txt"
+      },
+      {
+        "op": "put",
+        "path": "n.txt",
+        "text": "new file\n"
+      }
+    ],
+    "webedits": {
+      "v": 1,
+      "kind": "webedits",
+      "seq": 1766656802003,
+      "at": 1766656802003,
+      "stream": {
+        "machine": "web_0123456789abcdef0123",
+        "name": "Test browser",
+        "wt": "c62bf643c9a85875",
+        "branch": "main",
+        "head": "1111111111111111111111111111111111111111"
+      },
+      "repo": {
+        "hash": "sha1"
+      },
+      "target": {
+        "tree": "c62bf643c9a85875dfd9b65b5e897206",
+        "machine": "01JF0000000000000000000000",
+        "ws": "0123456789abcdef",
+        "tags": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "key": "0123456789abcdef",
+        "n": 3
+      },
+      "files": [
+        {
+          "path": "a.txt",
+          "op": "put",
+          "mode": "100644",
+          "oid": "fb88f25ef7a450dc10072774af52ea387a7c23d4",
+          "size": 23,
+          "chunk": 1047552,
+          "objs": [
+            "8d3e6a3fb6a827d1003206e37c37fabe2ad5f55bddf47b87ff3a75161f4c217b"
+          ],
+          "base": {
+            "oid": "2b6b1fceaec63f937572d62a22685644de7ae348",
+            "size": 21,
+            "objs": [
+              "bdbddad82dd54ec7e446939caaa79faf1889a32766aa9bd8f18ef292a5027801"
+            ]
+          }
+        },
+        {
+          "path": "src/c.js",
+          "op": "rename",
+          "orig": "src/b.js",
+          "mode": "100644",
+          "oid": "6fee4946d23a38677699043176ff59f55bc8002e",
+          "size": 11,
+          "chunk": 1047552,
+          "objs": [
+            "adea0dbc400db885aa28ec8989842b7468fdf516f65fcf53dcdde7947ce6f379"
+          ],
+          "base": {
+            "oid": "6fee4946d23a38677699043176ff59f55bc8002e",
+            "size": 11,
+            "objs": [
+              "adea0dbc400db885aa28ec8989842b7468fdf516f65fcf53dcdde7947ce6f379"
+            ]
+          }
+        },
+        {
+          "path": "old.txt",
+          "op": "delete",
+          "chunk": 1047552,
+          "base": {
+            "oid": "3367afdbbf91e638efe983616377c60477cc6612",
+            "size": 4,
+            "objs": [
+              "9e747da339776bcf5397586bc49de17ebefc3ff1311060eb241efe63550b9336"
+            ]
+          }
+        },
+        {
+          "path": "n.txt",
+          "op": "put",
+          "mode": "100644",
+          "oid": "fa49b077972391ad58037050f2a75f74e3671e92",
+          "size": 9,
+          "chunk": 1047552,
+          "objs": [
+            "653e6ca464c2d7dd0960cadabb920890fa6de0f7309be87986cb35b04a75e2ed"
+          ]
+        }
+      ]
+    },
+    "webeditsObjs": [
+      "653e6ca464c2d7dd0960cadabb920890fa6de0f7309be87986cb35b04a75e2ed",
+      "8d3e6a3fb6a827d1003206e37c37fabe2ad5f55bddf47b87ff3a75161f4c217b",
+      "9e747da339776bcf5397586bc49de17ebefc3ff1311060eb241efe63550b9336",
+      "adea0dbc400db885aa28ec8989842b7468fdf516f65fcf53dcdde7947ce6f379",
+      "bdbddad82dd54ec7e446939caaa79faf1889a32766aa9bd8f18ef292a5027801"
+    ],
+    "ack": {
+      "tag": "15f38f083484530d8f915dd7ef8ef20d",
+      "seq": 1766656802003,
+      "at": 1766656807003,
+      "done": false,
+      "files": [
+        {
+          "path": "a.txt",
+          "how": "saved",
+          "oid": "fb88f25ef7a450dc10072774af52ea387a7c23d4"
+        },
+        {
+          "path": "src/c.js",
+          "how": "copy",
+          "oid": "6fee4946d23a38677699043176ff59f55bc8002e",
+          "copy": "src/c (website 2025-12-25 1200).js"
+        },
+        {
+          "path": "old.txt",
+          "how": "kept"
+        },
+        {
+          "path": "n.txt",
+          "how": "waiting",
+          "why": "missing"
+        }
+      ],
+      "more": 2
+    },
+    "ackOutcome": {
+      "a.txt": [
+        "done",
+        "saved"
+      ],
+      "src/c.js": [
+        "done",
+        "copy"
+      ],
+      "old.txt": [
+        "done",
+        "kept"
+      ],
+      "n.txt": [
+        "sent",
+        "missing"
+      ]
+    },
+    "badPaths": [
+      ".git.",
+      ".git ",
+      ".GIT. .",
+      "git~1",
+      "GIT~12",
+      "src/git~3/x.js",
+      ".g‌it",
+      "﻿.git/config",
+      ".gi‮t/x",
+      "a/../b",
+      "/a",
+      "a\\b",
+      "a//b",
+      ""
+    ],
+    "goodPaths": [
+      ".gitignore",
+      "x.git",
+      "git~",
+      "git~a",
+      "git~1a",
+      "...",
+      ".github/workflows/ci.yml",
+      "src/c.js"
+    ]
+  }
+}

@@ -4,14 +4,18 @@
 // (vaultkey.js), and a hand-driven clock. Covers the grouping, the dev and n checks, the working
 // view, the edit shapes and caps, the seq rule, the 2 s / 10 s upload timing, E_STALE ver 0,
 // E_MISSING, 507/429, the acks and the 2 min fallback, 304, polling and an epoch change.
+// The last test reads the shared vectors (agent/test/vectors/srv-format.json, also read by the Rust
+// tests) with the real syncfmt-web.js: what the computers write, and the webedits body this writes.
 // No DOM, no relay, nothing on the network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import crypto, { createHash } from 'node:crypto';
 
 import { RpcError } from '../../web/js/conn.js';
+import * as realFmt from '../../web/js/wb/syncfmt-web.js';
 import {
-  openSrvCopy, groupProjects, validPath, globMatch, searchPaths, chunksOf, SRV_LIMITS,
+  openSrvCopy, groupProjects, validPath, isGitName, globMatch, searchPaths, chunksOf, SRV_LIMITS,
 } from '../../web/js/wb/srvcopy.js';
 import { srvFlagText, SRV_TOOBIG_TEXT, SRV_TOOMANY_TEXT, SRV_CASE_TEXT } from '../../web/js/wb/alwayson.js';
 
@@ -218,6 +222,12 @@ const code = (c, msg) => (err) => { assert.equal(err.code, c); if (msg) assert.e
 test('srvcopy: paths, globs and object counts', () => {
   assert.ok(validPath('src/a.js'));
   for (const p of ['', '/a', 'a\\b', 'a//b', './a', 'a/../b', '.git/config', 'x/.GIT/y', 'a\u0001b']) assert.equal(validPath(p), false, p);
+  // syncfmt::is_git_name (the computers refuse the whole webedits body for one such path).
+  for (const p of ['.git.', '.git ', '.GIT. .', 'git~1', 'GIT~12', 'a/git~3/b', '.g\u200cit', '\ufeff.git', '.gi\u202et/x', `a/${'x'.repeat(4095)}`]) {
+    assert.equal(validPath(p), false, JSON.stringify(p));
+  }
+  for (const p of ['.gitignore', 'x.git', 'git~', 'git~a', 'git~1a', '...', '.github/workflows/ci.yml', 'my.git.d/a']) assert.ok(validPath(p), p);
+  assert.ok(isGitName('.Git..') && !isGitName('git'));
   assert.ok(globMatch('*.js', 'a.js'));
   assert.equal(globMatch('*.js', 'src/a.js'), false, '* never crosses /');
   assert.ok(globMatch('a?c', 'abc'));
@@ -698,4 +708,226 @@ test('srvcopy: a change this browser cannot store is refused (never kept in memo
   assert.equal(text(await copy.read(T1, 'a.txt')), 'hello\n');
   db.put = put;
   await assert.rejects(copy.edits.put(T1, 'SRC/new.js', enc.encode('x')), code('E_EXISTS', SRV_CASE_TEXT));
+});
+/* ------------------------------------------------------------------ seam fixes */
+
+test('srvcopy: a project whose last put failed stays readable while its tree is there', async () => {
+  const { copy, pc, relay, db } = await setup();
+  await pc.index({ projects: [pc.project(T1, { state: 'error', why: 'its HEAD moved: the copy is put after the next start' })] });
+  await copy.refresh();
+  assert.equal(copy.projects().length, 1, 'state error with a tree (ver > 0) is still listed');
+  assert.equal(text(await copy.read(T1, 'a.txt')), 'hello\n');
+  assert.equal(db.stores.get('meta').has('objBytes'), false, 'vaultdb.js trims the object cache; no count of its own');
+  await pc.index({ projects: [pc.project(T1, { state: 'error', ver: 0 })] });
+  await copy.refresh();
+  assert.equal(copy.projects().length, 0, 'no tree was ever put: hidden');
+  await pc.index({ projects: [pc.project(T1, { state: 'error' })] });
+  relay.del(T1);
+  await copy.refresh();
+  assert.equal(copy.projects().length, 0, 'the tree ref is gone: hidden');
+});
+
+test('srvcopy: a base the relay no longer has goes without its objects; 409 E_TOOMANY {web} stays local', async () => {
+  const { copy, relay, clock, wtag } = await setup();
+  await copy.refresh();
+  const baseOid = gitOid(enc.encode('hello\n'));
+  const baseIds = (await fmt.planBlob(K, baseOid, 6, CHUNK)).ids;
+  for (const id of baseIds) relay.objs.delete(id); // the owner's sweep removed them
+  const nb = enc.encode('new text\n');
+  await copy.edits.put(T1, 'a.txt', nb);
+  await clock.advance(2000);
+  assert.deepEqual(relay.calls.filter((c) => c === 'have' || c === 'putObj' || c.startsWith('putRef')), ['have', 'putObj', 'putRef:0', 'have', 'putRef:0']);
+  const f = relay.st.bodies[0].files[0];
+  assert.deepEqual(f.base, { oid: baseOid, size: 6 }, 'the base without objs (BaseRef objs: None)');
+  assert.deepEqual(f.objs, (await fmt.planBlob(K, gitOid(nb), nb.length, CHUNK)).ids);
+  assert.deepEqual(relay.refs.get(wtag).objs, f.objs, 'the ref lists only what the body names');
+  assert.equal(copy.edits.status(T1).state, 'waiting');
+  relay.st.failPut = new RpcError('too many', 'sync', 'E_TOOMANY', { web: true });
+  await copy.edits.put(T1, 'src/b.js', enc.encode('y\n'));
+  await clock.advance(10000);
+  const st = copy.edits.status(T1);
+  assert.equal(st.state, 'local', 'kept here, tried again later');
+  assert.equal(st.error, undefined);
+  await clock.advance(SRV_LIMITS.FULL_RETRY_MS);
+  assert.equal(copy.edits.status(T1).local, 0, 'sent on the next try');
+});
+
+test('srvcopy: after a key rotation the new code reads the vault at once, and the edits move to the new tree', async () => {
+  const clock = makeClock();
+  const relay = makeRelay(clock);
+  const db = memDb();
+  const pc = makePc(relay, clock);
+  await pc.tree(T1, FILES);
+  await pc.index({ projects: [pc.project(T1)] });
+  let k = K;
+  let kid = 'kid1';
+  const subs = new Set();
+  const keys = {
+    key: async () => k,
+    credential: async () => ({ machineId: 'web_1', name: 'Test browser' }),
+    state: () => ({ state: 'ready', machineId: 'web_1', kid }),
+    observe: async () => {},
+    onChange: (fn) => { subs.add(fn); return () => subs.delete(fn); },
+  };
+  const fmtAny = { ...fmt, async openVaultJson(kk, ref) { return JSON.parse(dec.decode(ref.body)); } }; // tags tell the keys apart
+  const copy = openSrvCopy({ keys, db, fmt: fmtAny, net: relay.net, now: clock.now, setTimer: clock.setTimer, visible: () => true });
+  await copy.refresh();
+  await copy.edits.put(T1, 'a.txt', enc.encode('sent before the rotation\n'));
+  await clock.advance(2000);
+  assert.equal(relay.st.bodies.length, 1);
+  await copy.edits.put(T1, 'src/b.js', enc.encode('typed after it\n'));
+  await copy.edits.mkdir(T1, 'empty');
+  // The computers rotate the key: the relay is reset, and every ref comes back under the new key's tags.
+  relay.refs.clear();
+  relay.st.epoch = 'E2';
+  const T1b = tag32('tree one, new key');
+  await pc.tree(T1b, FILES);
+  const body = { v: 1, kind: 'webidx', n: 1, at: clock.now(), on: true, machine: { id: pc.id, name: pc.name, os: 'win32' }, budget: {}, projects: [pc.project(T1b)], acks: [] };
+  relay.put(await fmt.vaultTag('K2', `webidx\n${pc.id}`), enc.encode(JSON.stringify(body)), pc.dev);
+  await copy.refresh();
+  assert.equal(copy.projects().length, 0, 'the old key finds no webidx');
+  await copy.refresh();
+  assert.equal(copy.projects().length, 0, '304: still nothing');
+  const vaults = relay.calls.filter((c) => c === 'vault').length;
+  k = 'K2';
+  kid = 'kid2';
+  for (const fn of subs) fn({ state: 'ready', kid: 'kid2', machineId: 'web_1' });
+  await settle();
+  assert.equal(relay.calls.filter((c) => c === 'vault').length, vaults + 1, 'the vault is read again at once');
+  const g = copy.projects();
+  assert.equal(g.length, 1, 'with no computer writing anything');
+  assert.equal(g[0].members[0].tag, T1b);
+  assert.equal(g[0].pending, 2, 'the sent edit and the local one moved to the new tree');
+  assert.equal(copy.edits.pending(T1), 0);
+  assert.ok((await copy.view(T1b)).dirs.has('empty'), 'the local folder moved too');
+  assert.equal(db.stores.get('edits').size, 3);
+  assert.ok([...db.stores.get('edits').values()].every((r) => r.tree === T1b && r.owner === pc.id && r.repoKey === 'k1'));
+  await clock.advance(10000);
+  const last = relay.st.bodies.at(-1);
+  assert.equal(last.target.tree, T1b);
+  assert.deepEqual(last.files.map((f) => f.path).sort(), ['a.txt', 'src/b.js'], 'sent again under the new tree');
+  assert.ok(relay.refs.has(await fmt.vaultTag('K2', `webedits\nweb_1\n${T1b}`)), 'under the new key\'s webedits tag');
+  copy.dispose();
+  assert.equal(subs.size, 0, 'dispose drops the keys subscription');
+});
+
+test('srvcopy: dispose stops listening to the other tabs', async () => {
+  const { relay, db, clock, keys } = await setup();
+  const added = [];
+  const removed = [];
+  const channel = {
+    postMessage() {},
+    addEventListener: (ev, fn) => added.push([ev, fn]),
+    removeEventListener: (ev, fn) => removed.push([ev, fn]),
+  };
+  const copy = openSrvCopy({ keys, db, fmt, net: relay.net, now: clock.now, setTimer: clock.setTimer, visible: () => true, channel });
+  assert.equal(added.length, 1);
+  copy.dispose();
+  assert.deepEqual(removed, added);
+});
+/* ------------------------------------------------------------------ the shared vectors (Rust ↔ JS) */
+
+test('srvcopy: the shared format vectors: tags, the C3/C4 bodies read, the C5 body written, the acks, bad paths', async () => {
+  const fx = JSON.parse(fs.readFileSync(new URL('./vectors/srv-format.json', import.meta.url), 'utf8')).cases;
+  const kIndex = Buffer.from(crypto.hkdfSync('sha256', Buffer.from(fx.k, 'hex'), Buffer.from('termpocket-sync v1'), 'index', 32));
+  const hmac = (s) => crypto.createHmac('sha256', kIndex).update(s, 'utf8').digest('hex');
+  const k = await realFmt.keyFromBytes(Uint8Array.from(Buffer.from(fx.k, 'hex')));
+  for (const [name, label] of Object.entries(fx.labels)) {
+    assert.equal(await realFmt.vaultTag(k, label), fx.tags[name], name);
+    assert.equal(hmac(label).slice(0, 32), fx.tags[name], `${name} (node:crypto)`);
+  }
+  assert.equal(fx.manifestO, `manifest:${createHash('sha256').update(fx.manifest, 'utf8').digest('hex')}`);
+  assert.equal(await realFmt.objId(k, fx.manifestO, fx.chunk, 0), fx.manifestObj);
+  for (const p of fx.badPaths) assert.equal(validPath(p), false, JSON.stringify(p));
+  for (const p of fx.goodPaths) assert.equal(validPath(p), true, JSON.stringify(p));
+
+  // A relay holding what the computer wrote, sealed for real.
+  const BROWSER_DEV = 's_00000000000000000000000b';
+  let t = fx.clock;
+  const clock = { now: () => t, setTimer: () => () => {} }; // moved by hand; timers never fire here
+  const refs = new Map();
+  const objs = new Map();
+  let gen = 1;
+  const err = (c, data) => new RpcError(c, 'sync', c, data);
+  const putRaw = (tag, body, dev, ids = []) => {
+    const cur = refs.get(tag);
+    refs.set(tag, { tag, ver: (cur ? cur.ver : 0) + 1, prev: cur ? cur.ver : 0, at: t, dev, body, objs: ids });
+    gen++;
+  };
+  const net = {
+    async vault({ etag } = {}) {
+      const e = `"${gen}"`;
+      if (etag === e) return { status: 304, etag };
+      return {
+        status: 200, etag: e,
+        body: { ok: true, epoch: 'E1', gen, web: 1, refs: [...refs.values()].map((r) => ({ tag: r.tag, ver: r.ver, at: r.at, dev: r.dev, bytes: r.body.length })), machines: [{ machineId: fx.machine, online: false, lastSeen: t - 60000, dev: fx.pcDev }] },
+      };
+    },
+    async ref(tag) { const r = refs.get(tag); if (!r) throw err('E_NOREF'); return { ...r, objs: [...r.objs], pins: [] }; },
+    async putRef(tag, { expect, body, objs: ids }) {
+      const cur = refs.get(tag);
+      if (expect !== (cur ? cur.ver : 0)) throw err('E_STALE', { ver: cur ? cur.ver : 0 });
+      const missing = ids.filter((id) => !objs.has(id));
+      if (missing.length) throw err('E_MISSING', { missing });
+      putRaw(tag, body, BROWSER_DEV, ids);
+      return { ver: refs.get(tag).ver };
+    },
+    async obj(id) { if (!objs.has(id)) throw err('E_NOREF'); return new Uint8Array(objs.get(id)); },
+    async putObj(id, bytes) { objs.set(id, new Uint8Array(bytes)); },
+    async have(ids) { return { missing: ids.filter((id) => !objs.has(id)) }; },
+  };
+  const putBlob = async (o, bytes) => {
+    const plan = await realFmt.planBlob(k, o, bytes.length, fx.chunk);
+    for (let i = 0; i < plan.ids.length; i++) objs.set(plan.ids[i], await realFmt.sealChunk(k, plan, i, bytes.subarray(i * fx.chunk, (i + 1) * fx.chunk)));
+  };
+  const putJson = async (tag, v) => putRaw(tag, realFmt.b64urlEncode(await realFmt.sealVault(k, tag, JSON.stringify(v))), fx.pcDev);
+  for (const s of [...Object.values(fx.files), ...Object.values(fx.disk)]) { const b = enc.encode(s); await putBlob(await realFmt.blobOid(b), b); }
+  await putBlob(fx.manifestO, enc.encode(fx.manifest));
+  await putJson(fx.tags.tree, fx.root);
+  await putJson(fx.tags.webidx, fx.webidx);
+
+  const keys = {
+    key: async () => k,
+    credential: async () => ({ machineId: fx.web, name: fx.browserName }),
+    state: () => ({ state: 'ready', machineId: fx.web, kid: k.kid }),
+    observe: async () => {},
+    onChange: () => () => {},
+  };
+  const copy = openSrvCopy({ keys, db: memDb(), fmt: realFmt, net, now: clock.now, setTimer: clock.setTimer, visible: () => true });
+  await copy.refresh();
+  const g = copy.projects();
+  assert.equal(g.length, 1);
+  assert.equal(g[0].members[0].tag, fx.tags.tree);
+  const o = await copy.open(g[0].id);
+  assert.deepEqual([o.tree.name, o.tree.branch, o.tree.head, o.tree.top, o.tree.old], ['app', 'main', fx.root.head, 'C:\\src\\app', false]);
+  const v = await copy.view(fx.tags.tree);
+  assert.deepEqual([...v.files.keys()].sort(), ['a.txt', 'old.txt', 'src/b.js'], 'the manifest and the overlay (a put and a delete with null fields)');
+  assert.equal(text(await copy.read(fx.tags.tree, 'a.txt')), fx.disk['a.txt'], 'the overlay put');
+  assert.equal(text(await copy.readHead(fx.tags.tree, 'a.txt')), fx.files['a.txt'], 'HEAD is the manifest');
+  await assert.rejects(copy.edits.put(fx.tags.tree, 'git~1/x.txt', enc.encode('x')), code('E_BADPATH'));
+
+  // The edits, 1 ms apart; the body goes up at clock + 2003.
+  for (const e of fx.edits) {
+    if (e.op === 'put') await copy.edits.put(fx.tags.tree, e.path, enc.encode(e.text));
+    else if (e.op === 'rename') await copy.edits.rename(fx.tags.tree, e.from, e.to);
+    else await copy.edits.del(fx.tags.tree, e.path);
+    t += 1;
+  }
+  t = fx.clock + 2003;
+  await copy.edits.flush(fx.tags.tree);
+  const ref = refs.get(fx.tags.webedits);
+  assert.ok(ref, 'under the webedits tag of the vectors');
+  assert.deepEqual([...ref.objs].sort(), fx.webeditsObjs, 'the ref lists every content and base id of the body');
+  const got = await realFmt.openVaultJson(k, { tag: fx.tags.webedits, body: ref.body });
+  const { seq, at, ...rest } = got;
+  const { seq: wantSeq, at: wantAt, ...want } = fx.webedits;
+  assert.deepEqual(rest, want, 'the C5 body (put with base, rename with orig, delete with base, new file)');
+  assert.deepEqual([seq, at], [wantSeq, wantAt]);
+
+  // The computer's ack in its webidx (C3): saved, copy, kept (a delete: no oid), waiting.
+  await putJson(fx.tags.webidx, { ...fx.webidx, n: fx.webidx.n + 1, acks: [fx.ack] });
+  await copy.refresh();
+  const list = await copy.edits.list(fx.tags.tree);
+  const outcome = Object.fromEntries(list.filter((r) => r.op !== 'dir').map((r) => [r.path, [r.state, r.state === 'done' ? r.how : r.why]]));
+  assert.deepEqual(outcome, fx.ackOutcome);
 });
