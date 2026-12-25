@@ -33,8 +33,15 @@ const SVC_LOCAL: [&str; 1] = ["pty.list"];
 const SVC_FEATURES: [&str; 5] = ["fs", "git", "workspace", "state", "buffer"];
 /// The features passed on when tp-services advertises them (`wsFocus`: the machine's focus,
 /// `workspace.focus` / `workspace.focused`, PROTOCOL.md §10.7).
-const SVC_DYNAMIC: [&str; 6] = [
-    "sync", "syncAuto", "gitClone", "pty2", "ptyTitle", "wsFocus",
+const SVC_DYNAMIC: [&str; 8] = [
+    "sync",
+    "syncAuto",
+    "gitClone",
+    "pty2",
+    "ptyTitle",
+    "wsFocus",
+    "syncMirror",
+    "syncShelf",
 ];
 /// Terminal input methods with their own, larger cap.
 const SVC_EXEMPT: [&str; 5] = [

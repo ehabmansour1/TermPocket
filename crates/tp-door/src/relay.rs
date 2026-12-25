@@ -445,6 +445,19 @@ pub(crate) fn parse_sync_push(m: &Value) -> Option<Value> {
     Some(out)
 }
 
+/// A relay 1.3 `{t:"vault", tag, ver, dev}` push as `on_sync` receives it
+/// (`{vault: true, tag, ver, dev}`), or `None` (PROTOCOL.md §10.16).
+pub(crate) fn parse_vault_push(m: &Value) -> Option<Value> {
+    let tag = m.get("tag").and_then(Value::as_str)?;
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    if tag.len() != 32 || !tag.bytes().all(hex) {
+        return None;
+    }
+    let ver = m.get("ver").and_then(Value::as_u64)?;
+    let dev = js_slice(m.get("dev").and_then(Value::as_str).unwrap_or_default(), 64);
+    Some(json!({"vault": true, "tag": tag, "ver": ver, "dev": dev}))
+}
+
 /// `hello.sync` of a relay 1.2 (`{api: 1, epoch, head}`): `(epoch, head)` (relayClient.js:61-65).
 pub(crate) fn parse_hello_sync(v: Option<&Value>) -> Option<(String, u64)> {
     let obj = v?.as_object()?;
@@ -833,6 +846,10 @@ fn on_message(sh: &Arc<Shared>, text: &str) {
             Some(msg) => emit_sync(sh, msg),
             None => sh.env.log.debug("relay: ignored an invalid sync message"),
         },
+        Some("vault") => match parse_vault_push(&m) {
+            Some(msg) => emit_sync(sh, msg),
+            None => sh.env.log.debug("relay: ignored an invalid vault message"),
+        },
         _ => {}
     }
 }
@@ -857,6 +874,11 @@ fn on_hello(sh: &Arc<Shared>, m: &Value) {
             sh,
             json!({"seq": head, "tags": null, "epoch": epoch, "hello": true}),
         );
+    }
+    // Relay 1.3: the vault generation, so the services read again what changed while away.
+    let vault_gen = m.get("sync").and_then(|s| s.get("vault")).and_then(Value::as_u64);
+    if let Some(gen) = vault_gen {
+        emit_sync(sh, json!({"vault": true, "gen": gen}));
     }
 }
 
@@ -1024,6 +1046,22 @@ mod tests {
             None
         );
         assert_eq!(parse_hello_sync(None), None);
+    }
+
+    #[test]
+    fn vault_pushes_are_checked() {
+        let tag = "0123456789abcdef0123456789abcdef";
+        let input = json!({"t": "vault", "tag": tag, "ver": 7, "dev": "s_abc"});
+        let want = json!({"vault": true, "tag": tag, "ver": 7, "dev": "s_abc"});
+        assert_eq!(parse_vault_push(&input), Some(want));
+        for bad in [
+            json!({"t": "vault", "tag": "0123", "ver": 7}),
+            json!({"t": "vault", "tag": tag.to_uppercase(), "ver": 7}),
+            json!({"t": "vault", "tag": tag, "ver": -1}),
+            json!({"t": "vault", "tag": tag}),
+        ] {
+            assert_eq!(parse_vault_push(&bad), None, "{bad}");
+        }
     }
 
     #[test]

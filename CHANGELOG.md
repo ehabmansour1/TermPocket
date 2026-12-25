@@ -8,6 +8,14 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 
 ### Added
 
+- **Work continues when the PC is off (step 1: the Mac keeps everything).** Welcome › PCs › *Keep a copy of every
+  project*: the other computer clones every project (with the saved GitHub token) and keeps it in step through
+  auto-sync, both ways, new projects included; unsaved editors travel too (as unsaved buffers, never written over
+  files). When the PC has been offline for 30 s, a window showing its folder moves to the copy on this computer
+  with its unsaved editors, and offers to go back when the PC returns. Each computer keeps its terminals' last
+  output on the relay, end-to-end encrypted and replaced in place, so a computer that is off still shows it
+  (read only). Needs **relay 1.3** (vault: encrypted refs with compare-and-set, pinned objects, its own quota share;
+  docs/relay.md › Updating to relay 1.3); older relays keep working without these features.
 - **Mirror: the PC app, the Mac app and the website show the same thing.** Each PC keeps one current folder
   (`workspace.focus`, feature `wsFocus`): a folder chosen on any device is followed by the others, and the open
   files follow live (the folder's `editors` state is merged as it changes, not only read at open). A follow never

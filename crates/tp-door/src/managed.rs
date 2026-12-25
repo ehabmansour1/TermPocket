@@ -950,6 +950,17 @@ impl Serve {
         if lock(&self.relay).gen != gen {
             return;
         }
+        // Relay 1.3: a vault ref changed (`{tag, ver, dev}`) or the hello's vault generation.
+        if msg.get("vault") == Some(&Value::Bool(true)) {
+            let mut op = json!({"op": "sync.vault"});
+            for k in ["tag", "ver", "dev", "gen"] {
+                if let Some(v) = msg.get(k) {
+                    op[k] = v.clone();
+                }
+            }
+            self.door_link.send(&op.to_string());
+            return;
+        }
         let sync = lock(&self.sync).clone();
         if let (Some(sync), Some(epoch)) = (sync, msg.get("epoch").and_then(Value::as_str)) {
             if sync.epoch().as_deref() != Some(epoch) {
