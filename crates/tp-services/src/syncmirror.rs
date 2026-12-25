@@ -594,11 +594,17 @@ fn run_pass(weak: &Weak<Core>, key: &SyncKey) {
         let on = st.peers.iter().filter(|p| p.on);
         on.map(|p| p.machine_id.clone()).collect()
     };
+    // One `GET /vault` a pass: it names the sync device of each computer (relay 1.4).
+    let listing = if machines.is_empty() {
+        None
+    } else {
+        syncnet::vault_listing(&core).ok()
+    };
     for machine in machines {
         if core.is_stopping() {
             break;
         }
-        pass_peer(&core, key, &machine);
+        pass_peer(&core, key, &machine, listing.as_ref());
     }
     state(&core).passing = false;
 }
@@ -825,18 +831,22 @@ fn parse_catalog(v: &Value, machine: &str) -> Option<Catalog> {
 }
 
 /// The catalogue `machine` put (`None`: none yet).
-fn read_catalog(core: &Core, key: &SyncKey, machine: &str) -> Result<Option<Catalog>, SvcError> {
+fn read_catalog(
+    core: &Core,
+    key: &SyncKey,
+    machine: &str,
+    listing: Option<&syncnet::VaultListing>,
+) -> Result<Option<Catalog>, SvcError> {
     let tag = key.vault_tag(&catalog_label(machine));
     let Some(found) = syncnet::vault_get(core, &tag)? else {
         return Ok(None);
     };
-    // Relay 1.4 names the sync device of each computer: a catalogue that another device wrote
-    // (a browser, say) is not used. Without a listing (a passing error) it is read as before.
-    if let Ok(listing) = syncnet::vault_listing(core) {
-        let writer = listing.dev_of(machine);
-        if listing.web && writer != Some(found.dev.as_str()) {
-            return Ok(None);
-        }
+    // Relay 1.4 names the sync device of each computer (the pass's listing): a catalogue that
+    // another device wrote (a browser, say) is not used. Without a listing (a passing error) it
+    // is read as before.
+    let theirs = Some(found.dev.as_str());
+    if listing.is_some_and(|l| l.web && l.dev_of(machine) != theirs) {
+        return Ok(None);
     }
     let plain = syncfmt::open_vault(key, &tag, &found.body)?;
     let damaged = || SvcError::new("E_SYNC_DAMAGED", DAMAGED);
@@ -875,11 +885,16 @@ fn note_peer(core: &Core, machine: &str, change: impl FnOnce(&mut PeerRec)) {
 }
 
 /// Mirrors one computer: reads its catalogue, then works through its repositories one at a time.
-fn pass_peer(core: &Arc<Core>, key: &SyncKey, machine: &str) {
+fn pass_peer(
+    core: &Arc<Core>,
+    key: &SyncKey,
+    machine: &str,
+    listing: Option<&syncnet::VaultListing>,
+) {
     let Some(peer) = peer_on(core, machine) else {
         return;
     };
-    let catalog = match read_catalog(core, key, machine) {
+    let catalog = match read_catalog(core, key, machine, listing) {
         Ok(Some(c)) => c,
         Ok(None) => {
             note_peer(core, machine, |p| p.error = None);
@@ -1206,7 +1221,7 @@ mod tests {
         assert_eq!(v["peers"][0]["on"], true, "as sync.mirror.get: {v}");
         assert_eq!(v["peers"][0]["parent"], display(&parent));
         assert!(state(&core).pass_due);
-        pass_peer(&core, &key, PEER);
+        pass_peer(&core, &key, PEER, None);
         let got = get(&core, &json!({}), &me).unwrap();
         let list = got["peers"][0]["repos"].as_array().unwrap().clone();
         assert_eq!(list.len(), 3);
@@ -1227,7 +1242,7 @@ mod tests {
         assert_eq!(linked[0]["peer"]["ws"], "00000000000000aa");
         assert!(is_copy(&linked[0]["root"]));
         // The next pass finds the copy by its root commit: no second clone.
-        pass_peer(&core, &key, PEER);
+        pass_peer(&core, &key, PEER, None);
         assert!(!parent.join("proj (3)").exists());
         let again = get(&core, &json!({}), &me).unwrap();
         assert!(is_copy(&again["peers"][0]["repos"][0]["top"]));
