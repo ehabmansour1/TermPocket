@@ -112,6 +112,10 @@ fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
         "sync.web.set" => crate::syncweb::set(core, p),
         "sync.web.flush" => crate::syncweb::flush_call(core, p),
         "sync.web.proof" => crate::syncweb::proof(core, p, caller),
+        // handoff: S begin
+        // handoff: S end
+        // handoff: T begin
+        // handoff: T end
         _ if m.starts_with("pty.") => crate::ptyrpc::call(core, m, p, caller),
         _ => Err(SvcError::new("E_NOMETHOD", format!("unknown method: {m}"))),
     }

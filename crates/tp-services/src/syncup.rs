@@ -2,10 +2,11 @@
 //! bundle of "Upload with commits", sealing and sending to the relay; Remove Upload (§5.10); and
 //! the candidate pack of a live export (§7.4 step 3), which `synclive` seals and pages.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::SvcError;
@@ -495,6 +496,7 @@ fn file_entries(
             chunk: None,
             objs: None,
             base: None,
+            prev: None,
         };
         if let Some(oid) = &r.oid {
             let ids = add_blob(key, blobs, oid, r.size, chunk);
@@ -928,6 +930,18 @@ fn last_dseq(e: &SvcError) -> u64 {
 
 // ---- Upload (M4 §5) --------------------------------------------------------------------------
 
+/// What the last set listed for a path (2.4, C5.2): its oid and size, and since when it is a
+/// restore entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) struct Listed {
+    pub oid: Option<String>,
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub restore_since: Option<u64>,
+}
+
 /// What an upload sends: paths (top-relative) or everything, the commits, forced secrets.
 pub(crate) struct UploadReq {
     pub only: Option<HashSet<String>>,
@@ -936,6 +950,15 @@ pub(crate) struct UploadReq {
     pub all: bool,
     pub commits: bool,
     pub force: HashSet<String>,
+    /// rel → the oid last received from the peer for it (`FileEntry.prev`; 2.4, C5.2).
+    #[allow(dead_code)] // h0 stub, removed at integration
+    pub prev: HashMap<String, String>,
+    /// What the last set listed; `None` for a manual Upload.
+    #[allow(dead_code)] // h0 stub, removed at integration
+    pub listed: Option<BTreeMap<String, Listed>>,
+    /// Uploaded content goes into the object store too (pair links).
+    #[allow(dead_code)] // h0 stub, removed at integration
+    pub store_blobs: bool,
 }
 
 /// A repository whose lock is held, its status, the relay limits and the key.
@@ -1156,6 +1179,7 @@ pub(crate) fn upload_buffers(
             chunk: Some(chunk),
             objs: Some(plan.ids.clone()),
             base,
+            prev: None,
         });
         if syncfmt::valid_origin(&b.origin) {
             body.origins.insert(b.rel, b.origin);

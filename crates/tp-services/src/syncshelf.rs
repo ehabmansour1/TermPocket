@@ -495,6 +495,16 @@ pub(crate) fn flush(core: &Arc<Core>, budget: Duration) {
     }
 }
 
+/// Quit/Exit only: the full scrollback of the terminals whose output moved (2.4, C4.4, C7).
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn flush_full(_core: &Arc<Core>, _budget: Duration) {}
+
+/// `sync.shelf.status`: the shelf's state now (2.4, C7).
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn status(_core: &Core) -> Value {
+    Value::Null
+}
+
 fn machine_param(p: &Value) -> Result<&str, SvcError> {
     let machine = req_str(p, "machineId")?;
     if !valid_machine(machine) {

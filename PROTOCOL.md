@@ -1530,6 +1530,9 @@ Services pipe: the host may send `{"t":"net","id","req":{method, path, query?, j
 `/sync/v1` path; the engine answers `{"op":"net.res","id","status","json"|"b64"|"e"}` and reports
 `{"op":"sync.net","state","dev","epoch","limits","push"}` and `{"op":"sync.push",…}`.
 
+**Record fields prev, got and restore entries; ff-prep; branch follow.** 2.4; not advertised yet (written with
+the feature).
+
 #### 10.15.1 Terminal shelf (feature `syncShelf`)
 
 With the sync key, a relay 1.3 (its vault, §10.16) and the setting on, each computer keeps a sealed copy of the last
@@ -1712,6 +1715,14 @@ the ack put got 507). Before a key rotation every waiting edit is applied with c
 `syncnet.webList {}` → `{browsers:[{id, machineId, name, lastSeen, kid, createdBy, mine, paired}]}`;
 `syncnet.webRemove {id}` → `DELETE /sync/v1/devices/<id>`, event `syncnet.web {kind:"removed", id}`. Rule change:
 the browser's own credential (id and secret, issued by the relay) crosses `/ws` once, at enrolment; K never does.
+
+#### 10.15.3 Keep working when a computer is off (feature `handoff`)
+
+2.4; not advertised yet (written with the feature).
+
+#### 10.15.4 Terminals and Claude conversations
+
+2.4; not advertised yet (written with the feature).
 
 ### 10.16 Relay 1.2: /sync/v1
 

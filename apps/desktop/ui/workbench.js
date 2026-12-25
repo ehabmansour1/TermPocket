@@ -75,6 +75,10 @@ import {
 import { installWindowFrame } from './winframe.js';
 import { installSwitcher } from './switcher.js';
 import { installUpdates } from './updates.js';
+// handoff: U1 imports begin
+// handoff: U1 imports end
+// handoff: U2 imports begin
+// handoff: U2 imports end
 
 const SOURCE_KEY = 'termpocket.desktop.source'; // sessionStorage (per window): 'workspace' | 'vscode'
 /**
@@ -781,6 +785,7 @@ async function boot() {
   let folderError = '';
   let missingServices = false; // fell back to "no folder" because the file services were not there yet
   let svcMissingAtBoot = false; // … because they were not advertised (not: a call that failed)
+  // handoff: U1 begin
   if (bootWs && sourceKind === 'workspace') {
     if (!(conn.online && svcReady())) await waitFor(() => conn.online && svcReady(), FEATURES_WAIT_MS, ['ready', 'features.changed']);
     if (!conn.online) {
@@ -802,6 +807,7 @@ async function boot() {
       }
     }
   }
+  // handoff: U1 end
 
   /* ------------------------------------------------------------ app object for the workbench */
   const app = {
@@ -869,12 +875,14 @@ async function boot() {
   let aoPollTimer = 0;
   let aoPolling = false;
   const aoPcEngine = () => app.pcEngineId() || expectedMachine || aoSavedEngine;
+  // handoff: U2 begin
   app.alwaysOn = {
     offlinePc: () => aoOfflinePc(),
     onChange(fn) { aoListeners.add(fn); return () => aoListeners.delete(fn); },
     /** The switcher's "Open the copy on This Mac" on this window's own folder: the move, now. */
     openCopy: () => aoTryMove({ now: true }),
   };
+  // handoff: U2 end
 
   /**
    * app.thisComputer: in a window of this computer its own connection; in a window of another PC a
@@ -1196,10 +1204,12 @@ async function boot() {
     if (!machine.name) conn.on('ready', () => rememberPlace());
   }
 
+  // handoff: U1 begin
   if (folderError) wb.notify(`This folder could not be opened: ${folderError}`, { severity: 'error' });
   else if (info && info.missing) {
     wb.notify(`The folder ${(Array.isArray(info.roots) && info.roots[0]) || info.name || ''} no longer exists on ${app.machineName()}.`, { severity: 'warning' });
   }
+  // handoff: U1 end
 
   // A folder window that opened without its folder because the file services were not connected
   // yet: reload once they are (the engine announces them with features.changed).
@@ -1548,6 +1558,7 @@ async function boot() {
   // every 30 s while it is offline, every 60 s while online, only while this window is shown), and
   // "<PC> is back." [Open on <PC>] once it answers again. app.alwaysOn tells the TERMINAL panel
   // (wbterminal.js) which PC is offline, for its shelf terminals. Nothing here opens a dialog.
+  // handoff: U2 begin
   function aoOfflinePc() {
     if (!machine.local) {
       const engineId = aoPcEngine();
@@ -1556,6 +1567,7 @@ async function boot() {
     }
     return copyPc && copyPc.offline ? { engineId: copyPc.engineId, name: copyPc.name, ws: copyPc.ws } : null;
   }
+  // handoff: U2 end
   function aoChanged() {
     for (const fn of [...aoListeners]) {
       try { fn(); } catch (err) { console.warn('[termpocket] always-on listener failed', err); }
@@ -1619,6 +1631,7 @@ async function boot() {
     const pcName = machine.name || 'The PC';
     const here = app.thisComputerLabel();
     try {
+      // handoff: U2 begin
       let links;
       try {
         const r = await app.thisComputer.call('sync.links', {}, { timeout: 15000 });
@@ -1645,6 +1658,7 @@ async function boot() {
         else retry();
         return;
       }
+      // handoff: U2 end
       const failed = unknown ? [...plan.left, ''] : [...plan.left];
       const sent = new Map(); // path → the text put into the copy
       const putOne = async (put) => {
@@ -1776,6 +1790,7 @@ async function boot() {
       copyPc.seenOffline = true;
       aoChanged();
     } else if (online === true && copyPc.offline) {
+      // handoff: U2 begin
       copyPc.offline = false;
       aoChanged();
       if (copyPc.seenOffline) {
@@ -1785,6 +1800,7 @@ async function boot() {
           actions: [{ label: `Open on ${pc.name}`, run: () => switchTo(pc.savedId, pc.ws, { pcName: pc.name, name: currentPlace().name }) }],
         });
       }
+      // handoff: U2 end
     }
     aoPollTimer = setTimeout(aoPoll, copyPc.offline ? COPY_POLL_OFFLINE_MS : COPY_POLL_ONLINE_MS);
   }
@@ -1894,6 +1910,7 @@ async function boot() {
   }).catch((err) => console.warn('[termpocket] status item', err));
   conn.on('ready', () => updateTitle());
   try { wb.onWorkspaceChange(() => updateTitle()); } catch { /* ignore */ }
+  // handoff: U1 begin
   function updateTitle() {
     if (!wb) return;
     const ws = wb.workspace;
@@ -1906,6 +1923,7 @@ async function boot() {
     const w = currentWindow();
     if (w && typeof w.setTitle === 'function') w.setTitle(t).catch(() => {});
   }
+  // handoff: U1 end
   updateTitle();
 
   // A reload (or the page going away) with unsaved editors: with hot exit they are backed up on the

@@ -789,11 +789,13 @@ impl Supervisor {
         self.connected = true;
         tokio::spawn(write_task(writer, rx));
         crate::ptysess::on_host_ready(core, v2, &ready);
+        // handoff: T1 begin
         if v2 {
             let history = config_flag(core, "terminalHistoryOnDisk");
             let policy = args(json!({"historyOnDisk": history}));
             let _ = core.host.send("policy", policy);
         }
+        // handoff: T1 end
         tokio::spawn(pump(Arc::clone(core), gen, reader));
         crate::link::announce(core);
         let protocol = if v2 { 2 } else { 1 };

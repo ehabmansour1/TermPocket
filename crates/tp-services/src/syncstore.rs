@@ -645,6 +645,7 @@ fn valid_key16(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(is_lower_hex)
 }
 
+// handoff: S2 begin
 /// Remembers a repository (`repos.json`, ≤ 128 by last use). The file is written when something
 /// changed, or at most every 10 minutes for `lastSeen`.
 pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
@@ -699,6 +700,7 @@ pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
         crate::syncmirror::catalog_dirty(core);
     }
 }
+// handoff: S2 end
 
 /// Every known repository, the most recently seen first (the mirror's catalogue).
 pub(crate) fn known_repos(core: &Core) -> Vec<RepoEntry> {
@@ -1824,6 +1826,7 @@ mod tests {
                 chunk: None,
                 objs: None,
                 base: None,
+                prev: None,
             };
             files.insert(p.to_string(), entry);
         }
@@ -2089,6 +2092,7 @@ mod tests {
                 chunk: Some(LIVE_CHUNK),
                 objs: Some(plan.ids),
                 base: None,
+                prev: None,
             }],
             ..Body::default()
         }

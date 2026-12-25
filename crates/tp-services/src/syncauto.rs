@@ -1311,6 +1311,9 @@ fn upload_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> UpRe
         all: true,
         commits: bundle,
         force: HashSet::new(),
+        prev: HashMap::new(),
+        listed: None,
+        store_blobs: false,
     };
     let result = syncgit::scan(&repo.top, &repo.sub).and_then(|now| {
         // A commit or a branch switch since the first look: look again (the bundle and the
@@ -1928,7 +1931,7 @@ fn take(core: &Arc<Core>, rec: &LinkRec, o: &Opened, plan: Plan) -> Result<GetDo
         commits: plan.commits,
         choices: HashMap::new(),
         expect: plan.expect.into_iter().collect(),
-        group: None,
+        ..Default::default()
     };
     let result = syncget::apply(core, &o.w, repo, &o.key, &plan.stream, &req);
     drop(guard);
@@ -2096,6 +2099,84 @@ fn finish(core: &Core, rec: &LinkRec, up: &UpResult, get: &GetResult) {
     for v in events {
         core.emit_ws(&rec.ws, "sync.auto", v);
     }
+}
+
+// ---- handoff (2.4): publish links, link views, flush ------------------------------------------
+
+/// The publish link of a checkout (C3).
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn ensure_publish(
+    _core: &Arc<Core>,
+    _ck: &crate::syncwt::CheckoutEntry,
+) -> Result<(), SvcError> {
+    Ok(())
+}
+
+/// Removes the publish link of worktree `wt` (C3).
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn drop_publish(_core: &Arc<Core>, _wt: &str) {}
+
+/// A link as the handoff status shows it (C3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) struct LinkView {
+    pub ws: String,
+    pub wt: String,
+    pub kind: String,
+    pub peer_machine: String,
+    pub peer_top: Option<String>,
+    pub peer_wt: Option<String>,
+    pub state: String,
+    pub last_up: Option<u64>,
+    pub caught_up: bool,
+    pub seeded: bool,
+    pub pending: bool,
+    pub secret: Vec<String>,
+}
+
+/// Every link, as [`LinkView`]s.
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn link_views(_core: &Core) -> Vec<LinkView> {
+    Vec::new()
+}
+
+/// What a mirror link knows beyond [`link_for_mirror`]'s arguments (C6.5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) struct LinkExtra {
+    pub peer_wt: Option<String>,
+    pub peer_top: Option<String>,
+    pub origin: Option<(String, String)>,
+    pub tags: Option<Vec<String>>,
+}
+
+/// [`link_for_mirror`] plus `extra` (C6.5). The stub makes the 2.3 link and ignores `extra`.
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn link_for_mirror_ex(
+    core: &Arc<Core>,
+    w: &Workspace,
+    root: &str,
+    peer: (&str, &str),
+    peer_ws: Option<&str>,
+    _extra: LinkExtra,
+) -> Result<(String, bool), SvcError> {
+    link_for_mirror(core, w, root, peer, peer_ws)
+}
+
+/// The flush's upload step (C4.4): (done, left).
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn flush(_core: &Arc<Core>, _budget: Duration) -> (u32, u32) {
+    (0, 0)
+}
+
+/// Holds (`on`) or releases the uploads of the checkout at `top` (C11).
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn hold_upload(_core: &Core, _top: &Path, _reason: &str, _on: bool) {}
+
+/// Whether folder `ws` has everything its peer announced (C11.7); `None`: not known.
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn caught_up(_core: &Core, _ws: &str) -> Option<bool> {
+    None
 }
 
 #[cfg(test)]

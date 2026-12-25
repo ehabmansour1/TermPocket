@@ -1,0 +1,142 @@
+name: Package check
+
+# The 2.4 package branches (h24-*: Step 0, each package, the integration branch; kept after the
+# integration): the Rust gates of the crates the packages change, the D28 gate and the JS gates, on
+# Windows x64 and macOS x64. Neither job is continue-on-error: desktop.yml runs on push only for
+# desktop, main, m6* and m7*, and its only macOS job that runs the tests (x64) is experimental, so this
+# workflow is the required macOS test run for these branches.
+#
+# No Tauri here: the desktop package (apps/desktop/src-tauri) needs the staged icons, web workbench and
+# resources (tauri-build checks them at compile time), so N2 and h24-int also run desktop.yml
+# (`gh workflow run desktop.yml --ref <branch>`).
+#
+# Steps, as desktop.yml runs them:
+#   - cargo fmt --all --check; on failure the Windows job uploads the diff `cargo fmt --all` would apply
+#     (artifact cargo-fmt-diff), to apply as is (nobody on this project has a local Rust toolchain);
+#   - clippy -D warnings (--all-targets) and the unit tests of tp-services, tp-door, tp-ipc and
+#     termpocket-ptyd;
+#   - tools/check-ptyd-version.mjs --ci (D28: a change to crates/ptyd or crates/tp-ipc raises
+#     PTYD_VERSION; it needs the full history and the tags, hence fetch-depth 0);
+#   - the agent unit tests (`npm ci` in agent/ also vendors xterm.js and Monaco into web/vendor; the relay
+#     tests start the real relay/server.js, so relay/ gets its dependencies too);
+#   - the PWA static check (web/tools/check-refs.mjs --strict, which needs web/vendor).
+# The checks keep going on failure so one run reports every problem; the last step fails the job if any
+# of them failed.
+
+on:
+  push:
+    branches: ['h24-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pkg-check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Package check (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+          - name: macOS x64
+            os: macos-15-intel   # arm64 runners do not schedule on this repo (see desktop.yml)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            agent/package-lock.json
+            relay/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pkg-check-${{ matrix.os }}
+
+      - name: cargo fmt
+        id: fmt
+        continue-on-error: true
+        run: cargo fmt --all --check
+
+      # Only on fmt failure, once (formatting does not depend on the OS): the exact diff rustfmt wants.
+      - name: cargo fmt diff (on failure)
+        if: steps.fmt.outcome == 'failure' && runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo fmt --all
+          git diff --stat
+          git diff > "$RUNNER_TEMP/cargo-fmt.diff"
+
+      - name: Upload the cargo fmt diff
+        if: steps.fmt.outcome == 'failure' && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-fmt-diff
+          path: ${{ runner.temp }}/cargo-fmt.diff
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: cargo clippy
+        id: clippy
+        continue-on-error: true
+        run: cargo clippy -p tp-services -p tp-door -p tp-ipc -p termpocket-ptyd --all-targets -- -D warnings
+
+      - name: cargo test
+        id: test
+        continue-on-error: true
+        run: cargo test -p tp-services -p tp-door -p tp-ipc -p termpocket-ptyd
+
+      - name: PTYD_VERSION raised (D28)
+        id: ptyd
+        continue-on-error: true
+        run: node tools/check-ptyd-version.mjs --ci
+
+      - name: npm ci - agent (postinstall vendors xterm.js and Monaco into web/vendor)
+        working-directory: agent
+        run: npm ci --no-audit --no-fund
+
+      - name: npm ci - relay (the relay tests start the real relay)
+        working-directory: relay
+        run: npm ci --no-audit --no-fund
+
+      - name: Agent unit tests
+        id: agent
+        continue-on-error: true
+        working-directory: agent
+        timeout-minutes: 20
+        run: npm test
+
+      - name: PWA static check
+        id: refs
+        continue-on-error: true
+        run: node web/tools/check-refs.mjs --strict
+
+      - name: Fail if a check failed
+        if: >-
+          steps.fmt.outcome == 'failure' || steps.clippy.outcome == 'failure' ||
+          steps.test.outcome == 'failure' || steps.ptyd.outcome == 'failure' ||
+          steps.agent.outcome == 'failure' || steps.refs.outcome == 'failure'
+        shell: bash
+        run: |
+          echo "fmt=${{ steps.fmt.outcome }} clippy=${{ steps.clippy.outcome }} test=${{ steps.test.outcome }}"
+          echo "ptyd=${{ steps.ptyd.outcome }} agent=${{ steps.agent.outcome }} refs=${{ steps.refs.outcome }}"
+          exit 1

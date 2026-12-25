@@ -1043,6 +1043,7 @@ fn preview_merged(
 // ---- apply (§6.5) -------------------------------------------------------------------------------
 
 /// What `sync.apply` was asked (paths top-relative).
+#[derive(Default)]
 pub(crate) struct ApplyReq {
     /// `None` = Get all.
     pub paths: Option<Vec<String>>,
@@ -1936,6 +1937,61 @@ fn move_ref(
     }
 }
 
+// ---- ff-prep and branch follow (2.4, C5.6, C5.8) ------------------------------------------------
+
+/// What [`ff_prep`] did before a fast-forward: the paths reset, staged and in conflict, and its
+/// apply-log batch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) struct FfPrep {
+    pub reset: Vec<String>,
+    pub staged: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub batch: Option<String>,
+}
+
+/// Readies the work tree for `merge --ff-only` from `from` to `to` (C5.6).
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn ff_prep(
+    _core: &Arc<Core>,
+    _repo: &crate::syncgit::RepoRef,
+    _from: &str,
+    _to: &str,
+    _got: &std::collections::BTreeMap<String, String>,
+    _mine: &dyn Fn(&str, &str) -> bool,
+) -> Result<FfPrep, SvcError> {
+    Ok(FfPrep::default())
+}
+
+/// What [`follow_branch`] works with (C5.8).
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) struct FollowCx<'a> {
+    pub core: &'a Arc<Core>,
+    pub key: &'a crate::synckey::SyncKey,
+    pub repo: &'a crate::syncgit::RepoRef,
+    pub stream: &'a crate::syncfmt::StreamState,
+    pub echo: &'a HashMap<String, Option<String>>,
+    pub got: &'a std::collections::BTreeMap<String, String>,
+    pub mine: &'a dyn Fn(&str, &str) -> bool,
+    pub peer_name: &'a str,
+}
+
+/// The branch a followed peer is on now: `how` is "switched", "created", "fetched" or
+/// "frombranch".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) struct Followed {
+    pub branch: String,
+    pub how: &'static str,
+    pub reset: Vec<String>,
+}
+
+/// Follows the peer's branch switch (C5.8).
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn follow_branch(_cx: &FollowCx<'_>) -> Result<Followed, SvcError> {
+    Ok(Followed::default())
+}
+
 // ---- tests --------------------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2004,6 +2060,7 @@ mod tests {
             chunk: Some(syncfmt::LIVE_CHUNK),
             objs: Some(objs),
             base,
+            prev: None,
         }
     }
 
@@ -2053,7 +2110,7 @@ mod tests {
             commits: false,
             choices: HashMap::new(),
             expect: HashMap::new(),
-            group: None,
+            ..Default::default()
         }
     }
 
@@ -2291,6 +2348,7 @@ mod tests {
                 size: 0,
                 objs: None,
             }),
+            prev: None,
         };
         let r = |e: &FileEntry, l: Option<&str>, lo: Option<&str>| rule("a", e, l, lo, "PC");
         assert_eq!(r(&e, Some("t"), None), Rule::Have);

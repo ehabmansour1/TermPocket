@@ -584,6 +584,26 @@ fn parse_worktrees(listing: &str) -> Vec<(PathBuf, String)> {
     out
 }
 
+/// One entry of `git worktree list --porcelain -z` (2.4, C6.1); `main` = the first entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) struct Wt {
+    pub path: PathBuf,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub locked: bool,
+    pub prunable: bool,
+    pub bare: bool,
+    pub main: bool,
+}
+
+/// The worktrees of the repository at `top` (C6.1).
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn worktrees(_top: &Path) -> Result<Vec<Wt>, SvcError> {
+    Ok(Vec::new())
+}
+
 // ---- blobs -----------------------------------------------------------------------------------
 
 /// Normalised oids of working files, as `git add` would compute them (clean filters, autocrlf),

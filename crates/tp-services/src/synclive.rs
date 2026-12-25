@@ -734,6 +734,7 @@ mod tests {
             chunk: Some(65_536),
             objs: Some(Vec::new()),
             base: None,
+            prev: None,
         }
     }
 

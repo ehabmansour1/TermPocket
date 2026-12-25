@@ -46,6 +46,7 @@ impl Drop for RepoLock {
     }
 }
 
+// handoff: S1 begin
 /// Takes the lock of repository `repo_key` for `op` ("upload", "get", "undo", "export");
 /// `E_BUSY` when another operation holds it.
 pub(crate) fn lock_repo(repo_key: &str, op: &str, root: &Path) -> Result<RepoLock, SvcError> {
@@ -59,6 +60,7 @@ pub(crate) fn lock_repo(repo_key: &str, op: &str, root: &Path) -> Result<RepoLoc
         key: repo_key.to_string(),
     })
 }
+// handoff: S1 end
 
 // ---- helpers ------------------------------------------------------------------------------
 
@@ -395,6 +397,9 @@ pub(crate) fn upload(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult
         all,
         commits,
         force,
+        prev: HashMap::new(),
+        listed: None,
+        store_blobs: false,
     };
     let cx = UploadCtx {
         key: &key,
@@ -466,6 +471,8 @@ fn keyed<'a>(p: &'a Value, name: &str) -> Result<Vec<(&'a str, &'a Value)>, SvcE
 }
 
 /// The parameters of `sync.apply` as top-relative paths.
+// Every field is set; `..Default::default()` keeps the literal building when ApplyReq grows.
+#[allow(clippy::needless_update)]
 fn apply_req(
     w: &Workspace,
     repo: &RepoRef,
@@ -506,6 +513,7 @@ fn apply_req(
         choices,
         expect,
         group: group.map(str::to_string),
+        ..Default::default()
     })
 }
 

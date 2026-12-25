@@ -365,6 +365,10 @@ pub(crate) struct FileEntry {
     pub objs: Option<Vec<String>>,
     #[serde(default)]
     pub base: Option<BaseRef>,
+    /// The oid this uploader last received from its peer for this path (2.4, C5.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[allow(dead_code)] // h0 stub, removed at integration
+    pub prev: Option<String>,
 }
 
 /// `body.commits` of a `bundle` record.
@@ -407,6 +411,10 @@ pub(crate) struct Body {
     /// `buffers`: the editor origin of each unsaved buffer (path → origin).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub origins: BTreeMap<String, String>,
+    /// What the uploader last received per path (path → oid; 2.4, C5.1c).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[allow(dead_code)] // h0 stub, removed at integration
+    pub got: BTreeMap<String, String>,
 }
 
 /// A sealed record, ready for `POST /sync/v1/log` (the relay-readable header plus `body`).
@@ -720,6 +728,7 @@ fn record_body(base: &Body, kind: &str, files: Vec<FileEntry>, set: Option<SetIn
         paths: Vec::new(),
         commits: None,
         origins: BTreeMap::new(),
+        got: BTreeMap::new(),
     }
 }
 
@@ -1579,6 +1588,7 @@ mod tests {
             chunk: Some(LIVE_CHUNK),
             objs: Some(plan.ids),
             base: None,
+            prev: None,
         }
     }
 

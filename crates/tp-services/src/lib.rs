@@ -39,17 +39,22 @@ mod state;
 mod svccore;
 mod sync;
 mod syncauto;
+mod syncclaude;
 mod syncfmt;
 mod syncget;
 mod syncgit;
+mod synchandoff;
 mod synckey;
 mod synclive;
 mod syncmirror;
 mod syncnet;
+mod syncpace;
+mod syncpub;
 mod syncshelf;
 mod syncstore;
 mod syncup;
 mod syncweb;
+mod syncwt;
 mod text;
 mod trash;
 mod util;
@@ -126,6 +131,18 @@ pub struct OpenedFolder {
     pub root: PathBuf,
 }
 
+/// Why the host flushes ([`Services::flush_all_kind`], 2.4, C4.4): the full scrollback and the
+/// server copy are put only at Quit and Exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // h0 stub, removed at integration
+pub enum FlushKind {
+    Quit,
+    Exit,
+    EndSession,
+    Suspend,
+    Sleep,
+}
+
 /// Creates the runtime (2 workers, threads "tp-svc") and starts the maintenance thread and the
 /// automatic sync. Never blocks on the runtime (the host may be inside another one).
 pub fn start(cfg: Config) -> Result<Services, String> {
@@ -153,6 +170,8 @@ pub fn start(cfg: Config) -> Result<Services, String> {
     syncauto::start(&core);
     syncmirror::start(&core);
     syncshelf::start(&core);
+    syncclaude::start(&core);
+    synchandoff::start(&core);
     syncweb::start(&core);
     let inner = Inner {
         core,
@@ -301,6 +320,29 @@ impl Services {
     /// manifest is reused; PROTOCOL.md §10.15.2), waiting at most `budget`.
     pub fn flush_web(&self, budget: std::time::Duration) {
         syncweb::flush(&self.inner.core, budget);
+    }
+
+    /// Every flush within `budget`, as at Quit (2.4, C4.4). Returns (done, left).
+    #[allow(dead_code)] // h0 stub, removed at integration
+    pub fn flush_all(&self, budget: std::time::Duration) -> (u32, u32) {
+        self.flush_all_kind(budget, FlushKind::Quit)
+    }
+
+    /// Every flush within `budget`, for `kind` (2.4, C4.4). Returns (done, left). The stub runs
+    /// the 2.3 flushes: the terminal shelf, then the server copy with the time left.
+    #[allow(dead_code)] // h0 stub, removed at integration
+    pub fn flush_all_kind(&self, budget: std::time::Duration, _kind: FlushKind) -> (u32, u32) {
+        let started = std::time::Instant::now();
+        self.flush_shelf(budget);
+        self.flush_web(budget.saturating_sub(started.elapsed()));
+        (0, 0)
+    }
+
+    /// Unseeded checkouts plus links with changes not uploaded yet (2.4, C2), for the Quit
+    /// warning.
+    #[allow(dead_code)] // h0 stub, removed at integration
+    pub fn handoff_pending(&self) -> u32 {
+        syncpub::pending(&self.inner.core)
     }
 
     /// Stops the watchers and the runtime (without blocking on it). Safe to call twice.

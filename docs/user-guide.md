@@ -567,6 +567,14 @@ Good to know:
 - Your relay sees only encrypted data, its sizes and times. Details:
   [security](security.md#the-server-copy-in-a-browser-termpocket-23-relay-14).
 
+### Keep working when a computer is off
+
+New in 2.4. This section is written with the feature.
+
+### Continue a terminal on your other computer
+
+New in 2.4. This section is written with the feature.
+
 ## Screen and Remote Desktop mode
 
 Windows PCs only. On a Mac these features say they need Windows.

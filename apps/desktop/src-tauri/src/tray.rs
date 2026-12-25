@@ -213,8 +213,10 @@ pub fn refresh(app: &AppHandle, host: &Host, status: &HostStatus) {
         return;
     };
     let _ = tray.set_menu(Some(menu));
+    // handoff: N2 begin
     let tip = format!("TermPocket: {}", model.status);
     let _ = tray.set_tooltip(Some(tip));
+    // handoff: N2 end
 }
 
 /// Windows: a left click opens a window (the menu is on the right button). macOS: a click shows

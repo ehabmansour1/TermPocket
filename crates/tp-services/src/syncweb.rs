@@ -3239,7 +3239,7 @@ fn apply_edit(
         commits: false,
         choices: paths.iter().map(each).collect(),
         expect: HashMap::new(),
-        group: None,
+        ..Default::default()
     };
     syncgit::clean_tmp(&repo.common);
     let result = syncget::apply(cx.core, &w, &repo, cx.key, &stream, &req);
