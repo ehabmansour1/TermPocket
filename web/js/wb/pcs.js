@@ -20,7 +20,9 @@
 //             "Open the copy on This Mac"
 //   Copies    (always-on, in this computer's windows, per saved PC) "Keep a copy of every project":
 //             the folder and each project's state (sync.mirror.get here), set on both computers
-//             (sync.mirror.set here and on the PC); "Move to this computer when <PC> goes offline"
+//             (sync.mirror.set here and on the PC); "Move to this computer when <PC> goes offline";
+//             while on, how to use this computer from the website (pair the browser with it: the
+//             link opens Pair a device…; then Computers › Add a computer… on the website)
 //
 // PCs are checked with short probe sockets (routes.js, D20): when the card is shown, on window
 // focus and every 60 s while it is visible, at most two at a time, never a PC whose pairing was
@@ -38,7 +40,7 @@ import {
 } from '../routes.js';
 import { normalizeCode, formatCode, parsePairLink, pairSocketUrl, exchangeCode } from '../pairing-client.js';
 import { splitCode, codeProblem, pairWithCode, syncCodeKid, kidText } from './sync.js';
-import { moveKey, copyOf, openCopyText, mirrorStateText, mirrorSummary, mirrorPeer } from './alwayson.js';
+import { moveKey, copyOf, openCopyText, mirrorStateText, mirrorSummary, mirrorPeer, webPairHint, PAIR_LINK_TEXT } from './alwayson.js';
 
 const REFRESH_MS = 60000;
 const MIN_REFRESH_GAP_MS = 10000;
@@ -651,10 +653,25 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
           h('span', { class: 'tpw-mirror-name' }, String(r.name || r.remote || 'project')), ` — ${mirrorStateText(r)}`)))
         : null,
       h('label', { class: 'tpw-check' }, moveBox, h('span', null, `Move to this computer when ${name} goes offline`)),
+      on ? webHint() : null,
       note ? h('p', { class: ['tpw-result', `tone-${note.tone}`] }, note.text) : null,
       note && note.sync && typeof showSync === 'function'
         ? h('div', { class: 'tpw-actions' }, button('Show Upload/Get', { onClick: () => showSync() }))
         : null);
+  }
+
+  /**
+   * While the copies are on: "To use this Mac from the website, pair your browser with it: Devices ›
+   * Pair a device…, then on the website Computers › Add a computer…" (always-on step 2: the website
+   * opens the copy here when the PC is off). The link opens the existing Pair a device page.
+   */
+  function webHint() {
+    const text = webPairHint(thisLabel());
+    const i = text.indexOf(PAIR_LINK_TEXT);
+    const link = bridge && typeof bridge.pairDevice === 'function'
+      ? h('a', { href: '#', class: 'wb-link', onClick: (e) => { e.preventDefault(); run(bridge.pairDevice()); } }, PAIR_LINK_TEXT)
+      : PAIR_LINK_TEXT;
+    return h('p', { class: 'tpw-mirror-sum tpw-note' }, i < 0 ? text : [text.slice(0, i), link, text.slice(i + PAIR_LINK_TEXT.length)]);
   }
 
   /**

@@ -3,8 +3,9 @@
 // sync.links: peer.machineId = the PC, peer.ws = the PC's folder), where each unsaved file goes when a
 // window moves to the copy, and the texts of the copies (sync.mirror.get) and of the PC's shelf
 // terminals (sync.shelf.list: their last output, read only). Used by apps/desktop/ui/workbench.js and
-// switcher.js, pcs.js and wbterminal.js. No DOM access at module level (agent/test/alwayson.test.mjs
-// imports it in Node).
+// switcher.js, pcs.js and wbterminal.js; the website's Code tab (web/js/code.js, step 2) uses the
+// helpers at the end. No DOM access at module level (agent/test/alwayson.test.mjs and
+// alwayson-web.test.mjs import it in Node).
 
 /** A window on the PC's folder moves to the copy here once the PC has been offline this long. */
 export const OFFLINE_MOVE_MS = 30000;
@@ -264,3 +265,250 @@ export function mirrorPeer(res, machineId) {
   const peers = res && typeof res === 'object' && Array.isArray(res.peers) ? res.peers : [];
   return (str(machineId) && peers.find((p) => p && typeof p === 'object' && p.machineId === machineId)) || null;
 }
+
+/* ------------------------------------------------------------------ the website (step 2) */
+// The website's Code tab when the computer the page is on goes off (web/js/code.js). While connected
+// it remembers each computer's open folder and caches its sync.links (slimLinks: no key, no code, no
+// secret). When the page's computer is offline, the copy of that folder on another saved computer
+// that is online comes from the two cached link lists (findCopy); [Open] (or the move by itself after
+// 30 s, offlineAction) is app.machines.switchTo, which reloads the page on that computer, and on boot
+// the Code tab opens the folder there (readSwitch, bootTargets). Once the first computer is online
+// again: "<PC> is back." [Open on <PC>] (backOffer; never by itself).
+
+/** ui.js store key (localStorage termpocket.code.folder.<machineId>): that computer's open folder {path, name, ws, at}. */
+export const webFolderKey = (machineId) => `code.folder.${String(machineId || '')}`;
+/** ui.js store key (localStorage termpocket.links.<machineId>): that computer's sync.links {at, links} (slimLinks). */
+export const webLinksKey = (machineId) => `links.${String(machineId || '')}`;
+/** ui.js store key (localStorage termpocket.alwayson.move): "Move to <Mac> when <PC> goes offline" (default on). */
+export const WEB_MOVE_KEY = 'alwayson.move';
+/** sessionStorage, written by app.machines.switchTo: {to, from, path, reason, at}; the Code tab reads it once on boot. */
+export const SWITCH_KEY = 'termpocket.switch';
+/** sessionStorage: the computer this page left because it was offline (its machine id). */
+export const WEB_FROM_KEY = 'termpocket.alwayson.from';
+/** sessionStorage: the Code tab's own note of the folder it switches to {to, path, ws, auto, at}. */
+export const WEB_OPEN_KEY = 'termpocket.alwayson.open';
+/** sessionStorage: this outage already moved the page by itself {pc, at} (once per outage). */
+export const WEB_MOVED_KEY = 'termpocket.alwayson.moved';
+/** Never a move by itself while the user typed this recently. */
+export const TYPING_GUARD_MS = 3000;
+/** How long the note after a switch stays ("You are on the copy on <Mac>. <PC> is offline."). */
+export const BOOT_NOTE_MS = 6000;
+/** A switch record older than this (or this far in the future) is not acted on. */
+export const SWITCH_MAX_AGE_MS = 5 * 60 * 1000;
+/** The link of the Mac hint on the Welcome page (webPairHint). */
+export const PAIR_LINK_TEXT = 'Devices › Pair a device…';
+const WEB_LINKS_MAX = 128;
+const WS_ID_RE = /^[0-9a-f]{16}$/;
+const linkOk = (l) => !!l && typeof l === 'object' && !!str(l.root) && !!splitPath(l.root)
+  && !!l.peer && typeof l.peer === 'object' && !!str(l.peer.machineId);
+const depthOf = (p) => { const s = splitPath(p); return s ? s.segs.length : 0; };
+const within = (path, top) => mapPath(path, top, top) !== null;
+
+/**
+ * A computer's sync.links answer (or its links) as the website caches it: at most 128 links, each
+ * only {ws, root, tags, peer: {machineId, name, ws}, lastGet, lastUp} (no state or detail texts).
+ */
+export function slimLinks(res) {
+  const out = [];
+  for (const l of listOf(res)) {
+    if (out.length >= WEB_LINKS_MAX) break;
+    if (!linkOk(l) || !str(l.ws)) continue;
+    const peer = { machineId: l.peer.machineId, name: str(l.peer.name) };
+    if (str(l.peer.ws)) peer.ws = l.peer.ws;
+    const x = { ws: l.ws, root: l.root, tags: [...tagsOf(l)].slice(0, 8), peer };
+    if (Number(l.lastGet) > 0) x.lastGet = Number(l.lastGet);
+    if (Number(l.lastUp) > 0) x.lastUp = Number(l.lastUp);
+    out.push(x);
+  }
+  return out;
+}
+
+/** The same absolute path (separators and a trailing one do not matter; Windows paths without case). */
+export function samePath(a, b) {
+  const x = splitPath(a);
+  const y = splitPath(b);
+  if (!x || !y || x.win !== y.win || x.lead !== y.lead || x.segs.length !== y.segs.length) return false;
+  return x.segs.every((s, i) => (x.win ? s.toLowerCase() === y.segs[i].toLowerCase() : s === y.segs[i]));
+}
+
+/**
+ * Where folder `path` of computer `fromId` is on computer `toId`, from the two computers' sync.links:
+ * fromLinks (root = fromId's top folder of each repository, peer = toId) and toLinks (root = the
+ * copy's top there, peer = fromId and its folder ws). The deepest repository top that holds the folder
+ * wins (nested repositories, as in step 1); a folder that holds repositories goes to the outermost
+ * one's copy. Either list may be missing: with fromId's links only, the copy's folder id is known
+ * (peer.ws) but not its path; with toId's links only, the copy of folder `ws` (its top). Windows paths
+ * compare without case.
+ * → null (no copy known) or {path, top, ws, at}: path = the same folder on toId (null when it cannot
+ * be told, or a name has no place there: "\" or ":" going to Windows), top = the copy's top folder of
+ * that repository (or null), ws = toId's folder id of the copy (or null), at = when the copy last got
+ * or sent changes (or null).
+ */
+export function findCopy({ path = null, ws = null, fromId = null, toId = null, fromLinks = null, toLinks = null } = {}) {
+  if (!str(fromId) || !str(toId) || fromId === toId) return null;
+  const froms = listOf(fromLinks).filter((l) => linkOk(l) && l.peer.machineId === toId);
+  const tos = listOf(toLinks).filter((l) => linkOk(l) && str(l.ws) && l.peer.machineId === fromId);
+  // toId's link of the same repository: a shared tag, or both folder ids pointing at each other.
+  const counterpart = (f) => {
+    let best = null;
+    let bestScore = 0;
+    for (const t of tos) {
+      const tag = shareTag(f, t);
+      const toWs = !!str(f.peer.ws) && t.ws === f.peer.ws;
+      const fromWs = !!str(t.peer.ws) && t.peer.ws === f.ws;
+      if (!tag && !(toWs && fromWs)) continue;
+      const score = (tag ? 4 : 0) + (toWs ? 2 : 0) + (fromWs ? 1 : 0);
+      if (score > bestScore) { best = t; bestScore = score; }
+    }
+    return best;
+  };
+  const answer = (f, t, mapped) => {
+    const copyWs = t ? t.ws : (f && str(f.peer.ws)) || null;
+    if (!t && !copyWs) return null;
+    const at = Math.max(updatedAt(t) || 0, updatedAt(f) || 0);
+    return { path: mapped || null, top: t ? t.root : null, ws: copyWs, at: at > 0 ? at : null };
+  };
+  const p = splitPath(path) ? path : null;
+  if (p) {
+    const holding = froms.filter((f) => within(p, f.root)).sort((a, b) => depthOf(b.root) - depthOf(a.root));
+    for (const f of holding) {
+      const t = counterpart(f);
+      const r = answer(f, t, t ? mapPath(p, f.root, t.root) : null);
+      if (r) return r;
+    }
+    const held = froms.filter((f) => (!str(ws) || f.ws === ws) && within(f.root, p))
+      .sort((a, b) => depthOf(a.root) - depthOf(b.root));
+    for (const f of held) {
+      const r = answer(f, counterpart(f), null);
+      if (r) return r;
+    }
+  }
+  if (str(ws)) {
+    const t = tos.filter((x) => x.peer.ws === ws).sort((a, b) => depthOf(a.root) - depthOf(b.root))[0];
+    if (t) return answer(null, t, null);
+  }
+  return null;
+}
+
+/**
+ * The switch record of app.machines.switchTo (sessionStorage termpocket.switch: a JSON text, or the
+ * object) as the Code tab acts on it once on boot → null (none, not for this computer, too old, an
+ * unknown reason) or {reason: 'user'|'offline'|'back', from (null: unknown, or this computer), path, at}.
+ */
+export function readSwitch(raw, { current = null, now = Date.now(), maxAgeMs = SWITCH_MAX_AGE_MS } = {}) {
+  let r = raw;
+  if (typeof r === 'string') {
+    try { r = JSON.parse(r); } catch { return null; }
+  }
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return null;
+  if (!['user', 'offline', 'back'].includes(r.reason)) return null;
+  if (str(r.to) && str(current) && r.to !== current) return null;
+  const at = Number(r.at);
+  const n = Number(now);
+  const dated = Number.isFinite(at) && at > 0;
+  if (dated && Number.isFinite(n) && Math.abs(n - at) > maxAgeMs) return null;
+  return { reason: r.reason, from: str(r.from) && r.from !== current ? r.from : null, path: str(r.path) || null, at: dated ? at : null };
+}
+
+/**
+ * The folders the Code tab tries to open after a switch, best first → [{path} | {ws}] (no repeats;
+ * none after a switch by the user). First its own note of the copy (termpocket.alwayson.open, when it
+ * is for this computer): the path, then the folder id. Then the switch's path (else the remembered
+ * folder of the computer it came from) mapped through both computers' links (findCopy: the same
+ * folder here, the copy's folder id, its top). Last, on the way back (or from an unknown computer),
+ * the switch's path as it is: already a path of this computer. A path of the offline computer is
+ * never opened as it is here: a folder with the same path is not its copy.
+ */
+export function bootTargets({ rec = null, note = null, current = null, fromFolder = null, fromLinks = null, hereLinks = null } = {}) {
+  const out = [];
+  const seen = new Set();
+  const add = (kind, v) => {
+    const ok = kind === 'ws' ? WS_ID_RE.test(str(v)) : !!splitPath(v);
+    if (!ok || seen.has(`${kind}:${v}`)) return;
+    seen.add(`${kind}:${v}`);
+    out.push({ [kind]: v });
+  };
+  if (!rec || typeof rec !== 'object' || (rec.reason !== 'offline' && rec.reason !== 'back')) return out;
+  if (note && typeof note === 'object' && str(current) && note.to === current) {
+    add('path', note.path);
+    add('ws', note.ws);
+  }
+  const folder = fromFolder && typeof fromFolder === 'object' && str(fromFolder.path) ? fromFolder : null;
+  const src = str(rec.path) || (folder ? folder.path : '');
+  if (src && str(rec.from) && rec.from !== current) {
+    const fws = folder && samePath(folder.path, src) && WS_ID_RE.test(str(folder.ws)) ? folder.ws : null;
+    const c = findCopy({ path: src, ws: fws, fromId: rec.from, toId: current, fromLinks, toLinks: hereLinks });
+    if (c) {
+      add('path', c.path);
+      add('ws', c.ws);
+      add('path', c.top);
+    }
+  }
+  if (rec.reason === 'back' || !str(rec.from) || rec.from === current) add('path', rec.path);
+  return out;
+}
+
+/**
+ * What the Code tab does while the page's computer may be offline → {bar, move, wait}: bar 'none'
+ * (online), 'offline' (no copy on a computer that is online: the app's offline bar says it) or
+ * 'offer' ("Open the copy on <Mac>"); move = switch now without asking; wait = ms until it may (null:
+ * it will not by itself). By itself only when the Code tab is shown, the setting is on, this outage
+ * did not move the page yet, nothing is unsaved (busy), the computer has been offline for 30 s as
+ * seen by this page (seenAt: this page's own clock, never a cached last-seen time; a time in the
+ * future counts as now) and nothing was typed for 3 s.
+ */
+export function offlineAction({
+  offline = false, seenAt = 0, now = Date.now(), shown = false, copy = null, auto = true, typedAt = 0,
+  moved = false, busy = false, waitMs = OFFLINE_MOVE_MS, typingMs = TYPING_GUARD_MS,
+} = {}) {
+  if (!offline) return { bar: 'none', move: false, wait: null };
+  if (!copy) return { bar: 'offline', move: false, wait: null };
+  const n = Number(now);
+  if (!shown || !auto || moved || busy || !Number.isFinite(n)) return { bar: 'offer', move: false, wait: null };
+  let start = Number(seenAt);
+  if (!Number.isFinite(start) || start <= 0 || start > n) start = n;
+  let typed = Number(typedAt);
+  if (!Number.isFinite(typed) || typed <= 0) typed = 0;
+  else if (typed > n) typed = n;
+  const left = Math.max(0, start + Math.max(0, Number(waitMs) || 0) - n,
+    typed ? typed + Math.max(0, Number(typingMs) || 0) - n : 0);
+  return left > 0 ? { bar: 'offer', move: false, wait: left } : { bar: 'offer', move: true, wait: 0 };
+}
+
+/** "<PC> is back." [Open on <PC>]: the page came here because `from` was offline, and its health says online. */
+export function backOffer(from, current, health) {
+  return !!str(from) && from !== current && !!health && typeof health === 'object' && health.online === true;
+}
+
+/** The offer: "WINDOWS-PC is offline. Open the copy on MACBOOK (updated 3 min ago)." */
+export function offerText(pcName, toName, ago = '') {
+  return `${nameOr(pcName, 'The PC')} is offline. Open the copy on ${nameOr(toName, 'the other computer')}${ago ? ` (updated ${ago})` : ''}.`;
+}
+/** After the switch: "You are on the copy on MACBOOK. WINDOWS-PC is offline." */
+export const onCopyText = (hereName, pcName) => `You are on the copy on ${nameOr(hereName, 'this computer')}. ${nameOr(pcName, 'The PC')} is offline.`;
+/** After the way back: "Back on WINDOWS-PC." */
+export const backOnText = (pcName) => `Back on ${nameOr(pcName, 'the PC')}.`;
+/** The folder of a switch could not be opened: "The folder was not found on MACBOOK." */
+export const notFoundText = (name) => `The folder was not found on ${nameOr(name, 'this computer')}.`;
+/** The button of the way back: "Open on WINDOWS-PC". */
+export const openOnText = (pcName) => `Open on ${nameOr(pcName, 'the PC')}`;
+/** The setting turned off from the note after a move by itself. */
+export const ASK_FIRST_TEXT = 'The Code tab will ask first next time.';
+/** … turned on again: "The Code tab will move by itself when WINDOWS-PC goes offline." */
+export const moveOnText = (pcName) => `The Code tab will move by itself when ${nameOr(pcName, 'the PC')} goes offline.`;
+
+/** The copy's age for the offer: "just now", "3 min ago", "2 h ago", else "at 02:05", "yesterday 14:02", "Mon 14:02", "Dec 3". */
+export function updatedAgo(ms, now = Date.now()) {
+  const t = Number(ms);
+  const n = Number(now);
+  if (!Number.isFinite(t) || t <= 0 || !Number.isFinite(n)) return '';
+  const d = n - t;
+  if (d < 60000) return 'just now';
+  if (d < 3600000) return `${Math.floor(d / 60000)} min ago`;
+  if (d < 12 * 3600000) return `${Math.floor(d / 3600000)} h ago`;
+  const w = whenText(t, n);
+  return /^\d/.test(w) ? `at ${w}` : w;
+}
+
+/** The Mac hint under "Keep a copy of every project" (Welcome page, pcs.js); PAIR_LINK_TEXT is the link. */
+export const webPairHint = (label) => `To use ${inSentence(label)} from the website, pair your browser with it: ${PAIR_LINK_TEXT}, then on the website Computers › Add a computer…`;
