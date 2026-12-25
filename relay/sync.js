@@ -43,7 +43,9 @@
 // go on the list. An id leaves the list when a ref version or a log record lists it again (under the log mutex,
 // as the sweep checks it), when a sweep finds a kept version listing it, or when it is no longer stored. GET
 // /vault and hello.sync add `short:1`; GET /vault/:tag answers `short:true` for a version marked short. Clients
-// of 1.4 send no `short` and see no change; a 1.4 relay ignores the flag.
+// of 1.4 send no `short` and see no change; a 1.4 relay ignores the flag. As a short-listed object of a pin set that
+// no kept version lists may now go a day after its last use, a pin set counts as proven for PIN_TRUST_MS (1 day)
+// after its proof instead of the TTL, and PUT /pins proves it again once it is half that old.
 //
 // No index is held in memory (the vault keeps one small header per ref), no child process, no dependency.
 // server.js calls createSync() (which touches no file), routes /sync/v1/* to handle(), and calls start() once
@@ -116,6 +118,10 @@ const WEB_VAULT_SHARE = 0.85;                                 // browsers write 
 const MAX_SHORT_IDS = 262_144;                                // ids on the short list (17 MB of vault/short.ids)
 const SHORT_GRACE_MS = DAY_MS;                                // a short-listed id nothing refreshed for this long goes
 const SHORT_WARN_AGAIN = 0.9;                                 // "the short list is full" is logged again below this part
+// A pin set proven (all its objects refreshed) this recently is complete: none of its objects can have gone, not
+// even by the short rule (relay 1.4 trusted it for the TTL). PUT /pins proves it again when it is older than half.
+const PIN_TRUST_MS = SHORT_GRACE_MS;
+const PIN_RENEW_MS = PIN_TRUST_MS / 2;
 const BODY_CAP = { devices: 4096, self: 4096, have: 80 * 1024, log: MiB, ack: 16 * 1024, reset: 4096, vault: 128 * 1024, vdel: 4096 };
 
 /** An answer other than 2xx: {ok:false, code, e, ...data}. */
@@ -1938,7 +1944,9 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   /**
    * Under the log mutex (the sweep deletes under it too): every object of `objs` is on the relay (its TTL clock
    * refreshed as by POST /log, its size read); every pin set of `pins` is there and either kept by the ref
-   * already (`inherited`) or proven within the TTL (its objects' clocks were refreshed then). → {sizes, missing}
+   * already (`inherited`) or proven within PIN_TRUST_MS (its objects' clocks were refreshed then; relay 1.4 took
+   * the TTL, but a short-listed object of a pin set no kept version lists may go a day after its last use, so an
+   * older pin set must be proven again with PUT /pins). → {sizes, missing}
    * Relay 1.5: every id listed is taken off the short list here, under the mutex the sweep holds to remove a
    * short-listed piece (a pin set's clock is not refreshed here, so this is what keeps it from the sweep); an id
    * of a PUT that fails afterwards follows the normal rule (it costs space only).
@@ -1959,7 +1967,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
         }
       });
       const keep = new Set(inherited);
-      const fresh = now.getTime() - TTL_MS;
+      const fresh = now.getTime() - PIN_TRUST_MS;
       for (const id of pins) {
         const st = await statOrNull(pinPath(id));
         if (!st || (!keep.has(id) && st.mtimeMs < fresh)) missing.push(id);
@@ -2224,9 +2232,10 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   /** Stores (or renews) a pin set once all its objects are proven present → stored (false: it was there). */
   async function storePins(id, ids, buf) {
     const file = pinPath(id);
-    // Proven within the TTL: its objects' clocks were refreshed then, so none of them can have expired.
+    // Proven within PIN_RENEW_MS: its objects' clocks were refreshed then, so none of them can have gone (and a
+    // ref PUT soon after still finds it proven within PIN_TRUST_MS).
     const st = await statOrNull(file);
-    if (st && st.mtimeMs >= Date.now() - TTL_MS) return false;
+    if (st && st.mtimeMs >= Date.now() - PIN_RENEW_MS) return false;
     // Every object's TTL clock refreshed (as POST /log does), a batch at a time under the log mutex.
     let bytes = 0;
     const missing = [];
@@ -2501,7 +2510,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
 
     // 3. objects nobody referred to for TTL + 1 day, unless the vault keeps them; count the rest. What the vault
     // keeps is read first: a ref version written meanwhile lists only objects whose TTL clocks it refreshed
-    // and pin sets that are kept already or were proven within the TTL (see provePresent).
+    // and pin sets that are kept already or were proven within PIN_TRUST_MS (see provePresent).
     // Relay 1.5: a short-listed object or pin set goes once nothing refreshed it for SHORT_GRACE_MS (a ref
     // version or a log record that lists it takes it off the list first, under the log mutex); one that a kept
     // version lists leaves the list (unless it came on the list after `live` was read).

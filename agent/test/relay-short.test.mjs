@@ -2,7 +2,8 @@
 // with short:true; when it leaves the kept 10 (or the ref is removed), the objects and pin sets it listed that no
 // kept version lists go on the short list (vault/short.ids) and expire a day after their last use instead of
 // SYNC_TTL_DAYS + 1 day; what a kept version lists never goes; a ref version or a log record that lists an id
-// again takes it off the list; the list survives a restart, is capped at 262,144 ids and goes with a reset;
+// again takes it off the list; a pin set no kept version lists counts as proven for a day only (one of its
+// short-listed objects may go after that); the list survives a restart, is capped at 262,144 ids and goes with a reset;
 // GET /vault and hello.sync answer short:1, /healthz relay 1.5.0; clients of 1.4 (no `short`) see no change.
 // Spawns the REAL relay like relay-vault.test.mjs: a temp RELAY_DATA, an explicit free PORT, SYNC_QUOTA_MB=2
 // (a developer's relay/.env must not leak in), raw HTTP requests and a stand-in agent written with `ws`. The
@@ -312,6 +313,42 @@ test('2 pin sets of a short ref, and ids listed again: a version or a log record
   assert.ok(has(relay, viaLog), 'listed by a log record: kept for SYNC_TTL_DAYS + 1 day');
   assert.ok(has(relay, viaRef), 'listed by a plain ref version: kept for SYNC_TTL_DAYS + 1 day');
   assert.equal((await vget(relay, a, S)).status, 200);
+});
+
+test('2b a pin set no kept version lists is taken as complete for a day after its proof (a short-listed object of it may go after that); then it is proven again', { skip: SKIP, timeout: 120_000 }, async () => {
+  const relay = await startRelay();
+  const a = await register(relay, ID_A);
+  const [x, y] = await store(relay, a, 2);
+  const set = pinBody([x, y]);
+  const sid = pinId(set);
+  assert.deepEqual((await putPins(relay, a, set)).json, { ok: true, stored: true });
+  // x is also listed by a dropped version of a short ref: on the short list; the pin set is listed by nothing.
+  await versions(relay, a, randTag(), VAULT_HIST + 1, { first: { objs: [x] }, short: true });
+  await waitFor(() => shortList(relay).has(x), 8000, 'x on the list');
+  // Less than a day after its proof: a ref may list it, and PUT /pins answers at once.
+  const T = randTag();
+  const t1 = await vput(relay, a, T, 0, { pins: [sid] });
+  assert.equal(t1.status, 200, JSON.stringify(t1.json));
+  await waitFor(() => !shortList(relay).has(x), 5000, 'x off the list: a kept version lists its pin set');
+  assert.equal((await vdel(relay, a, T, t1.json.ver)).status, 200);
+
+  // The pin set proven 2 days ago and listed by nothing; x on the list again and unused for 2 days: x goes, the pin
+  // set stays (SYNC_TTL_DAYS + 1 day).
+  await versions(relay, a, randTag(), VAULT_HIST + 1, { first: { objs: [x] }, short: true });
+  await waitFor(() => shortList(relay).has(x), 8000, 'x on the list again');
+  backdate([objFile(relay, x), objFile(relay, y), pinFile(relay, sid)], 2);
+  await waitFor(() => !has(relay, x), 8000, 'x');
+  await delay(600);
+  assert.ok(fs.existsSync(pinFile(relay, sid)) && has(relay, y));
+  // A ref that does not list it yet must not take it as complete: PUT /pins proves it again and names x.
+  const refused = await vput(relay, a, randTag(), 0, { pins: [sid] });
+  assert.deepEqual([refused.status, refused.json.code, refused.json.missing], [409, 'E_MISSING', [sid]]);
+  const again = await putPins(relay, a, set);
+  assert.deepEqual([again.status, again.json.code, again.json.missing], [409, 'E_MISSING', [x]]);
+  assert.equal((await put(relay, a, x, crypto.randomBytes(1000))).status, 201);
+  assert.deepEqual((await putPins(relay, a, set)).json, { ok: true, stored: false });
+  assert.ok(fs.statSync(pinFile(relay, sid)).mtimeMs > Date.now() - 60_000, 'proven again');
+  assert.equal((await vput(relay, a, randTag(), 0, { pins: [sid] })).status, 200);
 });
 
 test('3 each version of a short ref gives its own pieces to the list when it leaves the kept 10, across the history\'s compaction', { skip: SKIP, timeout: 120_000 }, async () => {
