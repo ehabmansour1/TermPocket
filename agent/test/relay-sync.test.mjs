@@ -264,7 +264,7 @@ test('1 register with the key and with a device; upsert keeps the id and kills t
   const relay = await startRelay();
   const health = JSON.parse((await request(relay, 'GET', '/healthz')).buf.toString());
   assert.equal(health.sync, 1);
-  assert.equal(health.relay, '1.3.0');
+  assert.equal(health.relay, '1.4.0');
 
   const a = await register(relay, ID_A, 'DESKTOP-A');
   assert.match(a.id, DEV_RE);
@@ -537,7 +537,7 @@ test('7 push: the other PC gets one debounced {t:"sync"}, the author none; hello
   const u = await usage(relay, b);
   // Relay 1.3 adds `vault` (the vault's gen) and keeps api 1 (relay-vault.test.mjs covers it).
   assert.ok(Number.isSafeInteger(pcA.hello.sync.vault), JSON.stringify(pcA.hello.sync));
-  assert.deepEqual(pcA.hello.sync, { api: 1, epoch: u.epoch, head: 0, vault: pcA.hello.sync.vault });
+  assert.deepEqual(pcA.hello.sync, { api: 1, epoch: u.epoch, head: 0, vault: pcA.hello.sync.vault, web: 1 });
   const t1 = randTag();
   const t2 = randTag();
   const p1 = await postLog(relay, b, [rec(1, [t1])]);
@@ -555,7 +555,7 @@ test('7 push: the other PC gets one debounced {t:"sync"}, the author none; hello
 
   // A new control socket hears the current head.
   const again = await agent(relay, ID_X);
-  assert.deepEqual(again.hello.sync, { api: 1, epoch: u.epoch, head: p2.json.head, vault: pcA.hello.sync.vault });
+  assert.deepEqual(again.hello.sync, { api: 1, epoch: u.epoch, head: p2.json.head, vault: pcA.hello.sync.vault, web: 1 });
   // Reset pushes {reset:true, epoch} to the others.
   const reset = await request(relay, 'POST', '/sync/v1/reset', { auth: devAuth(b), json: { epoch: u.epoch } });
   const r = await waitFor(() => pcA.msgs.find((m) => m.t === 'sync' && m.reset === true), 5000, 'the reset push');

@@ -1,4 +1,4 @@
-// TermPocket relay 1.3: /sync/v1, the encrypted storage behind Upload / Get and the vault (PROTOCOL.md §10.16).
+// TermPocket relay 1.4: /sync/v1, the encrypted storage behind Upload / Get and the vault (PROTOCOL.md §10.16).
 //
 // Computers upload ciphertext objects (≤ SYNC_MAX_OBJ bytes each) and small records whose readable header
 // holds only repository tags, the device id, a per-device counter (dseq) and object ids. Everything is
@@ -21,13 +21,21 @@
 //   vault/pins/<id>              a pin set: sorted object ids, each followed by "\n"; id = sha256 of the file;
 //                                mtime = when its objects were last proven present (its TTL clock)
 //
+// Relay 1.4 adds browser devices (kind "browser", machineId "web_" + 20 hex), which a computer registers for
+// the website's server copy. A browser may read objects and the vault, store objects (at most WEB_UPLOAD_MB a
+// UTC day, counted in memory) and write only the vault refs it made itself (no pin sets, at most 64 refs and
+// WEB_DEVICE_MB, never while the vault is more than 85% full). It cannot list or register devices, use the
+// Upload/Get log, acks or reset, or delete another device. A computer may delete any browser device, and a
+// computer's PUT of a ref a browser owns makes the computer its owner. GET /vault adds `web:1` and each
+// machine's computer device id (`dev`); hello.sync adds `web:1`.
+//
 // No index is held in memory (the vault keeps one small header per ref), no child process, no dependency.
 // server.js calls createSync() (which touches no file), routes /sync/v1/* to handle(), and calls start() once
 // the port is ours.
 //
 // Config (env / relay/.env): SYNC (0 = off), SYNC_QUOTA_MB (512), SYNC_TTL_DAYS (30), SYNC_MIN_FREE_MB (500),
 // SYNC_MAX_OBJ (1048576), SYNC_SWEEP_MS (21600000), SYNC_MAX_DEVICES (32), VAULT_QUOTA_MB (256, a share of
-// SYNC_QUOTA_MB). See docs/relay.md.
+// SYNC_QUOTA_MB), WEB_DEVICE_MB (32), WEB_UPLOAD_MB (128), SYNC_MAX_BROWSERS (8). See docs/relay.md.
 
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -40,6 +48,7 @@ const STAG_RE = /^[0-9a-f]{32}$/;
 const DEV_RE = /^s_[0-9a-f]{24}$/;
 const KID_RE = /^[0-9a-f]{16}$/;
 const MACHINE_RE = /^[0-9A-Za-z_-]{8,64}$/;
+const WEB_ID_RE = /^web_[0-9a-f]{20}$/;                       // the machineId of a browser device (relay 1.4)
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const SECRET_RE = /^[A-Za-z0-9_-]{43}$/;
 const EPOCH_RE = /^[0-9a-f]{16}$/;
@@ -83,6 +92,9 @@ const MAX_MISSING = 1024;                                     // ids listed in o
 const PIN_BATCH = 1024;                                       // pin set objects refreshed per hold of the log mutex
 const RECOUNT_MS = 600_000;                                   // a full vault is counted again at most this often
                                                               // (a count is a sweep: it walks the whole store)
+// Browser devices (relay 1.4).
+const MAX_WEB_REFS = 64;                                      // vault refs one browser device may own
+const WEB_VAULT_SHARE = 0.85;                                 // browsers write nothing above this part of the vault
 const BODY_CAP = { devices: 4096, self: 4096, have: 80 * 1024, log: MiB, ack: 16 * 1024, reset: 4096, vault: 128 * 1024, vdel: 4096 };
 
 /** An answer other than 2xx: {ok:false, code, e, ...data}. */
@@ -256,6 +268,11 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   if (String(env.VAULT_QUOTA_MB ?? '').trim() && VAULT_SETTING > QUOTA) {
     log('WARN', `sync: VAULT_QUOTA_MB is a share of SYNC_QUOTA_MB; using ${QUOTA / MiB}`);
   }
+  // Relay 1.4: what one browser device may keep in the vault (its refs, their histories and the objects they
+  // list), store in one UTC day, and how many browser devices there may be (they count in SYNC_MAX_DEVICES too).
+  const WEB_DEVICE = intSetting(env, 'WEB_DEVICE_MB', 32, 1, 65_536, log) * MiB;
+  const WEB_UPLOAD = intSetting(env, 'WEB_UPLOAD_MB', 128, 1, 65_536, log) * MiB;
+  const MAX_BROWSERS = intSetting(env, 'SYNC_MAX_BROWSERS', 8, 0, 256, log);
   const LIMITS = { obj: MAX_OBJ, log: MAX_BODY, have: MAX_HAVE, records: MAX_RECORDS, objs: MAX_OBJS };
 
   const root = dataDir ? path.resolve(dataDir) : '';
@@ -322,6 +339,9 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   let vaultBusy = 0;
   let vaultHold = null;
   let vaultIdle = null;
+  /** Browser device id → {day, bytes, pending}: bytes stored that UTC day, and PUTs in progress (relay 1.4; in
+   *  memory only, so it starts again after a restart). */
+  const webUploads = new Map();
 
   const logLock = makeMutex();     // POST /log, idx compaction, reset; the vault's proofs that objects exist
   const maintLock = makeMutex();   // sweep and reset (never both)
@@ -783,7 +803,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   }
 
   function hello() {
-    return enabled && started ? { api: 1, epoch: meta.epoch, head: committed, vault: gen } : null;
+    return enabled && started ? { api: 1, epoch: meta.epoch, head: committed, vault: gen, web: 1 } : null;
   }
 
   // ------------------------------------------------------------------------------------------- routing
@@ -822,6 +842,12 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
 
   /** Which calls the relay key may make (everything else needs a device credential). */
   const KEY_ALLOWED = new Set(['devices:POST', 'devices:GET', 'device:DELETE', 'reset:POST']);
+
+  /** What a browser device may not do (relay 1.4): list or register devices, Upload/Get's log, acks and reset,
+   *  pin sets. (DELETE /devices/:id, PUT and DELETE /vault/:tag have their own rules for browsers.) */
+  const BROWSER_DENIED = new Set(['devices:POST', 'devices:GET', 'log:POST', 'log:GET', 'ack:POST', 'reset:POST', 'pins:PUT']);
+  const isBrowser = (dev) => !!dev && dev.kind === 'browser';
+  const browserRefused = (what) => new HttpError(403, 'E_FORBIDDEN', `a browser may not ${what}`, { web: true });
 
   /** From the headers only: {kind:'device', dev} | {kind:'key'}; 401 (counted per address) or 403. */
   function authenticate(req, ip, keyAllowed) {
@@ -920,6 +946,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       deviceLimiter.hit(auth.dev.id);
       auth.dev.lastSeen = Date.now();
       markDirty();
+      if (isBrowser(auth.dev) && BROWSER_DENIED.has(`${r.name}:${req.method}`)) throw browserRefused('do this');
     }
     switch (`${r.name}:${req.method}`) {
       case 'devices:POST': return postDevice(req, res, auth);
@@ -970,8 +997,23 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     // Relay 1.3: what the device is (absent: unchanged, a new device is a computer).
     if (b.kind !== undefined && b.kind !== null && b.kind !== 'computer' && b.kind !== 'browser') throw badRequest('kind (computer or browser)');
     const existing = [...devices.values()].find((d) => d.machineId === b.machineId) ?? null;
-    if (auth.kind === 'device' && existing && existing.id !== auth.dev.id && existing.createdBy !== auth.dev.id) {
+    // Relay 1.4: any computer may register a browser device again (it may delete any of them, too).
+    if (auth.kind === 'device' && existing && existing.id !== auth.dev.id && existing.createdBy !== auth.dev.id && existing.kind !== 'browser') {
       throw new HttpError(403, 'E_FORBIDDEN', 'only the relay key can change that device');
+    }
+    // Relay 1.4: what a device is changes only with the relay key; a browser has a "web_" id, a computer never.
+    if (auth.kind === 'device' && existing && b.kind && b.kind !== existing.kind) {
+      throw new HttpError(403, 'E_FORBIDDEN', 'only the relay key can change what a device is');
+    }
+    const kind = b.kind || (existing ? existing.kind : 'computer');
+    if (kind === 'browser' && !WEB_ID_RE.test(b.machineId)) throw badRequest('machineId (a browser\'s is "web_" and 20 lowercase hex digits)');
+    if (kind !== 'browser' && b.machineId.startsWith('web_')) throw badRequest('machineId ("web_" ids are for browsers)');
+    if (kind === 'browser' && !(existing && existing.kind === 'browser')) {
+      let browsers = 0;
+      for (const d of devices.values()) if (d.kind === 'browser') browsers++;
+      if (browsers >= MAX_BROWSERS) {
+        throw new HttpError(409, 'E_TOOMANY', `this relay already has ${MAX_BROWSERS} browser devices (SYNC_MAX_BROWSERS): remove one first`, { web: true });
+      }
     }
     if (!existing && devices.size >= MAX_DEVICES) {
       throw new HttpError(409, 'E_LIMIT', `this relay already has ${MAX_DEVICES} sync devices (SYNC_MAX_DEVICES): remove one first`);
@@ -983,14 +1025,14 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       dev.secretHash = hashSecret(secret);
       dev.name = name;
       if (b.kid !== undefined) dev.kid = b.kid;
-      if (b.kind) dev.kind = b.kind;
+      dev.kind = kind;
       dev.lastSeen = now;
     } else {
       dev = {
         id: newDeviceId(),
         machineId: b.machineId,
         name,
-        kind: b.kind || 'computer',
+        kind,
         kid: b.kid ?? null,
         secretHash: hashSecret(secret),
         createdAt: now,
@@ -1026,12 +1068,17 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   }
 
   async function deleteDevice(req, res, auth, id) {
+    // Relay 1.4: a browser removes only itself; a computer also any browser device.
+    if (isBrowser(auth.dev) && id !== auth.dev.id) throw browserRefused('remove another device');
     const target = devices.get(id);
     if (!target) throw new HttpError(404, 'E_NOTFOUND', 'no such device');
-    if (auth.kind === 'device' && target.id !== auth.dev.id && target.createdBy !== auth.dev.id) {
-      throw new HttpError(403, 'E_FORBIDDEN', 'only the relay key can change that device');
+    if (auth.kind === 'device' && target.id !== auth.dev.id) {
+      if (target.createdBy !== auth.dev.id && target.kind !== 'browser') {
+        throw new HttpError(403, 'E_FORBIDDEN', 'only the relay key can change that device');
+      }
     }
     devices.delete(id);
+    webUploads.delete(id);
     await saveDevices();
     log('INFO', `sync: device ${short(id)} removed (by ${auth.kind === 'key' ? 'the relay key' : `device ${short(auth.dev.id)}`})`);
     reply(req, res, 200, { ok: true });
@@ -1052,6 +1099,28 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     shards.add(shard);
   }
 
+  /** A counter of webUploads, moved to today (UTC) when it is from an earlier day. */
+  function rollDay(u) {
+    const day = dayOf(Date.now());
+    if (u.day !== day) {
+      u.day = day;
+      u.bytes = 0;
+    }
+    return u;
+  }
+
+  /** Bytes a browser device stored today (UTC). */
+  function webToday(devId) {
+    const u = webUploads.get(devId);
+    return u ? rollDay(u).bytes : 0;
+  }
+
+  /** Seconds until the next UTC day begins (at least 1). */
+  function secondsToTomorrow() {
+    const now = Date.now();
+    return Math.max(1, Math.ceil(((Math.floor(now / DAY_MS) + 1) * DAY_MS - now) / 1000));
+  }
+
   async function putObj(req, res, auth, id) {
     const cl = req.headers['content-length'];
     if (cl === undefined || !/^\d{1,12}$/.test(cl)) throw new HttpError(411, 'E_LENGTH', 'Content-Length is required');
@@ -1059,6 +1128,15 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     if (len > MAX_OBJ) throw new HttpError(413, 'E_TOOBIG', `objects are at most ${MAX_OBJ} bytes on this relay (SYNC_MAX_OBJ)`);
     if (len === 0) throw badRequest('an empty object');
     const devId = auth.dev.id;
+    // Relay 1.4: a browser stores at most WEB_UPLOAD_MB a UTC day (uploads in progress count already).
+    let web = null;
+    if (isBrowser(auth.dev)) {
+      web = webUploads.get(devId) ?? { day: '', bytes: 0, pending: 0 };
+      webUploads.set(devId, rollDay(web));
+      if (web.bytes + web.pending + len > WEB_UPLOAD) {
+        throw new HttpError(429, 'E_RATE', `this browser stored ${Math.round(WEB_UPLOAD / MiB)} MB today (WEB_UPLOAD_MB): try again tomorrow`, { web: true }, { 'Retry-After': String(secondsToTomorrow()) });
+      }
+    }
     if (uploadsGlobal >= UPLOADS_GLOBAL || (uploadsPer.get(devId) || 0) >= UPLOADS_PER_DEVICE) {
       throw new HttpError(503, 'E_BUSY', 'too many uploads at once: try again in a moment', {}, { 'Retry-After': '2' });
     }
@@ -1068,6 +1146,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     uploadsGlobal++;
     uploadsPer.set(devId, (uploadsPer.get(devId) || 0) + 1);
     reserved += len;
+    if (web) web.pending += len;
     req.setTimeout(60_000, () => req.destroy());
     const part = path.join(D.tmp, `${crypto.randomBytes(8).toString('hex')}.part`);
     let fh = null;
@@ -1109,6 +1188,10 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       if (n > 0) uploadsPer.set(devId, n);
       else uploadsPer.delete(devId);
       reserved -= len;
+      if (web) {
+        web.pending -= len;
+        if (stored === true) rollDay(web).bytes += len;
+      }
     }
     reply(req, res, stored ? 201 : 200, { ok: true, stored });
   }
@@ -1469,7 +1552,26 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       oldestDay: await oldestDay(),
       limits: LIMITS,
       vault: { used: vaultFiles + vaultPinned, quota: VAULT_QUOTA, refs: refs.size },
+      ...(isBrowser(auth.dev) ? { web: webUsage(auth.dev.id) } : {}),
     });
+  }
+
+  /** A browser device's share (relay 1.4): the refs it owns and what they keep (size + histSize + bytes). */
+  function webShare(devId) {
+    let n = 0;
+    let bytes = 0;
+    for (const r of refs.values()) {
+      if (r.own !== devId) continue;
+      n++;
+      bytes += r.size + r.histSize + r.bytes;
+    }
+    return { refs: n, bytes };
+  }
+
+  /** GET /usage `web` for a browser device: {refs, bytes, limit, today, uploadLimit}. */
+  function webUsage(devId) {
+    const s = webShare(devId);
+    return { refs: s.refs, bytes: s.bytes, limit: WEB_DEVICE, today: webToday(devId), uploadLimit: WEB_UPLOAD };
   }
 
   async function postReset(req, res, auth) {
@@ -1607,20 +1709,27 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     return { size: Buffer.byteLength(text, 'utf8'), lines: lines.length };
   }
 
-  function vaultFullError() {
+  function vaultFullError(web = false) {
     const v = vaultFiles + vaultPinned;
     const mb = (n) => Math.round(n / MiB);
+    if (web) {
+      return new HttpError(507, 'E_FULL', `the relay's vault is too full for browsers (${mb(v)} of ${mb(VAULT_QUOTA)} MB, VAULT_QUOTA_MB; browsers stop at ${Math.round(WEB_VAULT_SHARE * 100)}%)`, { vault: true, web: true, used: v, quota: VAULT_QUOTA });
+    }
     return new HttpError(507, 'E_FULL', `the relay's vault is full (${mb(v)} of ${mb(VAULT_QUOTA)} MB, VAULT_QUOTA_MB)`, { vault: true, used: v, quota: VAULT_QUOTA });
   }
 
-  /** 507 unless `files` more bytes of vault files and `pinned` more kept bytes fit the vault (and `files` the store). */
-  async function checkVault(files, pinned) {
-    if (vaultFiles + vaultPinned + files + pinned > VAULT_QUOTA) {
+  /**
+   * 507 unless `files` more bytes of vault files and `pinned` more kept bytes fit the vault (and `files` the store).
+   * `web`: a browser's write, which must leave the last 15% of the vault to the computers (relay 1.4).
+   */
+  async function checkVault(files, pinned, web = false) {
+    const cap = web ? Math.floor(VAULT_QUOTA * WEB_VAULT_SHARE) : VAULT_QUOTA;
+    if (vaultFiles + vaultPinned + files + pinned > cap) {
       // Between sweeps the kept bytes are an estimate that only grows: have them counted again (at once when
       // a ref was removed since the last count; else at most every RECOUNT_MS, and only when a ref changed
       // since: refusals in a row must not walk the whole store again and again).
       if (shrunkAt >= countedAt || (changedAt >= countedAt && Date.now() - countedAt > RECOUNT_MS)) sweepSoon();
-      throw vaultFullError();
+      throw vaultFullError(web);
     }
     await checkSpace(files);
   }
@@ -1676,7 +1785,8 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       const r = refs.get(tag);
       return { tag, ver: r.ver, at: r.at, dev: r.dev, bytes: r.bytes };
     });
-    // The computers that use this relay for sync, with the relay's view of their control socket.
+    // The computers that use this relay for sync, with the relay's view of their control socket and (relay 1.4)
+    // their device id: a reader trusts a computer's refs only when `dev` wrote them.
     const seen = new Set();
     const machines = [];
     for (const d of devices.values()) {
@@ -1684,9 +1794,9 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       seen.add(d.machineId);
       const online = !!isOnline(d.machineId);
       const last = lastSeenOf(d.machineId);
-      machines.push({ machineId: d.machineId, online, lastSeen: Number.isFinite(last) ? last : null });
+      machines.push({ machineId: d.machineId, online, lastSeen: Number.isFinite(last) ? last : null, dev: d.id });
     }
-    reply(req, res, 200, { ok: true, epoch: meta.epoch, gen, refs: list, machines }, { ETag: etag });
+    reply(req, res, 200, { ok: true, epoch: meta.epoch, gen, web: 1, refs: list, machines }, { ETag: etag });
   }
 
   async function getRef(req, res, tag) {
@@ -1710,13 +1820,18 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     const objs = idList(b.objs, MAX_OBJS, 'objs');
     const pins = idList(b.pins, MAX_REF_PINS, 'pins');
     const dev = auth.dev;
+    const web = isBrowser(dev);
+    if (web && pins.length) throw badRequest('pins (a browser lists no pin sets)');
     const ver = await vaultOp(() => withRefLock(tag, async () => {
       const head = refs.get(tag) ?? null;
+      // Relay 1.4: a browser writes a new ref or one it owns, never another device's.
+      if (web && head && head.own !== dev.id) throw browserRefused('change a ref another device made');
       const current = head ? head.ver : 0;
       if (b.expect !== current) throw staleRef(current);
       if (!head) {
         let mine = 0;
         for (const r of refs.values()) if (r.own === dev.id) mine++;
+        if (web && mine >= MAX_WEB_REFS) throw new HttpError(409, 'E_TOOMANY', `this browser already made ${MAX_WEB_REFS} vault refs: remove one first`, { web: true });
         if (mine >= MAX_REFS_PER_DEVICE) throw new HttpError(409, 'E_TOOMANY', `this device already made ${MAX_REFS_PER_DEVICE} vault refs: remove one first`);
       }
       const old = head ? await readRef(tag) : null;
@@ -1729,9 +1844,21 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       for (const id of objs) if (!oldObjs.has(id)) pinned += sizes.get(id) || 0;
       for (const id of pins) if (!oldPins.has(id)) pinned += pinSizes.get(id) || 0;
       const bytes = body.bytes + objs.reduce((n, id) => n + (sizes.get(id) || 0), 0);
-      const own = head ? head.own : dev.id;
+      // Relay 1.4: a computer that writes a ref a browser owns becomes its owner (the browser can no longer
+      // change it).
+      const own = !head ? dev.id : !web && head.own !== dev.id && devices.get(head.own)?.kind === 'browser' ? dev.id : head.own;
       const line = (v, at) => `${JSON.stringify({ v: 1, tag, ver: v, prev: current, at, dev: dev.id, own, bytes, objs, pins, body: body.text })}\n`;
-      await checkVault(Buffer.byteLength(line(Number.MAX_SAFE_INTEGER, Date.now()), 'utf8'), pinned);
+      const lineBytes = Buffer.byteLength(line(Number.MAX_SAFE_INTEGER, Date.now()), 'utf8');
+      if (web) {
+        // What this browser keeps once the write is done (the version replaced goes to the history) ≤ WEB_DEVICE_MB.
+        const share = webShare(dev.id).bytes;
+        const before = head ? head.size + head.histSize + head.bytes : 0;
+        const after = share - before + lineBytes + (head ? head.histSize + head.size : 0) + bytes;
+        if (after > WEB_DEVICE) {
+          throw new HttpError(507, 'E_FULL', `this browser keeps ${Math.round(share / MiB)} of ${Math.round(WEB_DEVICE / MiB)} MB in the vault (WEB_DEVICE_MB)`, { web: true, used: share, limit: WEB_DEVICE });
+        }
+      }
+      await checkVault(lineBytes, pinned, web);
 
       // The superseded version goes to the history first, then the new one replaces the ref (atomically).
       const hist = histPath(tag);
@@ -1788,6 +1915,8 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     if (!Number.isSafeInteger(expect) || expect < 0) throw badRequest('expect (the current ver)');
     await vaultOp(() => withRefLock(tag, async () => {
       const head = refs.get(tag) ?? null;
+      // Relay 1.4: a browser removes only the refs it owns.
+      if (isBrowser(auth.dev) && head && head.own !== auth.dev.id) throw browserRefused('remove a ref another device made');
       const current = head ? head.ver : 0;
       if (expect !== current) throw staleRef(current);
       if (!head) return; // not there, as the caller expected

@@ -6,8 +6,9 @@ run Tailscale — a work laptop, a borrowed computer, a network that blocks VPNs
 TermPocket service: you run the relay yourself, on your own server and your own domain.
 
 **You do need it for Upload/Get, auto-sync and for working when the PC is off** (copies of your projects,
-the terminals' last output): those keep their encrypted data on the relay. Use relay **1.3** with
-TermPocket 2.0.
+the terminals' last output, and the website's server copy): those keep their encrypted data on the relay. Use
+relay **1.4** with TermPocket 2.3 (the [server copy](#browsers-and-the-server-copy-relay-14) needs it; relay 1.3
+still serves everything else).
 
 - [How it works](#how-it-works)
 - [What you need](#what-you-need)
@@ -17,8 +18,8 @@ TermPocket 2.0.
 - [4. HTTPS reverse proxy](#4-https-reverse-proxy) — [Caddy](#caddy) · [nginx](#nginx)
 - [5. Connect the PC](#5-connect-the-pc)
 - [Several PCs on one relay](#several-pcs-on-one-relay)
-- [Upload/Get storage](#uploadget-storage-relay-12) · [the vault](#the-vault-relay-13)
-- [Updating](#updating) — [to relay 1.1](#updating-to-relay-11-several-pcs) · [to relay 1.2](#updating-to-relay-12-uploadget) · [to relay 1.3](#updating-to-relay-13-the-vault)
+- [Upload/Get storage](#uploadget-storage-relay-12) · [the vault](#the-vault-relay-13) · [browsers and the server copy](#browsers-and-the-server-copy-relay-14)
+- [Updating](#updating) — [to relay 1.1](#updating-to-relay-11-several-pcs) · [to relay 1.2](#updating-to-relay-12-uploadget) · [to relay 1.3](#updating-to-relay-13-the-vault) · [to relay 1.4](#updating-to-relay-14-browsers)
 - [Security notes](#security-notes)
 - [Troubleshooting the relay](#troubleshooting-the-relay)
 
@@ -47,6 +48,9 @@ TermPocket 2.0.
 - Since relay **1.2** it also keeps your computers' **Upload/Get** uploads (`/sync/v1`): changed files a
   computer uploads for your other computers, **encrypted on the computer** with a sync key the relay never
   sees. See [Upload/Get storage](#uploadget-storage-relay-12).
+- Since relay **1.4** a browser can open the **server copy** of your projects while your computers are off
+  and edit it: it reads and writes the same encrypted storage with a credential of its own. See
+  [Browsers and the server copy](#browsers-and-the-server-copy-relay-14).
 - **Who on the PC talks to the relay.** In the desktop app the app itself runs the relay client and the
   Upload/Get transport (Rust, in the app's own process: since 0.8, and as part of its front door since 0.9,
   with no Node at all); the old 1.x agent (the scripts install) does it itself. Both open the same sockets with
@@ -78,10 +82,10 @@ TermPocket 2.0.
 `termpocket-relay-<version>.tar.gz`: the relay (`server.js`, `sync.js`, `package.json`, `package-lock.json`)
 and, in `relay/web/`, the matching app files with their vendored libraries. Download it **on the server
 itself**, not at home to upload it again; use the version of the TermPocket app on your PCs.
-`termpocket-relay-2.0.0.tar.gz` contains relay 1.3.0.
+`termpocket-relay-2.3.0.tar.gz` contains relay 1.4.0.
 
 ```sh
-ver=2.0.0        # the version of the TermPocket app on your PCs
+ver=2.3.0        # the version of the TermPocket app on your PCs
 curl -fLO "https://github.com/ehabmansour1/TermPocket/releases/download/desktop-v$ver/termpocket-relay-$ver.tar.gz"
 tar -xzf "termpocket-relay-$ver.tar.gz"     # makes relay/, with the app in relay/web/
 cd relay && npm ci --omit=dev --no-fund --no-audit
@@ -128,10 +132,13 @@ The relay reads its settings from the environment or from a `.env` file next to 
 | `SYNC_MIN_FREE_MB` | no | `500` | Free disk space the relay always leaves; below it, uploads are refused (`507`). |
 | `SYNC_MAX_OBJ` | no | `1048576` | Largest encrypted piece per request, in bytes (65536–1048576). Set `524288` if your proxy refuses 1 MB request bodies (see [Updating to relay 1.2](#updating-to-relay-12-uploadget), step 6). |
 | `SYNC_SWEEP_MS` | no | `21600000` | How often expired uploads are deleted (every 6 hours; the first time 30 s after the start). |
-| `SYNC_MAX_DEVICES` | no | `32` | How many computers may use Upload/Get on this relay (1–256). |
+| `SYNC_MAX_DEVICES` | no | `32` | How many computers may use Upload/Get on this relay (1–256; since 1.4 the browsers of the server copy count too). |
 | `VAULT_QUOTA_MB` | no | `256` | Relay 1.3: the part of `SYNC_QUOTA_MB` the [vault](#the-vault-relay-13) may keep (1–65536; never more than `SYNC_QUOTA_MB`, a larger value is logged as a `WARN` and cut). When it is full, vault changes that keep more are refused (`507`); uploads are not affected. |
+| `WEB_DEVICE_MB` | no | `32` | Relay 1.4: what one [browser](#browsers-and-the-server-copy-relay-14) may keep in the vault, its records, their older versions and the pieces they list (1–65536). More is refused (`507` with `"web":true`). |
+| `WEB_UPLOAD_MB` | no | `128` | Relay 1.4: new encrypted pieces one browser may store in one day (UTC; 1–65536). More is refused (`429` with `"web":true`) until the next day. The count starts again when the relay restarts. |
+| `SYNC_MAX_BROWSERS` | no | `8` | Relay 1.4: how many browsers may use the server copy (0–256; they count in `SYNC_MAX_DEVICES` too). `0` turns the server copy off on this relay. |
 
-A `SYNC_*` or `VAULT_QUOTA_MB` value that is out of range is logged as a `WARN` and replaced by its default.
+A `SYNC_*`, `VAULT_QUOTA_MB` or `WEB_*` value that is out of range is logged as a `WARN` and replaced by its default.
 
 Make a key:
 
@@ -154,6 +161,10 @@ PORT=8080
 # SYNC_MAX_OBJ=1048576
 # the vault (relay 1.3), a share of SYNC_QUOTA_MB:
 # VAULT_QUOTA_MB=256
+# browsers and the server copy (relay 1.4):
+# WEB_DEVICE_MB=32
+# WEB_UPLOAD_MB=128
+# SYNC_MAX_BROWSERS=8
 ```
 
 Create the state folder once (the relay creates it too, if it may):
@@ -171,13 +182,13 @@ cd relay
 npm start            # = node server.js
 ```
 
-It logs `TermPocket relay 1.3.0 on 127.0.0.1:8080, web …/relay/web, data …/relay/data`, then
+It logs `TermPocket relay 1.4.0 on 127.0.0.1:8080, web …/relay/web, data …/relay/data`, then
 `sync: ready (epoch …, 0 device(s), quota 512 MB, uploads kept 30 days, objects ≤ 1048576 bytes, vault 0 ref(s), ≤ 256 MB)`.
 Check it locally:
 
 ```sh
 curl http://127.0.0.1:8080/healthz
-# {"ok":true,"relay":"1.3.0","multi":true,"pcOnline":false,"sync":1}
+# {"ok":true,"relay":"1.4.0","multi":true,"pcOnline":false,"sync":1}
 ```
 
 Keep it running with one of the options below.
@@ -352,7 +363,7 @@ Check from anywhere:
 
 ```sh
 curl https://pc.example.com/healthz
-# {"ok":true,"relay":"1.3.0","multi":true,"pcOnline":false,"sync":1}
+# {"ok":true,"relay":"1.4.0","multi":true,"pcOnline":false,"sync":1}
 ```
 
 The relay answers `/healthz` with `Access-Control-Allow-Origin: *` (the desktop app reads it to show
@@ -412,7 +423,7 @@ Relay 1.1 serves several PCs with the same `RELAY_KEY`, for example your desktop
   10 minutes).
 - "Old phone links open this PC" in the app (Welcome › This PC) makes the PC it runs on the default.
 - Check a PC: `curl "https://pc.example.com/healthz?m=<machineId>"` →
-  `{"ok":true,"relay":"1.3.0","multi":true,"online":true,"pcOnline":true,"lastSeen":…,"default":true,"sync":1}`.
+  `{"ok":true,"relay":"1.4.0","multi":true,"online":true,"pcOnline":true,"lastSeen":…,"default":true,"sync":1}`.
 
 A relay **1.0** ignores all of this and keeps a single PC: two PCs with the same relay would push each
 other out (each retries only every 30 s after being replaced). Update the relay first.
@@ -463,7 +474,36 @@ encryption on the computer (the relay never sees what a record says) and `SYNC=0
 - Layout: `sync/vault/refs/<name>.json` (the current version) and `<name>.hist.jsonl` (the ones before),
   `sync/vault/pins/` (lists of pieces). A **reset** of the storage (in the app) empties the vault too.
 - **Back it up** with the rest of `RELAY_DATA/sync/` if your devices should see an offline computer's
-  projects after the server is lost; without a backup, each computer has to write its records again.
+  projects after the server is lost; without a backup, each computer has to write its records again. Since
+  relay 1.4 it may also hold the only copy of edits made in the website (see below).
+
+## Browsers and the server copy (relay 1.4)
+
+With TermPocket 2.3, when your PC and Mac are both off, the website can open the **server copy**: a copy of
+your projects that your computers keep **encrypted on your server**, in the vault. You can read and edit files
+there (no terminals, Git or Claude); the edits reach your computers when they are on again. This needs relay
+1.4; with relay 1.2 or 1.3 everything else works as before.
+
+- Each browser that opens the server copy is a **browser device** of the storage, with its own `TP-Sync`
+  credential. A computer that is on registers it (Welcome › Server copy must be on there), after the browser
+  has shown that it knows the sync code. The sync code is typed only in that browser: it never reaches the
+  relay or the computer.
+- A browser device may read the encrypted pieces and records, store encrypted pieces, and change or remove
+  only the records it made itself (the edits it sends). It cannot list or register devices, use the
+  Upload/Get log, store lists of pieces, or remove other devices or records. When a computer writes a record
+  that a browser made, the record is the computer's from then on. Your computers may remove any browser
+  device (Welcome › Server copy › Remove).
+- Limits for each browser: at most `WEB_DEVICE_MB` (32 MB) kept in the vault, in at most 64 records, and at
+  most `WEB_UPLOAD_MB` (128 MB) of new pieces a day (UTC; the count starts again when the relay restarts).
+  Browsers may not use the last 15% of `VAULT_QUOTA_MB`: that room is kept for your computers. At most
+  `SYNC_MAX_BROWSERS` (8) browsers; they count in `SYNC_MAX_DEVICES` too.
+- The website must be opened from the relay's own address (`https://pc.example.com`): the server copy works
+  only there.
+- What the relay **can** see in addition: which pieces and records a browser reads or writes while your
+  computers are off, their sizes and the times.
+- **Back up `RELAY_DATA/sync/vault`** (best with the rest of `RELAY_DATA/sync/`): until a computer is on
+  again, it may hold the only copy of the edits made in the website. A reset of the storage or a lost server
+  drops them on the relay; the browser that made them still has them and sends them again.
 
 ## Updating
 
@@ -471,7 +511,7 @@ From a desktop release, on the server, in the folder that holds `relay/` (your `
 in the archive, so they stay):
 
 ```sh
-ver=2.0.0        # the version of the TermPocket app on your PCs
+ver=2.3.0        # the version of the TermPocket app on your PCs
 curl -fLO "https://github.com/ehabmansour1/TermPocket/releases/download/desktop-v$ver/termpocket-relay-$ver.tar.gz"
 rm -rf relay/web && tar -xzf "termpocket-relay-$ver.tar.gz"
 cd relay && npm ci --omit=dev && sudo systemctl restart termpocket-relay   # or pm2 restart / docker build + run
@@ -578,6 +618,26 @@ relay **before** the app on your computers:
    does not keep what the vault lists (its sweep expires those pieces like uploads), so delete
    `data/sync/vault/` after a rollback; your computers write their records again once the relay is 1.3.
 
+### Updating to relay 1.4 (browsers)
+
+Relay 1.4 adds [browser devices](#browsers-and-the-server-copy-relay-14) for the website's server copy;
+Upload/Get, the vault and every older app work as before, so update the relay **before** the app on your
+computers:
+
+1. Back up `relay/.env`, `relay/server.js`, `relay/sync.js`, `relay/package.json` and
+   `relay/package-lock.json` (rolling back = copying them back and restarting).
+2. Upload `relay/server.js`, `relay/sync.js`, `relay/package.json` and `relay/package-lock.json`, and the new
+   `web/` into `WEB_ROOT` (from a desktop release: all in `termpocket-relay-<version>.tar.gz`, see
+   [Updating](#updating)). There is no new file and no new dependency.
+3. Optional, in `.env`: `WEB_DEVICE_MB` (32), `WEB_UPLOAD_MB` (128), `SYNC_MAX_BROWSERS` (8).
+4. Restart the relay. Check `curl https://pc.example.com/healthz` → `"relay":"1.4.0"`, `"sync":1`.
+5. Then update the app on your computers, turn on Welcome › Server copy on one of them, and set up the
+   browser from the website while that computer is on.
+6. Rollback: **first remove the browsers** on a computer (Welcome › Server copy › Remove on each), because
+   relay 1.3 does not limit what a browser device may do. Then restore the backed-up files and restart. The
+   computers and the website then say the server needs relay 1.4 for the server copy; everything else works
+   as before. Edits that only the relay had stay in the browsers that made them.
+
 ## Security notes
 
 - **`RELAY_KEY` lets a PC register with the relay; it gives no access to the PC.** Keep it secret anyway:
@@ -611,6 +671,12 @@ relay **before** the app on your computers:
   relay key can register and remove sync computers and empty the storage. `/sync/v1` answers `401` before
   reading any request body, writes nothing for unauthenticated requests, and serves only files of
   `RELAY_DATA/sync/obj` by their 64-hex id.
+- **Browser devices (relay 1.4)** have a `TP-Sync` credential limited to the server copy (see
+  [Browsers and the server copy](#browsers-and-the-server-copy-relay-14)). Without the sync key it reads
+  nothing, but it can download all the ciphertext and fill its own share. A lost browser: remove it on a
+  computer (Welcome › Server copy › Remove), then rotate the sync key there if someone could have copied it.
+  The relay serves the website's code, so a changed server could read what a browser opens: run the relay
+  only on a server you trust (more in [security.md](security.md)).
 - Keep the relay process unprivileged (the systemd unit above), keep Node.js updated, and don't run other
   untrusted sites on the same domain.
 - The tray monitor and the dashboard show whether the relay is connected and notify you when a **new
@@ -639,6 +705,9 @@ More: [security.md](security.md).
 | Upload: "your server's proxy refuses 1 MB uploads" / `413` | The proxy caps request bodies: nginx `client_max_body_size 5m;`, or set `SYNC_MAX_OBJ=524288` and restart the relay. |
 | Upload: the server is full (`507`) | `SYNC_QUOTA_MB` is used up, or the disk has less than `SYNC_MIN_FREE_MB` free. Raise the quota, free disk space, or wait: uploads expire after `SYNC_TTL_DAYS`. |
 | The vault is full (`507` with `"vault":true`) | `VAULT_QUOTA_MB` is used up (relay 1.3). Raise it (within `SYNC_QUOTA_MB`) and restart the relay. What only removed records or versions older than the 10 kept listed is freed by the sweep once nothing has referred to it for `SYNC_TTL_DAYS`. |
+| "Your server needs relay 1.4 for the server copy." | The relay is older than 1.4: [update it](#updating-to-relay-14-browsers). `/healthz` shows the version. |
+| A computer cannot set up a browser (`409` `E_TOOMANY` with `"web":true`) | `SYNC_MAX_BROWSERS` browsers are set up already: remove an old one on a computer (Welcome › Server copy), or raise the setting and restart the relay. |
+| The website keeps its edits in the browser (`507` or `429` with `"web":true`) | The browser's share is full (`WEB_DEVICE_MB`), the vault is more than 85% full (`VAULT_QUOTA_MB`), or the browser stored `WEB_UPLOAD_MB` today. Turn on a computer: it applies the edits and frees the browser's records. Or raise the setting and restart the relay. |
 | Relay log: `sync: bad credential from …` | A removed computer, or an old credential. After 10 in 10 minutes that address waits (`429`). In the app: Welcome › Upload/Get › "this computer was removed: Set up again". |
 | Connections drop after about a minute | The proxy's idle timeout is too short; set `proxy_read_timeout 3600s` (nginx) or the panel's equivalent. |
 | Desktop app: `relay refused the connection` | Same causes as with the agent: the key (`401`), the address waiting after bad keys (`429`), or the proxy (`502`). The app's log (`engine.log`) has the `[relay]` lines. |
