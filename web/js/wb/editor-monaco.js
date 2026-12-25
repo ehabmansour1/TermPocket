@@ -484,6 +484,11 @@ export function createEditorService(wb, part) {
   let settingView = false; // a model / view state being put into the code editor by code
   const machineName = () => {
     try {
+      // The source's own name of the place first (the server copy: "the server copy").
+      const own = wb.source && typeof wb.source.hostName === 'function' ? wb.source.hostName() : '';
+      if (own) return String(own);
+    } catch { /* fall back */ }
+    try {
       const n = wb.app && typeof wb.app.machineName === 'function' ? wb.app.machineName() : '';
       if (n) return String(n);
     } catch { /* fall back */ }
@@ -2510,6 +2515,15 @@ export function createEditorService(wb, part) {
     dirtyCount: () => currentDirtyDocs().length,
     /** H5: absolute paths of this window's documents with unsaved changes (as isDirty takes them). */
     dirtyPaths: () => currentDirtyDocs().map((d) => d.path),
+    /**
+     * The unsaved text of this window's documents: [{path, content, baseHash}] (baseHash: the hash of
+     * the text they were loaded from, or null). The Code tab carries them into the server copy.
+     */
+    dirtyTexts: () => currentDirtyDocs().filter((d) => d.model && !d.model.isDisposed()).map((d) => ({
+      path: d.path,
+      content: d.model.getValue(),
+      baseHash: d.meta && typeof d.meta.hash === 'string' ? d.meta.hash : null,
+    })),
     /** H5: fn(paths) when the set of unsaved documents changes (one call per animation frame) → off. */
     onDirtyChange(fn) { dirtyListeners.add(fn); return () => { dirtyListeners.delete(fn); }; },
     closeActive: () => { const g = grp(); return g.activeKey ? closeTab(g.activeKey) : Promise.resolve(true); },

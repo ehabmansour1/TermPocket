@@ -7,6 +7,10 @@
 // computer's own path; the computer switched to finds its copy), and app.beforeSwitch() (back up
 // its editors). Every switch goes through switchComputer (also app.switchComputer for the Code tab):
 // unsaved edits that are not backed up ask first.
+// The server copy (always-on step 3): app.srvCopy() loads the browser's key, credential and copy
+// (js/wb/vault*.js, syncfmt-web.js, srvcopy.js) on first use, and only once this browser is set up
+// (localStorage termpocket.vault = "1"); app.srvKeys() is for the Server copy panel (vaultkey-ui.js,
+// Menu › Computers). app.srvMode: the Code tab is on the server copy (the offline bar says so).
 
 import { Conn, STATUS } from './js/conn.js';
 import { deviceName } from './js/device.js';
@@ -26,6 +30,9 @@ import { icon } from './js/icons.js';
 import { isDesktop, onLayoutChange, layoutPref, setLayoutPref } from './js/layout.js';
 import { getMirrorDefault, setMirrorDefault, MIRROR_PROFILE } from './js/vsterm.js';
 import { windowsPtyOf } from './js/rtlview.js';
+import {
+  SRV_FLAG_KEY, SRV_OFFER_KEY, SRV_HINT_KEY, SRV_SETUP_ITEM, SRV_MENU_ITEM, SRV_HINT_TEXT, SRV_STATUS_SUFFIX,
+} from './js/wb/alwayson.js';
 
 const TABS = [
   { id: 'terminals', label: 'Terminals', iconName: 'terminal', create: createTerminalsTab },
@@ -101,6 +108,66 @@ conn.onOffline = () => machines.watchOffline(currentMachine(), () => conn.reconn
 document.addEventListener('visibilitychange', () => machines.visibilityChanged());
 window.addEventListener('focus', () => machines.refresh());
 window.addEventListener('online', () => machines.refresh());
+
+/* ------------------------------------------------- the server copy (step 3) */
+
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
+let srvKeysP = null;
+let srvCopyP = null;
+let srvWebOn = null; // the connected computer answers sync.web.get().on (null: not asked yet)
+
+/** The browser's key and credential (vaultkey.js on vaultdb.js): opened on first use only. */
+function loadSrvKeys() {
+  if (!srvKeysP) {
+    srvKeysP = (async () => {
+      const [dbm, keym, netm] = await Promise.all([import('./js/wb/vaultdb.js'), import('./js/wb/vaultkey.js'), import('./js/wb/vaultnet.js')]);
+      const db = await dbm.openVaultDb({ indexedDB: window.indexedDB });
+      const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('termpocket-vault') : null;
+      const keys = keym.createVaultKeys({ db, makeNet: (o) => netm.createVaultNet(o), channel });
+      if (typeof keys.onChange === 'function') {
+        keys.onChange((st) => {
+          // Forgotten (or set up again): the next app.srvCopy() starts from the new state.
+          if (st && st.state !== 'none') return;
+          const p = srvCopyP;
+          srvCopyP = null;
+          if (p) p.then((c) => { try { if (c) c.dispose(); } catch { /* ignore */ } }, () => {});
+        });
+      }
+      return { db, keys };
+    })();
+    srvKeysP.catch(() => { srvKeysP = null; });
+  }
+  return srvKeysP;
+}
+app.srvKeys = async () => (await loadSrvKeys()).keys;
+/** The server copy (srvcopy.js) once this browser is set up; null when it is not. */
+app.srvCopy = () => {
+  if (lsGet(SRV_FLAG_KEY) !== '1') return Promise.resolve(null);
+  if (!srvCopyP) {
+    srvCopyP = (async () => {
+      const [{ db, keys }, fmt, sc] = await Promise.all([loadSrvKeys(), import('./js/wb/syncfmt-web.js'), import('./js/wb/srvcopy.js')]);
+      // vaultkey.js reads IndexedDB on first use: `await keys.state()` waits for that load (the plain
+      // snapshot says 'none' until then).
+      const st = typeof keys.state === 'function' ? await keys.state() : null;
+      if (!st || st.state === 'none' || st.state === 'unsupported') return null;
+      const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('termpocket-vault') : null;
+      return sc.openSrvCopy({ keys, db, fmt, machines, channel });
+    })();
+    const p = srvCopyP;
+    p.then((c) => { if (!c && srvCopyP === p) srvCopyP = null; }, () => { if (srvCopyP === p) srvCopyP = null; });
+  }
+  return srvCopyP;
+};
+app.srvMode = false;
+// Changes made on the server copy that did not reach the server yet (the tab was closed or went to
+// a computer first): sent once this page runs, whichever computer it is on. Only a browser that is
+// set up (termpocket.vault = "1"), and only when it has such changes (srvcopy.js resume()).
+setTimeout(() => {
+  if (lsGet(SRV_FLAG_KEY) !== '1') return;
+  app.srvCopy().then((c) => (c && typeof c.resume === 'function' ? c.resume() : null))
+    .catch((err) => console.warn('[termpocket] server copy: unsent changes', err && err.message));
+}, 5000);
 
 const statusPill = document.getElementById('statusPill');
 const statusText = statusPill.querySelector('.status-text');
@@ -297,7 +364,8 @@ function renderStatus() {
     // The relay said the computer is off (4503): no countdown, machines.js watches it.
     const cur = currentMachine();
     const hl = machines.health(cur);
-    offlineText.textContent = offlineBarText(computerName(cur), hl && hl.online === false ? hl.lastSeen : null);
+    offlineText.textContent = offlineBarText(computerName(cur), hl && hl.online === false ? hl.lastSeen : null)
+      + (app.srvMode ? SRV_STATUS_SUFFIX : '');
     const other = otherOnline();
     offlineUse.hidden = !other;
     offlineUse.textContent = other ? `Use ${other.name}` : '';
@@ -310,7 +378,8 @@ function renderStatus() {
     // would swallow a tap that lands between pointerdown and click.
     const renderBar = () => {
       const left = Math.max(0, Math.ceil((conn.retryAt - Date.now()) / 1000));
-      offlineText.textContent = `${conn.detail ? `${conn.detail} · ` : 'Connection lost · '}${left ? `retrying in ${left}s` : 'retrying…'}`;
+      offlineText.textContent = `${conn.detail ? `${conn.detail} · ` : 'Connection lost · '}${left ? `retrying in ${left}s` : 'retrying…'}`
+        + (app.srvMode ? SRV_STATUS_SUFFIX : '');
     };
     renderBar();
     offlineTick = setInterval(renderBar, 1000);
@@ -318,6 +387,44 @@ function renderStatus() {
 }
 // Health arrives later than the 4503: "since 12:40" and "Use <Mac>" update the bar.
 machines.onChange(() => { if (conn.status === STATUS.OFFLINE) renderStatus(); });
+app.renderStatus = renderStatus; // the Code tab entered or left the server copy
+
+/**
+ * The connected computer's Server copy switch (sync.web.get, feature syncWeb): remembered for the
+ * Code tab's note when both computers are off (termpocket.vault.offer), and a one-time hint while
+ * this browser is not set up. The gate is sync.web.get().on, never the feature alone.
+ */
+async function checkSrvWeb() {
+  if (!conn.online || !conn.has('syncWeb')) { srvWebOn = null; return; }
+  let on = false;
+  try {
+    const r = await conn.request('sync.web.get', {}, { timeout: 8000 });
+    on = !!(r && r.on === true);
+  } catch { return; }
+  srvWebOn = on;
+  if (!on) return;
+  lsSet(SRV_OFFER_KEY, '1');
+  if (lsGet(SRV_FLAG_KEY) === '1' || lsGet(SRV_HINT_KEY) === '1') return;
+  lsSet(SRV_HINT_KEY, '1');
+  // [Set up], or a tap on the toast: Not now.
+  toast(SRV_HINT_TEXT, { type: 'info', timeout: 12000, action: { label: 'Set up', onClick: () => openServerCopy() } });
+}
+conn.on('sync.web.changed', () => { checkSrvWeb(); });
+
+/** The Server copy panel (vaultkey-ui.js): setup, status, or the new sync code after a rotation. */
+async function openServerCopy(mode = null) {
+  try {
+    const [keys, ui] = await Promise.all([app.srvKeys(), import('./js/wb/vaultkey-ui.js')]);
+    let st = null;
+    try { st = typeof keys.state === 'function' ? await keys.state() : null; } catch { st = null; }
+    const s = st && st.state;
+    const m = mode || (s === 'rotated' ? 'rekey' : s === 'ready' || s === 'revoked' ? 'status' : 'setup');
+    await ui.showServerCopy({ app, conn, keys, mode: m });
+  } catch (err) {
+    toast(`Could not open the server copy settings: ${err && err.message ? err.message : String(err)}`, { type: 'err' });
+  }
+}
+app.openServerCopy = openServerCopy;
 
 
 conn.on('status', renderStatus);
@@ -344,7 +451,9 @@ conn.on('ready', ({ info, reconnect }) => {
   if (!app.windowsPty && (info.platform === 'win32' || !info.platform)) {
     conn.request('sys.info').then((si) => app.noteSysInfo(si)).catch(() => {});
   }
+  checkSrvWeb();
 });
+conn.on('features.changed', () => { if (srvWebOn === null) checkSrvWeb(); });
 conn.on('down', () => machines.noteDown());
 // The PC still runs an older engine (relay legacy slot): /ws?m= gets 4503, so try /ws once (pair.js).
 conn.on('closed', (close) => {
@@ -513,13 +622,24 @@ function computersCard(closeMenu) {
   };
   render();
   const off = machines.onChange(render);
+  // The server copy (step 3): "Set up this browser…" while the connected computer has it on and this
+  // browser is not set up, else "Server copy…" (set up, or a computer said it has it on before).
+  // Nothing for someone who never turned it on.
+  const setUp = lsGet(SRV_FLAG_KEY) === '1';
+  const srvItem = setUp || srvWebOn === true || lsGet(SRV_OFFER_KEY) === '1'
+    ? btn(!setUp && srvWebOn === true ? SRV_SETUP_ITEM : SRV_MENU_ITEM, {
+      iconName: 'globe', variant: 'ghost', small: true, cls: 'comp-add comp-srv',
+      onClick: () => { closeMenu(); openServerCopy(); },
+    })
+    : null;
   const el = h('div', { class: 'menu-card comp-card' },
     h('span', { class: 'field-label' }, 'Computers'),
     list,
     btn('Add a computer…', {
       iconName: 'plus', variant: 'ghost', small: true, cls: 'comp-add',
       onClick: () => { closeMenu(); addComputer(); },
-    }));
+    }),
+    srvItem);
   return { el, dispose: off };
 }
 

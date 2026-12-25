@@ -270,10 +270,13 @@ const isVscWb = (wb) => !wb || typeof wb.can !== 'function' || !!wb.can('vscode'
 
 /**
  * Upload/Get UI at all? Not for a VS Code source, not without the desktop host's key API
- * (the PWA), not when the window's PC does not advertise the `sync` feature (an older PC).
+ * (the PWA), not when the window's PC does not advertise the `sync` feature (an older PC), never
+ * with a read-only Git (the server copy, source-server.js: CAPS.GIT_READONLY 'gitReadOnly').
  */
 export function syncOn(wb) {
   if (isVscWb(wb)) return false;
+  const src = wb.source;
+  if (src && Array.isArray(src.caps) && src.caps.includes('gitReadOnly')) return false;
   const app = wb.app;
   if (!app || !app.syncKey) return false;
   const info = app.conn && app.conn.info;

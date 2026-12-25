@@ -55,6 +55,8 @@ export function createExplorer(wb) {
   // entries are hidden for the latter. One source per workbench.
   const VSC = typeof wb.can !== 'function' || wb.can('vscode');
   const FILES = !VSC && typeof wb.can === 'function' && wb.can('fs'); // the PC's own file services
+  // The server copy (source-server.js): its files are on no computer, so nothing can be revealed.
+  const REVEAL = !(wb.source && wb.source.kind === 'server');
 
   /** "You have not yet opened a folder." with Open Folder / Clone / New Repository (no VS Code window). */
   function noFolderMessage() {
@@ -697,7 +699,7 @@ export function createExplorer(wb) {
       !dir && { label: 'Open to the Side', disabled: true, onSelect: () => {} },
       !dir && 'sep',
       !dir && VSC && { label: 'Open in VS Code on the PC', onSelect: () => openOnPc(n) },
-      { label: VSC ? 'Reveal in File Explorer' : revealLabel(n.path), kb: 'shift+alt+r', onSelect: () => revealOnPc(n) },
+      REVEAL ? { label: VSC ? 'Reveal in File Explorer' : revealLabel(n.path), kb: 'shift+alt+r', onSelect: () => revealOnPc(n) } : null,
       dir && term ? { label: 'Open in Integrated Terminal', onSelect: () => wb.commands.run(term, n.path) } : null,
       'sep',
       !dir && { label: 'Open Changes', disabled: !gitDeco.has(n.key), onSelect: () => wb.editors.open(n.path, { diffWith: 'HEAD', preview: false }) },
@@ -720,7 +722,7 @@ export function createExplorer(wb) {
       { label: 'New File...', onSelect: () => newEntry('file', r) },
       { label: 'New Folder...', onSelect: () => newEntry('dir', r) },
       'sep',
-      { label: VSC ? 'Reveal in File Explorer' : revealLabel(r.path), onSelect: () => revealOnPc(r) },
+      REVEAL ? { label: VSC ? 'Reveal in File Explorer' : revealLabel(r.path), onSelect: () => revealOnPc(r) } : null,
       { label: 'Copy Path', onSelect: () => copyPath(r) },
       'sep',
       { label: 'Refresh', onSelect: () => refresh() },

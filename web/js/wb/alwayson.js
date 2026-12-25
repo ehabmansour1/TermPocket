@@ -4,7 +4,8 @@
 // window moves to the copy, and the texts of the copies (sync.mirror.get) and of the PC's shelf
 // terminals (sync.shelf.list: their last output, read only). Used by apps/desktop/ui/workbench.js and
 // switcher.js, pcs.js and wbterminal.js; the website's Code tab (web/js/code.js, step 2) uses the
-// helpers at the end. No DOM access at module level (agent/test/alwayson.test.mjs and
+// helpers at the end, and the texts of the server copy (step 3: code.js, scm.js, srvterm.js,
+// source-server.js) close the file. No DOM access at module level (agent/test/alwayson.test.mjs and
 // alwayson-web.test.mjs import it in Node).
 
 /** A window on the PC's folder moves to the copy here once the PC has been offline this long. */
@@ -512,3 +513,128 @@ export function updatedAgo(ms, now = Date.now()) {
 
 /** The Mac hint under "Keep a copy of every project" (Welcome page, pcs.js); PAIR_LINK_TEXT is the link. */
 export const webPairHint = (label) => `To use ${inSentence(label)} from the website, pair your browser with it: ${PAIR_LINK_TEXT}, then on the website Computers › Add a computer…`;
+
+/* ------------------------------------------------------------------ the server copy (step 3) */
+// The website's Code tab when every computer is off: the copy of the projects kept encrypted on the
+// server (srvcopy.js, source-server.js, code.js). Plain, short English.
+
+/** sessionStorage: the tab is on the server copy ({group, tag}); a reload opens it again while the computers are off. */
+export const SRV_KEY = 'termpocket.srv';
+/** localStorage: "1" once a computer said that it has Server copy on (sync.web.get). */
+export const SRV_OFFER_KEY = 'termpocket.vault.offer';
+/** localStorage: the one-time hint toast was shown. */
+export const SRV_HINT_KEY = 'termpocket.vault.hint';
+/** localStorage: this browser is set up (vaultkey.js writes it). */
+export const SRV_FLAG_KEY = 'termpocket.vault';
+
+export const SRV_OPEN_TEXT = 'Open the server copy';
+export const SRV_PICK_TEXT = 'Choose a project to open from the server copy';
+export const SRV_EMPTY_TEXT = 'There is no server copy yet. Your computers make one while they are on.';
+export const SRV_TOOBIG_TEXT = "Files over 1 MB can't be saved in the server copy.";
+export const SRV_TOOMANY_TEXT = 'Too many unsent changes in this project. Wait until a computer has applied them.';
+export const SRV_SCM_TEXT = 'Server copy: read-only. Commit and push on a computer.';
+export const SRV_PHONE_TEXT = 'The server copy opens on a larger screen for now. Use a tablet or computer browser.';
+export const SRV_TERM_NOTE = 'Terminals run on your computers. This is the last output they saved.';
+export const SRV_OLD_TEXT = 'Your server sent an older copy than expected.';
+export const SRV_EDITED_TEXT = 'edited here';
+export const SRV_HOST_TEXT = 'the server copy';
+export const SRV_STATUS_SUFFIX = ' You are on the server copy.';
+export const SRV_SETUP_ITEM = 'Set up this browser for when your computers are off…';
+export const SRV_MENU_ITEM = 'Server copy…';
+export const SRV_HINT_TEXT = 'You can set up this browser to edit your files when your computers are off.';
+export const SRV_LEAVE_TEXT = 'Leave the server copy';
+export const SRV_CASE_TEXT = 'A file with the same name in other letter case is already here.';
+export const SRV_PLACEHOLDER_EDIT_TEXT = 'This file is not in the server copy. It cannot be changed here.';
+
+const listNames = (names) => {
+  const list = (Array.isArray(names) ? names : []).map((n) => str(n).trim()).filter(Boolean);
+  return [...new Set(list)];
+};
+const orList = (names) => {
+  const l = listNames(names);
+  if (!l.length) return 'a computer';
+  if (l.length === 1) return l[0];
+  return `${l.slice(0, -1).join(', ')} or ${l[l.length - 1]}`;
+};
+const changesText = (n) => (Number(n) === 1 ? '1 change' : `${Math.max(0, Math.floor(Number(n) || 0))} changes`);
+
+/** The offer: "WINDOWS-PC and MACBOOK are offline. You can edit the server copy of your files." (1 name / 3+ names). */
+export function srvOfferText(names) {
+  const l = listNames(names);
+  const who = l.length === 1 ? `${l[0]} is offline.` : l.length === 2 ? `${l[0]} and ${l[1]} are offline.` : 'Your computers are offline.';
+  return `${who} You can edit the server copy of your files.`;
+}
+
+/** Every computer is off and this browser is not set up. */
+export const srvSetupNote = () => 'To edit while your computers are off, set up this browser while your PC or Mac is on.';
+
+/** A project in the pick list: "updated 5 min ago on WINDOWS-PC". */
+export function srvPickDetail(at, pcName, now = Date.now()) {
+  const ago = updatedAgo(at, now);
+  return `${ago ? `updated ${ago}` : 'updated'} on ${nameOr(pcName, 'your computer')}`;
+}
+
+/** A computer is on again: "WINDOWS-PC is on again." · with edits: "… It is applying your 3 changes." */
+export function srvBackText(pcName, pending = 0) {
+  const pc = nameOr(pcName, 'Your computer');
+  const n = Math.max(0, Math.floor(Number(pending) || 0));
+  if (!n) return `${pc} is on again.`;
+  return `${pc} is on again. It is applying ${n === 1 ? 'your change' : `your ${n} changes`}.`;
+}
+
+/** After leaving: "Your changes from the server copy are on WINDOWS-PC now." */
+export const srvLeftText = (pcName) => `Your changes from the server copy are on ${nameOr(pcName, 'your computer')} now.`;
+
+/** A web edit kept as a sibling copy: "'a.js' was also changed on WINDOWS-PC. Both versions are kept there: yours is in 'a (web).js'." */
+export function srvKeptBothText(path, pcName, copy) {
+  const base = (p) => str(p).split(/[\\/]/).filter(Boolean).pop() || str(p);
+  return `'${base(path)}' was also changed on ${nameOr(pcName, 'your computer')}. Both versions are kept there: yours is in '${base(copy) || 'a copy'}'.`;
+}
+
+/** Why a file is a placeholder (tree flag ≠ "k"). */
+export const SRV_FLAG_WHY = Object.freeze({
+  binary: 'binary',
+  large: 'over 1 MB',
+  secret: 'a secret file like .env',
+  lfs: 'Git LFS',
+  link: 'a symbolic link',
+  module: 'a submodule',
+  name: 'its name is not allowed here',
+  quota: 'your server has no room',
+});
+
+/** A placeholder: "This file is not in the server copy (binary). Open it when a computer is on." */
+export function srvFlagText(flag) {
+  const why = Object.prototype.hasOwnProperty.call(SRV_FLAG_WHY, flag) ? SRV_FLAG_WHY[flag] : '';
+  return `This file is not in the server copy${why ? ` (${why})` : ''}. Open it when a computer is on.`;
+}
+
+/**
+ * The status bar's remote item on the server copy → {text, tooltip}.
+ * st = edits.status(tag): {state, local, sent, waiting, waitFor:[names], by?, needs?:[names]};
+ * info = {project, at (the tree's changed), pc (its computer's name), old (an older copy than expected), error?}.
+ */
+export function srvStatusText(st, info = {}, now = Date.now()) {
+  const s = st && typeof st === 'object' ? st : {};
+  const i = info && typeof info === 'object' ? info : {};
+  const ago = updatedAgo(i.at, now);
+  let tooltip = `The server copy of ${nameOr(i.project, 'this project')}, updated ${ago || 'some time ago'} on ${nameOr(i.pc, 'your computer')}. No terminals, Git or Claude here: they come back when a computer is on.`;
+  if (i.old) tooltip += ` ${SRV_OLD_TEXT}`;
+  const needs = listNames(s.needs);
+  if (needs.length) tooltip += ` ${needs.join(', ')} ${needs.length === 1 ? 'needs' : 'need'} TermPocket 2.3 to take your changes.`;
+  const unsent = Math.max(0, Number(s.local) || 0);
+  let text;
+  switch (s.state) {
+    case 'uploading': text = '$(sync~spin) Saving to the server copy…'; break;
+    case 'waiting': text = `$(cloud-upload) Saved to the server copy · waiting for ${orList(s.waitFor)}`; break;
+    case 'applied': text = `$(check) Saved to the server copy · on ${nameOr(s.by, orList(s.waitFor))}`; break;
+    case 'local': text = `$(cloud-offline) ${changesText(unsent)} not sent yet`; break;
+    case 'full': text = `$(warning) The server has no room · ${changesText(unsent)} kept in this browser`; break;
+    case 'error':
+      text = unsent ? `$(cloud-offline) ${changesText(unsent)} not sent yet` : '$(warning) Server copy';
+      if (str(i.error)) tooltip += ` ${str(i.error)}`;
+      break;
+    default: text = '$(cloud) Server copy';
+  }
+  return { text, tooltip };
+}

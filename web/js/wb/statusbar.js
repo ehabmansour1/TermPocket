@@ -7,6 +7,8 @@
 // Remote strings (branch and folder names) are escaped so they never go through the icon syntax.
 // Upload/Get (M4 §12.5, desktop app only): "$(cloud) ↑2 ↓3" from the sync model (sync.js, loaded
 // through loadSyncLib so the PWA never imports it); hidden without the feature or the sync key.
+// A source with its own `remote` item (the server copy, source-server.js: {text, tooltip, menu()})
+// fills the remote item and its menu; its event 'remote.changed' says when to read them again.
 
 import { ensureCss, useShell, languageName, registerCommand, once, appOn, loadSyncLib } from './c-common.js';
 import { gitModel } from './scm.js';
@@ -33,6 +35,7 @@ function registerImpl(wb) {
   /** A VS Code window (source-vscode.js), not the PC's own file services. */
   const vsc = () => typeof wb.can !== 'function' || wb.can('vscode');
   const machine = () => {
+    try { if (wb.source && typeof wb.source.hostName === 'function' && wb.source.hostName()) return String(wb.source.hostName()); } catch { /* ignore */ }
     try { if (wb.app && typeof wb.app.machineName === 'function') return wb.app.machineName() || 'the PC'; } catch { /* ignore */ }
     return (conn.info && conn.info.hostname) || 'the PC';
   };
@@ -79,7 +82,21 @@ function registerImpl(wb) {
 
   /* ---------------------------------------------------------- updates */
 
+  /** The source's own remote item (the server copy: source-server.js), or null. */
+  function sourceRemote() {
+    const r = wb.source && wb.source.remote;
+    return r && typeof r === 'object' ? r : null;
+  }
+
   function renderRemote() {
+    const own = sourceRemote();
+    if (own) {
+      let text = '';
+      let tooltip = '';
+      try { text = String(own.text || ''); tooltip = String(own.tooltip || ''); } catch { /* keep empty */ }
+      items.remote.set({ text: text || '$(remote) TermPocket', tooltip: tooltip || 'TermPocket' });
+      return;
+    }
     const online = conn.online;
     const host = (conn.info && conn.info.hostname) || 'the PC';
     let win = '';
@@ -205,6 +222,16 @@ function registerImpl(wb) {
   }
 
   function remoteMenu() {
+    const own = sourceRemote();
+    if (own && typeof own.menu === 'function') {
+      let list = [];
+      try { list = own.menu() || []; } catch { list = []; }
+      const opts = [...list.filter((x) => x && typeof x.run === 'function'), { label: 'Show All Commands', description: 'Ctrl+Shift+P', run: () => wb.quickInput('>') }];
+      Promise.resolve(wb.quickInput({ items: opts, placeholder: 'Server copy' })).then((it) => {
+        if (it && typeof it.run === 'function') it.run();
+      }).catch(() => {});
+      return;
+    }
     const host = (conn.info && conn.info.hostname) || 'the PC';
     const opts = [
       { label: conn.online ? `Reconnect to ${host}` : 'Reconnect Now', description: conn.online ? 'TermPocket' : 'the connection is down', run: () => conn.reconnectNow() },
@@ -222,6 +249,8 @@ function registerImpl(wb) {
   try { if (wb.app.vs) appOn(wb, wb.app.vs, 'windows', renderRemote); } catch { /* ignore */ }
   try { wb.onWindowChange(() => { renderRemote(); renderGit(); renderEditor(); }); } catch { /* ignore */ }
   try { if (typeof wb.onWorkspaceChange === 'function') wb.onWorkspaceChange(() => renderRemote()); } catch { /* ignore */ }
+  // A source with its own remote item (the server copy) says when it changed.
+  try { if (sourceRemote()) wb.onVsc('remote.changed', () => renderRemote()); } catch { /* ignore */ }
   const ed = wb.editors || {};
   try { if (typeof ed.onActiveChange === 'function') ed.onActiveChange((a) => { renderEditor(a && typeof a === 'object' ? a : undefined); renderGit(); }); } catch { /* ignore */ }
   try { if (typeof ed.onCursorChange === 'function') ed.onCursorChange(() => renderEditor()); } catch { /* ignore */ }

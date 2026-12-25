@@ -28,6 +28,12 @@
 // path); when the page's computer is offline the Code tab offers the copy of that folder on another
 // saved computer that is online, or opens it by itself after 30 s, and on boot after such a switch it
 // opens the folder there ("always-on" section near the end).
+//
+// The server copy (always-on step 3, only when app.js offers app.srvCopy and this browser is set
+// up): when every saved computer is offline, "[Open the server copy]" builds the workbench on the
+// copy of the projects kept encrypted on the server (wb/source-server.js, wbKind 'server', session
+// key termpocket.srv). Never automatic, except that a reload of a tab that was on it reopens it while
+// the computers are still off. A computer that is on again is offered, never followed by itself.
 
 import {
   h, btn, iconBtn, toast, toastError, actionSheet, sheet, promptDialog, confirmDialog, setChildren,
@@ -53,6 +59,8 @@ import {
   BOOT_NOTE_MS, TYPING_GUARD_MS, webFolderKey, webLinksKey, WEB_MOVE_KEY, SWITCH_KEY, WEB_FROM_KEY, WEB_OPEN_KEY,
   WEB_MOVED_KEY, slimLinks, findCopy, readSwitch, bootTargets, offlineAction, backOffer, backText, offerText,
   onCopyText, backOnText, notFoundText, openOnText, ASK_FIRST_TEXT, moveOnText, updatedAgo,
+  mapPath, SRV_KEY, SRV_OFFER_KEY, SRV_FLAG_KEY, SRV_OPEN_TEXT, SRV_PICK_TEXT, SRV_EMPTY_TEXT, SRV_PHONE_TEXT,
+  srvOfferText, srvSetupNote, srvPickDetail, srvBackText, srvLeftText,
 } from './wb/alwayson.js';
 
 const PANEL_VIEWS = ['tabs', 'problems', 'commands'];
@@ -241,8 +249,11 @@ export function createCodeTab(panel, app) {
     }
   }
 
-  let wbKind = null; // the source the workbench was built with: 'workspace' | 'vscode'
+  let wbKind = null; // the source the workbench was built with: 'workspace' | 'vscode' | 'server'
   let wbWs = null;   // its folder (workspace source), or null
+  // The server copy (step 3): {group, tag} while the Code tab is on it (sessionStorage termpocket.srv).
+  let srv = srvRead();
+  let srvFromBoot = !!srv; // came with the tab (a reload): reopened only while the computers are off
   let wbPrefMoved = false; // the stored folder changed while the workbench was being built
   const wantWorkspaceSource = () => hasFolders() && codeMode() !== 'vscode';
 
@@ -690,6 +701,7 @@ export function createCodeTab(panel, app) {
    */
   function recheckWb() {
     if (!wb || !visible) return false;
+    if (srv) return false; // the server copy: only the user leaves it
     if (wantWorkspaceSource()) {
       if (wbKind === 'workspace' && validWs(lsGet(wsPrefKey())) === wbWs) return false;
     } else if (wbKind === 'vscode' || codeMode() !== 'vscode') {
@@ -706,6 +718,11 @@ export function createCodeTab(panel, app) {
       const loading = (async () => {
         if (!(await monacoInstalled())) throw new Error('web/vendor/monaco is missing (run npm install in agent/)');
         const [mod, vscodeMod] = await Promise.all([import('./wb/shell.js'), import('./wb/source-vscode.js')]);
+        if (srv) {
+          // The server copy (step 3); when it cannot be opened, the usual source below.
+          const sw = await srvBuild(mod, loading);
+          if (sw || wbLoading !== loading) return sw || wb;
+        }
         if (!hasFolders()) {
           // The PC's file services may still announce themselves: never the VS Code source first.
           if (!wbHost.firstChild) setChildren(wbHost, spinner('Connecting to the PC…'));
@@ -722,6 +739,7 @@ export function createCodeTab(panel, app) {
         wbKind = src.kind;
         wbWs = src.ws;
         registerFolderCommands(wb);
+        srvRegisterCommands(wb);
         // The file services were announced (ready / features.changed found no workbench to rebuild
         // then), or the mirror moved the stored folder, while this was loading: check again now.
         if ((wbKind === 'vscode' && wantWorkspaceSource()) || wbPrefMoved) {
@@ -837,6 +855,7 @@ export function createCodeTab(panel, app) {
     clearTimeout(wbFollowTimer);
     const t = wbFollow;
     if (t === undefined) return false;
+    if (srv) return false; // on the server copy: the folder is followed after leaving it
     if (!mirrorOn()) { wbFollow = undefined; return false; }
     if (!wb || wbKind !== 'workspace') {
       // Not built yet (or being built), or on the VS Code source for a moment (the mode changed and
@@ -2110,6 +2129,7 @@ export function createCodeTab(panel, app) {
 
   /** Unsaved edits, an open phone editor or a workbench dialog: never moved by itself. */
   function aoBusy() {
+    if (srv) return true; // on the server copy: only the user leaves it
     if (phoneEditor && !phoneEditor.closed) return true;
     if (dirtyCount(wb) > 0 || wbHost.querySelector('.wb-dialog, .wb-qi')) return true;
     try { return anyEditorDirty(); } catch { return false; }
@@ -2135,6 +2155,7 @@ export function createCodeTab(panel, app) {
     if (!aoMachines()) { aoShow(null); return; }
     const cur = aoCurrent();
     const now = Date.now();
+    if (srv) { srvUpdate(now); return; } // on the server copy: the computer that is on again
     const offline = aoOffline(cur);
     const offer = offline ? aoFindOffer(cur) : null;
     const guard = ssJson(WEB_MOVED_KEY);
@@ -2165,7 +2186,8 @@ export function createCodeTab(panel, app) {
       wait = Math.min(wait, aoNote.until - now);
     } else {
       aoNote = null;
-      aoShow(null);
+      // Every computer is off (step 3): the server copy, or how to get it.
+      aoShow(!offer ? srvOfferBar(cur, offline) : null);
     }
     if (act.move) aoOpenCopy(offer, true);
     if (offline || from) wait = Math.min(wait, 15000); // health, the copy's age
@@ -2218,6 +2240,7 @@ export function createCodeTab(panel, app) {
     const b = aoBar;
     if (!b) return;
     if (b.key.startsWith('back:')) ssDel(WEB_FROM_KEY);
+    if (b.key.startsWith('srv:')) ssSet(`${SRV_KEY}.seen.${b.key}`, '1'); // the step 3 notes: once a session
     if (aoNote && b.key === aoNote.key) aoNote = null;
     aoUpdate();
   }
@@ -2339,6 +2362,12 @@ export function createCodeTab(panel, app) {
       opened = true;
       break;
     }
+    if (note && note.srv) {
+      // Back from the server copy (step 3): where its changes are.
+      if (!opened && targets.length) aoSay(notFoundText(here), { tone: 'warn' });
+      else srvAfterLeave(note.srv, here);
+      return;
+    }
     if (rec.reason === 'back') {
       if (opened || !targets.length) aoSay(backOnText(here));
       else aoSay(notFoundText(here), { tone: 'warn' });
@@ -2361,6 +2390,323 @@ export function createCodeTab(panel, app) {
     if (hasFocus()) await withTimeout(refreshFocus(), 4000).catch(() => null);
     if (wbActive()) await chooseWbFolder(ws);
     else selectWindow(`ws:${ws}`);
+  }
+
+  /* ------------------------------------------- always-on: the server copy (step 3) */
+  // Only with app.srvCopy (app.js) and this browser set up (localStorage termpocket.vault, written by
+  // the Server copy panel). The copy (wb/srvcopy.js) is the one of app.js; the workbench is built on
+  // wb/source-server.js; the computers' saved terminals are the panel of wb/srvterm.js.
+  let srvCopyNow = null;    // the copy the workbench uses
+  let srvOpened = null;     // copy.open(): {group, tag, entry, tree}
+  let srvCarry = null;      // unsaved editors carried in: {from, items:[{path, content, baseHash}]}
+  let srvEntering = false;
+  let srvLeaving = false;
+  let srvOffs = [];
+  let srvTerm = null;
+  let srvCheck = { ok: false, at: 0, busy: null };
+  let srvRekeyAt = 0;       // the "new sync key" note: at most every 10 min
+  let srvRevokedAt = 0;     // "no longer accepts this browser": the same
+  const srvErr = (err) => (err && err.message ? err.message : String(err));
+
+  /** The session's record of the server copy ({group, tag}), or null. */
+  function srvRead() {
+    try {
+      const o = JSON.parse(sessionStorage.getItem(SRV_KEY) || 'null');
+      return o && typeof o === 'object' && typeof o.group === 'string' && o.group ? { group: o.group, tag: typeof o.tag === 'string' ? o.tag : null } : null;
+    } catch { return null; }
+  }
+  /** This browser is set up for the server copy, and this app.js has it. */
+  const srvSetUp = () => typeof app.srvCopy === 'function' && lsGet(SRV_FLAG_KEY) === '1';
+  async function srvGetCopy() {
+    if (!srvSetUp()) return null;
+    try { return (await app.srvCopy()) || null; } catch (err) { console.warn('[termpocket] server copy', srvErr(err)); return null; }
+  }
+  function srvSetMode(on) {
+    app.srvMode = !!on;
+    try { if (typeof app.renderStatus === 'function') app.renderStatus(); } catch { /* ignore */ }
+  }
+  /** Out of server mode (the record is dropped; the workbench is rebuilt by the caller). */
+  function srvDrop() {
+    srv = null;
+    srvFromBoot = false;
+    ssDel(SRV_KEY);
+    srvSetMode(false);
+  }
+  function srvUnwire() {
+    for (const off of srvOffs.splice(0)) { try { off(); } catch { /* ignore */ } }
+    if (srvTerm) { try { srvTerm.dispose(); } catch { /* ignore */ } srvTerm = null; }
+  }
+
+  /** The server copy can be offered: set up, the relay has it (web:1), at least one project (GET /vault at most every 5 min). */
+  function srvCheckSoon() {
+    if (srvCheck.busy || Date.now() - srvCheck.at < 5 * 60 * 1000) return;
+    // Never a vault read for a page nobody looks at (aoUpdate runs every 15 s while offline).
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    srvCheck.busy = (async () => {
+      let ok = false;
+      try {
+        const copy = await srvGetCopy();
+        if (copy) {
+          await copy.refresh();
+          ok = copy.web !== false && copy.projects().length > 0;
+        }
+      } catch { ok = false; }
+      srvCheck = { ok, at: Date.now(), busy: null };
+      if (ok) aoUpdate();
+    })();
+  }
+
+  /** The bar when every saved computer is off (the page's one as aoOffline sees it): the offer, else how to get it. */
+  function srvOfferBar(cur, offline) {
+    if (typeof app.srvCopy !== 'function' || !offline || conn.online) return null;
+    const list = aoList();
+    if (!list.length || list.some((e) => e.online === true)) return null;
+    const seen = (key) => ssGet(`${SRV_KEY}.seen.${key}`) === '1';
+    if (!srvSetUp()) {
+      if (lsGet(SRV_OFFER_KEY) !== '1' || seen('srv:setup')) return null;
+      return { key: 'srv:setup', icon: 'info', text: srvSetupNote(), dismiss: true };
+    }
+    srvCheckSoon();
+    if (!srvCheck.ok) return null;
+    if (!wbActive()) return seen('srv:phone') ? null : { key: 'srv:phone', icon: 'info', text: SRV_PHONE_TEXT, dismiss: true };
+    const names = list.map((e) => aoName(e.id) || (typeof e.name === 'string' ? e.name : '')).filter(Boolean);
+    return { key: 'srv:offer', icon: 'wifiOff', tone: 'warn', text: srvOfferText(names), action: { label: SRV_OPEN_TEXT, run: () => srvEnter() } };
+  }
+
+  /** On the server copy: a saved computer that is on again (the project's own first), from app.machines only. */
+  function srvBackTarget() {
+    const online = aoList().filter((e) => e.online === true);
+    if (!online.length) return null;
+    const members = srvOpened ? srvOpened.group.members.map((m) => m.machine.id) : [];
+    const owner = srvOpened && srvOpened.entry ? srvOpened.entry.machine.id : null;
+    return online.find((e) => e.id === owner) || online.find((e) => members.includes(e.id)) || online[0];
+  }
+  const srvPending = () => {
+    try { return srvCopyNow && srv && srv.tag ? srvCopyNow.edits.pending(srv.tag) : 0; } catch { return 0; }
+  };
+
+  /** aoUpdate on the server copy: the phone text, a computer that is on again, a passing note. */
+  function srvUpdate(now) {
+    let wait = 15000;
+    const back = srvBackTarget();
+    if (!wbActive()) {
+      aoShow({ key: 'srv:phone', icon: 'info', text: SRV_PHONE_TEXT });
+    } else if (back) {
+      const name = aoName(back.id) || (typeof back.name === 'string' && back.name) || 'Your computer';
+      const n = srvPending();
+      aoShow({ key: `srv:back:${back.id}:${n}`, icon: 'info', text: srvBackText(name, n), action: { label: openOnText(name), run: () => srvLeave({ to: back.id }) } });
+    } else if (aoNote && aoNote.until > now) {
+      aoShow(aoNote);
+      wait = Math.min(wait, aoNote.until - now);
+    } else {
+      aoNote = null;
+      aoShow(null);
+    }
+    aoTimer = setTimeout(aoUpdate, Math.max(250, wait + 50));
+  }
+
+  /** The unsaved editors of workbench `w` (carried into the server copy as this browser's backups). */
+  function srvDirtyTexts(w) {
+    try {
+      if (!w || !w.editors || typeof w.editors.dirtyTexts !== 'function') return null;
+      const items = w.editors.dirtyTexts();
+      const f = w.workspace && Array.isArray(w.workspace.folders) && w.workspace.folders[0];
+      return items && items.length ? { from: f && typeof f.path === 'string' ? f.path : '', items } : null;
+    } catch { return null; }
+  }
+  async function srvCarryInto(copy, opened) {
+    const c = srvCarry;
+    srvCarry = null;
+    if (!c || !c.from) return;
+    const top = opened.tree && opened.tree.top;
+    const wk = `srv:${opened.group.id}`;
+    for (const it of c.items) {
+      const path = top ? mapPath(it.path, c.from, top) : null;
+      if (!path) continue;
+      try {
+        await copy.buffers.put(wk, { path, baseHash: typeof it.baseHash === 'string' ? it.baseHash : null, content: String(it.content), origin: originId(), savedAt: Date.now() });
+      } catch (err) { console.warn('[termpocket] server copy: unsaved editor', srvErr(err)); }
+    }
+  }
+
+  /** Choose a project of the copy (newest first). → a group or null. */
+  async function srvPickGroup(groups) {
+    const w = wb;
+    if (!w || typeof w.quickPick !== 'function') return groups[0] || null;
+    const items = groups.map((g) => {
+      const m = g.members[0];
+      const pend = Number(g.pending) || 0;
+      return {
+        label: g.name,
+        description: [srv && srv.group === g.id ? 'current' : '', pend ? `${pend} change${pend === 1 ? '' : 's'} not applied yet` : ''].filter(Boolean).join(' · '),
+        detail: srvPickDetail(g.changed, m && m.machine ? m.machine.name : ''),
+        icon: 'cloud',
+        value: g.id,
+      };
+    });
+    const it = await w.quickPick(items, { placeholder: SRV_PICK_TEXT, matchOnDescription: true });
+    return it ? groups.find((g) => g.id === it.value) || null : null;
+  }
+
+  /** [Open the server copy] and "Open the Server Copy of a Project…": choose a project, then build on it. */
+  async function srvEnter() {
+    if (srvEntering || srvLeaving) return;
+    srvEntering = true;
+    try {
+      const copy = await srvGetCopy();
+      if (!copy) { wbNotify(srvSetupNote()); return; }
+      if (!wbActive()) { wbNotify(SRV_PHONE_TEXT); return; }
+      try { await copy.refresh(); } catch (err) { wbNotify(`Could not read the server copy: ${srvErr(err)}`, 'error'); return; }
+      const groups = copy.projects();
+      if (!groups.length) { wbNotify(SRV_EMPTY_TEXT); return; }
+      const g = groups.length === 1 && !srv ? groups[0] : await srvPickGroup(groups);
+      if (!g || (srv && wbKind === 'server' && srv.group === g.id)) return;
+      if (srv && srvCopyNow && srv.tag) { try { await srvCopyNow.edits.flush(srv.tag, { timeoutMs: 5000 }); } catch { /* sent later */ } }
+      srvCarry = wb && wbKind !== 'server' ? srvDirtyTexts(wb) : null;
+      srv = { group: g.id, tag: null };
+      srvFromBoot = false;
+      ssSet(SRV_KEY, srv);
+      srvSetMode(true);
+      srvUnwire();
+      await rebuildWb();
+    } finally {
+      srvEntering = false;
+    }
+  }
+
+  /** The workbench on the server copy (ensureWb). → the workbench, or null (then the usual source). */
+  async function srvBuild(mod, loading) {
+    const want = srv;
+    if (srvFromBoot) {
+      // A reload of a tab that was on the server copy: only while the computers are still off.
+      srvFromBoot = false;
+      const t0 = Date.now();
+      while (!conn.online && Date.now() - t0 < 4000) await new Promise((resolve) => { setTimeout(resolve, 250); });
+      if (conn.online || !srvSetUp()) { srvDrop(); return null; }
+    }
+    if (!wbHost.firstChild) setChildren(wbHost, spinner('Opening the server copy…'));
+    try {
+      const copy = await srvGetCopy();
+      if (!copy) throw new Error('this browser is not set up for it');
+      const opened = await copy.open(want.group, { tag: want.tag || null });
+      if (wbLoading !== loading || srv !== want) return null;
+      const { createServerSource } = await import('./wb/source-server.js');
+      if (wbLoading !== loading || srv !== want) return null;
+      await srvCarryInto(copy, opened);
+      const source = createServerSource({ copy, group: opened, onPick: () => srvEnter(), onLeave: () => srvLeave() });
+      const w = mod.createWorkbench(wbHost, app, { source });
+      wb = w;
+      wbKind = 'server';
+      wbWs = null;
+      srvCopyNow = copy;
+      srvOpened = opened;
+      srv = { group: opened.group.id, tag: opened.tag };
+      ssSet(SRV_KEY, srv);
+      srvSetMode(true);
+      srvWire(w, copy);
+      srvRegisterCommands(w);
+      return w;
+    } catch (err) {
+      srvCarry = null;
+      srvDrop();
+      const rotated = !!(err && err.data && err.data.cause === 'E_SYNC_KEY');
+      setTimeout(() => { if (rotated) srvRekeyNote(wb); else wbNotify(`Could not open the server copy: ${srvErr(err)}`, 'error'); }, 0);
+      return null;
+    }
+  }
+
+  function srvWire(w, copy) {
+    srvUnwire();
+    import('./wb/srvterm.js').then((m) => {
+      if (wb === w && wbKind === 'server') srvTerm = m.registerSrvTerminals(w, { copy });
+    }).catch((err) => console.warn('[termpocket] server copy terminals', srvErr(err)));
+    srvOffs.push(copy.on('edits', () => aoUpdate()));
+    srvOffs.push(copy.on('auth', (p) => {
+      const s = p && p.state;
+      if (s === 'rotated') srvRekeyNote(w);
+      else if (s === 'revoked' && Date.now() - srvRevokedAt > 10 * 60 * 1000) {
+        srvRevokedAt = Date.now();
+        wbNotify('Your server no longer accepts this browser. Set it up again while your PC or Mac is on.', 'warning');
+      }
+    }));
+  }
+  /** The computers use a new sync key: the Server copy panel (app.js, vaultkey-ui.js) takes the new code. */
+  function srvRekeyNote(w) {
+    if (Date.now() - srvRekeyAt < 10 * 60 * 1000) return;
+    srvRekeyAt = Date.now();
+    const text = 'Your computers use a new sync key now. Type the new sync code in this browser.';
+    const open = typeof app.openServerCopy === 'function' ? () => app.openServerCopy('rekey') : null;
+    try {
+      if (w && open) { w.notify(text, { severity: 'warning', actions: [{ label: 'Type the Sync Code', run: open }] }); return; }
+    } catch { /* below */ }
+    wbNotify(text, 'warning');
+  }
+
+  function srvRegisterCommands(w) {
+    if (!w || !w.commands || !srvSetUp()) return;
+    const reg = (id, title, fn) => { try { w.commands.register(id, title, fn, { category: 'Server Copy' }); } catch (err) { console.warn('[termpocket] command', id, err); } };
+    reg('termpocket.srv.open', 'Open the Server Copy of a Project…', () => srvEnter());
+    if (wbKind === 'server') reg('termpocket.srv.leave', 'Leave the Server Copy', () => srvLeave());
+  }
+
+  /**
+   * Leave the server copy: its edits are sent (at most 5 s), unsaved editors are asked about, then the
+   * page goes to computer `to` (a computer that is on again; app.machines.switchTo) or the workbench is
+   * built again here.
+   */
+  async function srvLeave({ to = null } = {}) {
+    if (!srv || srvLeaving) return;
+    srvLeaving = true;
+    try {
+      const copy = srvCopyNow;
+      const tag = srv.tag;
+      const w = wb;
+      if (copy && tag) { try { await copy.edits.flush(tag, { timeoutMs: 5000 }); } catch { /* sent later */ } }
+      const dirty = dirtyCount(w);
+      if (dirty && !(await confirmDialog({
+        title: 'Leave the server copy?',
+        message: `${dirty} file${dirty === 1 ? ' has' : 's have'} unsaved changes. They stay in this browser: open the server copy again to save them.`,
+        confirmText: 'Leave', iconName: 'alert',
+      }))) return;
+      const target = to || (srvBackTarget() || {}).id || null;
+      const member = srvOpened && target ? srvOpened.group.members.find((m) => m.machine.id === target) : null;
+      if (target && target !== aoCurrent()) {
+        // The page goes there (it reloads): this tab must not come back to the server copy. If the
+        // switch does not happen, the workbench stays on the server copy.
+        const path = member && member.top ? member.top : null;
+        ssDel(SRV_KEY);
+        await aoSwitch(target, { reason: 'offline', path }, { path, ws: member ? validWs(member.ws) : null, auto: false, srv: tag });
+        return;
+      }
+      srvUnwire();
+      srvDrop();
+      srvOpened = null;
+      if (member && validWs(member.ws) && machineId() === target) lsSet(wsPrefKey(), member.ws);
+      await rebuildWb();
+      if (tag) srvAfterLeave(tag, aoName(target || aoCurrent()) || app.machineName());
+    } finally {
+      srvLeaving = false;
+    }
+  }
+
+  /** After leaving (here, or on the computer the page went to): where the edits of tree `tag` are. */
+  async function srvAfterLeave(tag, name) {
+    const copy = srvCopyNow || (await srvGetCopy());
+    if (!copy || typeof tag !== 'string') { aoSay(backOnText(name)); return; }
+    let list = [];
+    try { list = await copy.edits.list(tag); } catch { list = []; }
+    const edits = list.filter((r) => r && r.op !== 'dir');
+    const pending = () => { try { return copy.edits.pending(tag); } catch { return 0; } };
+    if (!edits.length) { aoSay(backOnText(name)); return; }
+    if (!pending()) { aoSay(srvLeftText(name)); return; }
+    aoSay(srvBackText(name, pending()));
+    let off = null;
+    off = copy.on('edits', (p) => {
+      if (!p || p.tag !== tag || pending()) return;
+      if (off) off();
+      aoSay(srvLeftText(name));
+    });
+    copy.refresh().catch(() => {});
   }
 
   conn.on('status', () => aoUpdate());

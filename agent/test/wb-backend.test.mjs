@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createWorkspaceSource, terminalOfSession, callTimeout } from '../../web/js/wb/backend.js';
-import { resolveSource, CAPS } from '../../web/js/wb/source.js';
+import { resolveSource, CAPS, gitReadOnly } from '../../web/js/wb/source.js';
 import { cloneUrlProblem, parentFolder, joinFolder, pickRemoteFolder, cloneRepository, repoName } from '../../web/js/wb/folders.js';
 
 const WS = '3f9a0c1d2e4b5a69';
@@ -619,4 +619,15 @@ test('wb-backend: without a usable switcher nothing changes (no CAPS.WINDOWS, no
     assert.equal(source.switchWindow, undefined);
     assert.deepEqual(source.title(), { windows: false, center: 'proj — DESKTOP-PC' });
   }
+});
+
+test('wb-backend: Git is read only only on a source that says so (the server copy, step 3)', () => {
+  assert.equal(CAPS.GIT_READONLY, 'gitReadOnly');
+  const { source } = folderSource({});
+  assert.equal(source.can(CAPS.GIT_READONLY), false, 'a folder of the PC: Git acts');
+  assert.equal(gitReadOnly({ can: source.can }), false);
+  assert.equal(gitReadOnly(null), false);
+  assert.equal(gitReadOnly({ can: () => { throw new Error('no'); } }), false);
+  const ro = resolveSource({ kind: 'server', caps: [CAPS.FS, CAPS.GIT, CAPS.GIT_READONLY] }, fakeHost(fakeConn()));
+  assert.equal(gitReadOnly({ can: ro.can }), true);
 });
