@@ -136,7 +136,7 @@ The relay reads its settings from the environment or from a `.env` file next to 
 | `VAULT_QUOTA_MB` | no | `256` | Relay 1.3: the part of `SYNC_QUOTA_MB` the [vault](#the-vault-relay-13) may keep (1–65536; never more than `SYNC_QUOTA_MB`, a larger value is logged as a `WARN` and cut). When it is full, vault changes that keep more are refused (`507`); uploads are not affected. |
 | `WEB_DEVICE_MB` | no | `32` | Relay 1.4: what one [browser](#browsers-and-the-server-copy-relay-14) may keep in the vault, its records, their older versions and the pieces they list (1–65536). More is refused (`507` with `"web":true`). |
 | `WEB_UPLOAD_MB` | no | `128` | Relay 1.4: new encrypted pieces one browser may store in one day (UTC; 1–65536). More is refused (`429` with `"web":true`) until the next day. The count starts again when the relay restarts. |
-| `SYNC_MAX_BROWSERS` | no | `8` | Relay 1.4: how many browsers may use the server copy (0–256; they count in `SYNC_MAX_DEVICES` too). `0` turns the server copy off on this relay. |
+| `SYNC_MAX_BROWSERS` | no | `8` | Relay 1.4: how many browsers may use the server copy (0–256; they count in `SYNC_MAX_DEVICES` too). With `0` no new browser can be set up; browsers set up already keep working until a computer removes them. |
 
 A `SYNC_*`, `VAULT_QUOTA_MB` or `WEB_*` value that is out of range is logged as a `WARN` and replaced by its default.
 

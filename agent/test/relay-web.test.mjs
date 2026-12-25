@@ -455,7 +455,10 @@ test('3 browser refs: new or its own; not another device\'s; a computer\'s PUT t
   assert.deepEqual([uw.refs, uw.bytes], [64, onDisk]);
   assert.equal((await vput(relay, w, own[1][0], own[1][1])).status, 200, 'its refs still change');
   assert.equal((await vdel(relay, w, own[2][0], own[2][1])).status, 200);
-  assert.equal((await vput(relay, w, randTag(), 0)).status, 200, 'room again');
+  // Room for one again: of parallel writes of new refs exactly one gets it (a browser's writes run one at a time).
+  const burst = await Promise.all([1, 2, 3, 4].map(() => vput(relay, w, randTag(), 0)));
+  assert.deepEqual(burst.map((r) => r.status).sort(), [200, 409, 409, 409], JSON.stringify(burst.map((r) => r.json)));
+  assert.ok(burst.filter((r) => r.status === 409).every((r) => r.json.code === 'E_TOOMANY' && r.json.web === true));
   assert.equal((await vput(relay, v, randTag(), 0)).status, 200, 'the limit is per browser');
 });
 

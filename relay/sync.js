@@ -348,6 +348,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   const writeLock = makeMutex();   // meta.json / devices.json, one at a time
   const objLocks = new Map();      // id → tail promise (finalising one object at a time)
   const refLocks = new Map();      // vault tag → tail promise (one change or read of a ref at a time)
+  const webWriteLock = makeMutex(); // relay 1.4: the browsers' ref writes, one at a time (see putRef)
 
   const syncFailLimiter = makeLimiter({ windowMs: 600_000, max: 10 });
   const deviceLimiter = makeLimiter({ windowMs: 60_000, max: 600 });
@@ -1822,7 +1823,9 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     const dev = auth.dev;
     const web = isBrowser(dev);
     if (web && pins.length) throw badRequest('pins (a browser lists no pin sets)');
-    const ver = await vaultOp(() => withRefLock(tag, async () => {
+    // Relay 1.4: the browsers' ref writes run one at a time, so that parallel requests cannot pass the limits
+    // below together (64 refs, WEB_DEVICE_MB, 85% of the vault): each check sees the writes before it.
+    const write = () => vaultOp(() => withRefLock(tag, async () => {
       const head = refs.get(tag) ?? null;
       // Relay 1.4: a browser writes a new ref or one it owns, never another device's.
       if (web && head && head.own !== dev.id) throw browserRefused('change a ref another device made');
@@ -1901,6 +1904,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       scheduleVaultPush(tag, ver, dev);
       return ver;
     }));
+    const ver = await (web ? webWriteLock(write) : write());
     reply(req, res, 200, { ok: true, ver });
   }
 
