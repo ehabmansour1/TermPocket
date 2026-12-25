@@ -103,6 +103,8 @@ fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
         "sync.links" => crate::syncauto::links(core, p, caller),
         "sync.auto" => crate::syncauto::auto_now(core, p, caller),
         "sync.hold" => crate::syncauto::hold(core, p, caller),
+        "sync.mirror.get" => crate::syncmirror::get(core, p, caller),
+        "sync.mirror.set" => crate::syncmirror::set(core, p, caller),
         _ if m.starts_with("pty.") => crate::ptyrpc::call(core, m, p, caller),
         _ => Err(SvcError::new("E_NOMETHOD", format!("unknown method: {m}"))),
     }

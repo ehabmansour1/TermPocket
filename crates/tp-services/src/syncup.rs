@@ -1114,6 +1114,73 @@ pub(crate) fn retract(
     Ok((mine, others))
 }
 
+// ---- unsaved buffers (auto-sync) -------------------------------------------------------------
+
+/// One unsaved editor buffer of a linked repository: its top-relative path, its content and that
+/// content's oid, the version it was edited from (oid, size) and the editor's origin.
+pub(crate) struct BufferUp {
+    pub rel: String,
+    pub bytes: Vec<u8>,
+    pub oid: String,
+    pub base: Option<(String, u64)>,
+    pub origin: String,
+}
+
+/// Uploads one `buffers` record with the repository's unsaved buffers (an empty list clears the
+/// peer's). Returns how many buffers it carries (the newest first when they do not all fit).
+pub(crate) fn upload_buffers(
+    core: &Core,
+    key: &SyncKey,
+    repo: &RepoRef,
+    limits: &Limits,
+    list: Vec<BufferUp>,
+) -> Result<usize, SvcError> {
+    let chunk = limits.obj.saturating_sub(1024).max(1);
+    let mut blobs: Vec<Blob> = Vec::new();
+    let mut body = body_base(core, repo, "buffers")?;
+    for b in list {
+        let size = b.bytes.len() as u64;
+        let plan = syncfmt::plan_blob(key, &b.oid, size, chunk);
+        let base = b.base.map(|(oid, size)| BaseRef {
+            oid,
+            size,
+            objs: None,
+        });
+        body.files.push(FileEntry {
+            path: b.rel.clone(),
+            op: "put".to_string(),
+            orig: None,
+            mode: Some("100644".to_string()),
+            oid: Some(b.oid.clone()),
+            size: Some(size),
+            chunk: Some(chunk),
+            objs: Some(plan.ids.clone()),
+            base,
+        });
+        if syncfmt::valid_origin(&b.origin) {
+            body.origins.insert(b.rel, b.origin);
+        }
+        if !blobs.iter().any(|x| x.plan.o == b.oid) {
+            let src = Src::Bytes(b.bytes);
+            blobs.push(Blob { plan, src });
+        }
+    }
+    let dev = syncnet::net_state(core).dev;
+    let fitted = syncfmt::fit_buffers(key, &dev, &repo.tags, body);
+    let body = fitted.map_err(internal)?;
+    let oids = body.files.iter().filter_map(|f| f.oid.as_deref());
+    let kept: HashSet<&str> = oids.collect();
+    blobs.retain(|b| kept.contains(b.plan.o.as_str()));
+    send_objects(core, key, repo, &blobs, limits)?;
+    let count = body.files.len();
+    let plan = PostPlan {
+        first: Some(body),
+        packed: None,
+    };
+    post_records(core, key, repo, &plan, &blobs, limits)?;
+    Ok(count)
+}
+
 // ---- live export pack (M4 §7.4 step 3) -------------------------------------------------------
 
 /// The Upload-all candidate set of one repository with base contents (≤ 8 MiB) and, when HEAD

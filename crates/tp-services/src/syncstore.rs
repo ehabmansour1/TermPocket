@@ -41,7 +41,7 @@ const KEY_WAIT: Duration = Duration::from_secs(60);
 const DAY_MS: u64 = 24 * 3600 * 1000;
 /// Streams, known repositories and cached objects older than this are dropped.
 const KEEP_MS: u64 = 30 * DAY_MS;
-const REPOS_MAX: usize = 64;
+const REPOS_MAX: usize = 128;
 const WSS_MAX: usize = 8;
 const CACHE_MAX: u64 = 256 * 1024 * 1024;
 /// `sync.status {refresh:true}` fetches only when the last fetch is older than this.
@@ -88,6 +88,10 @@ pub(crate) struct SyncCore {
     announce: AtomicBool,
     pub(crate) live: Mutex<crate::synclive::LiveState>,
     pub(crate) page_limit: AtomicU64,
+    /// K was loaded for the first time: fetch everything once the relay is reachable (what the
+    /// other computers uploaded while this one was off).
+    cold_fetch: AtomicBool,
+    pub(crate) mirror: Mutex<crate::syncmirror::MirrorState>,
 }
 
 impl SyncCore {
@@ -108,6 +112,8 @@ impl SyncCore {
             announce: AtomicBool::new(false),
             live: Mutex::new(crate::synclive::LiveState::new()),
             page_limit: AtomicU64::new(PAGE_LIMIT),
+            cold_fetch: AtomicBool::new(false),
+            mirror: Mutex::new(crate::syncmirror::MirrorState::default()),
         }
     }
 }
@@ -490,6 +496,7 @@ pub(crate) fn key(core: &Core) -> Result<Arc<SyncKey>, SvcError> {
                 slot.key = Some(Arc::clone(&k));
                 slot.failed = None;
                 core.sync.announce.store(true, Ordering::SeqCst);
+                core.sync.cold_fetch.store(true, Ordering::SeqCst);
             }
             Ok(slot.key.clone().unwrap_or(k))
         }
@@ -635,7 +642,7 @@ fn valid_key16(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(is_lower_hex)
 }
 
-/// Remembers a repository (`repos.json`, ≤ 64 by last use). The file is written when something
+/// Remembers a repository (`repos.json`, ≤ 128 by last use). The file is written when something
 /// changed, or at most every 10 minutes for `lastSeen`.
 pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
     if !valid_key16(repo_key) {
@@ -648,8 +655,7 @@ pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
         entry.root = prev.as_ref().and_then(|p| p.root.clone());
     }
     entry.last_seen = now;
-    let same = prev.as_ref().is_some_and(|p| {
-        let recent = now.saturating_sub(p.last_seen) < 600_000;
+    let unchanged = prev.as_ref().is_some_and(|p| {
         let old = RepoEntry {
             last_seen: 0,
             ..p.clone()
@@ -658,8 +664,12 @@ pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
             last_seen: 0,
             ..entry.clone()
         };
-        recent && old == new
+        old == new
     });
+    let recent = prev
+        .as_ref()
+        .is_some_and(|p| now.saturating_sub(p.last_seen) < 600_000);
+    let same = recent && unchanged;
     let ws = entry.ws.clone();
     let wt = entry.wt.clone();
     s.repos.repos.insert(repo_key.to_string(), entry);
@@ -679,9 +689,23 @@ pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
         return;
     }
     let _ = save_repos(core, &s);
+    drop(s);
+    // The mirror's catalogue changes with the entry, not with its lastSeen (saved every 10
+    // minutes): no catalogue rebuild for every repository in use.
+    if !unchanged {
+        crate::syncmirror::catalog_dirty(core);
+    }
 }
 
-/// At most 64 repositories, the least recently seen go first.
+/// Every known repository, the most recently seen first (the mirror's catalogue).
+pub(crate) fn known_repos(core: &Core) -> Vec<RepoEntry> {
+    let s = store(core);
+    let mut list: Vec<RepoEntry> = s.repos.repos.values().cloned().collect();
+    list.sort_by_key(|e| std::cmp::Reverse(e.last_seen));
+    list
+}
+
+/// At most 128 repositories, the least recently seen go first.
 fn prune_repos(repos: &mut ReposFile) {
     while repos.repos.len() > REPOS_MAX {
         let oldest = repos.repos.iter().min_by_key(|(_, e)| e.last_seen);
@@ -1616,11 +1640,22 @@ fn timer_loop(weak: &Weak<Core>) {
         if announce_wait == 0 && !announce(&core) {
             announce_wait = 60;
         }
+        cold_fetch(&core);
         poll_wait = poll_wait.saturating_sub(1);
         if poll_wait == 0 {
             poll_wait = TIMER_TICKS;
             poll(&core);
         }
+    }
+}
+
+/// The first fetch after K was loaded (a cold start), once the relay is reachable.
+fn cold_fetch(core: &Arc<Core>) {
+    if syncnet::net_state(core).state != "ok" {
+        return;
+    }
+    if core.sync.cold_fetch.swap(false, Ordering::SeqCst) {
+        request_fetch(core, "key");
     }
 }
 
@@ -1722,6 +1757,38 @@ mod tests {
         assert_eq!(key_state(&other)["state"], "locked");
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn the_first_key_load_asks_for_a_fetch() {
+        let (core, base) = test_core("syncstore-cold");
+        let queued = |core: &Arc<Core>| lock(&core.sync.fetch).queued;
+        set_provider(&core, provider(Ok(Some(STORED))));
+        key(&core).unwrap();
+        assert!(core.sync.cold_fetch.load(Ordering::SeqCst));
+        // Not before the relay can be reached.
+        cold_fetch(&core);
+        assert!(core.sync.cold_fetch.load(Ordering::SeqCst));
+        assert_eq!(queued(&core), 0);
+        let net = json!({"op": "sync.net", "state": "ok", "dev": DEV1});
+        syncnet::on_state(&core, &net);
+        for _ in 0..300 {
+            if queued(&core) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let before = queued(&core);
+        assert_eq!(before, 1, "the server state's own fetch");
+        cold_fetch(&core);
+        assert!(!core.sync.cold_fetch.load(Ordering::SeqCst));
+        assert_eq!(queued(&core), before + 1);
+        cold_fetch(&core);
+        assert_eq!(queued(&core), before + 1, "once");
+        // A key that is loaded already asks for nothing.
+        key(&core).unwrap();
+        assert!(!core.sync.cold_fetch.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

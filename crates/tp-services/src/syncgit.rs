@@ -335,6 +335,8 @@ pub(crate) fn remember(core: &Core, repo: &RepoRef, ws: &str) {
         last_seen: 0,
     };
     crate::syncstore::note_repo(core, &repo.repo_key, entry);
+    let (branch, head) = (repo.branch.as_deref(), repo.head.as_deref());
+    crate::syncmirror::note_head(core, &display(&repo.top), branch, head);
 }
 
 // ---- tags (M4 §2.2, RV20) --------------------------------------------------------------------
@@ -432,7 +434,7 @@ fn root_commit(
 
 /// The URL of the current branch's remote, else of `origin` (never logged: it may hold a
 /// credential).
-fn remote_url(top: &Path, branch: Option<&str>) -> Result<Option<String>, SvcError> {
+pub(crate) fn remote_url(top: &Path, branch: Option<&str>) -> Result<Option<String>, SvcError> {
     let pattern = r"^(branch|remote)\..*\.(remote|url)$";
     let args = ["config", "-z", "--get-regexp", pattern];
     let out = sgit(top, &args, None, SHORT)?;
@@ -623,6 +625,8 @@ pub(crate) enum HashMode<'a> {
     StorePath(&'a str),
     /// Exactly these bytes (no filters), stored in the object database.
     Store,
+    /// Exactly these bytes (no filters), not stored (an unsaved buffer's oid).
+    Exact,
 }
 
 /// `hash-object [--path=<rel> | -w --no-filters] --stdin`.
@@ -639,6 +643,7 @@ pub(crate) fn hash_bytes(top: &Path, bytes: &[u8], mode: HashMode) -> Result<Str
             args.extend(["-w", path_arg.as_str()]);
         }
         HashMode::Store => args.extend(["-w", "--no-filters"]),
+        HashMode::Exact => args.push("--no-filters"),
     }
     args.push("--stdin");
     let out = sgit_ok(top, "hash-object", &args, Some(bytes), LONG)?;

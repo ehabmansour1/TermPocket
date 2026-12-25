@@ -1430,7 +1430,9 @@ Get never writes over a local change without the user choosing; every Get is log
 repository on one other computer (`peer`). While linked, the services upload what is saved (3 s after the last
 change, when the working tree is stable for two looks; at most every 20 s while it keeps changing) and Get what the
 peer uploads, but only files that are `clean` or `merge` and not open with unsaved changes; anything else pauses
-the link until the user acts. Links are kept in `<data>/sync/links.json` (at most 32) and work without a window.
+the link until the user acts. Links are kept in `<data>/sync/links.json` (at most 128) and work without a window.
+A link is looked at every 15 s while it is busy and every 5 minutes once it has been quiet for 10 minutes (a change
+in the folder or in an editor brings it back at once); each link's looks are spread over the 15 s by its key.
 
 ```text
 Link: {ws, root, tags, branch, peer:{machineId, name, ws?}, on:true, since,
@@ -1457,6 +1459,64 @@ link waits until both are on the same branch), `offline` / `noserver` (waits for
 5 minutes), `error` (`detail`; e.g. "the folder is gone", or another repository is now in the folder). Both
 computers run the services' auto-sync; each side links its own folder (`peer.machineId` = the other engine's
 machineId). Every Get is logged and can be undone as in Source Control.
+
+When the peer's stream needs commits that are not here (the peer pushed its branch and that HEAD is missing, or the
+original version of a file or the commits' base is missing: `needs-base`), the link runs one quiet `git pull
+--ff-only` of the branch (only `git fetch` while an editor has unsaved changes in the repository; with the saved
+GitHub token), once per version of the peer's stream, and compares again. When the sync key is loaded for the first
+time after the start and the relay is reachable, the services fetch once (a cold start misses no push).
+
+**Unsaved buffers (record kind `buffers`).** While linked, each side also uploads the unsaved buffers its own
+editors hold for files of the repository, as one record of kind `buffers` per stream (it replaces the stream's
+previous one; an empty one clears them): `files:[{path, op:"put", mode, oid, size, chunk, objs, base?:{oid, size}}]`
+(`path` relative to the repository's top; the content as objects, `oid` = `git hash-object --no-filters` of it;
+`base` when the buffer was edited from the file as it is on disk) and `origins:{path: editor origin}`. At most 64
+buffers, 1 MiB each and 8 MiB in all; secrets (`.env`, keys) are never sent. It is uploaded after the files, with
+the same 3 s debounce, and when a buffer changes. The other side restores the newest one as foreign unsaved buffers
+(`buffer.list`: `origin` = the uploader's, `device` = the peer's name), with that file's line endings; it never
+writes a file and never replaces a buffer of one of its own editors; the peer's buffers that are gone are dropped.
+Older services ignore the kind (with a warning).
+
+**Mirror (feature `syncMirror`; "work continues when the PC is off").** Every computer with the sync key keeps a
+catalogue of its repositories on the relay, as a vault ref (relay 1.3, §10.16): the services put it on start, 10 s
+after a change (a repository seen for the first time, a new branch or HEAD) and at least every 7 days. A computer
+that mirrors another one copies the repositories of that computer's catalogue and links each copy with it, so
+either side can go on while the other is off.
+
+```text
+Catalogue (vault ref, label "catalog\n" + machineId):
+  {v:1, machine:{id, name, os}, at, repos:[{name, remote, root, branch, head, ws, top, tags}]}
+  remote without a password, and without a user name except in ssh:// ("" without one);
+  at most 128 repositories, the newest first
+sync.mirror.get {} → {peers:[Peer], error?}       the computers mirrored here (error: the relay
+                                                 keeps no vault, E_RELAY_OLD)
+sync.mirror.set {peer:{machineId, name}, on, parent?} → as sync.mirror.get
+                                                 on: copy and link that computer's repositories
+                                                 into parent (absolute; default ~/TermPocket
+                                                 Projects/<name>, %USERPROFILE% on Windows);
+                                                 off: remove the links the mirror made (the
+                                                 copies stay). Not this computer (E_BADPARAM);
+                                                 at most 8 computers (E_LIMIT)
+Peer: {machineId, name, on, parent, repos:[{name, remote, state, ws?, top?, error?}], error?}
+  state: "waiting" | "cloning" | "copied" | "needs-token" | "error" | "skipped"
+Event sync.mirror.changed {}                     after any change of sync.mirror.get
+```
+
+A pass works on one repository at a time: it uses a copy that is already here (a known repository with one of the
+entry's tags, else the copy it made before), else clones `remote` into `parent/<name>` (`<name> (2)`, … when that
+is taken) with the saved GitHub token and checks out the entry's branch (the remote's default when it has no such
+branch); then it opens the copy's folder and links it with the peer (`peer.ws` = the entry's `ws`). `needs-token`:
+git could not sign in (save a token; the next pass tries again); `skipped`: no remote, a remote that cannot be cloned
+from here, or a copy linked to a third computer (one link per repository); `error`: anything else (`error`).
+Passes run on `sync.mirror.set`, every 10 minutes, and when the relay announces a new catalogue of a mirrored
+computer: the engine passes `{t:"vault", tag, ver, dev}` to the services as `{"op":"sync.vault","tag","ver","dev"}`.
+State: `<data>/sync/mirror.json`.
+
+Vault refs: the tag of a label is `hex(HMAC-SHA256(K_index, label))[..32]` (labels: `"catalog\n" + machineId`,
+`"shelfidx\n" + machineId`, `"shelf\n" + machineId + "\n" + sessionId`); the body is sealed as `"TPV1"`, codec
+(0 raw, 1 deflate), three zero bytes, kid (8), salt (16), then AES-256-GCM with key and nonce from HKDF-SHA256(K,
+salt, "termpocket-sync v1 vault") and AAD = the 32 header bytes + `"tp-vault-v1\n"` + tag; at most 65 536 bytes
+sealed. `E_RELAY_OLD`: the relay has no `/sync/v1/vault` (older than 1.3).
 
 Engine-only methods (this PC): `syncnet.status/ensure/set/forget/devices/remove`; `syncnet.enroll {machineId, name}`
 (this PC or a paired computer) → a relay sync credential for that computer.

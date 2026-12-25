@@ -35,7 +35,8 @@ const EXPIRED_CAP: usize = 100_000;
 /// Branch names tried for commits that cannot go to their own branch.
 const FROM_BRANCHES: u32 = 50;
 const DAMAGED: &str = "an uploaded file was damaged or changed on your server; it was not used";
-const NO_BASE: &str = "the original version is not here: fetch the branch first, or choose";
+pub(crate) const NO_BASE: &str =
+    "the original version is not here: fetch the branch first, or choose";
 
 static EXPIRED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static CHECKS: Mutex<VecDeque<CheckJob>> = Mutex::new(VecDeque::new());

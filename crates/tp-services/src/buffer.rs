@@ -3,6 +3,9 @@
 //!
 //! A client restores a buffer silently only when its `origin` (a random id the client keeps) is
 //! its own; `device` is only a label. Buffers older than 30 days are pruned on load.
+//!
+//! Auto-sync carries the buffers of a linked repository to the peer (`buffers` records): the
+//! peer stores them here with the client `sync:<machineId>` and never over its own editors'.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,6 +28,8 @@ const MAX_COUNT: usize = 200;
 const MAX_TOTAL: u64 = 64 * 1024 * 1024;
 /// Buffers older than 30 days are dropped when the workspace loads.
 const MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// The client of a buffer restored from another computer: `sync:<machineId>`.
+pub(crate) const SYNC_CLIENT: &str = "sync:";
 
 /// The buffers of one workspace, without their content.
 pub struct BufferIndex {
@@ -38,6 +43,8 @@ struct BufMeta {
     device: String,
     origin: String,
     size: u64,
+    /// The client that stored it (`sync:<machineId>`: restored from that computer).
+    client: String,
 }
 
 /// The file key of a path: 16 hex of sha256(path), lowercased first on Windows and macOS.
@@ -112,6 +119,7 @@ fn parse_meta(v: &Value) -> Option<BufMeta> {
         device: str_of(v, "device").to_string(),
         origin: str_of(v, "origin").to_string(),
         size: content.len() as u64,
+        client: str_of(v, "client").to_string(),
     })
 }
 
@@ -192,10 +200,12 @@ pub fn put(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
             device: caller.device.clone(),
             origin,
             size,
+            client: caller.client.clone(),
         };
         index.entries.insert(key, meta);
     }
-    emit_changed(core, &w.ws, caller, &target.display, "put", saved_at);
+    let by = (caller.client.as_str(), caller.device.as_str());
+    emit_changed(core, &w, by, &target.display, "put", saved_at);
     Ok(json!({"path": target.display, "savedAt": saved_at}))
 }
 
@@ -272,7 +282,8 @@ pub fn drop_buffer(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
         existed
     };
     if existed {
-        emit_changed(core, &w.ws, caller, &target.display, "drop", now_ms());
+        let by = (caller.client.as_str(), caller.device.as_str());
+        emit_changed(core, &w, by, &target.display, "drop", now_ms());
     }
     Ok(Value::Bool(true))
 }
@@ -292,16 +303,155 @@ pub(crate) fn has_buffer(w: &Workspace, rel_or_abs: &std::path::Path) -> bool {
     buffer_file(w, &key).is_file()
 }
 
-fn emit_changed(core: &Core, ws: &str, caller: &Caller, path: &str, op: &str, saved_at: u64) {
-    let by = json!({"client": caller.client, "device": caller.device});
+/// `buffer.changed`; a change by an editor here also tells auto-sync (the buffers of a linked
+/// repository go to the peer). `by`: (client, device).
+fn emit_changed(core: &Core, w: &Workspace, by: (&str, &str), path: &str, op: &str, at: u64) {
+    let (client, device) = by;
     let payload = json!({
         "path": path,
         "op": op,
-        "savedAt": saved_at,
-        "device": caller.device,
-        "by": by,
+        "savedAt": at,
+        "device": device,
+        "by": {"client": client, "device": device},
     });
-    core.emit_ws(ws, "buffer.changed", payload);
+    core.emit_ws(&w.ws, "buffer.changed", payload);
+    if !client.starts_with(SYNC_CLIENT) {
+        crate::syncauto::on_activity(core, w);
+    }
+}
+
+// ---- auto-sync ------------------------------------------------------------------------------
+
+/// The buffers of this computer's editors (not those restored from another computer):
+/// `(path, savedAt, size)`, newest first.
+pub(crate) fn own_list(core: &Core, w: &Workspace) -> Vec<(String, u64, u64)> {
+    let mut guard = lock(&w.buffers);
+    let index = guard.get_or_insert_with(|| load_index(core, w));
+    let mut out: Vec<(String, u64, u64)> = Vec::new();
+    for m in index.entries.values() {
+        if !m.client.starts_with(SYNC_CLIENT) {
+            out.push((m.path.clone(), m.saved_at, m.size));
+        }
+    }
+    out.sort_by_key(|e| std::cmp::Reverse(e.1));
+    out
+}
+
+/// One stored buffer: `(content, baseHash, origin)`.
+pub(crate) type Stored = (String, Option<String>, String);
+
+/// One stored buffer by its path as stored.
+pub(crate) fn read_one(core: &Core, w: &Workspace, path: &str) -> Option<Stored> {
+    let file = buffer_file(w, &key_for(path));
+    let stored = match load_json(&file) {
+        Ok(v) => v?,
+        Err(line) => {
+            core.log(&line);
+            return None;
+        }
+    };
+    let content = stored.get("content")?.as_str()?.to_string();
+    let base = stored.get("baseHash").and_then(Value::as_str);
+    Some((content, base.map(str::to_string), str_of(&stored, "origin").to_string()))
+}
+
+/// Another computer's unsaved buffer, as auto-sync restores it.
+pub(crate) struct ForeignBuffer<'a> {
+    /// Absolute.
+    pub path: &'a str,
+    /// The hash of this computer's file when it is the version the buffer was edited from.
+    pub base_hash: Option<String>,
+    pub content: &'a str,
+    /// The uploader's editor.
+    pub origin: &'a str,
+    /// The uploader's name.
+    pub device: &'a str,
+    pub machine: &'a str,
+}
+
+/// Stores another computer's buffer as `buffer.put` would (client `sync:<machineId>`). False
+/// when an editor here (or another computer) holds a buffer for the path: that one stays.
+pub(crate) fn put_foreign(
+    core: &Core,
+    w: &Workspace,
+    b: &ForeignBuffer<'_>,
+) -> Result<bool, SvcError> {
+    let target = resolve(w, b.path, Access::Read)?;
+    let size = b.content.len() as u64;
+    if size > MAX_BUFFER {
+        return Err(SvcError::too_big("the unsaved buffer", size, MAX_BUFFER));
+    }
+    let key = key_for(&target.display);
+    let client = format!("{SYNC_CLIENT}{}", b.machine);
+    let saved_at = now_ms();
+    {
+        let mut guard = lock(&w.buffers);
+        let index = guard.get_or_insert_with(|| load_index(core, w));
+        let held = index.entries.get(&key);
+        if held.is_some_and(|m| m.client != client) {
+            return Ok(false);
+        }
+        check_limits(index, &key, size)?;
+        let stored = json!({
+            "v": 1,
+            "path": target.display,
+            "baseHash": b.base_hash,
+            "content": b.content,
+            "savedAt": saved_at,
+            "device": b.device,
+            "origin": b.origin,
+            "client": client,
+        });
+        let file = buffer_file(w, &key);
+        if let Err(e) = atomic_write(&file, &json_bytes(&stored)) {
+            return Err(SvcError::io("write", &display(&file), &e));
+        }
+        let meta = BufMeta {
+            path: target.display.clone(),
+            base_hash: b.base_hash.clone(),
+            saved_at,
+            device: b.device.to_string(),
+            origin: b.origin.to_string(),
+            size,
+            client: client.clone(),
+        };
+        index.entries.insert(key, meta);
+    }
+    let by = (client.as_str(), b.device);
+    emit_changed(core, w, by, &target.display, "put", saved_at);
+    Ok(true)
+}
+
+/// The paths (as stored) of the buffers restored from `machine`.
+pub(crate) fn foreign_paths(core: &Core, w: &Workspace, machine: &str) -> Vec<String> {
+    let client = format!("{SYNC_CLIENT}{machine}");
+    let mut guard = lock(&w.buffers);
+    let index = guard.get_or_insert_with(|| load_index(core, w));
+    let theirs = index.entries.values().filter(|m| m.client == client);
+    theirs.map(|m| m.path.clone()).collect()
+}
+
+/// Drops a buffer restored from `machine` (the uploader saved or reverted it). One that an editor
+/// here took over is kept.
+pub(crate) fn drop_foreign(core: &Core, w: &Workspace, machine: &str, path: &str) {
+    let client = format!("{SYNC_CLIENT}{machine}");
+    let key = key_for(path);
+    {
+        let mut guard = lock(&w.buffers);
+        let index = guard.get_or_insert_with(|| load_index(core, w));
+        let held = index.entries.get(&key);
+        if held.is_none_or(|m| m.client != client) {
+            return;
+        }
+        index.entries.remove(&key);
+        let file = buffer_file(w, &key);
+        if let Err(e) = std::fs::remove_file(&file) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                core.log(&format!("could not remove {}: {e}", display(&file)));
+            }
+        }
+    }
+    emit_changed(core, w, (client.as_str(), ""), path, "drop", now_ms());
 }
 
 #[cfg(test)]
@@ -387,6 +537,48 @@ mod tests {
         *lock(&w.buffers) = None;
         assert!(has_buffer(&w, rel), "found through the buffer files");
         assert!(!has_buffer(&w, std::path::Path::new("../x.txt")));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn foreign_buffers_never_replace_local_editors() {
+        let (core, base, ws) = setup("buffer-foreign");
+        let me = Caller::test(1, "c1");
+        let w = core.workspace_by_id(&ws).unwrap();
+        let a = display(&w.roots[0].join("a.txt"));
+        let b = display(&w.roots[0].join("b.txt"));
+        fn theirs(path: &str) -> ForeignBuffer<'_> {
+            ForeignBuffer {
+                path,
+                base_hash: None,
+                content: "from the pc",
+                origin: "origin-pc-1",
+                device: "WINDOWS-PC",
+                machine: "01PEER",
+            }
+        }
+        assert!(put_foreign(&core, &w, &theirs(&a)).unwrap());
+        let listed = list(&core, &json!({"ws": ws}), &me).unwrap();
+        assert_eq!(listed[0]["device"], "WINDOWS-PC");
+        assert_eq!(listed[0]["origin"], "origin-pc-1");
+        assert!(own_list(&core, &w).is_empty(), "never uploaded back");
+        assert_eq!(foreign_paths(&core, &w, "01PEER"), vec![a.clone()]);
+        // An editor here keeps its own buffer.
+        let p = json!({"ws": ws, "path": "b.txt", "content": "mine"});
+        put(&core, &p, &me).unwrap();
+        assert!(!put_foreign(&core, &w, &theirs(&b)).unwrap());
+        let got = get(&core, &json!({"ws": ws, "path": "b.txt"}), &me).unwrap();
+        assert_eq!(got["content"], "mine");
+        let own = own_list(&core, &w);
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].0, b);
+        assert_eq!(read_one(&core, &w, &b).unwrap().0, "mine");
+        // The uploader saved: its buffer goes, the editor's stays.
+        drop_foreign(&core, &w, "01PEER", &b);
+        drop_foreign(&core, &w, "01PEER", &a);
+        let listed = list(&core, &json!({"ws": ws}), &me).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["path"], b.as_str());
         std::fs::remove_dir_all(&base).unwrap();
     }
 
