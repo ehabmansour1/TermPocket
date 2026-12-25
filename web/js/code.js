@@ -2440,6 +2440,8 @@ export function createCodeTab(panel, app) {
   /** The server copy can be offered: set up, the relay has it (web:1), at least one project (GET /vault at most every 5 min). */
   function srvCheckSoon() {
     if (srvCheck.busy || Date.now() - srvCheck.at < 5 * 60 * 1000) return;
+    // Never a vault read for a page nobody looks at (aoUpdate runs every 15 s while offline).
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     srvCheck.busy = (async () => {
       let ok = false;
       try {

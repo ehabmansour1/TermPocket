@@ -331,12 +331,17 @@ export function openSrvCopy({
     if (err instanceof RpcError) return err;
     const code = err && err.code;
     if (code === 'E_NET' || code === 'E_AUTH' || code === 'E_NOREF') return err;
-    return srvError('E_CRYPTO', code === 'E_SYNC_KEY' ? 'The sync key of this browser does not open this copy.' : 'The server sent a copy that cannot be read.', { cause: code || null });
+    const kid = err && err.data && typeof err.data.kid === 'string' ? err.data.kid : null;
+    return srvError('E_CRYPTO', code === 'E_SYNC_KEY' ? 'The sync key of this browser does not open this copy.' : 'The server sent a copy that cannot be read.', { cause: code || null, kid });
   }
 
-  /** The machines' webidx bodies (only refs whose dev is the machine's dev). */
+  /**
+   * The machines' webidx bodies (only refs whose dev is the machine's dev). → what opening them
+   * showed, for keys.observe(body, {webidx}): [{ok:true}] or [{error:{code:'E_SYNC_KEY', data:{kid}}}].
+   */
   async function loadIndexes() {
     const next = new Map();
+    const outcomes = [];
     for (const m of vaultMachines.values()) {
       const id = m.machineId;
       let tag;
@@ -347,15 +352,20 @@ export function openSrvCopy({
       try {
         body = await openRef(tag, ref.ver, m.dev);
       } catch (err) {
-        if (err && err.code === 'E_CRYPTO' && err.data && err.data.cause === 'E_SYNC_KEY') emit('auth', { state: 'rotated' });
+        if (err && err.code === 'E_CRYPTO' && err.data && err.data.cause === 'E_SYNC_KEY') {
+          emit('auth', { state: 'rotated' });
+          outcomes.push({ error: { code: 'E_SYNC_KEY', data: { kid: err.data.kid || null } } });
+        }
         console.warn('[srvcopy] webidx', id, err && err.message);
         continue;
       }
       if (body.kind !== 'webidx' || body.v !== 1 || !body.machine || body.machine.id !== id) continue;
+      outcomes.push({ ok: true });
       const old = await noteN(tag, int(body.n, 0), id);
       next.set(id, { tag, ver: ref.ver, body, old });
     }
     idx = next;
+    return outcomes;
   }
 
   async function refresh({ force = false } = {}) {
@@ -372,6 +382,7 @@ export function openSrvCopy({
       if (!r || r.status === 304) {
         lastOk = now();
         await settleAll({ cachedOnly: true });
+        resumeOnce();
         return { changed: false };
       }
       const body = r.body && typeof r.body === 'object' ? r.body : {};
@@ -391,7 +402,11 @@ export function openSrvCopy({
       const ms = new Map();
       for (const m of Array.isArray(body.machines) ? body.machines : []) if (m && str(m.machineId)) ms.set(m.machineId, m);
       vaultMachines = ms;
-      await loadIndexes();
+      const outcomes = await loadIndexes();
+      // What the webidx refs showed of the key (vaultkey.js: 'rotated' on E_SYNC_KEY, checked on one that opens).
+      if (outcomes.length && typeof keys.observe === 'function') {
+        try { await keys.observe(body, { webidx: outcomes }); } catch (err) { console.warn('[srvcopy] keys.observe', err && err.message); }
+      }
       lastOk = now();
       // A tree whose ref moved is read again when it is next used.
       const moved = [];
@@ -399,6 +414,7 @@ export function openSrvCopy({
       emit('vault', { gen: body.gen });
       for (const tag of moved) emit('tree', { tag, moved: true, gone: !refIndex.has(tag) });
       await settleAll({ cachedOnly: false });
+      resumeOnce();
       return { changed: true };
     })();
     try { return await refreshing; } finally { refreshing = null; arm(); }
@@ -633,14 +649,30 @@ export function openSrvCopy({
     for (const r of m.values()) if (isPending(r)) n++;
     return n;
   }
+  // The user's own changes (save, delete, rename, new folder): kept in IndexedDB first, or the save
+  // fails (an edit that lives only in memory would be lost with the tab).
+  const storeError = () => srvError('E_STORE', 'This browser could not keep the change: its storage is full or blocked.');
   async function saveRec(r) {
+    try { await db.put('edits', r); } catch (err) { console.warn('[srvcopy] db.put edits', err && err.message); throw storeError(); }
+    recsOf(r.tree).set(r.path, r);
+  }
+  async function dropRec(tag, path) {
+    try { await db.del('edits', [tag, path]); } catch (err) { console.warn('[srvcopy] db.del edits', err && err.message); throw storeError(); }
+    recsOf(tag).delete(path);
+  }
+  // Their progress (sent, done, the reason it waits): best effort, a lost write is found again.
+  async function saveState(r) {
     recsOf(r.tree).set(r.path, r);
     await dbPut('edits', r);
   }
-  async function dropRec(tag, path) {
+  async function dropState(tag, path) {
     recsOf(tag).delete(path);
     await dbDel('edits', [tag, path]);
   }
+  /** What was sent of a record, carried to the record that replaces it. */
+  const sentOf = (prev) => (prev
+    ? { sentSeq: int(prev.sentSeq), sentOid: prev.sentOid ?? null, sentSize: prev.sentSize ?? null, sentOp: prev.sentOp ?? null, sentFrom: int(prev.sentFrom) }
+    : { sentSeq: 0, sentOid: null, sentSize: null, sentOp: null, sentFrom: 0 });
   /** The text of an applied edit with blob `oid` that this browser still holds, or null. */
   function doneBytes(tag, oid) {
     for (const x of recsOf(tag).values()) if (x.state === 'done' && x.oid === oid && x.bytes instanceof Uint8Array) return x.bytes;
@@ -792,6 +824,9 @@ export function openSrvCopy({
     for (let i = 1; i < segs.length; i++) {
       const d = segs.slice(0, i).join('/');
       if (v.files.has(d)) throw srvError('E_NOTDIR', `${d} is not a folder`);
+      // A new folder on the way that differs only in case from one that is there ('Src/x' next to 'src/').
+      const ld = v.lower.get(d.toLowerCase());
+      if (ld !== undefined && ld !== d) throw srvError('E_EXISTS', SRV_CASE_TEXT);
     }
   }
   const placeholder = (f) => srvError('E_NOTTEXT', srvFlagText(f.flag), { flag: f.flag });
@@ -814,6 +849,8 @@ export function openSrvCopy({
     const oid = await fmt.blobOid(bytes, t.hash);
     const prev = liveRec(tag, rel);
     const baseF = baseOf(t).get(rel) || null;
+    // The same text again: nothing changes (a sent one stays sent; its ack still counts).
+    if (prev && prev.op !== 'delete' && prev.op !== 'dir' && prev.oid === oid) return { oid, size: bytes.length };
     if (prev && prev.op === 'rename') {
       checkRoom(tag, rel);
       await saveRec({ ...prev, oid, size: bytes.length, bytes, at: now(), state: 'local' });
@@ -828,7 +865,7 @@ export function openSrvCopy({
         const mode = (cur && MODES.has(cur.mode) && cur.mode) || (baseF && MODES.has(baseF.mode) && baseF.mode) || '100644';
         await saveRec({
           tree: tag, path: rel, op: 'put', bytes, oid, size: bytes.length, mode, base,
-          at: now(), state: 'local', sentSeq: prev ? int(prev.sentSeq) : 0, sentOid: prev ? prev.sentOid ?? null : null, sentSize: prev ? prev.sentSize ?? null : null,
+          at: now(), state: 'local', ...sentOf(prev),
         });
       }
     }
@@ -868,10 +905,11 @@ export function openSrvCopy({
     const baseF = baseOf(t).get(rel) || null;
     if (prev && prev.op === 'rename') {
       // A renamed file deleted: the old name goes (and the new one too, if the rename was sent).
-      await dropRec(tag, rel);
+      // A file made again at the old name since then stays as it is.
       const o = baseOf(t).get(prev.orig);
+      if (o && !liveRec(tag, prev.orig)) await saveRec({ tree: tag, path: prev.orig, op: 'delete', base: { oid: o.oid, size: o.size }, at: now(), state: 'local', sentSeq: 0 });
       if (prev.sentSeq && prev.sentOid) await saveRec({ tree: tag, path: rel, op: 'delete', base: { oid: prev.sentOid, size: prev.sentSize }, at: now(), state: 'local', sentSeq: 0 });
-      if (o) await saveRec({ tree: tag, path: prev.orig, op: 'delete', base: { oid: o.oid, size: o.size }, at: now(), state: 'local', sentSeq: 0 });
+      else await dropRec(tag, rel);
       return;
     }
     if (!baseF) {
@@ -884,10 +922,7 @@ export function openSrvCopy({
       return;
     }
     const base = prev && prev.base ? prev.base : { oid: baseF.oid, size: baseF.size };
-    await saveRec({
-      tree: tag, path: rel, op: 'delete', base, at: now(), state: 'local', sentSeq: prev ? int(prev.sentSeq) : 0,
-      sentOid: prev ? prev.sentOid ?? null : null, sentSize: prev ? prev.sentSize ?? null : null,
-    });
+    await saveRec({ tree: tag, path: rel, op: 'delete', base, at: now(), state: 'local', ...sentOf(prev) });
   }
 
   /** Rename a file or a folder (every file in it). */
@@ -927,38 +962,38 @@ export function openSrvCopy({
     const eff = baseOf(t);
     const baseF = eff.get(from) || null;
     const bytes = prev && prev.bytes instanceof Uint8Array ? prev.bytes : f.layer === 'done' ? doneBytes(tag, f.oid) : null;
+    // The new name is kept first, then the old one goes: a failed write never loses the text.
     if (prev && prev.op === 'rename' && !prev.sentSeq) {
       // Renamed again before it was sent: one rename from the first name (or none, back to it).
-      await dropRec(tag, from);
       const o = eff.get(prev.orig);
-      if (to === prev.orig && o && o.oid === prev.oid) return;
+      if (to === prev.orig && o && o.oid === prev.oid) { await dropRec(tag, from); return; }
       if (to === prev.orig) {
         await saveRec({ tree: tag, path: to, op: 'put', bytes, oid: prev.oid, size: prev.size, mode: prev.mode, base: prev.base, at: now(), state: 'local', sentSeq: 0 });
-        return;
-      }
-      await saveRec({ ...prev, path: to, at: now() });
+      } else await saveRec({ ...prev, path: to, at: now() });
+      await dropRec(tag, from);
       return;
     }
     if (baseF && !(prev && prev.op === 'rename')) {
       // A file of the tree (maybe changed here): one rename entry.
-      await dropRec(tag, from);
       const base = prev && prev.base ? prev.base : { oid: baseF.oid, size: baseF.size };
       await saveRec({
         tree: tag, path: to, op: 'rename', orig: from, bytes, oid: f.oid, size: f.size, mode: MODES.has(f.mode) ? f.mode : '100644',
         base, at: now(), state: 'local', sentSeq: 0,
       });
+      await dropRec(tag, from);
       return;
     }
     // A file made here (or a rename that was sent): delete what was sent, put the new name.
-    await dropRec(tag, from);
-    if (prev && prev.sentSeq && prev.sentOid) await saveRec({ tree: tag, path: from, op: 'delete', base: { oid: prev.sentOid, size: prev.sentSize }, at: now(), state: 'local', sentSeq: 0 });
-    if (prev && prev.op === 'rename') {
-      const o = eff.get(prev.orig);
-      if (o) await saveRec({ tree: tag, path: prev.orig, op: 'delete', base: { oid: o.oid, size: o.size }, at: now(), state: 'local', sentSeq: 0 });
-    }
     let content = bytes;
     if (!content) content = await blobOf(t, f.oid, f.size);
     await saveRec({ tree: tag, path: to, op: 'put', bytes: content, oid: f.oid, size: f.size, mode: MODES.has(f.mode) ? f.mode : '100644', base: null, at: now(), state: 'local', sentSeq: 0 });
+    if (prev && prev.sentSeq && prev.sentOid) await saveRec({ tree: tag, path: from, op: 'delete', base: { oid: prev.sentOid, size: prev.sentSize }, at: now(), state: 'local', sentSeq: 0 });
+    else await dropRec(tag, from);
+    if (prev && prev.op === 'rename') {
+      // A file made again at the first name since then stays as it is.
+      const o = eff.get(prev.orig);
+      if (o && !liveRec(tag, prev.orig)) await saveRec({ tree: tag, path: prev.orig, op: 'delete', base: { oid: o.oid, size: o.size }, at: now(), state: 'local', sentSeq: 0 });
+    }
   }
 
   /** An empty folder: kept in this browser only (never sent). */
@@ -997,7 +1032,8 @@ export function openSrvCopy({
     const u = upOf(tag);
     if (u.inflight) { u.again = true; return u.inflight; }
     u.inflight = (async () => {
-      try { await doUpload(tag, u); } finally { u.inflight = null; }
+      // Anything that throws on the way (a plan, the key, the store) ends in a state and a retry.
+      try { await doUpload(tag, u); } catch (err) { failed(tag, u, err); } finally { u.inflight = null; }
       if (u.again) { u.again = false; schedule(tag); }
       arm();
     })();
@@ -1032,8 +1068,15 @@ export function openSrvCopy({
     return { e, ids, content };
   }
 
+  /** The sealed body, or null when it is over the relay's 64 KiB (syncfmt-web's sealVault refuses it with E_TOOBIG). */
   async function sealBody(k, wtag, body) {
-    return fmt.sealVault(k, wtag, utf8.encode(JSON.stringify(body)));
+    try {
+      const out = await fmt.sealVault(k, wtag, utf8.encode(JSON.stringify(body)));
+      return out && out.length <= L.MAX_BODY ? out : null;
+    } catch (err) {
+      if (err && err.code === 'E_TOOBIG') return null;
+      throw err;
+    }
   }
 
   async function putMissing(contents, missing) {
@@ -1116,13 +1159,13 @@ export function openSrvCopy({
         files,
       };
       let sealed = await sealBody(k, wtag, body);
-      while (sealed.length > L.MAX_BODY && files.length > 1) {
+      while (!sealed && files.length > 1) {
         const drop = Math.max(1, Math.floor(files.length / 4));
         files.splice(files.length - drop, drop);
         used.splice(used.length - drop, drop);
         sealed = await sealBody(k, wtag, body);
       }
-      if (sealed.length > L.MAX_BODY) { u.state = 'error'; u.error = 'These changes are too large to send.'; emit('edits', { tag }); return; }
+      if (!sealed) { u.state = 'error'; u.error = 'These changes are too large to send.'; emit('edits', { tag }); return; }
       const sentIds = new Set();
       for (const f of files) { for (const id of f.objs || []) sentIds.add(id); for (const id of (f.base && f.base.objs) || []) sentIds.add(id); }
       const usedContents = contents.filter((x) => used.some((r) => r.bytes === x.bytes));
@@ -1164,10 +1207,19 @@ export function openSrvCopy({
       for (const r of used) {
         const cur = recsOf(tag).get(r.path);
         if (cur !== r) continue; // changed while sending: sent again later
-        await saveRec({ ...r, state: 'sent', sentSeq: seq, sentOid: r.op === 'delete' ? null : r.oid, sentSize: r.op === 'delete' ? null : r.size });
+        const sentOid = r.op === 'delete' ? null : r.oid;
+        // sentFrom: the first body with this text (an ack of an older body is of an older change).
+        const same = r.state === 'sent' || (r.sentOp === r.op && r.sentOid === sentOid);
+        await saveState({
+          ...r, state: 'sent', sentSeq: seq, sentOp: r.op, sentOid, sentSize: r.op === 'delete' ? null : r.size,
+          sentFrom: same && int(r.sentFrom) ? r.sentFrom : seq,
+        });
       }
       emit('edits', { tag });
-      if ([...recsOf(tag).values()].some((r) => isPending(r) && r.state === 'local')) schedule(tag);
+      // A path changed while it was sent goes again. What did not fit (128 files, 256 ids, 64 KiB)
+      // waits until an ack makes room (settle) or the next save: never the same body every 10 s.
+      const usedPaths = new Set(used.map((r) => r.path));
+      if ([...recsOf(tag).values()].some((r) => isPending(r) && r.state === 'local' && usedPaths.has(r.path))) schedule(tag);
       return;
     }
     u.state = 'local';
@@ -1176,9 +1228,11 @@ export function openSrvCopy({
 
   function failed(tag, u, err) {
     const code = err && err.code;
-    if (code === 'E_FULL') { u.state = 'full'; schedule(tag, L.FULL_RETRY_MS); }
-    else if (code === 'E_RATE') { u.state = 'local'; schedule(tag, L.RATE_RETRY_MS); }
-    else if (code === 'E_NET') { u.state = 'local'; schedule(tag, L.NET_RETRY_MS); }
+    // vaultnet.js: Retry-After (ms) of a 429 / 503 is in data.retryAfter.
+    const after = int(err && err.data && err.data.retryAfter, 0);
+    if (code === 'E_FULL') { u.state = 'full'; schedule(tag, Math.max(after, L.FULL_RETRY_MS)); }
+    else if (code === 'E_RATE' || code === 'E_BUSY') { u.state = 'local'; schedule(tag, Math.max(after, L.RATE_RETRY_MS)); }
+    else if (code === 'E_NET') { u.state = 'local'; schedule(tag, Math.max(after, L.NET_RETRY_MS)); }
     else if (code === 'E_AUTH') { u.state = 'error'; u.error = err.message; emit('auth', { state: 'revoked' }); }
     else { u.state = 'error'; u.error = err && err.message ? err.message : String(err); }
     emit('edits', { tag });
@@ -1201,7 +1255,10 @@ export function openSrvCopy({
   }
 
   /* ------------------------------------------------------------ acks */
-  /** webidx acks of this browser's webedits tag → Map(path → {how, oid, copy, why, machine}). */
+  /**
+   * webidx acks of this browser's webedits tag → Map(path → [{how, oid, copy, why, machine, seq, at}])
+   * (every computer's, every seq: the one that fits a record is chosen in settle()).
+   */
   function acksFor(wtag) {
     const out = new Map();
     for (const [id, i] of idx) {
@@ -1209,15 +1266,16 @@ export function openSrvCopy({
         if (!a || a.tag !== wtag) continue;
         for (const f of Array.isArray(a.files) ? a.files : []) {
           if (!f || typeof f.path !== 'string') continue;
-          const prev = out.get(f.path);
-          const final = FINAL_HOW.has(f.how);
-          if (prev && FINAL_HOW.has(prev.how) && !final) continue;
-          out.set(f.path, { how: str(f.how), oid: f.oid ?? null, copy: str(f.copy), why: str(f.why), machine: id, seq: int(a.seq), at: int(a.at) });
+          if (!out.has(f.path)) out.set(f.path, []);
+          out.get(f.path).push({
+            how: str(f.how), oid: typeof f.oid === 'string' && f.oid ? f.oid : null, copy: str(f.copy), why: str(f.why), machine: id, seq: int(a.seq), at: int(a.at),
+          });
         }
       }
     }
     return out;
   }
+  const newestFirst = (x, y) => y.seq - x.seq;
 
   async function settleAll({ cachedOnly }) {
     await loadEdits();
@@ -1235,25 +1293,32 @@ export function openSrvCopy({
       try { wtag = await editsTag(tag); } catch { return; }
       const acks = acksFor(wtag);
       for (const r of sent) {
-        const a = acks.get(r.path);
-        if (!a) continue;
-        if (a.how === 'waiting') { if (r.why !== a.why) await saveRec({ ...r, why: a.why }); continue; }
-        if (!FINAL_HOW.has(a.how)) continue;
-        // An ack of the text sent before the newest change here: the computer has that text now,
-        // so it is the base of what is sent next.
-        const older = !!r.sentOid && a.oid === r.sentOid && (r.op === 'delete' || r.oid !== r.sentOid);
-        if (older) {
-          if (a.how === 'saved' || a.how === 'same' || a.how === 'merged') {
-            await saveRec({ ...r, base: { oid: r.sentOid, size: r.sentSize }, state: 'local', sentSeq: 0, sentOid: null, sentSize: null });
-          } else await saveRec({ ...r, state: 'local', sentSeq: 0, sentOid: null, sentSize: null });
+        const list = acks.get(r.path);
+        if (!list) continue;
+        // An ack counts for what was sent last (its op and oid; a delete has none), from a body that
+        // had it: seq ≥ sentFrom. An older body may have had the same text for an earlier change, or
+        // a delete before the file was made again: those acks are not of this record.
+        const from = int(r.sentFrom);
+        const op = r.sentOp || (r.sentOid ? 'put' : 'delete');
+        const fits = (a) => a.seq >= from && (op === 'delete' ? !a.oid : !!r.sentOid && a.oid === r.sentOid);
+        const a = list.filter((x) => FINAL_HOW.has(x.how) && fits(x)).sort(newestFirst)[0];
+        if (!a) {
+          const w = list.filter((x) => x.how === 'waiting' && x.seq >= from).sort(newestFirst)[0];
+          if (w && r.why !== w.why) await saveState({ ...r, why: w.why });
+          continue;
+        }
+        if (r.state === 'local') {
+          // An ack of what was sent before the newest change here: the computer has that now, so it
+          // is the base of what is sent next (nothing, after a delete it applied).
+          const has = a.how === 'saved' || a.how === 'same' || a.how === 'merged';
+          const base = !has ? r.base : op === 'delete' ? null : { oid: r.sentOid, size: r.sentSize };
+          await saveState({ ...r, base, sentSeq: 0, sentOid: null, sentSize: null, sentOp: null, sentFrom: 0 });
           schedule(tag);
           continue;
         }
-        const match = r.op === 'delete' ? r.state === 'sent' && !a.oid : a.oid === r.sentOid;
-        if (!match) continue;
         const by = machineName(a.machine);
         // The text stays here until the tree is newer than the ack (baseOf).
-        await saveRec({ ...r, state: 'done', how: a.how, copy: a.copy || undefined, by, doneAt: now(), ackAt: a.at });
+        await saveState({ ...r, state: 'done', how: a.how, copy: a.copy || undefined, by, doneAt: now(), ackAt: a.at });
         done.push({ path: r.path, how: a.how, copy: a.copy, by });
       }
       // The ref is gone with no ack: after 2 min, done when the tree has the same oid there, else sent again.
@@ -1271,9 +1336,9 @@ export function openSrvCopy({
               const f = t.base.get(r.path);
               const same = r.op === 'delete' ? !f : !!f && f.oid === r.sentOid;
               if (same) {
-                await saveRec({ ...r, state: 'done', how: 'saved', by: machineName(t.owner), doneAt: now(), bytes: null });
+                await saveState({ ...r, state: 'done', how: 'saved', by: machineName(t.owner), doneAt: now(), bytes: null });
                 done.push({ path: r.path, how: 'saved', by: machineName(t.owner) });
-              } else { await saveRec({ ...r, state: 'local', sentSeq: 0 }); again = true; }
+              } else { await saveState({ ...r, state: 'local', sentSeq: 0 }); again = true; }
             }
             u.goneAt = 0;
             if (again) { vers.set(wtag, 0); schedule(tag); }
@@ -1285,10 +1350,14 @@ export function openSrvCopy({
     const tnow = trees.get(tag) || null;
     for (const r of [...recs.values()]) {
       if (r.state !== 'done') continue;
-      if (now() - int(r.doneAt) > L.DONE_KEEP_MS) await dropRec(tag, r.path);
-      else if (r.bytes && tnow && int(tnow.root && tnow.root.at) >= int(r.ackAt)) await saveRec({ ...r, bytes: null });
+      if (now() - int(r.doneAt) > L.DONE_KEEP_MS) await dropState(tag, r.path);
+      else if (r.bytes && tnow && int(tnow.root && tnow.root.at) >= int(r.ackAt)) await saveState({ ...r, bytes: null });
     }
-    if (done.length) changed(tag, { done });
+    if (done.length) {
+      changed(tag, { done });
+      // Room in the next body for what did not fit in the last one.
+      if ([...recs.values()].some((r) => isPending(r) && r.state === 'local')) schedule(tag);
+    }
   }
 
   /* ------------------------------------------------------------ status */
@@ -1339,6 +1408,28 @@ export function openSrvCopy({
   function hasWaiting() {
     for (const m of editsBy.values()) for (const r of m.values()) if (isPending(r)) return true;
     return false;
+  }
+
+  /**
+   * After the first vault read of this page: changes that an earlier page kept but did not send
+   * (it was closed or reloaded first, or it went to a computer within the 10 s) go up now.
+   */
+  let resumed = false;
+  function resumeOnce() {
+    if (resumed || disposed) return;
+    resumed = true;
+    for (const [tag, m] of editsBy) {
+      const u = ups.get(tag);
+      if (u && (u.cancel || u.inflight)) continue;
+      if ([...m.values()].some((r) => isPending(r) && r.state === 'local')) schedule(tag);
+    }
+  }
+  /** This browser has changes that no computer applied yet: read the vault (acks), send what is unsent, poll while they wait. → true when it has. */
+  async function resume() {
+    await loadEdits();
+    if (!hasWaiting() || disposed) return false;
+    await refresh();
+    return true;
   }
 
   /* ------------------------------------------------------------ buffers (IndexedDB `buffers`) */
@@ -1468,6 +1559,7 @@ export function openSrvCopy({
     shelves,
     shelfGet,
     watch,
+    resume,
     on,
     get lastOk() { return lastOk; },
     /** The relay serves browsers (GET /vault web:1); null before the first answer. */

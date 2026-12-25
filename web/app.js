@@ -147,7 +147,9 @@ app.srvCopy = () => {
   if (!srvCopyP) {
     srvCopyP = (async () => {
       const [{ db, keys }, fmt, sc] = await Promise.all([loadSrvKeys(), import('./js/wb/syncfmt-web.js'), import('./js/wb/srvcopy.js')]);
-      const st = typeof keys.state === 'function' ? keys.state() : null;
+      // vaultkey.js reads IndexedDB on first use: `await keys.state()` waits for that load (the plain
+      // snapshot says 'none' until then).
+      const st = typeof keys.state === 'function' ? await keys.state() : null;
       if (!st || st.state === 'none' || st.state === 'unsupported') return null;
       const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('termpocket-vault') : null;
       return sc.openSrvCopy({ keys, db, fmt, machines, channel });
@@ -158,6 +160,14 @@ app.srvCopy = () => {
   return srvCopyP;
 };
 app.srvMode = false;
+// Changes made on the server copy that did not reach the server yet (the tab was closed or went to
+// a computer first): sent once this page runs, whichever computer it is on. Only a browser that is
+// set up (termpocket.vault = "1"), and only when it has such changes (srvcopy.js resume()).
+setTimeout(() => {
+  if (lsGet(SRV_FLAG_KEY) !== '1') return;
+  app.srvCopy().then((c) => (c && typeof c.resume === 'function' ? c.resume() : null))
+    .catch((err) => console.warn('[termpocket] server copy: unsent changes', err && err.message));
+}, 5000);
 
 const statusPill = document.getElementById('statusPill');
 const statusText = statusPill.querySelector('.status-text');
@@ -406,7 +416,7 @@ async function openServerCopy(mode = null) {
   try {
     const [keys, ui] = await Promise.all([app.srvKeys(), import('./js/wb/vaultkey-ui.js')]);
     let st = null;
-    try { st = typeof keys.state === 'function' ? keys.state() : null; } catch { st = null; }
+    try { st = typeof keys.state === 'function' ? await keys.state() : null; } catch { st = null; }
     const s = st && st.state;
     const m = mode || (s === 'rotated' ? 'rekey' : s === 'ready' || s === 'revoked' ? 'status' : 'setup');
     await ui.showServerCopy({ app, conn, keys, mode: m });

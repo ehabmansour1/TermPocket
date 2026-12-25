@@ -47,7 +47,10 @@ const fmt = {
   async sealChunk(k, plan, i, raw) { return new Uint8Array(raw); },
   async blobOid(bytes) { return gitOid(bytes); },
   async sha256hex(bytes) { return sha256(bytes); },
-  async sealVault(k, tag, bytes) { return new Uint8Array(bytes); },
+  async sealVault(k, tag, bytes) {
+    if (bytes.length > 65536) throw Object.assign(new Error('too big'), { code: 'E_TOOBIG' });
+    return new Uint8Array(bytes);
+  },
   b64urlEncode(b) { return Buffer.from(b).toString('base64url'); },
 };
 
@@ -600,4 +603,99 @@ test('srvcopy: buffers are kept per window key; shelves need the machine dev', a
   relay.put(sidx, enc.encode(JSON.stringify({ v: 1, machine: pc.id, at: clock.now(), terms: [] })), 'ANOTHER');
   await copy.refresh();
   assert.deepEqual(await copy.shelves(), [], 'a shelf index from another device is ignored');
+});
+
+/* ------------------------------------------------------------------ review fixes */
+
+test('srvcopy: a file deleted, sent, then made again is not finished by the ack of the delete', async () => {
+  const { copy, relay, clock, pc, wtag } = await setup();
+  await copy.refresh();
+  await copy.edits.del(T1, 'a.txt');
+  await clock.advance(2000);
+  const seq1 = relay.st.bodies[0].seq;
+  assert.equal(relay.st.bodies[0].files[0].op, 'delete');
+  const nb = enc.encode('made again\n');
+  await copy.edits.put(T1, 'a.txt', nb);
+  await clock.advance(1000);
+  await pc.index({ projects: [pc.project(T1)], acks: [{ tag: wtag, seq: seq1, at: clock.now(), done: true, files: [{ path: 'a.txt', how: 'saved' }] }] });
+  await copy.refresh();
+  const r = (await copy.edits.list(T1)).find((x) => x.path === 'a.txt');
+  assert.equal(r.state, 'local', 'the new file is still to be sent');
+  assert.equal(text(await copy.read(T1, 'a.txt')), 'made again\n');
+  await clock.advance(10000);
+  const last = relay.st.bodies.at(-1).files.find((f) => f.path === 'a.txt');
+  assert.equal(last.op, 'put');
+  assert.equal(last.oid, gitOid(nb));
+  assert.equal(last.base, undefined, 'the computer deleted it: a new file there');
+});
+
+test('srvcopy: an ack of an older body with the same text does not finish a later change back to it', async () => {
+  const { copy, relay, clock, pc, wtag } = await setup();
+  await copy.refresh();
+  const A = enc.encode('A\n');
+  await copy.edits.put(T1, 'a.txt', A);
+  await clock.advance(2000);
+  const seqA = relay.st.bodies[0].seq;
+  await copy.edits.put(T1, 'a.txt', enc.encode('B\n'));
+  await clock.advance(10000);
+  await copy.edits.put(T1, 'a.txt', A);
+  await clock.advance(10000);
+  assert.equal(relay.st.bodies.length, 3);
+  const seqA2 = relay.st.bodies[2].seq;
+  const ack = (seq) => [{ tag: wtag, seq, at: clock.now(), done: true, files: [{ path: 'a.txt', how: 'saved', oid: gitOid(A) }] }];
+  await pc.index({ projects: [pc.project(T1)], acks: ack(seqA) });
+  await copy.refresh();
+  assert.equal(copy.edits.pending(T1), 1, 'still waiting for the body that has the last A');
+  await pc.index({ projects: [pc.project(T1)], acks: ack(seqA2) });
+  await copy.refresh();
+  assert.equal(copy.edits.pending(T1), 0);
+});
+
+test('srvcopy: what does not fit in one body (64 KiB) waits for room, with no PUT every 10 s', async () => {
+  const { copy, relay, clock, pc, wtag } = await setup();
+  await copy.refresh();
+  const names = Array.from({ length: 20 }, (_, i) => `n/${'x'.repeat(3990)}${String(i).padStart(2, '0')}.txt`);
+  for (const [i, p] of names.entries()) await copy.edits.put(T1, p, enc.encode(`f${i}\n`));
+  await clock.advance(2000);
+  assert.equal(relay.st.bodies.length, 1);
+  const first = relay.st.bodies[0];
+  assert.ok(first.files.length > 0 && first.files.length < names.length, 'cut to fit');
+  await clock.advance(60000);
+  assert.equal(relay.st.bodies.length, 1, 'the same body is not sent again and again');
+  assert.equal(copy.edits.status(T1).local, names.length - first.files.length);
+  await pc.index({ projects: [pc.project(T1)], acks: [{ tag: wtag, seq: first.seq, at: clock.now(), done: true, files: first.files.map((f) => ({ path: f.path, how: 'saved', oid: f.oid })) }] });
+  await copy.refresh();
+  await clock.advance(10000);
+  assert.equal(relay.st.bodies.length, 2, 'an ack made room');
+  assert.deepEqual(relay.st.bodies[1].files.map((f) => f.path), names.slice(first.files.length));
+});
+
+test('srvcopy: changes an earlier page kept but did not send go up after the next page reads the vault', async () => {
+  const s = await setup();
+  await s.copy.refresh();
+  await s.copy.edits.put(T1, 'a.txt', enc.encode('typed, then the tab closed\n'));
+  s.copy.dispose(); // before the 2 s
+  await s.clock.advance(5000);
+  assert.equal(s.relay.st.bodies.length, 0);
+  const copy2 = openSrvCopy({ keys: s.keys, db: s.db, fmt, net: s.relay.net, now: s.clock.now, setTimer: s.clock.setTimer, visible: () => true });
+  assert.equal(await copy2.resume(), true);
+  await s.clock.advance(2000);
+  assert.equal(s.relay.st.bodies.length, 1);
+  assert.equal(s.relay.st.bodies[0].files[0].path, 'a.txt');
+  const before = s.relay.calls.length;
+  const copy3 = openSrvCopy({ keys: s.keys, db: memDb(), fmt, net: s.relay.net, now: s.clock.now, setTimer: s.clock.setTimer, visible: () => true });
+  assert.equal(await copy3.resume(), false);
+  assert.equal(s.relay.calls.length, before, 'nothing to send: no vault read');
+});
+
+test('srvcopy: a change this browser cannot store is refused (never kept in memory only); case on the way', async () => {
+  const { copy, db } = await setup();
+  await copy.refresh();
+  const put = db.put;
+  db.put = async (st, v) => { if (st === 'edits') throw new Error('QuotaExceededError'); return put(st, v); };
+  await assert.rejects(copy.edits.put(T1, 'a.txt', enc.encode('kept?\n')), code('E_STORE'));
+  assert.equal(copy.edits.pending(T1), 0);
+  assert.equal(text(await copy.read(T1, 'a.txt')), 'hello\n');
+  db.put = put;
+  await assert.rejects(copy.edits.put(T1, 'SRC/new.js', enc.encode('x')), code('E_EXISTS', SRV_CASE_TEXT));
 });
