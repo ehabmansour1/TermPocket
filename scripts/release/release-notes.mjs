@@ -45,7 +45,10 @@ for (const rel of ['CHANGELOG.md', 'vscode-extension/CHANGELOG.md']) {
 const out = [];
 out.push(`## Install`, '');
 out.push('In PowerShell on the Windows PC (per user, no admin rights; brings its own Node.js):', '');
-out.push('```powershell', `irm https://github.com/${repo}/releases/download/v${version}/install.ps1 | iex`, '```', '');
+// -Version pins this release: without it install.ps1 downloads from releases/latest, and the repository's
+// Latest is the 2.x desktop app, which has no zip and no SHA256SUMS.txt.
+const installUrl = `https://github.com/${repo}/releases/download/v${version}/install.ps1`;
+out.push('```powershell', `& ([scriptblock]::Create((irm ${installUrl}))) -Version ${version}`, '```', '');
 out.push(
   `Or download \`TermPocket-${version}-win-x64.zip\`, check it against \`SHA256SUMS.txt\`, unzip it and run ` +
     '`scripts\\install-autostart.ps1`. The VS Code extension is also attached as ' +
