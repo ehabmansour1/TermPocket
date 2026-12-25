@@ -1,8 +1,10 @@
 # Troubleshooting TermPocket
 
-Start with the **tray icon** (green / amber / red, hover for the reason) and the **dashboard** at
-`http://127.0.0.1:8765/monitor` on the PC. **Run self-test** there checks the whole phone path step by step.
+Start with the tray menu (menu bar on a Mac): its *Phone access* line says whether phones can reach this PC.
+The dashboard at `http://127.0.0.1:8765/monitor` on the PC shows more, and **Run self-test** there checks the
+whole phone path step by step. (The old 1.x agent has a green / amber / red tray icon instead.)
 
+- [Installing](#installing)
 - [Pairing and connecting](#pairing-and-connecting)
 - [Tailscale](#tailscale)
 - [VS Code](#vs-code)
@@ -10,39 +12,50 @@ Start with the **tray icon** (green / amber / red, hover for the reason) and the
 - [Screen and Remote Desktop](#screen-and-remote-desktop)
 - [Laptop browser](#laptop-browser)
 - [Agent and autostart](#agent-and-autostart)
+- [Mirror and working when the PC is off](#mirror-and-working-when-the-pc-is-off)
 - [Relay](#relay)
 - [Logs and reporting a bug](#logs-and-reporting-a-bug)
+
+## Installing
+
+| Symptom | Fix |
+|---|---|
+| "Windows protected your PC" | The installer is not signed. Click **More info** → **Run anyway**. |
+| macOS: "Apple could not verify “TermPocket” is free of malware…" | Click **Done**, then **System Settings → Privacy & Security → Open Anyway**. Or run `xattr -cr /Applications/TermPocket.app`. |
+| macOS: "TermPocket is damaged and can't be opened" | Run `xattr -cr /Applications/TermPocket.app` once in Terminal. |
+| macOS asks again for keychain or folder access after an update | Expected: the app is not notarized, so macOS asks again. Click **Always Allow**. |
 
 ## Pairing and connecting
 
 | Symptom | Fix |
 |---|---|
-| The phone shows the pairing screen again | The token changed or was mistyped. Open the pairing link again (`http://127.0.0.1:8765/pair` on the PC, or tray → *Open pairing page*). |
-| "Offline / reconnecting" on the phone | Is Tailscale connected on **both** devices? Is the agent running (tray icon, or `http://127.0.0.1:8765/healthz` on the PC)? Run `tailscale serve status`. Then **Run self-test**. |
-| Pairing fails with "too many attempts" / close code `4429` | 10 wrong tokens from that address in 10 minutes. Wait 10 minutes (or restart the agent) and use the current link. |
-| Browser shows `421 Misdirected Request` | You opened the agent by a host name it doesn't know (DNS-rebinding protection). Use the `*.ts.net` name or the IP address, or add the name to `allowedHosts` in `config.json` and restart the agent. |
-| `403` when opening a WebSocket | The page was served from another origin (another site or port). Open the app from the agent's own address. A reverse proxy in front of the agent must keep the original `Host` or send `X-Forwarded-Host`. |
+| The phone shows the pairing screen again | The token changed or was mistyped. Open the pairing link again (`http://127.0.0.1:8765/pair` on the PC, or tray › **Pair a device…**). |
+| "Offline / reconnecting" on the phone | Is Tailscale connected on **both** devices? Is TermPocket running (tray icon, or `http://127.0.0.1:8765/healthz` on the PC)? Run `tailscale serve status`. Then **Run self-test**. |
+| Pairing fails with "too many attempts" / close code `4429` | 10 wrong tokens from that address in 10 minutes. Wait 10 minutes (or restart TermPocket) and use the current link. |
+| Browser shows `421 Misdirected Request` | You opened TermPocket by a host name it doesn't know (DNS-rebinding protection). Use the `*.ts.net` name or the IP address, or add the name to `allowedHosts` in `config.json` and restart TermPocket. |
+| `403` when opening a WebSocket | The page was served from another origin (another site or port). Open the app from TermPocket's own address. A reverse proxy in front of TermPocket must keep the original `Host` or send `X-Forwarded-Host`. |
 | `/pair` says 404 | It only opens directly on the PC (`http://127.0.0.1:8765/pair`), never through Tailscale or the relay. |
 | Can't install the app / no offline start | You opened `http://…`. Installing needs HTTPS: the `https://<pc>.<tailnet>.ts.net` address from `tailscale serve`, or your relay's `https://` address. |
-| The QR code shows `http://127.0.0.1:8765` | The agent didn't find `tailscale serve`. Run `scripts\setup-tailscale.ps1`, then restart the agent — or set `"publicUrl"` in `config.json`. |
+| The QR code shows `http://127.0.0.1:8765` | TermPocket didn't find `tailscale serve`. Run `tailscale serve --bg 8765`, then quit TermPocket from the tray and start it again — or set `"publicUrl"` in `config.json`. |
+| The pairing screen refuses my code | Use the 10-character code from **Pair a device…**. Upload/Get sync codes and 38-character computer codes are for Welcome › PCs › Add a PC in the desktop app, not for the phone. |
 
 ## Tailscale
 
 | Symptom | Fix |
 |---|---|
-| `tailscale serve` fails | Turn on **MagicDNS** and **HTTPS Certificates** in the [admin console → DNS](https://login.tailscale.com/admin/dns), then run `scripts\setup-tailscale.ps1` again. If it prints a link to enable Serve, open it and approve. |
+| `tailscale serve` fails | Turn on **MagicDNS** and **HTTPS Certificates** in the [admin console → DNS](https://login.tailscale.com/admin/dns), then run `tailscale serve --bg 8765` again. If it prints a link to enable Serve, open it and approve. |
 | "Tailscale is installed but not connected" | Open the Tailscale app on the PC and log in (or run `tailscale up`). |
 | The phone can't open `*.ts.net` | Tailscale on the phone must be connected (VPN key icon) and signed in to the same tailnet. Check `tailscale status` on the PC lists the phone. |
-| It worked, then stopped after a reboot | `tailscale serve --bg` persists; check `tailscale serve status`. If empty, run `scripts\setup-tailscale.ps1` again. |
-| To undo the Tailscale setup | `scripts\setup-tailscale.ps1 -Off`. |
+| It worked, then stopped after a reboot | `tailscale serve --bg` persists; check `tailscale serve status`. If empty, run `tailscale serve --bg 8765` again. |
+| To undo the Tailscale setup | `tailscale serve reset` (removes this PC's `tailscale serve` settings). |
 
 ## VS Code
 
 | Symptom | Fix |
 |---|---|
-| A VS Code window is missing on the phone | Check its status bar item (`TermPocket` = connected) and the **TermPocket** output channel. The extension reads `%APPDATA%\TermPocket\config.json`; set `termpocket.configPath` (user settings) if the agent uses another `TERMPOCKET_HOME`. |
-| Status bar says the server "could not prove it is the TermPocket agent" | Something else answers on the agent port, or agent and extension are from different versions (VS Control vs TermPocket). Update both and restart the agent. |
-| The phone says the extension is too old for a feature | Install the current `termpocket.vsix` and reload the VS Code window. |
+| A VS Code window is missing on the phone | Check its status bar item (`TermPocket` = connected) and the **TermPocket** output channel. The extension reads `%APPDATA%\TermPocket\config.json`; set `termpocket.configPath` (user settings) if TermPocket uses another `TERMPOCKET_HOME`. On a Mac, set it to `~/Library/Application Support/TermPocket`: the extension does not look there by itself. |
+| Status bar says the server "could not prove it is the TermPocket agent" | Something else answers on the agent port, or agent and extension are from different versions (VS Control vs TermPocket). Update both and restart TermPocket. |
+| The phone says the extension is too old for a feature | Install `termpocket-1.0.0.vsix` from the [1.0.0 release](https://github.com/ehabmansour1/TermPocket/releases/tag/v1.0.0) and reload the VS Code window. |
 | Source Control shows nothing | The window has no Git repository, Git is disabled, or it is a remote window (Git runs on the remote side). |
 | Files open read-only | They are not valid UTF-8 (shown decoded as Windows-1252), or larger than 2 MB. |
 
@@ -70,7 +83,7 @@ Start with the **tray icon** (green / amber / red, hover for the reason) and the
 | Symptom | Fix |
 |---|---|
 | Screen is black or frozen | A UAC prompt or the lock screen (the secure desktop) can't be captured. Streaming resumes after it closes. |
-| Clicks or keys don't reach an app | Windows blocks input into apps running **as administrator** while the agent is not elevated (UIPI). |
+| Clicks or keys don't reach an app | Windows blocks input into apps running **as administrator** while TermPocket is not elevated (UIPI). |
 | The stream is slow or laggy | Pick a lower preset (Medium / Low). The toolbar latency (`… ms`) tells you when the link is the bottleneck. |
 | Win / Alt+Tab / Esc act on the laptop | Keyboard lock needs full screen, Chrome or Edge, and HTTPS. The toolbar shows *Keys locked* when it is active. |
 | Clipboard doesn't sync | Needs HTTPS and the browser's clipboard permission (site settings → Clipboard). The toolbar's **To PC** / **From PC** buttons copy by hand. |
@@ -97,11 +110,24 @@ Start with the **tray icon** (green / amber / red, hover for the reason) and the
 | Is the app's server running? I see no `node.exe` (desktop app) | From M7 the app runs no Node.js: `TermPocket.exe` (`TermPocket` on macOS) itself serves port 8765, so Task Manager shows no `node.exe` for it, and a firewall prompt (only with `"host": "0.0.0.0"`) names TermPocket. Check `http://127.0.0.1:8765/healthz` and the dashboard. A `node.exe` that is still there belongs to something else (VS Code, the standalone agent). |
 | An `engine-<version>` folder stays in `%LOCALAPPDATA%\TermPocketData\runtime\` (desktop app) | Up to 0.8 the app ran its Node engine from there; from M7 the app removes those folders at every start. It keeps one while a terminal host of an older install still runs from it (`host.log`: `runtime: kept engine-<version> (a terminal host still runs from it)`); it goes at the next start after that host's last terminal has ended. `runtime: kept engine-<version> (…)` with another reason means a file in it was in use: it is tried again at the next start. |
 | Run the app's server by hand, to see its messages (desktop app) | The running app can stay open: this uses temporary folders and a free port. Windows, in a new PowerShell window: `$d = "$env:TEMP\tp-diag"; $env:TERMPOCKET_PORT = "0"; '' \| & "$env:LOCALAPPDATA\TermPocket\TermPocket.exe" engine --managed --home "$d\home" --data "$d\data" 2>&1 \| ForEach-Object { "$_" }` (Windows PowerShell 5.1 starts a program only after the input piped into it is complete, so this run gets one empty line, starts, prints its first lines and stops by itself within seconds). macOS: `d=$(mktemp -d); TERMPOCKET_PORT=0 /Applications/TermPocket.app/Contents/MacOS/TermPocket engine --managed --home "$d/home" --data "$d/data"` (stop it with Ctrl+D). It prints the status lines of PROTOCOL.md §10.3 (`ready` with the port or `fatal` with the reason; on macOS, while it runs, also `relay` and `tailscale`) and its log lines; it never reads your sync key, starts no terminal host (that needs `--ptyd`) and does not touch your real settings or terminals. Delete the folder afterwards. |
-| "Node.js was not found on PATH" / "Node.js 20+ is required" | Install Node.js 20 or newer from nodejs.org (or use the release zip), then run the script again. |
-| The scheduled task can't be created | `install-autostart.ps1` falls back to a Startup-folder shortcut by itself; `-StartupFolder` forces it. |
-| Tray icon is amber: "helper" | The screen / input helper (PowerShell) crashed; it restarts on the next request. If it keeps failing, check the log; some security software blocks `Add-Type`. |
-| Tray icon is amber but everything works | An older agent without `/status` is running: restart it. |
-| Agent console window closed by accident | Use the autostart (hidden), or start it again with `scripts\start-agent.cmd`. |
+| (old 1.x agent) "Node.js was not found on PATH" / "Node.js 20+ is required" | Install Node.js 20 or newer from nodejs.org (or use the release zip), then run the script again. |
+| (old 1.x agent) The scheduled task can't be created | `install-autostart.ps1` falls back to a Startup-folder shortcut by itself; `-StartupFolder` forces it. |
+| (old 1.x agent) Tray icon is amber: "helper" | The screen / input helper (PowerShell) crashed; it restarts on the next request. If it keeps failing, check the log; some security software blocks `Add-Type`. |
+| (old 1.x agent) Tray icon is amber but everything works | An older agent without `/status` is running: restart it. |
+| (old 1.x agent) Agent console window closed by accident | Use the autostart (hidden), or start it again with `scripts\start-agent.cmd`. |
+
+## Mirror and working when the PC is off
+
+| Symptom | Fix |
+|---|---|
+| "your server does not keep copies for your other computers yet: update the relay to 1.3" | Update your relay: [Updating to relay 1.3](relay.md#updating-to-relay-13-the-vault). |
+| *Keep a copy of every project* says the sync key is missing or different | Enter the same sync code on both computers (Welcome › Upload/Get › **Enter sync code…**), then turn it on again. |
+| "WINDOWS-PC does not use a relay" | Copies go through a relay that both computers use. Set one up on that PC first. |
+| A project shows *skipped: it has no remote to clone from* | Only Git projects with a remote (for example GitHub) are copied. |
+| A project shows *needs a sign-in* | Add a GitHub token on the copying computer (*Git: Add GitHub Token...*), or sign in GitHub CLI there. |
+| An offline computer's terminals show no last output | This needs the sync code, relay 1.3 and `"terminalHistoryOnDisk"` left on in `config.json` on that computer. |
+| The website does not offer the Mac when the PC is off | Pair the browser with the Mac (Mac: **Pair a device…**; website: Menu › Computers › **Add a computer…**). *Keep a copy of every project* must be on. |
+| The other device does not follow the folder | Update TermPocket on the PC: the mirror needs 2.0. |
 
 ## Relay
 
@@ -120,14 +146,14 @@ See [relay.md → Troubleshooting](relay.md#troubleshooting-the-relay).
 
 ## Logs and reporting a bug
 
-- Agent: `%APPDATA%\TermPocket\agent.log` (autostart) or its console; `TERMPOCKET_DEBUG=1` for verbose logs.
+- Old 1.x agent: `%APPDATA%\TermPocket\agent.log` (autostart) or its console; `TERMPOCKET_DEBUG=1` for verbose logs.
 - Terminal host (termpocket-ptyd): `%LOCALAPPDATA%\TermPocketData\logs\ptyd-<version>.log` (macOS:
   `~/Library/Application Support/TermPocket/data/logs/`); the Node terminal host of older versions:
   `%APPDATA%\TermPocket\ptyhost.log`. The desktop app's front door (the server phones and VS Code talk to,
   with its relay client, Upload/Get and screen / input helper): `engine.log` in the same `logs` folder (the
   name is kept from the Node engine of 0.8); the app itself (start, stop, moves, runtime clean-up):
   `host.log`; its file services: `services.log`.
-  Tray monitor: `%APPDATA%\TermPocket\monitor.log`.
+  1.x tray monitor: `%APPDATA%\TermPocket\monitor.log`.
 - VS Code: the **TermPocket** output channel.
 - The dashboard shows the last 200 log lines with secrets removed.
 

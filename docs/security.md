@@ -10,6 +10,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 - [Devices and pairing](#devices-and-pairing)
 - [Several PCs on one relay](#several-pcs-on-one-relay)
 - [Upload/Get](#uploadget)
+- [Copies and the vault (relay 1.3)](#copies-and-the-vault-relay-13)
 - [What an attacker with the token can do](#what-an-attacker-with-the-token-can-do)
 - [What is out of scope](#what-is-out-of-scope)
 - [Do and don't](#do-and-dont)
@@ -334,6 +335,23 @@ ciphertext.
   submodules and Git LFS files. The first four can be uploaded one by one with **Upload anyway…**.
 - A computer that received the relay key (**Use the same relay on this PC**) can also register sync devices;
   the advice for revoking it (change `RELAY_KEY`) is the same.
+
+## Copies and the vault (relay 1.3)
+
+With **Keep a copy of every project** and relay 1.3, your computers keep some data on the relay so your
+other devices can use it while one computer is off: the list of each computer's projects and the last
+output of its terminals (the vault), and, through auto-sync, your changes and unsaved editors (Upload/Get).
+
+- All of it is encrypted on your computer with the sync key, like Upload/Get. Vault records are replaced
+  in place; the relay keeps the current version and the 9 before it, and cannot read them. It sees how
+  many records there are, their size, when and from which computer they change, and which computers are online.
+- **Terminal output can hold secrets** (tokens, `.env` contents). Only computers with your sync code can
+  read it. `"terminalHistoryOnDisk": false` in `config.json` keeps it off the relay and off the disk.
+- **A computer that keeps copies holds all your projects.** If one is lost: revoke it (Welcome › Devices),
+  remove it under Welcome › Upload/Get › Sync devices, choose **Rotate sync key…**, and revoke the GitHub
+  token it used.
+- Phones never get the sync key. When the PC is off, the website reads the copies through another
+  computer of yours that is online.
 
 ## New repositories and GitHub
 

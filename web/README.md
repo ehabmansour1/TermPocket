@@ -1,8 +1,8 @@
 # TermPocket — phone app (PWA)
 
-Vanilla ES modules + CSS, no build step, no framework, no CDN. Served by the agent from `web/`
-(or by the optional [relay](../docs/relay.md)) and talks to it over `wss://<host>/ws`
-([PROTOCOL.md](../PROTOCOL.md) §3–§4, §6). What it does for users: [docs/user-guide.md](../docs/user-guide.md);
+Vanilla ES modules + CSS, no build step, no framework, no CDN. Served by TermPocket on the PC (the desktop
+app's front door) from `web/` (or by the optional [relay](../docs/relay.md)) and talks to it over
+`wss://<host>/ws` ([PROTOCOL.md](../PROTOCOL.md) §3–§4, §6). What it does for users: [docs/user-guide.md](../docs/user-guide.md);
 how it fits with the other parts: [docs/architecture.md](../docs/architecture.md).
 
 `vendor/` is not in git: `npm install` (or `npm run vendor`) in `agent/` fills it with xterm.js and Monaco.
@@ -22,10 +22,16 @@ js/pair.js            pairing screen (code or link), tokens per PC ("termpocket.
 js/machines.js        Computers: paired machines ("termpocket.machines"), health (/healthz?m=), switch (?m= + reload)
 js/pairing-client.js  pairing codes (normalise, relay tag = SHA-256 with a pure-JS fallback), pairing links,
                       pair.exchange → device token (shared with the desktop app's "Add a PC")
+js/device.js          this device's name, sent with auth and shown to other devices ("open on PHONE")
+js/routes.js          routes to another PC (desktop app): Tailscale / relay / address, health, "offline since"
 js/vsstate.js         shared live list of VS Code windows
 js/terminals.js       Terminals tab (agent PTYs + per-window VS Code terminals)
 js/termview.js        full-screen xterm view of an agent PTY (extra keys, sticky Ctrl/Alt, fit, command line)
 js/termkeys.js        shared extra-keys row (sticky Ctrl/Alt) + command-line box for both terminal views
+js/termseq.js         stream positions of a terminal view (feature pty2)
+js/termfix.js         repairs for terminal output on its way into xterm.js (ConPTY quirks, ring replays)
+js/bidi.js            Arabic / right-to-left reorder and shaping of terminal rows (no DOM)
+js/rtlview.js         right-to-left overlay over an xterm.js terminal (uses bidi.js)
 js/vsterm.js          live view of an ordinary VS Code terminal (Live: xterm pinned to its size, raw input · History)
 js/execlog.js         per-command history of a VS Code terminal (the live view’s History tab)
 js/code.js            Code tab (window picker, files, search, tabs, problems, commands, save all)
@@ -39,8 +45,12 @@ js/ui.js              DOM builder, toasts, dialogs, sheets, back-button layers, 
 js/icons.js           inline SVG icon set
 js/wb/shell.js        desktop Code tab = VS Code workbench: title bar, activity bar, side bar host, panel and
                       status bar frames + registries, commands, key dispatcher, window switcher, module hook
+js/wb/source.js       the workbench's source: where its folders, files, git and terminals come from
+js/wb/backend.js      source "this machine": the PC's own folders, without VS Code
+js/wb/source-vscode.js source "a VS Code window on the PC"
 js/wb/base.js         codicons (Monaco's font), Seti-style file icons, context menu, dialog, notifications, quick pick
 js/wb/explorer.js     EXPLORER: open editors + lazy folder tree, keyboard nav, inline new/rename, delete, decorations
+js/wb/folders.js      folder picker, Recent, Clone, the switcher's X (remove a folder and end its terminals)
 js/wb/tabs.js         editor tab strip (preview / pinned / dirty / drag) and breadcrumbs
 js/wb/tabsync.js      live tabs of a shared folder (Mirror): 3-way merge of this device's tabs with the folder's state
 js/wb/editor-monaco.js Monaco loader (AMD, lazy), Dark Modern theme, models per file, save with conflict check,
@@ -54,8 +64,17 @@ js/wb/wbterminal.js   TERMINAL panel view: the window's terminals as tabs (right
 js/wb/devices.js      Devices card of the desktop app's Welcome page (rename / disconnect / revoke, legacy
                       pairing switch, pairing requests) + the "wants to connect" / "connected" notifications
 js/wb/scm.js          SOURCE CONTROL view (git.status / show / stage / unstage / discard / commit) + shared git model
+js/wb/gitgraph.js     Source Control › Graph (VS Code's Source Control Graph, pure functions)
+js/wb/scm.css         styles of the Source Control view
 js/wb/search.js       SEARCH view (file names via fs.search, tree / list)
-js/wb/statusbar.js    status bar items (remote, branch / sync, problems, Ln/Col, indentation, encoding, EOL, language, bell)
+js/wb/newrepo.js      New Repository… / Publish to GitHub… and the GitHub token commands
+js/wb/sync.js         Upload / Get: the shared sync model and its helpers
+js/wb/autosync.js     Continue on this Mac and auto-sync
+js/wb/alwayson.js     work continues when the PC is off: copies of a PC's folders, the 30 s offline rule
+js/wb/pcs.js          PCs card of the Welcome page (Add a PC, Keep a copy of every project)
+js/wb/welcome.js      the desktop app's Welcome page
+js/wb/welcome.css     styles of the Welcome page
+js/wb/statusbar.js    status bar items (remote, branch / sync, Ln/Col, indentation, encoding, EOL, language, bell)
 js/wb/panel.js        registerAll(wb) / register(wb) bootstrap of the modules above (each guarded)
 js/wb/wbc.css         styles of those modules
 vendor/monaco/vs/     Monaco's min/vs build (agent `npm run vendor`; desktop only, runtime-cached by sw.js)

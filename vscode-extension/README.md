@@ -10,9 +10,9 @@ service.
 
 ![TermPocket: VS Code and its terminals on a phone and in a laptop browser](https://raw.githubusercontent.com/ehabmansour1/TermPocket/main/docs/images/social-preview.png)
 
-This extension is one part of [**TermPocket**](https://github.com/ehabmansour1/TermPocket): a small agent on
-your Windows PC plus an installable web app for your phone. The extension connects every VS Code window to
-the TermPocket agent running on the same PC — **install the agent first**
+This extension is one part of [**TermPocket**](https://github.com/ehabmansour1/TermPocket): an app on your PC
+plus an installable web app for your phone. The extension connects every VS Code window to TermPocket on the
+same PC (the desktop app for Windows or macOS, or the old 1.x agent) — **install it first**
 ([install guide](https://github.com/ehabmansour1/TermPocket#install)).
 
 ## What you can do from your phone
@@ -41,9 +41,10 @@ On a laptop, the TermPocket app shows your VS Code window as a full **VS Code wo
 
 ## Setup
 
-1. **Install and start the TermPocket agent** on this PC
+1. **Install and start TermPocket** on this PC (the desktop app for Windows or macOS, or the old 1.x agent)
    ([install](https://github.com/ehabmansour1/TermPocket#install)). It creates
-   `%APPDATA%\TermPocket\config.json` with the pairing token.
+   `%APPDATA%\TermPocket\config.json` with the pairing token. On a Mac, set `termpocket.configPath` to
+   `~/Library/Application Support/TermPocket` in your VS Code **User** settings.
 2. **Install this extension** (ID `ehabmansour1.termpocket`), e.g. `code --install-extension termpocket.vsix`.
 3. The status bar shows **TermPocket** when connected and a disconnected icon when not. Click it for
    **Reconnect**, **New mirrored terminal**, **Make new terminals phone-visible** and **Show pairing info**.

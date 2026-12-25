@@ -181,17 +181,22 @@ jobs:
           cat > notes.md <<EOF
           TermPocket desktop app $ver$suffix.
 
-          - **Windows (x64):** \`TermPocket_${ver}_x64-setup.exe\` (unsigned: "More info" → "Run anyway").
+          - **Windows (x64):** \`TermPocket_${ver}_x64-setup.exe\` (not signed: SmartScreen → "More info" → "Run anyway").
             Running it over an older TermPocket updates it in place; your settings and terminals stay.
           - **macOS Apple Silicon (M1 and later):** \`TermPocket_${ver}_aarch64.dmg\`
           - **macOS Intel:** \`TermPocket_${ver}_x64.dmg\`
 
-          The macOS app is ad-hoc signed: the first time, right-click it in Applications → Open → Open.
-          If macOS says it is damaged, run \`xattr -cr /Applications/TermPocket.app\` once.
+          The macOS app is not notarized by Apple. The first time, macOS says "Apple could not verify
+          “TermPocket” is free of malware…": click **Done**, then **System Settings → Privacy & Security →
+          Open Anyway**. Or run \`xattr -cr /Applications/TermPocket.app\` once in Terminal (this also fixes
+          "TermPocket is damaged").
 
           Installed apps update themselves: TermPocket finds this version, downloads it in the background
           and shows **Restart to Update** (tray menu and the editor window). Your terminals keep running.
           The \`.sig\` and \`.app.tar.gz\` files are those update packages.
+
+          Coming from the old 1.x agent (the PowerShell install)? Install the app: its Welcome page offers
+          **Move**, and your pairing, phones and running terminals stay.
           EOF
           if [ -f "out/termpocket-relay-${ver}.tar.gz" ]; then
             cat >> notes.md <<EOF
@@ -202,6 +207,8 @@ jobs:
           EOF
           fi
           cat >> notes.md <<EOF
+
+          What's new: [CHANGELOG.md](https://github.com/${REPO}/blob/${TAG}/CHANGELOG.md).
 
           Built by the Desktop workflow, run ${RUN_ID}.
           EOF

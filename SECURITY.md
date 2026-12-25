@@ -1,16 +1,18 @@
 # Security policy
 
-TermPocket gives remote control of a Windows PC, so security reports are taken seriously and handled
+TermPocket gives remote control of a Windows PC or Mac, so security reports are taken seriously and handled
 first.
 
 ## Supported versions
 
 | Version | Supported |
 |---|---|
-| 1.x (latest release) | ✅ |
+| 2.x desktop app (latest release) | ✅ |
+| 1.x agent (`release/1.x`) | ⚠️ serious fixes only; please move to 2.x |
 | VS Control 0.x (before the rename) | ❌ — please update |
 
-Fixes go into the latest release. Always run the newest agent **and** VS Code extension together.
+Fixes go into the latest release. Always run the newest TermPocket app (and the VS Code extension, if you
+use it).
 
 ## Reporting a vulnerability
 
@@ -25,7 +27,7 @@ on this repository. Include:
 - what they get;
 - steps to reproduce, ideally against a test agent (`TERMPOCKET_HOME` set to a temporary folder,
   `TERMPOCKET_DRYRUN_INPUT=1`);
-- the TermPocket, Windows, Node.js and VS Code versions.
+- the TermPocket, Windows or macOS, and VS Code versions.
 
 You should get an answer within a few days. Once a fix is released, the advisory is published with credit
 to you, unless you prefer otherwise. Please give a reasonable time to fix the issue before disclosing it.

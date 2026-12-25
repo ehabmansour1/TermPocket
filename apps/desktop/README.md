@@ -1,6 +1,6 @@
 # TermPocket (desktop app)
 
-**Status: M1 "One program" (unsigned test builds, version 0.2.0).**
+**Version 2.0.0.** Builds are not signed by Microsoft or notarized by Apple (see [Install](#install)).
 
 TermPocket for Windows and macOS is **one program** with two jobs:
 
@@ -9,18 +9,14 @@ TermPocket for Windows and macOS is **one program** with two jobs:
    keeps your terminals alive, serves the phone app, reaches you through your relay (for example
    `https://pc.example.com`) or Tailscale, and shows the **Pair a device** QR code. There is no
    separate agent to install, no PowerShell tray and no second autostart entry.
-2. **It opens a VS Code-like editor window** (no TermPocket sidebar). In M1 that window has a
-   Welcome page and a terminal panel; folders, the editor and Source Control arrive in M2.
+2. **It opens a VS Code-like editor window** (no TermPocket sidebar). It has the Explorer, the
+   Monaco editor, Source Control with Graph, Search, the terminal panel and a Welcome page.
 
 Closing a window, or quitting the app, never ends a terminal. Reopen TermPocket and the same
 terminals are still there, still running.
 
-## What M1 includes
+## What the app does
 
-- **The engine inside the app.** The TermPocket agent (`agent/`) runs as a hidden child process on
-  its own bundled Node.js runtime. It uses the same settings folder, pairing token, port (8765) and
-  `relay.json` as before, so phones that are already paired keep working. (From M7 the app's own Rust
-  front door replaces it and the app carries no Node.js: see [How it fits together](#how-it-fits-together).)
 - **Tray / menu bar**: Open TermPocket, Restart to Update (x.y.z) (once an update is downloaded),
   Pair a device…, phone access status (relay / Tailscale), Start at login, Check for Updates…,
   Revert to previous agent (for 14 days after a move), Quit (terminals keep running) and Quit and
@@ -30,22 +26,17 @@ terminals are still there, still running.
 - **Moving the old install in** (Windows): detection, a dry run that only writes a report, the move
   itself with a health check and automatic rollback, and a 14-day Revert. See
   [Moving from the old TermPocket install](#moving-from-the-old-termpocket-install).
-- **Editor windows**: a Welcome page (New Terminal, This PC card with phone access, Pair a device…,
-  the move card), a terminal panel that lists **every** live terminal on the PC, and "Open through
-  a VS Code window" to use Source Control through a running VS Code until M2. Open Folder is shown
-  but disabled until M2.
+- **The editor window**: a Welcome page (Open Folder, Clone, New Repository, New Terminal, This PC
+  card with phone access, Pair a device…, the move card) and a terminal panel that lists **every**
+  live terminal on the PC.
 - **Other PCs**: saved PCs (`machines`) with their pairing tokens in the OS keychain (Windows
   Credential Manager, macOS Keychain), never in a file.
 
-Not in M1: opening folders, the editor and Source Control without VS Code (M2), continuing on
-another laptop (M3), Upload / Get (M4), terminals that survive a reboot (M5), and code signing.
-Updates arrived later: see [Updates](#updates).
-
 ## Install
 
-Download the installer from the newest `desktop-v*` release on GitHub, or from the **Artifacts**
-section of a [Desktop workflow](../../.github/workflows/desktop.yml) run. Once installed, TermPocket
-updates itself ([Updates](#updates)).
+Download the installer from the [latest release](https://github.com/ehabmansour1/TermPocket/releases/latest)
+(or from the **Artifacts** of a [Desktop workflow](../../.github/workflows/desktop.yml) run). Once
+installed, TermPocket updates itself ([Updates](#updates)).
 
 ### Windows
 
@@ -57,25 +48,26 @@ updates itself ([Updates](#updates)).
 
 If the old TermPocket install is on the PC, read
 [Moving from the old TermPocket install](#moving-from-the-old-termpocket-install) first. The safe
-first step is `TermPocket migrate --dry-run`, which changes nothing. The old install shares the
-app's Apps entry ("TermPocket"), but the installer never runs its uninstaller (that would end its
-terminals): it installs into its own folder, `%LOCALAPPDATA%\TermPocket`, and the app moves the old
-install in.
+first step is `TermPocket migrate --dry-run`, which changes nothing (on Windows `TermPocket` is not on
+PATH: run `& "$env:LOCALAPPDATA\TermPocket\TermPocket.exe" migrate --dry-run` in PowerShell). The
+old install shares the app's Apps entry ("TermPocket"), but the installer never runs its uninstaller
+(that would end its terminals): it installs into its own folder, `%LOCALAPPDATA%\TermPocket`, and the
+app moves the old install in.
 
 ### macOS
 
 1. Pick the disk image for your Mac: `..._aarch64.dmg` for Apple silicon (M1 and later), `..._x64.dmg`
-   for Intel. (From M7 the app bundles no Node.js, so a universal build would be possible; for now
-   there is one per architecture.)
+   for Intel. (The app bundles no Node.js, so a universal build would be possible; for now there is
+   one per architecture.)
 2. Open the `.dmg` and drag **TermPocket** to Applications.
-3. The app is only ad-hoc signed. macOS 15 no longer lets you bypass Gatekeeper with right-click →
-   Open, so clear the download quarantine flag once, in Terminal:
+3. The app is only ad-hoc signed (not notarized by Apple). The first time, macOS says *"Apple could
+   not verify “TermPocket” is free of malware…"*. macOS 15 no longer lets you bypass Gatekeeper with
+   right-click → Open: click **Done**, then **System Settings → Privacy & Security → Open Anyway**. Or
+   clear the download quarantine flag once, in Terminal (this also fixes *"TermPocket is damaged"*):
 
    ```sh
-   xattr -dr com.apple.quarantine /Applications/TermPocket.app
+   xattr -cr /Applications/TermPocket.app
    ```
-
-   (Alternatively: try to open it, then **System Settings → Privacy & Security → Open Anyway**.)
 4. macOS may ask once for permission to read saved tokens from the keychain, and again for folder
    access (Documents, Desktop) after each update, because ad-hoc signed builds have no stable
    identity.
@@ -148,6 +140,12 @@ working.
 
 ```
 TermPocket migrate --dry-run
+```
+
+On Windows `TermPocket` is not on PATH. In PowerShell run:
+
+```powershell
+& "$env:LOCALAPPDATA\TermPocket\TermPocket.exe" migrate --dry-run
 ```
 
 This writes `%LOCALAPPDATA%\TermPocketData\logs\migrate-report.txt` (and prints it) and changes
@@ -236,6 +234,9 @@ The same `TermPocket` program has a few modes, chosen before any window opens:
 | `TermPocket open <folder>` | Shows that folder of this PC in the editor window (switching it in place). A relative folder is taken from the directory the command runs in. |
 | `TermPocket migrate --dry-run` | Writes the move report and exits. Changes nothing. |
 | `TermPocket migrate --revert` | Moves back to the old install and exits. |
+
+On Windows `TermPocket` is not on PATH: in PowerShell, run
+`& "$env:LOCALAPPDATA\TermPocket\TermPocket.exe" migrate --dry-run` (and so on).
 
 ## Where things live
 
@@ -399,9 +400,8 @@ change nothing. Then, on Windows x64 and macOS x64 (nothing arm64 runs on the cr
 The installer is uploaded only after both, so `desktop-release.yml` cannot publish a Windows build that
 failed them (the macOS x64 row may fail the gate while it is experimental, and the arm64 cross build runs
 neither: nothing arm64 runs there). The results are in each job's summary; the job also keeps the resolved `Cargo.lock` as
-an artifact. The `conformance` job runs the same suite on `node` (the agent, the reference) and
-`rust` (`tp-door --serve`) on Windows and macOS, and `wscodec` runs the Autobahn WebSocket suite
-against the front door.
+an artifact. The `conformance` job runs the same suite against `tp-door --serve` on Windows and macOS, and
+`wscodec` runs the Autobahn WebSocket suite against the front door.
 
 **Update signing.** With the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and
 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (the project's minisign key; its public half is
@@ -421,7 +421,7 @@ Mac ones renamed `TermPocket_<version>_aarch64.app.tar.gz` / `_x64.app.tar.gz`) 
 `termpocket-relay-<version>.tar.gz` (for self-hosted relays: [docs/relay.md](../../docs/relay.md)), then writes
 `latest.json` and uploads it to the rolling pre-release `desktop-updates` (see [Updates](#updates)).
 
-## Trying an M1 build on your PC
+## Trying a new build on a PC with the 1.x agent
 
 1. Run `TermPocket migrate --dry-run` and read the report (`%LOCALAPPDATA%\TermPocketData\logs\migrate-report.txt`).
 2. Install.

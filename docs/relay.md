@@ -5,6 +5,10 @@
 run Tailscale — a work laptop, a borrowed computer, a network that blocks VPNs. There is no hosted
 TermPocket service: you run the relay yourself, on your own server and your own domain.
 
+**You do need it for Upload/Get, auto-sync and for working when the PC is off** (copies of your projects,
+the terminals' last output): those keep their encrypted data on the relay. Use relay **1.3** with
+TermPocket 2.0.
+
 - [How it works](#how-it-works)
 - [What you need](#what-you-need)
 - [1. Get the relay and the app files](#1-get-the-relay-and-the-app-files)
@@ -44,15 +48,13 @@ TermPocket service: you run the relay yourself, on your own server and your own 
   computer uploads for your other computers, **encrypted on the computer** with a sync key the relay never
   sees. See [Upload/Get storage](#uploadget-storage-relay-12).
 - **Who on the PC talks to the relay.** In the desktop app the app itself runs the relay client and the
-  Upload/Get transport (Rust, in the app's own process: from M6, and from M7 as part of its front door, with
-  no Node at all); without the app (the scripts install) the agent does. Both open the same sockets with
+  Upload/Get transport (Rust, in the app's own process: since 0.8, and as part of its front door since 0.9,
+  with no Node at all); the old 1.x agent (the scripts install) does it itself. Both open the same sockets with
   the same headers, read the same `relay.json` and `sync.json`, and log the same `[relay]` / `[sync]` lines.
   The app's client checks the relay's certificate against the public web root certificates (it does not
   use the operating system's certificate store, so a company TLS-inspecting proxy with its own root is not
   trusted), and it does **not** read `HTTPS_PROXY` / `HTTP_PROXY`: the PC must reach the relay directly.
-  It does not offer WebSocket compression on the relay sockets either. (`"nodeFallback": ["relay"]` in
-  `config.json` moved the client into the bundled Node engine of the 0.8 app; from M7 there is no such
-  engine and the setting has no effect.)
+  It does not offer WebSocket compression on the relay sockets either.
 - TLS ends at your server's reverse proxy. That server can therefore see the traffic it carries, including
   the pairing token in each connection's first message. **Run the relay only on a server you control and
   trust.** (With Tailscale, no server sits in between.)
@@ -65,19 +67,21 @@ TermPocket service: you run the relay yourself, on your own server and your own 
   (Let's Encrypt through Caddy, certbot, or your host's panel).
 - A reverse proxy that forwards plain HTTP and **WebSocket upgrades** for `/ws`, `/agent` and
   `/agent/data` to the relay. The relay itself speaks plain HTTP on `127.0.0.1`. For Upload/Get the proxy
-  must also accept request bodies of a little over **1 MB** (see [4. HTTPS reverse proxy](#4-https-reverse-proxy)).
+  must also accept request bodies of a little over **1 MB**, and up to **5 MB** for the vault of relay 1.3
+  (see [4. HTTPS reverse proxy](#4-https-reverse-proxy)).
 - For Upload/Get: disk space for the uploads, **512 MB** by default (`SYNC_QUOTA_MB`), plus the 500 MB the
   relay always leaves free.
 
 ## 1. Get the relay and the app files
 
-**From a desktop release (simplest).** Desktop releases (from app milestone M7) carry
+**From a desktop release (simplest).** Desktop releases carry
 `termpocket-relay-<version>.tar.gz`: the relay (`server.js`, `sync.js`, `package.json`, `package-lock.json`)
 and, in `relay/web/`, the matching app files with their vendored libraries. Download it **on the server
-itself**, not at home to upload it again; use the version of the TermPocket app on your PCs:
+itself**, not at home to upload it again; use the version of the TermPocket app on your PCs.
+`termpocket-relay-2.0.0.tar.gz` contains relay 1.3.0.
 
 ```sh
-ver=x.y.z        # the version of the TermPocket app on your PCs
+ver=2.0.0        # the version of the TermPocket app on your PCs
 curl -fLO "https://github.com/ehabmansour1/TermPocket/releases/download/desktop-v$ver/termpocket-relay-$ver.tar.gz"
 tar -xzf "termpocket-relay-$ver.tar.gz"     # makes relay/, with the app in relay/web/
 cd relay && npm ci --omit=dev --no-fund --no-audit
@@ -356,23 +360,28 @@ whether a PC is online and since when); it carries no secret and never lists you
 
 ## 5. Connect the PC
 
-Create `%APPDATA%\TermPocket\relay.json` on the PC:
+Create `relay.json` in the TermPocket settings folder (`%APPDATA%\TermPocket` on Windows,
+`~/Library/Application Support/TermPocket` on a Mac):
 
 ```json
 { "url": "wss://pc.example.com", "key": "<the same RELAY_KEY>" }
 ```
 
 - `url` must start with `wss://` (`ws://` only for local tests); `key` must be at least 32 characters.
-- Restart the agent (tray icon → **Restart agent**). Its log says `connected to relay wss://pc.example.com`,
-  `https://pc.example.com/healthz` now says `"pcOnline": true`, and the tray icon turns green.
+- Quit TermPocket from the tray (**Quit (terminals keep running)**) and start it again (old 1.x agent: tray
+  icon → **Restart agent**). The tray's *Phone access* line and Welcome › This PC show the relay as
+  connected, `engine.log` has the `[relay]` lines (`connected to relay wss://pc.example.com`), and
+  `https://pc.example.com/healthz` says `"pcOnline": true`.
 - The pairing link and QR code (`http://127.0.0.1:8765/pair`) now use `https://pc.example.com`, unless you
   set `publicUrl` yourself. Pair your phone with that link and install the app from it.
 - The agent accepts `pc.example.com` as a host name automatically (no `allowedHosts` entry needed).
 - If `relay.json` is invalid, the dashboard (`http://127.0.0.1:8765/monitor`) and the tray show why.
-- **Run self-test** from the tray: steps 3 and 4 go through the relay, the same path a phone takes.
+- **Run self-test** on the dashboard (`http://127.0.0.1:8765/monitor`): steps 3 and 4 go through the relay,
+  the same path a phone takes.
 
 You can use Tailscale and the relay at the same time: phones on the tailnet keep using the `*.ts.net`
-address. To stop using the relay, delete `relay.json` and restart the agent.
+address. To stop using the relay, delete `relay.json` and restart TermPocket. If the app set the relay up
+itself, use Welcome › This PC › **Stop using the relay**.
 
 Two optional fields of `relay.json`:
 
@@ -462,7 +471,7 @@ From a desktop release, on the server, in the folder that holds `relay/` (your `
 in the archive, so they stay):
 
 ```sh
-ver=x.y.z
+ver=2.0.0        # the version of the TermPocket app on your PCs
 curl -fLO "https://github.com/ehabmansour1/TermPocket/releases/download/desktop-v$ver/termpocket-relay-$ver.tar.gz"
 rm -rf relay/web && tar -xzf "termpocket-relay-$ver.tar.gz"
 cd relay && npm ci --omit=dev && sudo systemctl restart termpocket-relay   # or pm2 restart / docker build + run

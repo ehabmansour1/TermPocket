@@ -8,7 +8,7 @@
 commit Graph, plus phone access to the same terminals, files and Claude Code sessions — from anywhere.**
 No cloud account, no port forwarding: your phone reaches your PC through your own relay or Tailscale.
 
-[![Latest release](https://img.shields.io/github/v/release/ehabmansour1/TermPocket?label=download&color=0067D6)](https://github.com/ehabmansour1/TermPocket/releases/latest)
+[![Latest release](https://img.shields.io/github/v/release/ehabmansour1/TermPocket?label=download&color=0067D6&display_name=release)](https://github.com/ehabmansour1/TermPocket/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/ehabmansour1/TermPocket/total?color=00BCD4)](https://github.com/ehabmansour1/TermPocket/releases)
 [![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows)](#install)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%7C%20Intel-000000?logo=apple)](#install)
@@ -51,37 +51,42 @@ your phone on the train, or on your Mac at home — the same terminal, still run
 1. Download **`TermPocket_<version>_x64-setup.exe`** from the
    [latest release](https://github.com/ehabmansour1/TermPocket/releases/latest) and run it. It installs
    for your user only (no admin rights) and uses WebView2, which Windows 10 and 11 already have.
-2. **First run of an unsigned build:** Windows SmartScreen says *"Windows protected your PC"*. Click
-   **More info**, then **Run anyway**.
+2. **The first time:** the installer is not signed, so Windows SmartScreen says *"Windows protected your
+   PC"*. Click **More info**, then **Run anyway**. If your browser says the file *"isn't commonly
+   downloaded"*, choose **Keep** (Edge: **⋯ › Keep › Show more › Keep anyway**).
 3. TermPocket starts in the tray and opens its Welcome page. It starts again at every sign-in
    (*Start at login* in the tray menu).
 
-Already using the older TermPocket agent (the PowerShell install)? The app finds it and offers to
-**move** it in. Your pairing, phones and running terminals stay. A dry run first:
-`TermPocket migrate --dry-run` (changes nothing). Details: [apps/desktop/README.md](apps/desktop/README.md#moving-from-the-old-termpocket-install).
+Moving from the old 1.x agent (the PowerShell install)? Just install the app: it finds the old install and
+offers **Move** on its Welcome page. Your pairing, phones and running terminals stay. See
+[Moving from 1.x](#moving-from-1x-to-the-desktop-app).
 
 ### macOS
 
 1. Download the disk image for your Mac: **`..._aarch64.dmg`** for Apple Silicon (M1 and later) or
    **`..._x64.dmg`** for Intel.
 2. Open it and drag **TermPocket** to **Applications**.
-3. **First run of an unsigned build:** macOS blocks the app the first time. Either try to open it, then go
-   to **System Settings → Privacy & Security** and click **Open Anyway**, or run this once in Terminal:
+3. **The first time you open it**, macOS says *"Apple could not verify “TermPocket” is free of malware…"*
+   (the app is not notarized by Apple). Click **Done**, not *Move to Trash*. Then open **System Settings →
+   Privacy & Security**, scroll down to *"TermPocket" was blocked…*, and click **Open Anyway** (macOS asks
+   for your password). You do this only once. Or run this once in Terminal (it also fixes *"TermPocket is
+   damaged and can't be opened"*):
 
    ```sh
    xattr -cr /Applications/TermPocket.app
    ```
 
-4. macOS may ask once to read saved tokens from the keychain, and for folder access (Documents, Desktop).
+4. macOS may ask to read saved tokens from the keychain, and for folder access (Documents, Desktop). Click
+   **Always Allow** / **Allow**. It can ask again after an update.
 
 ### Requirements
 
 | | |
 |---|---|
-| Desktop app | Windows 10 or 11 (x64), or macOS on Apple Silicon or Intel |
+| Desktop app | Windows 10 or 11 (x64), or macOS 11 or newer on Apple Silicon or Intel |
 | Phone | Android with Chrome (other modern mobile browsers work in the browser; installing as an app is tested with Chrome) |
 | Laptop browser | Chrome or Edge on any OS |
-| Network | Your own [self-hosted relay](docs/relay.md) or [Tailscale](https://tailscale.com/download) (free for personal use) |
+| Network | Your own [self-hosted relay](docs/relay.md) or [Tailscale](https://tailscale.com/download) (free for personal use) · Upload / Get and auto-sync need your own relay; working when the PC is off needs relay 1.3 |
 | VS Code | Only for the optional extension: VS Code 1.93 or newer |
 | Git | For Source Control, Clone and New Repository |
 
@@ -91,8 +96,8 @@ Already using the older TermPocket agent (the PowerShell install)? The app finds
 
 - **Explorer, editor and tabs** that look and work like VS Code (Dark Modern theme). The editor is
   **Monaco**, VS Code's own editor: syntax colours, minimap, find and replace, multi-cursor, go to line.
-- **Quick Open** (Ctrl+P / ⌘P), **Command Palette** (Ctrl+Shift+P / ⇧⌘P), Search, Problems, breadcrumbs and
-  a status bar with branch, Ln / Col, encoding and line endings.
+- **Quick Open** (Ctrl+P / ⌘P), **Command Palette** (Ctrl+Shift+P / ⇧⌘P), Search, breadcrumbs and a
+  status bar with branch, Ln / Col, encoding and line endings.
 - **New Repository…**: make a folder, `git init`, a README and .gitignore, the first commit, and if you like
   a private or public GitHub repository, in one step. **Clone Repository…** too.
 - **macOS feels native**: ⌘ shortcuts, Menlo 12 in the editor and terminals, the system font in the interface.
@@ -127,11 +132,13 @@ Already using the older TermPocket agent (the PowerShell install)? The app finds
 
 ### One window, every folder and every PC
 
-![The TermPocket switcher (Ctrl+R): recent places, this PC's folders, another PC shown as offline, Clone and New Repository](docs/images/desktop/switcher.png)
+![The TermPocket switcher (Ctrl+R): this PC's folders, another PC shown as offline, Clone and New Repository](docs/images/desktop/switcher.png)
 
 - TermPocket keeps **one window** and switches it in place. The place chip in the title bar
-  (`OFFICE-PC › my-app`) or **Ctrl+R** / **⌘R** lists your recent places, this computer's folders, every
-  saved PC's folders (an offline PC is greyed), **Add a PC**, **Clone** and **New Repository**.
+  (`OFFICE-PC › my-app`) or **Ctrl+R** / **⌘R** lists this computer's folders, every saved PC's folders
+  (an offline PC is greyed), **Add a PC**, **Clone** and **New Repository**.
+- An **X** on a folder removes it from the list and ends its terminals. It asks first only if a program
+  still runs in one of them.
 - Switching keeps your work: unsaved editors are backed up, terminals keep running, and each folder's tabs
   and layout come back.
 - Open a folder of **another PC** (paired with a code) and edit, commit and use its terminals as if you sat
@@ -145,6 +152,21 @@ to the local copy. While they are linked, **auto-sync** sends what you save back
 pauses on conflicts, unsaved files or a different branch, and tells you why in the status bar.
 *Continue on OFFICE-PC* goes back. **Upload / Get** moves uncommitted changes by hand, end-to-end
 encrypted through your own relay. Details: [user guide](docs/user-guide.md#continue-on-this-mac).
+
+### The same work on every screen, even when the PC is off
+
+- **Mirror:** the PC app, the Mac app and the website (the phone and browser app) show the same folder
+  and the same open files. Open a folder or a file on one, and the others follow. They never jump while
+  you type, and each keeps its own layout.
+- **Your Mac keeps a copy of every project.** Turn on Welcome › PCs › **Keep a copy of every project**:
+  the two computers clone each other's projects and keep them in step, new projects too, unsaved
+  editors included.
+- **When the PC is off**, a window on its folder moves to the copy on your Mac after 30 seconds, and
+  offers to go back when the PC is on again. The PC's terminals still show their last output (read only).
+- **The website too:** when the PC is off, it offers to use your Mac and opens the Mac's copy of the folder.
+- The copies and working when the PC is off need your own relay at **version 1.3**
+  ([update guide](docs/relay.md#updating-to-relay-13-the-vault)) and the same sync code on both
+  computers. Details: [user guide](docs/user-guide.md#mirror-and-working-when-the-pc-is-off).
 
 ### Welcome page and in-app updates
 
@@ -168,7 +190,7 @@ device…**, **Devices**, and **Check for updates automatically**. See [Updating
   sticky Ctrl / Alt, arrows, PgUp / PgDn), a command box and font size. Run **Claude Code**, vim, htop or
   `npm run dev` from Android. A locked phone or a lost signal never ends them.
 - **Code**: browse, search, edit and save files of the PC's folders and of its open VS Code windows; see
-  Problems; run commands.
+  Problems; run commands. It opens the same folder and files as the PC app.
 - **Screen and Remote Desktop** (Windows PCs): a live view of any monitor with touch or trackpad control,
   and a full-screen Remote Desktop mode with keyboard lock on a laptop.
 - **System** (Windows PCs): CPU, memory, battery, processes with kill, lock / sleep / restart / shut down,
@@ -184,11 +206,14 @@ device…**, **Devices**, and **Check for updates automatically**. See [Updating
 
 ### VS Code extension (optional)
 
-Already work in VS Code? Install the **TermPocket** extension (`ehabmansour1.termpocket`, the `.vsix` is in
-the release) and every open VS Code window shows up on your phone and in a laptop browser: files and
+Already work in VS Code? Install the **TermPocket** extension (`ehabmansour1.termpocket`; the `.vsix` is in
+the [1.0.0 release](https://github.com/ehabmansour1/TermPocket/releases/tag/v1.0.0) and works with the 2.0
+app: `code --install-extension termpocket-1.0.0.vsix`) and every open VS Code window shows up on your phone
+and in a laptop browser: files and
 unsaved editors, Problems, Source Control, the Command Palette, and VS Code's own terminals — a **Live**
 view exactly as VS Code draws them, and **mirrored** terminals that are one shell in VS Code and on the
-phone. More: [vscode-extension/README.md](vscode-extension/README.md).
+phone. On a Mac, set `termpocket.configPath` to `~/Library/Application Support/TermPocket` in VS Code's
+User settings. More: [vscode-extension/README.md](vscode-extension/README.md).
 
 ![The TermPocket workbench in a laptop browser, driving a VS Code window on the PC](docs/images/laptop-workbench.png)
 
@@ -208,6 +233,9 @@ can rename, disconnect or revoke it in **Welcome › Devices**. Then install the
 To use **another computer** with the desktop app, choose Welcome › PCs › **Add a PC**, type your relay's
 address (for example `pc.example.com`) or the PC's Tailscale name, and the code.
 
+Tailscale is the easiest way for a phone. **Upload / Get, auto-sync and working when the PC is off need
+your own relay**, because they keep their encrypted data there. You can use both.
+
 ### Option A — Tailscale (recommended)
 
 [Tailscale](https://tailscale.com) is a free private network (WireGuard) between your own devices.
@@ -216,23 +244,28 @@ address (for example `pc.example.com`) or the PC's Tailscale name, and the code.
 2. In the [Tailscale admin console → DNS](https://login.tailscale.com/admin/dns), turn on **MagicDNS** and
    **HTTPS Certificates**.
 3. On the PC run `tailscale serve --bg 8765`. The PC is now `https://<pc-name>.<tailnet>.ts.net` for
-   **your devices only** (it is `serve`, not `funnel`). Restart TermPocket from the tray; its pairing QR
-   code now uses that address.
+   **your devices only** (it is `serve`, not `funnel`). Quit TermPocket from the tray (**Quit (terminals
+   keep running)**) and start it again; its pairing QR code now uses that address.
 
 ### Option B — your own relay (self-hosted)
 
 For a phone or laptop that can't run Tailscale (a work laptop, a locked-down network), run the small relay
 in `relay/` on **your own server and domain**, for example `https://pc.example.com`. The PC keeps an
 **outbound** connection to it, so it still needs no open port, and the pairing token still protects every
-connection. One relay can serve several PCs, and it also stores your encrypted Upload / Get changes. There
-is no hosted TermPocket service.
+connection. One relay can serve several PCs, and it also stores your encrypted Upload / Get changes and,
+from relay 1.3, the encrypted copies that let you work when the PC is off. There is no hosted TermPocket
+service.
 
 ```json
-// relay.json in the TermPocket settings folder (%APPDATA%\TermPocket on Windows)
+// relay.json in the TermPocket settings folder (%APPDATA%\TermPocket on Windows, ~/Library/Application Support/TermPocket on a Mac)
 { "url": "wss://pc.example.com", "key": "<the relay's RELAY_KEY>" }
 ```
 
 Step by step, with Docker, systemd, pm2, Caddy and nginx: **[docs/relay.md](docs/relay.md)**.
+
+Already run a relay? Update it to **relay 1.3** for TermPocket 2.0: the copies of your projects and the
+terminals' last output need it. See [Updating to relay 1.3](docs/relay.md#updating-to-relay-13-the-vault).
+It is in each release as `termpocket-relay-<version>.tar.gz`.
 
 ### LAN only
 
@@ -255,11 +288,29 @@ TermPocket updates itself, and **an update never ends your terminals**.
 
 Phones need nothing: the phone app is served by your PC, so it updates with it.
 
-## Classic agent install (Windows, without the desktop app)
+## The old 1.x agent (Windows only)
 
-The original TermPocket agent (a Node.js program with a PowerShell tray icon, no editor window) still
-works. It is the [`v1.0.0` release](https://github.com/ehabmansour1/TermPocket/releases/tag/v1.0.0). The
-desktop app replaces it and can move it in for you, so most people should install the app instead.
+> **This is the old version.** Before the desktop app, TermPocket was a Node.js agent with a PowerShell
+> tray icon and no editor: the [`v1.0.0` release](https://github.com/ehabmansour1/TermPocket/releases/tag/v1.0.0).
+> It still works, but it gets none of the 2.0 features. Most people should [install the app](#install).
+
+### Moving from 1.x to the desktop app
+
+Install the desktop app; you don't need to uninstall the old one. On Windows the app finds the 1.x
+install and asks **Move TermPocket into this app?** on its Welcome page:
+
+- **Move** turns off the old autostart, stops the old agent and its tray icon, and starts the app's own
+  server on the same port. Your pairing, phones, `relay.json` and running terminals stay. Nothing is deleted.
+- **Not now** leaves the old agent in charge (the app then works only in part). You can move later.
+- For 14 days, **Revert to previous agent** in the tray goes back. After that, and once the old terminals
+  have ended, the app deletes the old scheduled tasks and the old install folder
+  (`%LOCALAPPDATA%\Programs\TermPocket`, never a git checkout).
+- To see what a move would do without changing anything, run this in PowerShell (it writes a report to
+  `%LOCALAPPDATA%\TermPocketData\logs\migrate-report.txt`):
+  `& "$env:LOCALAPPDATA\TermPocket\TermPocket.exe" migrate --dry-run`
+- The VS Code extension keeps working with the app.
+
+Details: [apps/desktop/README.md](apps/desktop/README.md#moving-from-the-old-termpocket-install).
 
 ### One-liner (PowerShell)
 
@@ -293,7 +344,7 @@ that the desktop app is the latest release. Details: [docs/user-guide.md](docs/u
 | `web/` | The phone app and the editor's front end: vanilla JS, no build step, no CDN |
 | `vscode-extension/` | The optional VS Code extension, one connection per window |
 | `relay/` | The optional relay you self-host ([docs/relay.md](docs/relay.md)) |
-| `scripts/` | The classic agent's autostart, tray monitor and Tailscale setup |
+| `scripts/` | The old 1.x agent's autostart, tray monitor and Tailscale setup |
 | `e2e/` | End-to-end tests: the real stack, isolated VS Code, headless Chrome |
 | `docs/` | [User guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [Security](docs/security.md) · [Relay](docs/relay.md) · [FAQ](docs/faq.md) · [Troubleshooting](docs/troubleshooting.md) |
 | `PROTOCOL.md` | The wire protocol between all parts |
@@ -350,7 +401,9 @@ TermPocket has no servers, no accounts, no analytics and no telemetry. The app o
 app itself and only talks to your own devices: through Tailscale or through a relay you run yourself.
 Nothing is loaded from a CDN. The update check reads one file from this repository's GitHub releases; turn
 it off on the Welcome page. Device tokens are kept in the system keychain on computers and in the browser's
-storage on phones; the PC keeps only their hashes. Logs never contain tokens or the relay key.
+storage on phones; the PC keeps only their hashes. Logs never contain tokens or the relay key. What the
+app keeps on your relay (Upload / Get changes, the list of your projects, the terminals' last output) is
+encrypted on your computers first; the relay cannot read it.
 
 ## Security
 
@@ -385,9 +438,10 @@ More in [CONTRIBUTING.md](CONTRIBUTING.md) and [e2e/README.md](e2e/README.md).
 
 ## Upgrading from VS Control
 
-TermPocket was called **VS Control** before 1.0. Nothing needs to be paired again: settings in
-`%APPDATA%\VSControl` are copied once, and old `vscontrol.*` settings and `VSCONTROL_*` variables still
-work. Details: [docs/user-guide.md](docs/user-guide.md#upgrading-from-vs-control).
+TermPocket was called **VS Control** before 1.0. The 1.x agent copies the settings in `%APPDATA%\VSControl`
+once, so nothing needs to be paired again; old `vscontrol.*` settings and `VSCONTROL_*` variables still
+work. Still on VS Control? Install and start the [1.0.0 agent](#the-old-1x-agent-windows-only) once (it copies
+the settings), then install the desktop app and choose **Move**. Details: [docs/user-guide.md](docs/user-guide.md#upgrading-from-vs-control).
 
 ## Contributing
 

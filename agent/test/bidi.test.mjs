@@ -458,7 +458,7 @@ test('rtlview: Windows host and Claude detection (sys.info, Session, titles, foo
   assert.equal(isWindowsSession({ conpty: 'bundled' }), true);
   assert.equal(isWindowsSession({ shell: 'C:\\Program Files\\Git\\bin\\bash.exe' }), true);
   assert.equal(isWindowsSession({ shell: 'powershell.exe' }), true);
-  assert.equal(isWindowsSession({ shell: 'bash', cwd: 'E:\\projects' }), true);
+  assert.equal(isWindowsSession({ shell: 'bash', cwd: 'D:\\src' }), true);
   assert.equal(isWindowsSession({ shell: '/bin/zsh', cwd: '/Users/a' }), false);
   assert.equal(isWindowsSession(null), false);
 
@@ -472,7 +472,7 @@ test('rtlview: Windows host and Claude detection (sys.info, Session, titles, foo
   for (const t of ['✳ Claude Code', '✳ Fix Arabic', '⠐ Fix Arabic', '⠂ Fix Arabic', '✶ x', 'Claude Code', 'claude']) {
     assert.equal(isClaudeTitle(t), true, t);
   }
-  for (const t of ['MINGW64:/e/projects', 'C:\\Windows\\System32\\cmd.exe', 'Windows PowerShell', 'claudette', 'vim x', '']) {
+  for (const t of ['MINGW64:/d/src', 'C:\\Windows\\System32\\cmd.exe', 'Windows PowerShell', 'claudette', 'vim x', '']) {
     assert.equal(isClaudeTitle(t), false, t);
   }
 
@@ -837,7 +837,7 @@ test('rtlview: Claude Code on a Windows host → visual, from its title or its f
     await write(raw, '\x1b]0;⠐ Arabic test\x07');
     d.render();
     assert.equal(rtl.mode, 'visual');
-    await write(raw, '\x1b]2;MINGW64:/e/projects\x07');
+    await write(raw, '\x1b]2;MINGW64:/d/src\x07');
     d.render();
     assert.equal(rtl.hints.claudeTitle, false);
     assert.equal(rtl.mode, 'implicit');

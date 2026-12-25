@@ -1,7 +1,7 @@
 # TermPocket FAQ
 
-Questions people ask about controlling VS Code, terminals and a Windows PC from a phone. Something
-missing? [Open a discussion or an issue](https://github.com/ehabmansour1/TermPocket/issues).
+Questions about TermPocket: the desktop app, terminals, VS Code, and using your PC or Mac from a phone or
+another computer. Something missing? [Open a discussion or an issue](https://github.com/ehabmansour1/TermPocket/issues).
 
 - [General](#general)
 - [Claude Code and AI coding agents](#claude-code-and-ai-coding-agents)
@@ -16,18 +16,18 @@ missing? [Open a discussion or an issue](https://github.com/ehabmansour1/TermPoc
 ## General
 
 ### What is TermPocket?
-A free, open-source way to use your Windows PC from your phone or a laptop browser: real terminals
-(PowerShell, cmd, WSL), the VS Code windows already open on your PC (files, editor, Problems, Source
-Control, terminals), the screen with mouse and keyboard, and system controls (processes, power,
-clipboard). A small agent runs on the PC; the app is an installable web app (PWA) the agent serves.
+A free, open-source desktop app for Windows and macOS: a light VS Code-like editor with terminals that keep
+running (also after a PC restart), Git Source Control, and access from your phone or a laptop browser to the
+same terminals, files and Claude Code sessions. On Windows PCs also the screen with mouse and keyboard, and
+system controls. The phone app is an installable web app (PWA) that your PC serves.
 
 ### How do I control VS Code from my phone?
-1. [Install TermPocket](../README.md#install) on the PC (agent + VS Code extension).
+1. [Install TermPocket](../README.md#install) on the PC (the desktop app, plus the VS Code extension).
 2. [Connect your phone](../README.md#connect-your-phone) with Tailscale and scan the pairing QR code.
 3. Open the **Code** tab, pick a VS Code window, and browse, edit and save its files; see Problems; run
    commands from the command list. Its terminals are in the **Terminals** tab.
 
-Every VS Code window on the PC connects to the agent by itself.
+Every VS Code window on the PC connects to TermPocket by itself.
 
 ### Can I use it from another computer, not just a phone?
 Yes. Open the same pairing link in Chrome or Edge on a laptop (any OS) and install it as an app. The
@@ -39,8 +39,8 @@ The app is tested on Android with Chrome and on laptop browsers. iPhone / iPad S
 work in the browser, but installing it as an app and some keyboard features are not verified.
 
 ### Can the PC run macOS or Linux?
-Not today. The agent uses Windows APIs (ConPTY, a PowerShell / C# helper for screen, input and system), so
-the PC must run Windows 10 or 11. The phone and laptop side runs in any modern browser.
+**macOS: yes.** The desktop app runs on macOS 11 or newer (Apple Silicon and Intel). Screen and System
+control need a Windows PC. **Linux:** not yet. The phone and laptop side runs in any modern browser.
 
 ### Is it free? What is the license?
 Free and open source under the [MIT license](../LICENSE). There is no paid tier and no hosted service.
@@ -48,7 +48,7 @@ Tailscale, which it uses by default, has a free plan for personal use.
 
 ### Do I need to install an app from the Play Store?
 No. The app is a PWA: open the pairing link in Chrome and choose **Install app** / **Add to Home screen**.
-It then opens full-screen like a normal app, and updates itself when you update the agent.
+It then opens full-screen like a normal app, and updates itself when TermPocket on the PC updates.
 
 ## Claude Code and AI coding agents
 
@@ -60,7 +60,8 @@ there. The extra-keys row gives you Esc, Tab, Ctrl, arrows and ^C, which Claude 
 ### Will my Claude Code session keep running if my phone locks or loses signal?
 Yes. Terminals run on the PC in the *terminals host*, not on the phone. Close the app, switch networks or
 lose signal — the session keeps working, and when you come back the terminal reconnects with its full
-scrollback. It even survives restarting the TermPocket agent.
+scrollback. It even survives quitting or updating TermPocket. After a PC restart the shell comes back in its
+folder and Claude Code resumes the conversation.
 
 ### Can I see a Claude Code session I started in a VS Code terminal?
 Yes. VS Code's terminals appear under their window in the Terminals tab:
@@ -84,14 +85,12 @@ extra-keys row.
 ## VS Code
 
 ### Is this a VS Code in the browser like vscode.dev?
-No. TermPocket controls the VS Code windows **already open on your PC**, with your extensions, settings,
-language servers and Git. On a laptop the Code tab looks like VS Code (Monaco editor, explorer, Source
-Control, Problems, terminal panel, Command Palette), but every action runs in your real VS Code: saving,
-diagnostics, commands, commits.
+No. The Code tab is a VS Code-like workbench for a folder of your PC, or for a VS Code window already open
+there. It runs in your browser, but files, Git and terminals stay on the PC.
 
 ### Do I need VS Code at all?
-No. Terminals, Screen and System work without it. The Code tab and VS Code terminals need the extension in
-at least one open VS Code window.
+No. The desktop app has its own editor, and the phone's Code tab opens the PC's folders without VS Code.
+Only VS Code's own windows and terminals need the extension.
 
 ### Does it see unsaved changes?
 Yes. If a file is open in VS Code, the app reads the editor's current text, and saving writes through VS
@@ -107,7 +106,7 @@ It is built and tested with VS Code (stable API only, version 1.93+). Forks that
 work but are untested.
 
 ### Does it work in remote windows (WSL, SSH, Dev Containers)?
-The extension is a UI extension, so it runs on the PC side of a remote window and connects to the agent.
+The extension is a UI extension, so it runs on the PC side of a remote window and connects to TermPocket.
 Files and editors work through VS Code; Git status isn't available there (the Git extension runs on the
 remote side).
 
@@ -135,7 +134,7 @@ Yes, two ways:
 
 ### Can I use ZeroTier, WireGuard or another VPN instead?
 Anything that gives the phone a route to the PC can work, but you lose the automatic HTTPS that
-`tailscale serve` gives you. Bind the agent to the VPN address (`"host"`) and add any host name you use to
+`tailscale serve` gives you. Bind TermPocket to the VPN address (`"host"`) and add any host name you use to
 `allowedHosts`.
 
 ### Is there a hosted TermPocket service?
@@ -147,8 +146,8 @@ sends 2 fps at 1280 px, typically 20–80 KB per frame and only when something c
 can use up to about 1.8 MB/s while video plays. Numbers: [user guide](user-guide.md#bandwidth-screen-streaming).
 
 ### Can I control several PCs?
-Yes. Install the agent on each one; each PC has its own address (its own `*.ts.net` name) and its own
-pairing token, so each gets its own installed app.
+Yes. Install the app on each one, then add them in Welcome › PCs › **Add a PC**. One relay can serve all of
+them; the website lists them under Menu › **Computers**.
 
 ### Can several phones connect at once?
 Yes. They share terminals (each one sees the same output) and each can stream the screen.
@@ -156,15 +155,15 @@ Yes. They share terminals (each one sees the same output) and each can stream th
 ## Security and privacy
 
 ### Is TermPocket safe?
-It is designed to be: the agent listens on localhost only, Tailscale (or your own relay) is the only way
+It is designed to be: TermPocket listens on localhost only, Tailscale (or your own relay) is the only way
 in, every connection needs a 256-bit pairing token, failed logins are rate-limited, DNS-rebinding and
 cross-site WebSocket attacks are refused, and the VS Code extension and the terminals host authenticate
 with challenge-response so the token never crosses the wire there. The token gives full control of the
 PC, so keep it like a password. Full threat model: [security.md](security.md).
 
 ### What happens if someone sees my QR code?
-They have your token. They would still need to reach the agent (be on your tailnet or relay), but rotate
-the token: delete `token` from `config.json`, restart the agent, pair again.
+They have your token. They would still need to reach TermPocket (be on your tailnet or relay), but rotate
+the token: delete `token` from `config.json`, restart TermPocket, pair again.
 [How](security.md#rotate-the-token-revoke-every-phone). A pairing **code** someone saw is harmless: it works
 once, for 10 minutes, and only after you press **Allow** on the PC; a device paired with a code can be
 revoked on its own ([Devices](security.md#turn-off-legacy-pairing--revoke-a-device)).
@@ -173,7 +172,7 @@ revoked on its own ([Devices](security.md#turn-off-legacy-pairing--revoke-a-devi
 No. No telemetry, no analytics, no accounts, no CDN. Traffic goes only between your devices (or through
 your own relay).
 
-### Does the agent run as administrator?
+### Does TermPocket run as administrator?
 No, it runs as you, and it should. Windows then doesn't let it type into apps running as administrator, and
 UAC prompts can't be seen or clicked remotely.
 
@@ -230,20 +229,23 @@ Yes. Pick a monitor or **All displays**; coordinates follow Windows' display sca
 
 ### Does the PC have to stay awake?
 Yes. A sleeping or hibernated PC can't be reached, and TermPocket can't wake it (no Wake-on-LAN). Set
-Windows' sleep timer accordingly when you plan to work remotely.
+Windows' sleep timer accordingly when you plan to work remotely. With a second computer (for example a Mac)
+and your own relay 1.3, you can keep working while the PC is off:
+[Keep a copy of every project](user-guide.md#mirror-and-working-when-the-pc-is-off).
 
 ### Does it keep working when the PC is locked?
 Terminals, files, VS Code and system actions keep working; the screen view shows nothing until it is
 unlocked.
 
 ### Does it start automatically?
-With `scripts\install-autostart.ps1`, yes: at every logon, hidden, restarted if it crashes. The tray icon
-shows whether the phone can reach it.
+Yes. The desktop app starts at login (tray › **Start at login**). The old 1.x agent used
+`scripts\install-autostart.ps1`.
 
 ### How do I update?
-Run the [install one-liner](../README.md#one-liner-powershell) again: it upgrades in place, keeps your
-pairing, and terminals keep running in the terminals host. From source: `git pull`, `npm install` in
-`agent/`, reinstall the `.vsix` and restart the agent. The phone app updates itself on its next start.
+The desktop app updates itself: it downloads a new version in the background and shows **Restart to
+Update**; your terminals keep running ([README › Updating](../README.md#updating)). Old 1.x agent: run the
+[install one-liner](../README.md#one-liner-powershell) again (with `-Version 1.0.0`). The phone app updates
+itself on its next start.
 
 ### Can I type Arabic or other languages?
 Yes. Terminals take whatever your phone's keyboard types, and the Screen keyboard types Unicode text into
@@ -258,14 +260,14 @@ No. TermPocket was called VS Control before 1.0 and keeps your pairing.
 <div dir="rtl">
 
 ### ما هو TermPocket؟
-تطبيق مجاني ومفتوح المصدر للتحكم في جهاز الكمبيوتر بنظام Windows من هاتفك الأندرويد أو من متصفح لابتوب:
-طرفيات حقيقية (PowerShell و cmd و WSL)، ونوافذ VS Code المفتوحة على جهازك (الملفات والمحرر والأخطاء و Git
-والطرفيات)، وشاشة الكمبيوتر مع الماوس ولوحة المفاتيح، والتحكم في العمليات والطاقة والحافظة.
+تطبيق مجاني ومفتوح المصدر لنظامي Windows و macOS: محرر خفيف يشبه VS Code، مع طرفيات (Terminals) تبقى تعمل
+حتى بعد إغلاق البرنامج أو إعادة تشغيل الكمبيوتر، و Git. ومن هاتفك الأندرويد أو من متصفح أي لابتوب تصل إلى نفس
+الطرفيات والملفات وجلسات Claude Code، وإلى شاشة الكمبيوتر والتحكم فيه (على Windows).
 
 ### كيف أتحكم في VS Code من الهاتف؟
-ثبّت TermPocket على الكمبيوتر (الوكيل وإضافة VS Code)، ثم ثبّت Tailscale على الكمبيوتر والهاتف بنفس الحساب،
-وشغّل `scripts\setup-tailscale.ps1`، ثم افتح `http://127.0.0.1:8765/pair` على الكمبيوتر وامسح رمز QR بالهاتف.
-ستظهر كل نوافذ VS Code في تبويب Code.
+ثبّت تطبيق TermPocket على الكمبيوتر، وثبّت إضافة VS Code (ملف ‎`.vsix`‎ في إصدار 1.0.0). صِل الهاتف بالكمبيوتر
+عبر Tailscale أو الـ relay الخاص بك، ثم اختر **Pair a device…** على الكمبيوتر، وامسح رمز QR بالهاتف، واضغط
+**Allow**. ستجد نوافذ VS Code ومجلدات الكمبيوتر في تبويب Code.
 
 ### كيف أستخدم Claude Code من الهاتف؟
 افتح تبويب Terminals، وأنشئ طرفية جديدة في مجلد مشروعك، واكتب `claude`. الجلسة تعمل على الكمبيوتر نفسه،
@@ -283,8 +285,8 @@ No. TermPocket was called VS Control before 1.0 and keeps your pairing.
 لا. لا توجد خدمة سحابية ولا حسابات ولا تتبع. البيانات تنتقل بين أجهزتك فقط.
 
 ### هل يعمل على الآيفون أو على ماك؟
-الكمبيوتر يجب أن يعمل بنظام Windows 10 أو 11. التطبيق مُختبَر على أندرويد (Chrome) وعلى متصفحات اللابتوب؛
-الآيفون غير مُختبَر.
+تطبيق الكمبيوتر يعمل على Windows 10 و 11 وعلى macOS 11 أو أحدث (Apple Silicon و Intel). الشاشة والتحكم في
+النظام لأجهزة Windows فقط. تطبيق الهاتف مُختبَر على أندرويد (Chrome) وعلى متصفحات اللابتوب؛ الآيفون غير مُختبَر.
 
 ### هل يمكنني الكتابة بالعربية؟
 نعم، في الطرفيات وفي لوحة مفاتيح الشاشة.

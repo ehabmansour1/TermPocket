@@ -9,6 +9,7 @@ problems see [troubleshooting](troubleshooting.md).
 - [VS Code terminals: Live view and mirrored terminals](#vs-code-terminals-live-view-and-mirrored-terminals)
 - [The Code tab and the desktop workbench](#the-code-tab-and-the-desktop-workbench)
 - [Upload / Get: move changes between your computers](#upload--get-move-changes-between-your-computers)
+- [Mirror and working when the PC is off](#mirror-and-working-when-the-pc-is-off)
 - [Screen and Remote Desktop mode](#screen-and-remote-desktop-mode)
 - [System](#system)
 - [Monitor: tray icon, dashboard, self-test](#monitor-tray-icon-dashboard-self-test)
@@ -67,7 +68,7 @@ which route: relay, Tailscale, local network) or when it was last seen.
   how many are online; turning it off disconnects them and refuses the master token from every other
   device (a VS Code window on another computer included) until you turn it back on. TermPocket on the PC
   itself is never affected.
-- The standalone agent (`npm start`, `scripts\start-agent.cmd`) still prints that link and a QR code in its
+- The old 1.x agent (`scripts\start-agent.cmd`) still prints that link and a QR code in its
   console, and `http://127.0.0.1:8765/pair` on the PC shows them. The link uses, in this order: `publicUrl`
   from `config.json` (or `TERMPOCKET_PUBLIC_URL`), the relay's address when `relay.json` is set, the
   `https://…ts.net` address when `tailscale serve` proxies to the agent, else `http://<host>:<port>`.
@@ -251,26 +252,26 @@ profile.
 
 ## The Code tab and the desktop workbench
 
-**Phone:** pick a VS Code window → file browser with breadcrumbs, file search, an editor with line numbers
-(keeps CRLF files CRLF, refuses to save files cut off at 2 MB), *Save*, *Open on PC*, open tabs, Problems,
-a command runner and *Save all*.
+**Phone:** pick a folder of the PC (the one the PC app shows is picked for you) or a VS Code window → file
+browser with breadcrumbs, file search, an editor with line numbers (keeps CRLF files CRLF, refuses to save
+files cut off at 2 MB), *Save*, *Open on PC*, open tabs, Problems, a command runner and *Save all*.
 
-**Laptop:** the Code tab looks and works like VS Code itself (Dark Modern theme) for the window you pick in
-the title bar.
+**Laptop:** the Code tab looks and works like VS Code itself (Dark Modern theme), for the folder the PC app
+shows (Mirror, the default) or for a VS Code window you pick in the title bar's switcher.
 
 | Part | What it does |
 | --- | --- |
 | **Title bar** | Menu bar (File / Edit / Selection / View / Go / Terminal / Help), back / forward, the command center (click = Quick Open), the **window switcher** (your connected VS Code windows), side bar / panel toggles. |
-| **Activity bar** | Explorer, Search, Source Control, Problems (with counts), Manage. Click the active one to hide the side bar. |
+| **Activity bar** | Explorer, Search, Source Control, Manage. Click the active one to hide the side bar. |
 | **Explorer** | OPEN EDITORS and the folder tree (loaded folder by folder), file-type icons, Git and problem colours, keyboard navigation (↑ ↓ ← → Enter, F2, Delete, type to find). Right-click: New File / New Folder (inline), Rename, Delete (to the Recycle Bin, confirmed), Copy Path / Relative Path, Reveal in File Explorer and Open in VS Code on the PC, Open Changes. |
 | **Search** | Find files by name in the window's folders. |
 | **Source Control** | Branch, Staged Changes / Changes with VS Code's M / A / D / U / R letters; click = diff editor against the index / HEAD; stage, unstage, discard (confirmed) per file or group; commit message box + **Ctrl+Enter**. |
 | **Editor** | **Monaco**, VS Code's own editor component: syntax colours, minimap, find / replace (Ctrl+F / Ctrl+H), go to line (Ctrl+G), multi-cursor. Preview tabs (italic) are replaced by the next single click; double-click or typing pins them. A dot marks unsaved changes; **Ctrl+S** saves after checking the file did not change on the PC meanwhile (otherwise it asks before overwriting). The red / yellow squiggles are VS Code's real diagnostics. Breadcrumbs, Ctrl+W, Ctrl+Tab, Ctrl+PageUp / PageDown, middle-click close, drag to reorder, *Follow PC* (open whatever VS Code shows), *Open on PC*. |
-| **Panel** | **PROBLEMS** (grouped by file; click jumps to the line) and **TERMINAL**: the window's terminals as tabs. Mirrored terminals open with their full history, ordinary ones in the Live view. **+** creates a new (mirrored) terminal, the trash icon closes one in VS Code. **Ctrl+`** toggles it; drag the edge to resize. |
+| **Panel** | **TERMINAL**: the window's terminals as tabs. Mirrored terminals open with their full history, ordinary ones in the Live view. **+** creates a new (mirrored) terminal, the trash icon closes one in VS Code. **Ctrl+`** toggles it; drag the edge to resize. |
 | **Quick input** | **Ctrl+P** Quick Open (fuzzy, recently opened first, `file:line`), **Ctrl+Shift+P** / **F1** Command Palette (VS Code's commands with their titles, categories and keybindings; Enter runs it in that VS Code window), **Ctrl+G** / `:` go to line, `?` help. |
-| **Status bar** | TermPocket · branch and sync · errors / warnings (click = Problems) · Ln / Col · indentation · encoding · CRLF / LF · language · notifications. |
+| **Status bar** | TermPocket · branch and sync · Ln / Col · indentation · encoding · CRLF / LF · language · notifications. |
 
-- Monaco (about 4.6 MB) is served by the agent, downloaded only when the desktop Code tab first opens,
+- Monaco (about 4.6 MB) is served by TermPocket on the PC, downloaded only when the desktop Code tab first opens,
   then cached by the app. Highlighting comes from Monaco; errors and warnings only from VS Code.
 - VS Code's Git refreshes a window in the background only when asked; the extension asks when files change
   and before answering, so you see current changes.
@@ -287,11 +288,14 @@ that window in place, like VS Code's *Open Recent*.
 - **The place chip** in the title bar, left of ← →, shows where you are: `WINDOWS-PC › my-repo`. Another PC
   gets a dot while it is connecting, offline or reached through the relay. Click it, or press **Ctrl+R**
   (**⌘R** on a Mac; File › **Open Recent...**).
-- **The list**, in this order: your recently opened places (the current one first, with notes such as
-  *2 terminals running* or *open on PHONE*); this computer's folders and **Open Folder on This Mac…** (This
-  PC on Windows); one section per saved PC with its folders and *WINDOWS-PC (no folder)*; then **Add a
-  PC…**, **Clone Repository…** and **New Repository…**. Type to filter. A PC that is offline is greyed
-  (*offline since 12:40*): wake it, or start TermPocket on it, to open its folders.
+- **The list**, in this order: this computer's folders (the current one marked, with notes such as
+  *2 terminals running* or *open on PHONE*) and **Open Folder on This Mac…** (This PC on Windows); one
+  section per saved PC with its folders and *WINDOWS-PC (no folder)*; then **Add a PC…**, **Clone
+  Repository…** and **New Repository…**. Type to filter. A PC that is offline is greyed (*offline since
+  12:40*): wake it, or start TermPocket on it. If this computer keeps a copy of that folder, the row says
+  **Open the copy on This Mac**.
+- **The X** on a folder removes it from that PC's list and ends its terminals. It asks first only if a
+  program still runs in one of them.
 - **Switching keeps your work.** Terminals keep running on their PCs (they only detach). Unsaved editors
   are backed up on the PC first; when that is not possible you get *Save All / Don't Save / Cancel*. Your
   tabs come back from the folder's state on the PC, and the side bar and panel layout come back per place
@@ -474,7 +478,60 @@ back to WINDOWS-PC's folder), **Show Source Control** and **Stop Syncing with WI
 ways, from Windows to a Mac and back. Both computers need the same sync key, a repository with a remote,
 and the updated TermPocket app.
 
+## Mirror and working when the PC is off
+
+### Mirror: the same folder and files everywhere
+
+Each PC has one current folder. When you open a folder of that PC in the PC app, in the app on your Mac
+or on the website, the others switch to it. The open files follow too, as they change.
+
+- A device that follows never asks anything and never jumps to the front. It waits while you type and
+  backs up unsaved editors first.
+- Each device keeps its own layout, sizes and cursor.
+- A device also opens the file the others work in. To stop that on one device, run
+  *TermPocket: Toggle Follow Active Editor of Other Devices* in the Command Palette.
+- The website's Code tab mirrors the app; its switcher also lists the PC's VS Code windows. On a phone
+  the Code tab never switches while you have a file open.
+
+### Keep a copy of every project
+
+On your Mac (or a second PC), open Welcome › **PCs** and turn on **Keep a copy of every project** for
+the PC. Then:
+
+- Each computer clones the other's Git projects into `TermPocket Projects/<computer name>` in your home
+  folder and keeps them in step with auto-sync, both ways. New projects are copied too.
+- Unsaved editors travel too. They arrive as unsaved editors and never overwrite a file.
+- A project needs a Git remote (for example GitHub). For a private repository the copying computer needs
+  a sign-in: GitHub CLI, or *Git: Add GitHub Token...*.
+- The card lists each project (*copied*, *copying…*, *needs a sign-in*, *skipped*) and says what is missing.
+
+It needs the same sync code on both computers (Welcome › Upload/Get › **Enter sync code…**), one relay
+that both computers use, and that relay at **version 1.3** ([Updating to relay 1.3](relay.md#updating-to-relay-13-the-vault)).
+An older relay says *"your server does not keep copies for your other computers yet: update the relay to 1.3"*.
+
+### When the PC is off
+
+- **In the app.** When the PC has been offline for 30 seconds, a window that shows one of its folders
+  moves to the copy on this computer, with its unsaved editors. When the PC is back, it offers to go
+  back. To stay instead, clear **Move to this computer when WINDOWS-PC goes offline** on the same card.
+- **Terminals.** The terminal panel still lists the terminals of a computer that is off, under
+  *Terminals on WINDOWS-PC* (*WINDOWS-PC (offline) · last output 14:02*). Each opens read only with its
+  last output (up to 200 lines). Each computer keeps that copy on your relay, end-to-end encrypted, and
+  updates it while the output changes. It needs the sync code and relay 1.3;
+  `"terminalHistoryOnDisk": false` in `config.json` turns it off.
+- **On the website.** Menu › **Computers** lists every computer this browser is paired with, online or
+  offline: switch there, or **Add a computer…** without leaving the current one. When the PC is off, the
+  website waits for it (no more retries every few seconds) and offers **Use MACBOOK**. In the Code tab,
+  after 30 seconds it opens the Mac's copy of the folder; it asks first about unsaved edits and never
+  switches while you type. *WINDOWS-PC is back · Open on WINDOWS-PC* takes you back. Pair the browser
+  with the Mac once for this: on the Mac choose **Pair a device…**, then on the website Menu › Computers ›
+  **Add a computer…**.
+- The pairing screen takes only pairing codes and links. It refuses an Upload/Get sync code or a computer
+  code, so a sync key is never sent by mistake.
+
 ## Screen and Remote Desktop mode
+
+Windows PCs only. On a Mac these features say they need Windows.
 
 ### Screen tab
 
@@ -523,6 +580,8 @@ secrets on the laptop's clipboard.
 
 ## System
 
+Windows PCs only. On a Mac these features say they need Windows.
+
 - **Info cards:** host name, user, Windows version, uptime, CPU model and load, memory, battery (on
   laptops), IP addresses, monitors.
 - **Processes:** search, sort by memory / CPU / name, kill (confirmed).
@@ -536,6 +595,10 @@ secrets on the laptop's clipboard.
 Two things tell you at a glance whether your phone can reach the PC. Both work only on this PC.
 
 ### Tray icon (TermPocket Monitor)
+
+> Old 1.x agent only. The desktop app has its own tray icon (menu bar on a Mac) with the *Phone access*
+> line, *Pair a device…*, *Start at login*, *Check for Updates…* and the two Quit items. The dashboard and
+> the self-test below work with both.
 
 `scripts\install-autostart.ps1` starts it at logon (scheduled task "TermPocket Monitor"; `-NoMonitor`
 skips it). Start it by hand with `scripts\start-monitor.cmd`. It checks the agent every 5 s and the public
@@ -587,6 +650,9 @@ as phones.
 
 ## Autostart
 
+> Old 1.x agent only. The desktop app starts at login by itself; turn it on or off with **Start at login**
+> in its tray menu.
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1
 ```
@@ -602,7 +668,8 @@ powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1
 
 ## Configuration
 
-`%APPDATA%\TermPocket\config.json` (set `TERMPOCKET_HOME` to use a different folder):
+`%APPDATA%\TermPocket\config.json` (macOS: `~/Library/Application Support/TermPocket/config.json`; set
+`TERMPOCKET_HOME` to use a different folder):
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -624,8 +691,10 @@ The VS Code extension's settings are `termpocket.agentUrl`, `termpocket.configPa
 `termpocket.liveBufferKB` and `termpocket.terminalSnapshot`. Put them in your **User** settings: VS Code
 ignores them in workspace settings, so an opened project can't redirect the extension.
 
-Logs: the agent's console, or `%APPDATA%\TermPocket\agent.log` when it runs from autostart. The terminals
-host logs to `%APPDATA%\TermPocket\ptyhost.log`. `TERMPOCKET_DEBUG=1` turns on verbose logging.
+Logs of the desktop app: `%LOCALAPPDATA%\TermPocketData\logs\` (macOS:
+`~/Library/Application Support/TermPocket/data/logs/`): `engine.log`, `host.log`, `services.log` and
+`ptyd-<version>.log`. Old 1.x agent: its console, or `%APPDATA%\TermPocket\agent.log` and `ptyhost.log`.
+`TERMPOCKET_DEBUG=1` turns on verbose logging.
 
 ## Bandwidth (screen streaming)
 
@@ -667,9 +736,8 @@ The TermPocket app for Windows and macOS updates itself, and an update never end
   command palette (Ctrl+Shift+P / ⇧⌘P). To stop the automatic checks, clear **Check for updates
   automatically** on the Welcome page (This PC).
 - **A new version downloads in the background.** TermPocket only installs packages signed with the
-  project's key. From app milestone M7 the app needs no Node.js and bundles none, so a download is small:
-  the installer is about 9–12 MB on Windows and 15–20 MB on a Mac (about 33 MB and 50 MB while the app
-  carried its own Node).
+  project's key. The app needs no Node.js, so a download is small: about 9–12 MB on Windows and 15–20 MB
+  on a Mac.
 - **You choose when to restart.** When the download is done, the tray menu shows **Restart to Update
   (x.y.z)** and the editor window shows **Restart to Update** in the status bar (and a notice once).
   TermPocket never restarts while you work. When you click it, open editors back up their unsaved
@@ -685,7 +753,9 @@ The TermPocket app for Windows and macOS updates itself, and an update never end
 
 ## Upgrading from VS Control
 
-TermPocket was called VS Control before 1.0. Nothing needs to be paired again:
+TermPocket was called VS Control before 1.0. This section is about the 1.x agent; to move a VS Control
+install into the desktop app, see the [README](../README.md#upgrading-from-vs-control). With the 1.x agent
+nothing needs to be paired again:
 
 - **Settings and pairing:** on its first start the agent copies the settings from the old folder
   `%APPDATA%\VSControl` (`config.json` with the pairing token, `relay.json`) to `%APPDATA%\TermPocket`.
