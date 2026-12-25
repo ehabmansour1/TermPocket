@@ -92,7 +92,10 @@ pub(crate) enum Installed {
     #[default]
     Written,
     Appended,
-    ReplacedTail { saved: PathBuf, lines: u32 },
+    ReplacedTail {
+        saved: PathBuf,
+        lines: u32,
+    },
 }
 
 /// Installs `f` as `target` (`E_TX_BUSY`, `E_TX_DIVERGED {saved}`).
