@@ -1018,13 +1018,13 @@ fn touches(l: &LinkRec, w: &Workspace) -> bool {
     w.roots.iter().any(related)
 }
 
-/// A fetch ended (syncstore): every link looks for its peer's uploads.
 /// Every link as `links.json` holds it (the server copy lists a checkout's peers and decides who
 /// applies a website edit with them).
 pub(crate) fn links_snapshot(core: &Core) -> Vec<LinkRec> {
     state(core).links.clone()
 }
 
+/// A fetch ended (syncstore): every link looks for its peer's uploads.
 pub(crate) fn after_fetch(core: &Core) {
     {
         let mut st = lock(&core.auto);

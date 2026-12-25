@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -393,6 +394,8 @@ struct Web {
     st: Mutex<State>,
     wake: Condvar,
     gate: Mutex<Work>,
+    /// Flush and reset passes that wait for the gate: the worker's pass stops at its next check.
+    urgent: AtomicUsize,
 }
 
 /// What a pass does: the worker's look, the quit flush (dirty roots only, the last manifest
@@ -718,19 +721,27 @@ pub(crate) fn flush(core: &Arc<Core>, budget: Duration) {
     run_bounded(core, Mode::Flush, budget);
 }
 
-/// A pass in a thread of its own, waited for at most `budget`; true when it finished.
+/// A pass in a thread of its own, waited for at most `budget`; true when it finished. The
+/// worker's pass (a long upload) stops at its next check meanwhile, so this one gets the gate.
 fn run_bounded(core: &Arc<Core>, mode: Mode, budget: Duration) -> bool {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let target = Arc::clone(core);
     let web = web_of(core);
+    let shared = Arc::clone(&web);
     let deadline = Instant::now() + budget;
+    web.urgent.fetch_add(1, Ordering::SeqCst);
     let spawned = std::thread::Builder::new()
         .name("sync-web-now".to_string())
         .spawn(move || {
-            tick(&target, &web, mode, Some(deadline));
+            tick(&target, &shared, mode, Some(deadline));
+            shared.urgent.fetch_sub(1, Ordering::SeqCst);
             let _ = tx.send(());
         });
-    spawned.is_ok() && rx.recv_timeout(budget).is_ok()
+    if spawned.is_err() {
+        web.urgent.fetch_sub(1, Ordering::SeqCst);
+        return false;
+    }
+    rx.recv_timeout(budget).is_ok()
 }
 
 /// Starts the thread `sync-web` once.
@@ -978,9 +989,10 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// The pass must stop (quit, or the time given is over).
+    /// The pass must stop (quit, the time given is over, or a flush or reset waits).
     fn late(&self) -> bool {
-        self.core.is_stopping() || self.deadline.is_some_and(|d| Instant::now() >= d)
+        let urgent = self.mode == Mode::Normal && self.web.urgent.load(Ordering::SeqCst) > 0;
+        urgent || self.core.is_stopping() || self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     /// At most 20 vault writes a minute (flush and reset are not counted out).
@@ -1085,12 +1097,27 @@ fn add_gone(f: &mut WebFile, tag: String, ver: u64) {
 }
 
 /// Deletes refs that are to go (at most `limit`); a failed deletion waits 60 s, doubling up to
-/// 30 minutes.
+/// 30 minutes. A tag that is in use again (a tree or the index put since) is not deleted: the
+/// delete would take the version just put.
 fn drop_gone(cx: &Ctx, limit: usize) -> Result<(), SvcError> {
     let ms = now_ms();
     let todo: Vec<Gone> = {
-        let st = lock(&cx.web.st);
-        let due = st.file.gone.iter().filter(|g| g.next <= ms);
+        let mut st = lock(&cx.web.st);
+        let f = &mut st.file;
+        let live: HashSet<String> = f
+            .trees
+            .values()
+            .map(|t| (&t.tag, t.ver))
+            .chain([(&f.idx.tag, f.idx.ver)])
+            .filter(|(_, ver)| *ver > 0)
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        let before = f.gone.len();
+        f.gone.retain(|g| !live.contains(&g.tag));
+        if f.gone.len() != before {
+            save(cx.core, f);
+        }
+        let due = f.gone.iter().filter(|g| g.next <= ms);
         due.take(limit).cloned().collect()
     };
     for g in todo {
@@ -1167,6 +1194,8 @@ fn off_pass(cx: &Ctx, work: &mut Work, listing: &VaultListing) -> Result<(), Svc
             add_gone(&mut st.file, t.tag, t.ver);
         }
         st.runs.clear();
+        // The index says `on:false` now (an index put before is not due again by itself).
+        st.idx_due = Some(Instant::now());
         save(cx.core, &st.file);
     }
     work.caches.clear();
@@ -2602,6 +2631,8 @@ fn edits_pass(cx: &Ctx, listing: &VaultListing, force: bool) -> Result<(), SvcEr
     }
     let devs = browsers(cx)?;
     let mut peers = Peers::default();
+    // Turning off and the key rotation look at every edit (their time is bounded).
+    let cap = if force { usize::MAX } else { EDITS_PER_PASS };
     let todo: Vec<String> = {
         let st = lock(&cx.web.st);
         let open = listing.refs.iter().filter(|r| {
@@ -2609,13 +2640,13 @@ fn edits_pass(cx: &Ctx, listing: &VaultListing, force: bool) -> Result<(), SvcEr
             let done = known.is_some_and(|e| e.ver == r.ver && finished(e));
             devs.contains_key(&r.dev) && !done
         });
-        open.take(EDITS_PER_PASS).map(|r| r.tag.clone()).collect()
+        open.take(cap).map(|r| r.tag.clone()).collect()
     };
     for tag in &todo {
         if cx.late() {
             break;
         }
-        match edit_one(cx, listing, &devs, tag, &mut peers, force) {
+        match edit_one(cx, listing, &devs, tag, &mut peers) {
             Ok(()) => {}
             Err(e) if relay_wide(&e) => return Err(e),
             Err(e) => {
@@ -2750,7 +2781,6 @@ fn edit_one(
     devs: &HashMap<String, (String, String)>,
     tag: &str,
     peers: &mut Peers,
-    force: bool,
 ) -> Result<(), SvcError> {
     let Some(found) = cx.vault.get(tag)? else {
         return Ok(());
@@ -2771,9 +2801,12 @@ fn edit_one(
         }
     };
     let place = place_of(cx, &body);
+    // Only the key rotation applies for an owner that may still be on (its edits would be lost);
+    // turning this computer's copy off leaves the owner's edits to the owner.
+    let reset = cx.mode == Mode::Reset;
     let role = match &place {
         Some(p) if p.owner => Role::Owner,
-        Some(_) if force => Role::Peer,
+        Some(_) if reset => Role::Peer,
         Some(_) => {
             // Checked right before applying: the owner may be on again.
             let fresh = cx.vault.listing()?;
@@ -2789,7 +2822,7 @@ fn edit_one(
                 }
                 None => false,
             };
-            who_applies(false, true, online, has, force)
+            who_applies(false, true, online, has, reset)
         }
         None if body.owner == cx.machine => Role::Owner,
         None => Role::Leave,
@@ -2876,9 +2909,9 @@ fn orphans(body: &EditBody, paths: &[String]) -> Vec<AckFile> {
 }
 
 /// The choice of every path: `copy`; `copy-clean` before a key rotation; `copy-all` when
-/// another branch is checked out here.
+/// another branch is checked out here (a detached HEAD is the branch "" on both sides).
 fn edit_choice(mode: Mode, here: Option<&str>, web: &str) -> &'static str {
-    if here != Some(web) {
+    if here.unwrap_or_default() != web {
         syncget::COPY_ALL
     } else if mode == Mode::Reset {
         syncget::COPY_CLEAN
@@ -2907,6 +2940,8 @@ fn apply_edit(
     if repo.repo_key != place.key || repo.hash != body.hash {
         return Ok(orphans(body, paths));
     }
+    // The lock first: a busy repository leaves no web stream in Get (the edit waits).
+    let guard = crate::sync::lock_repo(&repo.repo_key, "get", &repo.top)?;
     let stream = web_stream(body, dev, &repo);
     let mut streams = BTreeMap::new();
     streams.insert(stream.id.clone(), stream.clone());
@@ -2920,7 +2955,6 @@ fn apply_edit(
         expect: HashMap::new(),
         group: None,
     };
-    let guard = crate::sync::lock_repo(&repo.repo_key, "get", &repo.top)?;
     syncgit::clean_tmp(&repo.common);
     let result = syncget::apply(cx.core, &w, &repo, cx.key, &stream, &req);
     drop(guard);
@@ -3948,6 +3982,8 @@ mod tests {
         assert_eq!(edit_choice(reset, main, "main"), syncget::COPY_CLEAN);
         assert_eq!(edit_choice(normal, Some("dev"), "main"), syncget::COPY_ALL);
         assert_eq!(edit_choice(reset, None, "main"), syncget::COPY_ALL);
+        // A detached HEAD here and in the tree the website edited.
+        assert_eq!(edit_choice(normal, None, ""), syncget::COPY);
     }
 
     #[test]
@@ -4101,6 +4137,64 @@ mod tests {
         lock(&fake.refs).insert(edit_tag.clone(), (6, json_bytes(&json!({"seq": 8}))));
         free_edit(&fake, &edit_tag, 5, 7).unwrap();
         assert!(lock(&fake.refs).contains_key(&edit_tag));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn turning_off_puts_the_index_and_spares_tags_in_use() {
+        let (core, base) = test_core("web-off");
+        let key = crate::synckey::test_key();
+        let web = Web::default();
+        let fake = Fake::default();
+        let idx_tag = key.vault_tag(&idx_label(TEST_MACHINE));
+        let tree = key.vault_tag(&tree_label(TEST_MACHINE, "0123456789abcdef"));
+        let other = key.vault_tag(&tree_label(TEST_MACHINE, "fedcba9876543210"));
+        lock(&fake.refs).insert(idx_tag.clone(), (1, b"{}".to_vec()));
+        lock(&fake.refs).insert(tree.clone(), (2, b"{}".to_vec()));
+        {
+            let mut st = lock(&web.st);
+            st.loaded = true;
+            st.file.off_at = Some(now_ms());
+            st.file.idx = IdxRec {
+                tag: idx_tag.clone(),
+                ver: 1,
+                on: true,
+                ..IdxRec::default()
+            };
+            let rec = TreeRec {
+                tag: tree.clone(),
+                ver: 2,
+                ..TreeRec::default()
+            };
+            st.file.trees.insert("k".to_string(), rec);
+        }
+        let cx = cx(&core, &web, &fake, &key);
+        let listing = fake.listing().unwrap();
+        // An index that was put before is put again with `on:false`, once.
+        off_pass(&cx, &mut Work::default(), &listing).unwrap();
+        let (ver, body) = lock(&fake.refs)[&idx_tag].clone();
+        assert_eq!(ver, 2);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["on"], false);
+        assert!(lock(&web.st).file.off_done);
+        assert_eq!(lock(&web.st).file.gone.len(), 1);
+        // The tree's tag was put again before its delete ran: only the unused tag goes.
+        {
+            let mut st = lock(&web.st);
+            let rec = TreeRec {
+                tag: tree.clone(),
+                ver: 3,
+                ..TreeRec::default()
+            };
+            st.file.trees.insert("k".to_string(), rec);
+            add_gone(&mut st.file, other.clone(), 1);
+        }
+        lock(&fake.refs).insert(tree.clone(), (3, b"{}".to_vec()));
+        lock(&fake.refs).insert(other.clone(), (1, b"{}".to_vec()));
+        drop_gone(&cx, DROPS_PER_PASS).unwrap();
+        assert!(lock(&fake.refs).contains_key(&tree));
+        assert_eq!(*lock(&fake.deleted), [(other, 1)]);
+        assert!(lock(&web.st).file.gone.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 
