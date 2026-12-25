@@ -846,17 +846,16 @@ impl PtyFacade {
         r: &Value,
     ) -> Option<Result<OpenFuture, String>> {
         self.learn(r);
-        let (held, session) = {
-            let mut st = lock(&self.st);
-            let m = st.mirrors.get_mut(id).filter(|m| m.seq == seq)?;
-            m.open = true;
-            m.attaching = false;
-            let held = std::mem::take(&mut m.held);
+        let session = {
+            let st = lock(&self.st);
+            if !st.mirrors.get(id).is_some_and(|m| m.seq == seq) {
+                return None;
+            }
             let base = match r.get("session").filter(|s| is_session(s)) {
                 Some(s) => s.clone(),
                 None => st.find(id).cloned().unwrap_or_else(|| json!({ "id": id })),
             };
-            (held, st.to_json(&base))
+            st.to_json(&base)
         };
         self.send_mirror(id, Some(window));
         let buffer = r
@@ -864,14 +863,43 @@ impl PtyFacade {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let sink = self.sink()?;
+        let Some(sink) = self.sink() else {
+            self.release_held(id, window, seq);
+            return None;
+        };
+        // Output stays held until `mirror.open` is queued: nothing may overtake it.
         let open = sink.open(window, session, buffer);
         if open.is_ok() {
-            for d in held {
-                sink.data(window, id, &d);
-            }
+            self.release_held(id, window, seq);
         }
         Some(open)
+    }
+
+    /// Sends the output held while the mirror opened, then lets new output through. Output that
+    /// arrives meanwhile joins `held` and goes out in the next round, so none overtakes older
+    /// output (m5 D21).
+    fn release_held(&self, id: &str, window: &str, seq: u64) {
+        let sink = self.sink();
+        loop {
+            let held = {
+                let mut st = lock(&self.st);
+                let Some(m) = st.mirrors.get_mut(id).filter(|m| m.seq == seq) else {
+                    return;
+                };
+                let held = std::mem::take(&mut m.held);
+                if held.is_empty() {
+                    m.open = true;
+                    m.attaching = false;
+                    return;
+                }
+                held
+            };
+            if let Some(sink) = &sink {
+                for d in held {
+                    sink.data(window, id, &d);
+                }
+            }
+        }
     }
 
     /// A window re-binds one of its mirror terminals after (re)connecting: `{ptyId, ok:true,
@@ -930,27 +958,20 @@ impl PtyFacade {
             }
         };
         self.learn(&r);
-        let (held, session) = {
-            let mut st = lock(&self.st);
-            let Some(m) = st.mirrors.get_mut(id).filter(|m| m.seq == seq) else {
+        let session = {
+            let st = lock(&self.st);
+            if !st.mirrors.get(id).is_some_and(|m| m.seq == seq) {
                 let e = "shown in another VS Code window";
                 return Ok(json!({"ptyId": id, "ok": false, "gone": false, "e": e}));
-            };
-            m.open = true;
-            m.attaching = false;
-            let held = std::mem::take(&mut m.held);
+            }
             let base = match r.get("session").filter(|s| is_session(s)) {
                 Some(s) => s.clone(),
                 None => st.find(id).cloned().unwrap_or_else(|| json!({ "id": id })),
             };
-            (held, st.to_json(&base))
+            st.to_json(&base)
         };
         self.send_mirror(id, Some(window));
-        if let Some(sink) = self.sink() {
-            for d in held {
-                sink.data(window, id, &d);
-            }
-        }
+        self.release_held(id, window, seq);
         let buffer = r.get("buffer").and_then(Value::as_str).unwrap_or_default();
         Ok(json!({"ptyId": id, "ok": true, "session": session, "buffer": buffer}))
     }
