@@ -341,7 +341,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   /**
    * Show Other Terminals on This PC. On: the group is asked for at once. Off: it goes at once; the view of
    * another folder's terminal shown here is closed (detached: the terminal keeps running) and the folder's
-   * first terminal is shown instead.
+   * first terminal is shown instead. The keyboard focus stays in the panel: in the group, it goes to the
+   * folder's list; in the closed view, to the terminal shown instead.
    */
   function setOthersShown(on) {
     othersShown = !!on;
@@ -349,8 +350,14 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     if (othersShown) { loadOthers(); return; }
     othersSeq++; // a terminals.others still on its way is dropped
     loadOthersSoon.cancel();
+    const ae = document.activeElement;
+    const inGroup = !!ae && othersBox.contains(ae);
+    const v = activeTid && others.some((t) => t.tid === activeTid) ? views.get(activeTid) : null;
+    const inView = !!ae && !!v && v.pane.contains(ae);
     setOthers([]);
     render();
+    if (inGroup) tree.focus();
+    else if (inView) requestAnimationFrame(() => { if (!disposed) api.focus(); });
   }
   /** The "Show Other Terminals on This PC" check item for a menu (a folder is open), or nothing. */
   function othersItems() {
@@ -730,7 +737,12 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   function renderOthers() {
     const show = othersOn() && others.length > 0;
     othersBox.hidden = !show;
-    if (!show) { if (othersTree.size) othersTree.render(); return; } // no rows left behind once it goes
+    if (!show) {
+      // No rows left behind once it goes, and no stale selection ("o:<tid>") when it comes back.
+      if (othersTree.size) othersTree.render();
+      if (othersTree.selectedId) othersTree.setFocus(null, { reveal: false });
+      return;
+    }
     othersHead.setAttribute('aria-expanded', String(!othersCollapsed));
     othersChevron.classList.toggle('open', !othersCollapsed);
     othersCount.textContent = String(others.length);
@@ -1234,6 +1246,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       closeAll();
       terms = [];
       others = [];
+      othersSeq++; // a terminals.others of the previous window still on its way is dropped
+      loadOthersSoon.cancel();
       activeTid = null;
       pendingSelect = null;
       restoreTid = (wb.windowId && lastActive.get(wb.windowId)) || null;

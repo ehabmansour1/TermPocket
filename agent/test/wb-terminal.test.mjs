@@ -3,13 +3,18 @@
 // in termpocket.wbTermShowOthers) adds the "Other terminals on this PC" group. Covers: off by default and
 // terminals.others never asked, `others` of terminals.changed ignored, the item once in each menu, On
 // lists the group at once, Off drops it at once (the view of another folder's terminal shown here is
-// closed without killing it, the folder's first terminal or the empty state is shown), a late answer
-// after Off is dropped, and a window without a folder (every terminal, no item).
+// closed without killing it, the folder's first terminal or the empty state is shown, the keyboard focus
+// stays in the panel), a late answer after Off or after a window change is dropped, and a window without a
+// folder (every terminal, no item).
 // Run in Node: the real panel on a tiny fake DOM, a fake workbench and connection. The terminal views
-// (termview.js, vsterm.js: xterm) are replaced by stubs with module hooks; nothing else is.
-import test from 'node:test';
+// (termview.js, vsterm.js: xterm) are replaced by stubs with module hooks (module.registerHooks: Node 22.15
+// and later; skipped on an older Node); nothing else is.
+import nodeTest from 'node:test';
 import assert from 'node:assert/strict';
-import { registerHooks } from 'node:module';
+import * as nodeModule from 'node:module';
+
+const HOOKS = typeof nodeModule.registerHooks === 'function';
+const test = HOOKS ? nodeTest : (name, fn) => nodeTest(name, { skip: 'needs module.registerHooks (Node 22.15 or later)' }, fn);
 
 /* ------------------------------------------------------------------ the terminal views (stubs) */
 
@@ -22,7 +27,7 @@ export function hasFeature(conn, feature) {
   return !!f && f.includes(feature);
 }
 export function openTermView(ctx, o) {
-  const api = { id: o.id, host: o.embed && o.embed.host, closed: 0, close() { api.closed++; }, focus() {}, onActivate() {}, onDeactivate() {} };
+  const api = { id: o.id, host: o.embed && o.embed.host, closed: 0, focused: 0, close() { api.closed++; }, focus() { api.focused++; }, onActivate() {}, onDeactivate() {} };
   globalThis.__termViews.push(api);
   return api;
 }
@@ -34,12 +39,14 @@ export async function setMirrorDefault() {}
 export function openVsTermView() { throw new Error('the Live view is not used without VS Code'); }
 `],
 ]);
-registerHooks({
-  load(url, context, nextLoad) {
-    for (const [tail, source] of STUBS) if (url.endsWith(tail)) return { format: 'module', source, shortCircuit: true };
-    return nextLoad(url, context);
-  },
-});
+if (HOOKS) {
+  nodeModule.registerHooks({
+    load(url, context, nextLoad) {
+      for (const [tail, source] of STUBS) if (url.endsWith(tail)) return { format: 'module', source, shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+}
 
 /* ------------------------------------------------------------------ a tiny DOM */
 
@@ -163,7 +170,7 @@ const fakeStorage = {
 };
 Object.defineProperty(globalThis, 'localStorage', { value: fakeStorage, configurable: true, writable: true });
 
-const { register } = await import('../../web/js/wb/wbterminal.js');
+const { register } = HOOKS ? await import('../../web/js/wb/wbterminal.js') : {};
 const { terminalOfSession } = await import('../../web/js/wb/backend.js');
 
 /* ------------------------------------------------------------------ the workbench */
@@ -196,6 +203,7 @@ async function mountPanel({ windowId = WS, mine = [A, B], others = [X], all = nu
   const menus = [];
   const notes = [];
   const vscHandlers = new Map();
+  const windowChanged = new Set();
   const conn = {
     online: true,
     info: { features: [] },
@@ -226,7 +234,7 @@ async function mountPanel({ windowId = WS, mine = [A, B], others = [X], all = nu
       vscHandlers.get(ev).add(fn);
       return () => vscHandlers.get(ev).delete(fn);
     },
-    onWindowChange: () => () => {},
+    onWindowChange(fn) { windowChanged.add(fn); return () => windowChanged.delete(fn); },
     panel: { register(s) { spec = s; }, show() {}, isVisible: () => true, toggle() {} },
     commands: { has: () => false, register() {}, run() {} },
     contextMenu(at, items) { menus.push(items); return { close() {} }; },
@@ -248,7 +256,7 @@ async function mountPanel({ windowId = WS, mine = [A, B], others = [X], all = nu
   const rows = (tree) => tree.querySelectorAll('.wbc-row');
   const label = (row) => row.querySelector('.wbc-label').textContent;
   const P = {
-    wb, view, container, calls, requests, menus, notes, othersBox,
+    wb, view, container, calls, requests, menus, notes, othersBox, folderTree, othersTree,
     views: () => globalThis.__termViews,
     called: (m) => calls.filter((c) => c.m === m).length,
     folderRows: () => rows(folderTree),
@@ -259,6 +267,8 @@ async function mountPanel({ windowId = WS, mine = [A, B], others = [X], all = nu
     active: () => { const r = [...rows(folderTree), ...rows(othersTree)].find((x) => x.classList.contains('active-term')); return r ? label(r) : null; },
     empty: () => container.querySelector('.wbc-term-empty'),
     emitChanged(p) { for (const fn of [...(vscHandlers.get('terminals.changed') || [])]) fn(p, windowId); },
+    /** The workbench switches to another folder (wb.onWindowChange). */
+    switchWindow(id) { wb.windowId = id; for (const fn of [...windowChanged]) fn(id); },
     /** Opens a menu and returns its items (as the shell's context menu got them). */
     async menu(open) {
       const n = menus.length;
@@ -430,6 +440,70 @@ test('Show Other Terminals on This PC: an answer that arrives after Off is dropp
   await settle();
   assert.equal(P.othersBox.hidden, true);
   assert.deepEqual(P.otherRows(), []);
+});
+
+test('Show Other Terminals on This PC: Off keeps the keyboard focus in the panel', async (t) => {
+  const clean = noConsoleErrors(t);
+  const P = await mountPanel({ stored: { wbTermShowOthers: true }, show: true });
+  t.after(() => { document.activeElement = null; P.view.dispose(); });
+  let listFocused = 0;
+  P.folderTree.focus = () => { listFocused++; };
+
+  // Typing in another folder's terminal, then "…" (it keeps the focus) › Off: the folder's terminal takes it.
+  await P.click(P.otherRows()[0]);
+  const [va, vx] = P.views();
+  assert.deepEqual([va.id, vx.id], ['a', 'x']);
+  document.activeElement = vx.host;
+  showItem(await P.more()).onSelect();
+  await sleep(20);
+  assert.equal(vx.closed, 1);
+  assert.equal(P.active(), 'build');
+  assert.equal(va.focused, 1, 'the terminal shown instead has the focus');
+  assert.equal(listFocused, 0);
+
+  // In the group's list (its context menu gives the focus back first): the folder's list takes it.
+  showItem(await P.more()).onSelect();
+  await settle();
+  assert.equal(P.othersBox.hidden, false);
+  document.activeElement = P.othersTree;
+  showItem(await P.rightClick(P.otherRows()[0])).onSelect();
+  await sleep(20);
+  assert.equal(P.othersBox.hidden, true);
+  assert.equal(listFocused, 1, 'the folder\'s list has the focus');
+  assert.equal(va.focused, 1);
+  clean();
+});
+
+test('a terminals.others of the previous folder that arrives after a window change is dropped', async (t) => {
+  const clean = noConsoleErrors(t);
+  const pending = [];
+  const later = () => new Promise((resolve) => { pending.push(resolve); });
+  let lists = 0;
+  const P = await mountPanel({
+    stored: { wbTermShowOthers: true },
+    answers: {
+      'terminals.list': () => (++lists === 1 ? [A, B].map(terminalOfSession) : later()),
+      'terminals.others': later,
+    },
+  });
+  t.after(() => P.view.dispose());
+  assert.equal(pending.length, 1, 'the first folder asked for its other terminals');
+  P.switchWindow(OTHER);
+  await settle();
+  assert.equal(pending.length, 2, 'the new folder asked for its terminals');
+  pending[0]([X, Y].map(other)); // the first folder's answer, late
+  await settle();
+  assert.equal(P.othersBox.hidden, true, 'not listed in the new folder');
+  assert.deepEqual(P.otherRows(), []);
+
+  pending[1]([X].map(terminalOfSession));
+  await settle();
+  assert.deepEqual(P.folderLabels(), ['Claude Code']);
+  assert.equal(pending.length, 3, 'then its own other terminals');
+  pending[2]([A, Y].map(other));
+  await settle();
+  assert.deepEqual(P.otherLabels(), ['build', 'notes']);
+  clean();
 });
 
 test('no folder: every terminal of the PC, no Show Other Terminals item, never terminals.others', async (t) => {

@@ -82,10 +82,10 @@ still serves everything else).
 `termpocket-relay-<version>.tar.gz`: the relay (`server.js`, `sync.js`, `package.json`, `package-lock.json`)
 and, in `relay/web/`, the matching app files with their vendored libraries. Download it **on the server
 itself**, not at home to upload it again; use the version of the TermPocket app on your PCs.
-`termpocket-relay-2.3.0.tar.gz` contains relay 1.4.0.
+`termpocket-relay-2.3.1.tar.gz` contains relay 1.4.0.
 
 ```sh
-ver=2.3.0        # the version of the TermPocket app on your PCs
+ver=2.3.1        # the version of the TermPocket app on your PCs
 curl -fLO "https://github.com/ehabmansour1/TermPocket/releases/download/desktop-v$ver/termpocket-relay-$ver.tar.gz"
 tar -xzf "termpocket-relay-$ver.tar.gz"     # makes relay/, with the app in relay/web/
 cd relay && npm ci --omit=dev --no-fund --no-audit
@@ -514,7 +514,7 @@ From a desktop release, on the server, in the folder that holds `relay/` (your `
 in the archive, so they stay):
 
 ```sh
-ver=2.3.0        # the version of the TermPocket app on your PCs
+ver=2.3.1        # the version of the TermPocket app on your PCs
 curl -fLO "https://github.com/ehabmansour1/TermPocket/releases/download/desktop-v$ver/termpocket-relay-$ver.tar.gz"
 rm -rf relay/web && tar -xzf "termpocket-relay-$ver.tar.gz"
 cd relay && npm ci --omit=dev && sudo systemctl restart termpocket-relay   # or pm2 restart / docker build + run

@@ -8,9 +8,8 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 
 ### Changed
 
-- With a folder open, the terminal panel lists only that folder's terminals, as in VS Code. The other
-  terminals of the PC are in their own folder's window, or turn on **Show Other Terminals on This PC** in the
-  panel's **…** menu.
+- With a folder open, the terminal panel lists only that folder's terminals, as in VS Code. To list the PC's
+  other terminals under them again, turn on **Show Other Terminals on This PC** in the panel's **…** menu.
 
 ## 2.3.0 — 2026-12-25
 
