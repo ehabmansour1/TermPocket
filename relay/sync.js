@@ -94,6 +94,7 @@ const RECOUNT_MS = 600_000;                                   // a full vault is
                                                               // (a count is a sweep: it walks the whole store)
 // Browser devices (relay 1.4).
 const MAX_WEB_REFS = 64;                                      // vault refs one browser device may own
+const GONE_BROWSERS = 256;                                    // removed browser devices whose id is kept
 const WEB_VAULT_SHARE = 0.85;                                 // browsers write nothing above this part of the vault
 const BODY_CAP = { devices: 4096, self: 4096, have: 80 * 1024, log: MiB, ack: 16 * 1024, reset: 4096, vault: 128 * 1024, vdel: 4096 };
 
@@ -299,6 +300,11 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   let reserved = 0;
   /** id → device (see devices.json). */
   const devices = new Map();
+  /**
+   * Relay 1.4: machineId → id of the removed browser devices (the last GONE_BROWSERS). The same browser set up
+   * again gets its id back, with a new secret: the refs it made are its own again (it can send its edits on).
+   */
+  const goneBrowsers = new Map();
   const shards = new Set();
   let segment = null; // {day, fh, size}
   let dirty = false;
@@ -507,7 +513,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     return writeLock(() => atomicWrite(file, `${JSON.stringify(obj, null, 1)}\n`));
   }
 
-  const devicesDoc = () => ({ v: 1, devices: [...devices.values()] });
+  const devicesDoc = () => ({ v: 1, devices: [...devices.values()], goneBrowsers: [...goneBrowsers] });
   const metaDoc = () => ({ v: 1, epoch: meta.epoch, created: meta.created, used, head, gen, pinned: vaultPinned });
 
   async function saveDevices() {
@@ -617,6 +623,18 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       const c = cleanDevice(d);
       if (c && !devices.has(c.id)) devices.set(c.id, c);
     }
+    const gone = Array.isArray(raw.goneBrowsers) ? raw.goneBrowsers.slice(-GONE_BROWSERS) : [];
+    for (const g of gone) {
+      if (Array.isArray(g) && WEB_ID_RE.test(g[0]) && DEV_RE.test(g[1]) && !devices.has(g[1])) goneBrowsers.set(g[0], g[1]);
+    }
+  }
+
+  /** A removed browser device: its id is kept for its machineId (the newest GONE_BROWSERS). */
+  function rememberGone(d) {
+    if (d.kind !== 'browser' || !WEB_ID_RE.test(d.machineId)) return;
+    goneBrowsers.delete(d.machineId);
+    goneBrowsers.set(d.machineId, d.id);
+    while (goneBrowsers.size > GONE_BROWSERS) goneBrowsers.delete(goneBrowsers.keys().next().value);
   }
 
   /** A ref version as stored (vault/refs), checked; null when it is not one. */
@@ -1029,8 +1047,11 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       dev.kind = kind;
       dev.lastSeen = now;
     } else {
+      // Relay 1.4: a browser removed before and set up again gets its id back (goneBrowsers).
+      const back = kind === 'browser' ? goneBrowsers.get(b.machineId) : undefined;
+      goneBrowsers.delete(b.machineId);
       dev = {
-        id: newDeviceId(),
+        id: back && !devices.has(back) ? back : newDeviceId(),
         machineId: b.machineId,
         name,
         kind,
@@ -1080,6 +1101,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     }
     devices.delete(id);
     webUploads.delete(id);
+    rememberGone(target);
     await saveDevices();
     log('INFO', `sync: device ${short(id)} removed (by ${auth.kind === 'key' ? 'the relay key' : `device ${short(auth.dev.id)}`})`);
     reply(req, res, 200, { ok: true });

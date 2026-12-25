@@ -51,8 +51,11 @@ const ACK_FILES_LESS: usize = 16;
 /// webedits caps (C5).
 const EDIT_FILES_MAX: usize = 128;
 const EDIT_IDS_MAX: usize = 256;
+/// The longest path an ack names (the path rule's limit).
+const PATH_MAX: usize = 4096;
 /// Tree caps (Decision 9).
 const TREE_FILES_MAX: usize = 20_000;
+const MANY_FILES: &str = "more than 20,000 files";
 const OVERLAY_MAX: usize = 5_000;
 /// Text files up to this size are kept; a NUL in the first 8000 bytes is binary.
 const KEEP_MAX: u64 = 1024 * 1024;
@@ -91,6 +94,9 @@ const ERROR_WAIT: Duration = Duration::from_secs(900);
 const WRITES_PER_MIN: usize = 20;
 /// Upload speed of the content (bytes per second).
 const RATE: u64 = 150 * 1024;
+/// At least this long between two object PUTs of a normal pass: the relay counts requests per
+/// device, and Upload/Get and the mirror use the same one.
+const PUT_GAP: Duration = Duration::from_millis(250);
 const KEY_RETRY: Duration = Duration::from_secs(600);
 const DEVICES_TTL: Duration = Duration::from_secs(600);
 const USAGE_TTL: Duration = Duration::from_secs(600);
@@ -101,6 +107,8 @@ const OFF_APPLY: Duration = Duration::from_secs(30);
 const RESET_APPLY: Duration = Duration::from_secs(60);
 const EDITS_PER_PASS: usize = 16;
 const DROPS_PER_PASS: usize = 8;
+/// Refs of devices never seen in `GET /devices` read in a pass (each version once).
+const STRAYS_PER_PASS: usize = 4;
 const DROP_RETRY_MS: u64 = 60_000;
 const DROP_RETRY_MAX_MS: u64 = 1_800_000;
 const NAME_MAX: usize = 64;
@@ -133,6 +141,10 @@ struct WebFile {
     browsers: BTreeMap<String, BrowserRec>,
     seqs: BTreeMap<String, u64>,
     edits: BTreeMap<String, EditRec>,
+    /// The edits applied with the key before the last rotation (30 days, at most 32): what a
+    /// browser sends again with the new key keeps that outcome.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    carried: Vec<EditRec>,
     acks: Vec<Ack>,
     gone: Vec<Gone>,
     /// Other computers and when `GET /vault` last listed them.
@@ -280,6 +292,9 @@ struct TreeCache {
     /// The ids of each stable pin set and of each delta set as last put.
     shards: Vec<Vec<String>>,
     delta: Vec<Vec<String>>,
+    /// A HEAD with more than 20,000 files: not listed again.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    big: String,
 }
 
 type MEntry = (String, String, String, u64, String);
@@ -386,6 +401,11 @@ struct State {
     idx_due: Option<Instant>,
     vault_gen: Option<u64>,
     devices: Option<(Instant, Vec<Value>)>,
+    /// The refs read of devices never seen in `GET /devices`: tag → (ver, it is an edit of the
+    /// browser its body names).
+    strays: HashMap<String, (u64, bool)>,
+    /// When each edit ref was last read: the ones never read, then the oldest, go first.
+    looked: HashMap<String, Instant>,
     usage: Option<(Instant, Value)>,
     /// The budget of this computer (the last pass worked it out).
     limit: u64,
@@ -1071,9 +1091,12 @@ fn rebase(cx: &Ctx, work: &mut Work) {
             return;
         }
         retire_all(f);
+        carry(f, now_ms());
         f.kid = kid;
         f.machine = cx.machine.to_string();
         st.runs.clear();
+        st.strays.clear();
+        st.looked.clear();
         save(cx.core, &st.file);
     }
     work.caches.clear();
@@ -1088,6 +1111,20 @@ fn retire_all(f: &mut WebFile) {
     }
     let idx = std::mem::take(&mut f.idx);
     add_gone(f, idx.tag, idx.ver);
+}
+
+/// The edits applied with the old key are kept 30 days (at most 32): the browsers send again
+/// what is left after a key rotation, under new tags, and what this computer applied stays.
+fn carry(f: &mut WebFile, ms: u64) {
+    for e in f.edits.values() {
+        if !e.marks.is_empty() && !f.carried.contains(e) {
+            f.carried.push(e.clone());
+        }
+    }
+    f.carried.retain(|e| !past(e.at, ACK_KEEP_MS, ms));
+    f.carried.sort_by_key(|e| e.at);
+    let extra = f.carried.len().saturating_sub(ACKS_MAX);
+    f.carried.drain(..extra);
 }
 
 fn add_gone(f: &mut WebFile, tag: String, ver: u64) {
@@ -1366,6 +1403,11 @@ fn trees_pass(cx: &Ctx, work: &mut Work, listing: &VaultListing) -> Result<(), S
                 tree_failed(cx, &key, &e, false);
                 return Err(e);
             }
+            // At quit a HEAD that moved is put after the next start: the tree keeps its state.
+            Err(e) if cx.mode == Mode::Flush && e.code == "E_BUSY" => {
+                let msg = format!("web: the copy of {key} waits: {}", e.message);
+                cx.core.log(&msg);
+            }
             Err(e) => tree_failed(cx, &key, &e, true),
         }
         if cx.mode == Mode::Normal {
@@ -1562,6 +1604,10 @@ fn build(cx: &Ctx, rec: &TreeRec, cache: &mut TreeCache) -> Result<Built, SvcErr
     let repo = syncgit::repo_from(cx.machine, &loc, &scan.info, Some(cx.key))?;
     let head = repo.head.clone().unwrap_or_default();
     if head != cache.head || (cache.files.is_empty() && !head.is_empty()) {
+        // A HEAD found too big is not listed again (ls-tree reads the size of every blob).
+        if !head.is_empty() && head == cache.big {
+            return Ok(Built::TooBig(MANY_FILES));
+        }
         if cx.mode == Mode::Flush {
             let msg = "its HEAD moved: the copy is put after the next start";
             return Err(SvcError::new("E_BUSY", msg));
@@ -1606,7 +1652,8 @@ fn read_head(repo: &RepoRef, cache: &mut TreeCache) -> Result<Option<&'static st
     };
     let items = syncgit::ls_tree_long(&repo.top, &head)?;
     if items.len() > TREE_FILES_MAX {
-        return Ok(Some("more than 20,000 files"));
+        cache.big = head;
+        return Ok(Some(MANY_FILES));
     }
     let tree = syncgit::rev_parse(&repo.top, &format!("{head}^{{tree}}"))?.unwrap_or_default();
     let blobs: Vec<String> = items
@@ -1639,6 +1686,7 @@ fn read_head(repo: &RepoRef, cache: &mut TreeCache) -> Result<Option<&'static st
     cache.head = head;
     cache.tree = tree;
     cache.files = files;
+    cache.big.clear();
     Ok(None)
 }
 
@@ -2270,37 +2318,55 @@ fn upload(
         .filter(|(o, _)| !extra.contains_key(o))
         .cloned()
         .collect();
-    for (o, _) in todo.iter().filter(|(o, _)| extra.contains_key(o)) {
-        if let Some(bytes) = extra.get(o) {
-            if !send(cx, o, bytes)? {
-                return Ok(false);
-            }
-            up.insert(o.clone());
-        }
+    let own: Vec<(&str, &[u8])> = todo
+        .iter()
+        .filter_map(|(o, _)| Some((o.as_str(), extra.get(o)?.as_slice())))
+        .collect();
+    if !send_all(cx, &own, up)? {
+        return Ok(false);
     }
     for batch in batches(&blobs, READ_BATCH) {
         let oids: Vec<String> = batch.iter().map(|(o, _)| o.clone()).collect();
         let read = syncgit::read_blobs(top, &oids)?;
-        for oid in &oids {
-            let Some(bytes) = read.get(oid) else {
-                continue;
-            };
-            if !send(cx, oid, bytes)? {
-                return Ok(false);
-            }
-            up.insert(oid.clone());
+        let found: Vec<(&str, &[u8])> = oids
+            .iter()
+            .filter_map(|o| Some((o.as_str(), read.get(o)?.as_slice())))
+            .collect();
+        if !send_all(cx, &found, up)? {
+            return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// Seals and puts the chunks of one object that the relay is missing. False: out of time.
-fn send(cx: &Ctx, o: &str, bytes: &[u8]) -> Result<bool, SvcError> {
-    let plan = syncfmt::plan_blob(cx.key, o, bytes.len() as u64, cx.chunk);
-    let mut missing: HashSet<String> = HashSet::new();
-    for ids in plan.ids.chunks(cx.have_max) {
-        missing.extend(cx.vault.have(ids)?);
+/// Puts the chunks of these objects that the relay is missing: one `have` per `have_max` ids
+/// for all of them, then the PUTs. False: the pass ran out of time.
+fn send_all(
+    cx: &Ctx,
+    objects: &[(&str, &[u8])],
+    up: &mut BTreeSet<String>,
+) -> Result<bool, SvcError> {
+    let mut ids: Vec<String> = Vec::new();
+    for (o, bytes) in objects {
+        let plan = syncfmt::plan_blob(cx.key, o, bytes.len() as u64, cx.chunk);
+        ids.extend(plan.ids);
     }
+    let mut missing: HashSet<String> = HashSet::new();
+    for part in ids.chunks(cx.have_max) {
+        missing.extend(cx.vault.have(part)?);
+    }
+    for (o, bytes) in objects {
+        if !send(cx, o, bytes, &missing)? {
+            return Ok(false);
+        }
+        up.insert(o.to_string());
+    }
+    Ok(true)
+}
+
+/// Seals and puts the chunks of one object that are `missing` on the relay. False: out of time.
+fn send(cx: &Ctx, o: &str, bytes: &[u8], missing: &HashSet<String>) -> Result<bool, SvcError> {
+    let plan = syncfmt::plan_blob(cx.key, o, bytes.len() as u64, cx.chunk);
     for (i, id) in plan.ids.iter().enumerate() {
         if !missing.contains(id) {
             continue;
@@ -2315,7 +2381,7 @@ fn send(cx: &Ctx, o: &str, bytes: &[u8]) -> Result<bool, SvcError> {
         cx.vault.put_obj(id, &sealed)?;
         if cx.mode == Mode::Normal {
             let ms = (sealed.len() as u64).saturating_mul(1000) / RATE;
-            std::thread::sleep(Duration::from_millis(ms));
+            std::thread::sleep(Duration::from_millis(ms).max(PUT_GAP));
         }
     }
     Ok(true)
@@ -2645,6 +2711,23 @@ fn applied_before(prev: Option<&EditRec>, body: &EditBody) -> Vec<AckFile> {
     prev.files.iter().filter(again).cloned().collect()
 }
 
+/// What a browser sends again just as this computer applied it with the key before the last
+/// rotation (in checkout `top`): those outcomes, once per path, the newest first.
+fn carried_again(list: &[EditRec], body: &EditBody, top: &str) -> Vec<AckFile> {
+    let mut out: Vec<AckFile> = Vec::new();
+    for e in list.iter().rev() {
+        if e.browser != body.machine || e.top != top {
+            continue;
+        }
+        for f in applied_before(Some(e), body) {
+            if !out.iter().any(|x| x.path == f.path) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
 fn waiting(path: &str, oid: Option<String>, why: &str) -> AckFile {
     AckFile {
         path: path.to_string(),
@@ -2657,32 +2740,41 @@ fn waiting(path: &str, oid: Option<String>, why: &str) -> AckFile {
 
 /// Looks for the website's edits: the refs that browser devices wrote (when due, or `force`).
 fn edits_pass(cx: &Ctx, listing: &VaultListing, force: bool) -> Result<(), SvcError> {
+    // The flag is taken now: a push during the pass brings another one, with a new listing.
     let due = {
-        let st = lock(&cx.web.st);
+        let mut st = lock(&cx.web.st);
+        let flagged = std::mem::take(&mut st.edits_due);
         let every = st.edits_at.is_none_or(|t| t.elapsed() >= EDITS_EVERY);
-        force || st.edits_due || every
+        force || flagged || every
     };
     if !due {
         return Ok(());
     }
+    let result = edits_run(cx, listing, force);
+    if let Err(e) = &result {
+        // Looked for again after the pause a relay error brings, else in 10 minutes.
+        let mut st = lock(&cx.web.st);
+        st.edits_due |= relay_wide(e);
+        st.edits_at = Some(Instant::now());
+    }
+    result
+}
+
+/// Reads and applies the edit refs of this pass (`edit_refs`), then forgets what is gone.
+fn edits_run(cx: &Ctx, listing: &VaultListing, force: bool) -> Result<(), SvcError> {
     let devs = browsers(cx)?;
     let mut peers = Peers::default();
     // Turning off and the key rotation look at every edit (their time is bounded).
     let cap = if force { usize::MAX } else { EDITS_PER_PASS };
-    let todo: Vec<String> = {
-        let st = lock(&cx.web.st);
-        let open = listing.refs.iter().filter(|r| {
-            let known = st.file.edits.get(&r.tag);
-            let done = known.is_some_and(|e| e.ver == r.ver && finished(e));
-            devs.contains_key(&r.dev) && !done
-        });
-        open.take(cap).map(|r| r.tag.clone()).collect()
-    };
+    let todo = edit_refs(&lock(&cx.web.st), listing, &devs, cap);
     for tag in &todo {
         if cx.late() {
             break;
         }
-        match edit_one(cx, listing, &devs, tag, &mut peers) {
+        let result = edit_one(cx, listing, &devs, tag, &mut peers);
+        let now = Instant::now();
+        lock(&cx.web.st).looked.insert(tag.clone(), now);
+        match result {
             Ok(()) => {}
             Err(e) if relay_wide(&e) => return Err(e),
             Err(e) => {
@@ -2694,17 +2786,60 @@ fn edits_pass(cx: &Ctx, listing: &VaultListing, force: bool) -> Result<(), SvcEr
     let ms = now_ms();
     let present: HashSet<&str> = listing.refs.iter().map(|r| r.tag.as_str()).collect();
     let mut st = lock(&cx.web.st);
-    st.edits_due = false;
     st.edits_at = Some(Instant::now());
-    let before = st.file.edits.len();
+    st.strays.retain(|t, _| present.contains(t.as_str()));
+    st.looked.retain(|t, _| present.contains(t.as_str()));
+    let before = st.file.edits.len() + st.file.carried.len();
     st.file.edits.retain(|tag, e| {
         let recent = e.state == "applied" && !past(e.at, EDIT_SHOW_MS, ms);
         present.contains(tag.as_str()) || recent
     });
-    if st.file.edits.len() != before {
+    st.file.carried.retain(|e| !past(e.at, ACK_KEEP_MS, ms));
+    if st.file.edits.len() + st.file.carried.len() != before {
         save(cx.core, &st.file);
     }
     Ok(())
+}
+
+/// The refs to read in a pass (at most `cap`): the edits of browser devices not finished at their
+/// version, and the refs of devices never seen in `GET /devices` that are not a computer's: each
+/// version read once, at most 4 new ones a pass. The refs never read go first, then the one read
+/// longest ago: refs that stay unfinished here (another computer's, orphans) never take them all.
+fn edit_refs(
+    st: &State,
+    listing: &VaultListing,
+    devs: &HashMap<String, (String, String)>,
+    cap: usize,
+) -> Vec<String> {
+    let devs_of = listing.machines.iter().map(|m| m.dev.as_str());
+    let computers: HashSet<&str> = devs_of.collect();
+    let mut fresh = STRAYS_PER_PASS;
+    let mut out: Vec<(Option<Instant>, &str)> = Vec::new();
+    for r in &listing.refs {
+        let known = st.file.edits.get(&r.tag);
+        if known.is_some_and(|e| e.ver == r.ver && finished(e)) {
+            continue;
+        }
+        let seen = st.strays.get(&r.tag).filter(|s| s.0 == r.ver);
+        let read = if devs.contains_key(&r.dev) {
+            true
+        } else if computers.contains(r.dev.as_str()) {
+            false
+        } else if let Some(&(_, edit)) = seen {
+            edit
+        } else if fresh > 0 {
+            fresh -= 1;
+            true
+        } else {
+            false
+        };
+        if read {
+            out.push((st.looked.get(&r.tag).copied(), r.tag.as_str()));
+        }
+    }
+    out.sort_by_key(|x| x.0);
+    let picked = out.into_iter().take(cap);
+    picked.map(|(_, tag)| tag.to_string()).collect()
 }
 
 /// The browser devices: dev id → (web machine id, name). `GET /devices` at most every 10
@@ -2831,18 +2966,22 @@ fn edit_one(
     let Some(found) = cx.vault.get(tag)? else {
         return Ok(());
     };
-    let (writer, browser) = devs.get(&found.dev).cloned().unwrap_or_default();
     let tag_of = |label: &str| cx.vault.tag(label);
-    let opened = cx.vault.open(tag, &found.body);
-    let parsed = opened
-        .ok()
-        .and_then(|p| serde_json::from_slice::<Value>(&p).ok())
-        .ok_or("it cannot be opened")
-        .and_then(|v| parse_edit(&v, tag, &found.objs, &writer, &tag_of));
+    let opened = cx.vault.open(tag, &found.body).ok();
+    let value = opened.and_then(|p| serde_json::from_slice::<Value>(&p).ok());
+    let known = devs.get(&found.dev).cloned();
+    let who = known.or_else(|| stray(cx, listing, &found, value.as_ref()));
+    let Some((writer, browser)) = who else {
+        return Ok(());
+    };
+    let parsed = match &value {
+        Some(v) => parse_edit(v, tag, &found.objs, &writer, &tag_of),
+        None => Err("it cannot be opened"),
+    };
     let body = match parsed {
         Ok(b) => b,
         Err(why) => {
-            record_unreadable(cx, &found, &writer, &browser, why);
+            record_unreadable(cx, &found, value.as_ref(), &writer, &browser, why);
             return Ok(());
         }
     };
@@ -2886,8 +3025,13 @@ fn edit_one(
         return Ok(());
     };
     // A newer body sends again what was applied here from the one before: that outcome stays.
-    let again = match last {
-        Some(l) if body.seq > l => applied_before(prev.as_ref(), &body),
+    // So does what a browser sends again under a new key (a new tag) as applied with the old one.
+    let again = match (last, &place) {
+        (Some(l), _) if body.seq > l => applied_before(prev.as_ref(), &body),
+        (None, Some(p)) => {
+            let st = lock(&cx.web.st);
+            carried_again(&st.file.carried, &body, &p.top)
+        }
         _ => Vec::new(),
     };
     paths.retain(|p| !again.iter().any(|f| f.path == *p));
@@ -2919,6 +3063,31 @@ fn edit_one(
     let files: Vec<AckFile> = files.into_values().collect();
     record(cx, &found, &body, &browser, place.as_ref(), files);
     Ok(())
+}
+
+/// A ref of a device that is not in `GET /devices` and not a computer's (a browser this computer
+/// never saw): an edit of the web id its body names (with the body's name) only when the ref's
+/// tag is the one that id and its tree give, which only a holder of the sync key can make. The
+/// verdict is kept for the ref's version.
+fn stray(
+    cx: &Ctx,
+    listing: &VaultListing,
+    found: &VaultRef,
+    v: Option<&Value>,
+) -> Option<(String, String)> {
+    let computer = listing.machines.iter().any(|m| m.dev == found.dev);
+    let who = v.filter(|_| !computer).and_then(|body| {
+        let (stream, target) = (&body["stream"], &body["target"]);
+        let machine = str_of(stream, "machine");
+        let label = edits_label(machine, str_of(target, "tree"));
+        let name = clean_text(str_of(stream, "name"), NAME_MAX);
+        let ok = valid_web_id(machine) && cx.vault.tag(&label) == found.tag;
+        ok.then(|| (machine.to_string(), name))
+    });
+    let verdict = (found.ver, who.is_some());
+    let mut st = lock(&cx.web.st);
+    st.strays.insert(found.tag.clone(), verdict);
+    who
 }
 
 /// The checkout of the tree an edit is for: this computer's tree with that tag, else a linked
@@ -3160,23 +3329,76 @@ fn prune_acks(acks: &mut Vec<Ack>, ms: u64) {
     acks.drain(..extra);
 }
 
-/// A ref that cannot be read: kept (never deleted), shown as unreadable.
-fn record_unreadable(cx: &Ctx, found: &VaultRef, machine: &str, browser: &str, why: &str) {
+/// A ref that cannot be read: kept (never deleted), shown as unreadable. When its seq can be
+/// read, its ack lists every path it names as waiting (`unreadable`), so the browser can say so.
+fn record_unreadable(
+    cx: &Ctx,
+    found: &VaultRef,
+    v: Option<&Value>,
+    machine: &str,
+    browser: &str,
+    why: &str,
+) {
+    let ms = now_ms();
+    let ack = v.and_then(|body| unreadable_ack(body, &found.tag, ms));
     let mut st = lock(&cx.web.st);
     let rec = EditRec {
         ver: found.ver,
+        seq: ack.as_ref().map_or(0, |a| a.seq),
         state: "unreadable".to_string(),
-        at: now_ms(),
+        at: ms,
         browser: machine.to_string(),
         name: browser.to_string(),
         ..EditRec::default()
     };
     st.file.edits.insert(found.tag.clone(), rec);
+    if let Some(ack) = ack {
+        st.file.acks.retain(|a| ack_stays(a, &ack));
+        st.file.acks.push(ack);
+        prune_acks(&mut st.file.acks, ms);
+        idx_soon(&mut st, IDX_ACK_DELAY);
+    }
     save(cx.core, &st.file);
     drop(st);
     let msg = format!("web: an edit from the website cannot be read: {why}");
     cx.core.log(&msg);
     emit_changed(cx.core);
+}
+
+/// The ack of a body that cannot be read but has a seq: every path it names waits, why
+/// `unreadable`. None: no seq or no path.
+fn unreadable_ack(v: &Value, tag: &str, ms: u64) -> Option<Ack> {
+    let seq = v["seq"].as_u64()?;
+    let mut files: Vec<AckFile> = Vec::new();
+    for f in list_of(v, "files").take(EDIT_FILES_MAX) {
+        let path = str_of(f, "path");
+        let new = !files.iter().any(|x| x.path == path);
+        if new && !path.is_empty() && path.len() <= PATH_MAX {
+            files.push(waiting(path, None, "unreadable"));
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    Some(Ack {
+        tag: tag.to_string(),
+        seq,
+        at: ms,
+        done: false,
+        files,
+    })
+}
+
+/// An earlier ack of the same tag stays beside an unreadable body's (`newer`), unless it is
+/// one of an unreadable body too.
+fn ack_stays(a: &Ack, newer: &Ack) -> bool {
+    a.tag != newer.tag || (a.seq < newer.seq && !unreadable(a))
+}
+
+/// An ack that only says that its body cannot be read.
+fn unreadable(a: &Ack) -> bool {
+    let only = |f: &AckFile| f.why.as_deref() == Some("unreadable");
+    a.files.iter().all(only)
 }
 
 /// Checks a `webedits` body (C6.2): the tag, the writer, the caps, the ids.
@@ -3647,6 +3869,10 @@ mod tests {
         refs: Mutex<BTreeMap<String, (u64, Vec<u8>)>>,
         deleted: Mutex<Vec<(String, u64)>>,
         full: bool,
+        /// The device of every ref.
+        dev: String,
+        /// `have` calls made.
+        haves: Mutex<usize>,
     }
 
     impl Vault for Fake {
@@ -3675,7 +3901,7 @@ mod tests {
                 tag: tag.to_string(),
                 ver: *ver,
                 at: 0,
-                dev: String::new(),
+                dev: self.dev.clone(),
                 body: body.clone(),
                 objs: Vec::new(),
                 pins: Vec::new(),
@@ -3709,6 +3935,7 @@ mod tests {
         }
 
         fn have(&self, ids: &[String]) -> Result<Vec<String>, SvcError> {
+            *lock(&self.haves) += 1;
             Ok(ids.to_vec())
         }
 
@@ -3824,6 +4051,205 @@ mod tests {
         let mut late = vec![b'a'; SNIFF];
         late.push(0);
         assert_eq!(content_flag(&late), "k");
+    }
+
+    /// The vectors shared with the website (agent/test/vectors/srv-format.json, also read by
+    /// agent/test/srv-copy.test.mjs): the tags, the manifest and its object, the root and its
+    /// overlay, a project and an ack of the index, the C5 body and the path rules.
+    #[test]
+    fn the_shared_format_vectors() {
+        let text = include_str!("../../../agent/test/vectors/srv-format.json");
+        let all: Value = serde_json::from_str(text).unwrap();
+        let fx = &all["cases"];
+        let key = crate::synckey::test_key();
+        assert_eq!(str_of(fx, "k"), hex(&crate::synckey::K));
+        let machine = str_of(fx, "machine");
+        let repo_key = str_of(fx, "repoKey");
+        let web = str_of(fx, "web");
+        assert_eq!(web, WEB);
+        let tree = key.vault_tag(&tree_label(machine, repo_key));
+        let labels = [
+            ("webidx", idx_label(machine)),
+            ("tree", tree_label(machine, repo_key)),
+            ("webedits", edits_label(web, &tree)),
+            ("webEnroll", enroll_label(str_of(fx, "nonce"), web)),
+        ];
+        for (name, label) in &labels {
+            assert_eq!(str_of(&fx["labels"], name), label, "{name}");
+            assert_eq!(str_of(&fx["tags"], name), key.vault_tag(label), "{name}");
+        }
+        // The manifest of HEAD and its object.
+        let manifest = str_of(fx, "manifest");
+        let head: Value = serde_json::from_str(manifest).unwrap();
+        let at = |r: &Value, i: usize| r[i].as_str().unwrap_or_default().to_string();
+        let mut rows: Vec<MEntry> = Vec::new();
+        for r in list_of(&head, "files") {
+            let path = at(r, 0);
+            let size = str_of(&fx["files"], &path).len() as u64;
+            assert_eq!(r[3].as_u64(), Some(size), "{path}");
+            rows.push((path, "100644".into(), at(r, 2), size, "k".into()));
+        }
+        assert_eq!(rows.len(), 4);
+        let root = &fx["root"];
+        let (commit, tree_oid) = (str_of(root, "head"), str_of(root, "treeOid"));
+        let chunk = fx["chunk"].as_u64().unwrap();
+        assert_eq!(chunk, syncfmt::LIVE_CHUNK);
+        let built = manifest_json("sha1", commit, tree_oid, chunk, &rows, &|_: &str| true);
+        assert_eq!(built, manifest);
+        let o = format!("manifest:{}", hex(&sha256(built.as_bytes())));
+        assert_eq!(o, str_of(fx, "manifestO"));
+        let plan = syncfmt::plan_blob(&key, &o, built.len() as u64, chunk);
+        assert_eq!(plan.ids, [str_of(fx, "manifestObj")]);
+        // The root (root_value and with_overlay); the name is this computer's.
+        let (core, base) = test_core("web-vectors");
+        let (state, fake) = (Web::default(), Fake::default());
+        let cx = Ctx {
+            machine,
+            chunk,
+            ..cx(&core, &state, &fake, &key)
+        };
+        let repo = &root["repo"];
+        let rec = TreeRec {
+            name: str_of(repo, "name").to_string(),
+            top: str_of(repo, "top").to_string(),
+            ws: str_of(repo, "ws").to_string(),
+            ..TreeRec::default()
+        };
+        let tags = list_of(repo, "tags").filter_map(Value::as_str);
+        let info = Info {
+            hash: str_of(repo, "hash").to_string(),
+            tags: tags.map(str::to_string).collect(),
+            remote: String::new(),
+            branch: Some(str_of(root, "branch").to_string()),
+            head: Some(commit.to_string()),
+        };
+        let cache = TreeCache {
+            tree: tree_oid.to_string(),
+            files: rows,
+            ..TreeCache::default()
+        };
+        let num = |v: &Value, k: &str| v[k].as_u64().unwrap();
+        let b = &root["base"];
+        let size = num(b, "size");
+        assert_eq!(size, built.len() as u64);
+        let based = (o.as_str(), size, num(b, "kept"), num(b, "bytes"));
+        let stamp = (num(root, "n"), num(root, "at"));
+        let value = root_value(&cx, repo_key, &rec, &info, &cache, based, stamp);
+        let row = &root["overlay"]["files"][0];
+        let put = OEntry {
+            path: "a.txt".to_string(),
+            op: "put".to_string(),
+            mode: Some("100644".to_string()),
+            oid: row[3].as_str().map(str::to_string),
+            size: Some(str_of(&fx["disk"], "a.txt").len() as u64),
+            flag: "k".to_string(),
+        };
+        let gone = OEntry {
+            path: "gone.txt".to_string(),
+            op: "delete".to_string(),
+            ..OEntry::default()
+        };
+        let seal = |plain: &[u8]| -> Result<Vec<u8>, SvcError> { Ok(plain.to_vec()) };
+        let overlay = overlay_rows(&[put, gone], &|_: &str| true);
+        let (_, mut body, spill) = with_overlay(value, overlay, &seal).unwrap();
+        assert!(spill.is_none());
+        assert_eq!(body["machine"]["name"], machine_name(&core, machine));
+        body["machine"]["name"] = root["machine"]["name"].clone();
+        assert_eq!(body, *root);
+        // The index: a project, and an ack of 6 files that lists 4 (`more`: the rest).
+        let t = TreeRec {
+            tag: tree.clone(),
+            ver: 1,
+            n: num(root, "n"),
+            at: num(root, "at"),
+            changed: num(root, "changed"),
+            head: info.head.clone(),
+            branch: info.branch.clone(),
+            files: cache.files.len() as u64,
+            kept: num(b, "kept"),
+            bytes: num(b, "bytes"),
+            state: "ok".to_string(),
+            tags: info.tags.clone(),
+            ..rec
+        };
+        let mut f = WebFile::default();
+        f.trees.insert(repo_key.to_string(), t);
+        let idx = &fx["webidx"];
+        assert_eq!(projects_of(&f, &[]), [idx["projects"][0].clone()]);
+        let ack = &fx["ack"];
+        let file = |path: &str, how: &str| AckFile {
+            path: path.to_string(),
+            how: how.to_string(),
+            ..AckFile::default()
+        };
+        let oid = |i: usize| ack["files"][i]["oid"].as_str().map(str::to_string);
+        let saved = AckFile {
+            oid: oid(0),
+            ..file("a.txt", how_of("applied", "clean").0)
+        };
+        let copy = AckFile {
+            oid: oid(1),
+            copy: copy_rel("src/c.js", "/r/src/c (website 2025-12-25 1200).js"),
+            ..file("src/c.js", how_of("applied", "copy").0)
+        };
+        let kept = file("old.txt", how_of("skipped", "kept").0);
+        let missing = how_of("skipped", "expired").1.unwrap();
+        let mut files = vec![saved, copy, kept, waiting("n.txt", None, missing)];
+        files.extend(["x.txt", "y.txt"].map(|p| file(p, "saved")));
+        let a = Ack {
+            tag: str_of(&fx["tags"], "webedits").to_string(),
+            seq: num(ack, "seq"),
+            at: num(ack, "at"),
+            done: false,
+            files,
+        };
+        let listed = idx_body(&json!({}), &[], &[a], 4);
+        assert_eq!(listed["acks"], json!([ack]));
+        // The C5 body as the website writes it; each bad path in place of the first one.
+        let edits = &fx["webedits"];
+        let etag = str_of(&fx["tags"], "webedits");
+        let objs: Vec<String> = list_of(fx, "webeditsObjs")
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let tag_of = |label: &str| key.vault_tag(label);
+        let ok = parse_edit(edits, etag, &objs, web, &tag_of).unwrap();
+        assert_eq!((ok.seq, ok.at), (num(edits, "seq"), num(edits, "at")));
+        assert_eq!(ok.machine, web);
+        assert_eq!(ok.name, str_of(fx, "browserName"));
+        assert_eq!(ok.wt, &tree[..16]);
+        assert_eq!(ok.branch, "main");
+        assert_eq!(ok.head.as_deref(), Some(commit));
+        assert_eq!(ok.hash, "sha1");
+        assert_eq!(ok.tree, tree);
+        assert_eq!(ok.owner, machine);
+        assert_eq!(ok.ws, repo_key);
+        assert_eq!(ok.tags, info.tags);
+        assert_eq!(ok.files.len(), 4);
+        assert_eq!(ok.files[1].orig.as_deref(), Some("src/b.js"));
+        for f in &ok.files {
+            let chunk = f.chunk.unwrap();
+            if let (Some(oid), Some(size)) = (&f.oid, f.size) {
+                let ids = syncfmt::plan_blob(&key, oid, size, chunk).ids;
+                assert_eq!(f.objs.as_ref(), Some(&ids), "{}", f.path);
+            }
+            if let Some(b) = &f.base {
+                let ids = syncfmt::plan_blob(&key, &b.oid, b.size, chunk).ids;
+                assert_eq!(b.objs.as_ref(), Some(&ids), "{}", f.path);
+            }
+        }
+        for p in list_of(fx, "badPaths").filter_map(Value::as_str) {
+            assert!(!syncfmt::valid_path(p), "{p:?}");
+            let mut bad = edits.clone();
+            bad["files"][0]["path"] = json!(p);
+            let refused = parse_edit(&bad, etag, &objs, web, &tag_of);
+            assert_eq!(refused, Err("a file of it is not valid"), "{p:?}");
+        }
+        for p in list_of(fx, "goodPaths").filter_map(Value::as_str) {
+            assert!(syncfmt::valid_path(p), "{p:?}");
+        }
+        assert_eq!(list_of(fx, "badPaths").count(), 14);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -4153,6 +4579,48 @@ mod tests {
         assert!(applied_before(Some(&prev), &rebased).is_empty());
         assert!(applied_before(None, &again).is_empty());
         assert_eq!(entry_mark(&again, "d"), None);
+        // A key rotation: the body comes again under a new tag. What was applied with the old
+        // key for that browser in that checkout stays; another browser's or checkout's does not.
+        let old = EditRec {
+            browser: WEB.into(),
+            top: "/r/p".into(),
+            ..prev.clone()
+        };
+        let carried = [old.clone()];
+        assert!(carried_again(&carried, &again, "/r/p").is_empty());
+        let resent = EditBody {
+            machine: WEB.into(),
+            ..again
+        };
+        let kept_old = carried_again(&carried, &resent, "/r/p");
+        assert_eq!(kept_old, vec![prev.files[0].clone()]);
+        assert!(carried_again(&carried, &resent, "/r/q").is_empty());
+        // Carried at the rotation: once each, 30 days.
+        let mut f = WebFile::default();
+        f.edits.insert("t1".into(), old.clone());
+        f.edits.insert("t2".into(), EditRec::default());
+        let at = old.at;
+        carry(&mut f, at);
+        carry(&mut f, at);
+        assert_eq!(f.carried, vec![old]);
+        carry(&mut f, at + ACK_KEEP_MS);
+        assert!(f.carried.is_empty());
+    }
+
+    #[test]
+    fn the_objects_of_a_batch_are_looked_for_together() {
+        let (core, base) = test_core("web-have");
+        let key = crate::synckey::test_key();
+        let web = Web::default();
+        let fake = Fake::default();
+        let mut cx = cx(&core, &web, &fake, &key);
+        cx.mode = Mode::Flush;
+        let objects = [("o1", "one".as_bytes()), ("o2", "two".as_bytes())];
+        let mut up = BTreeSet::new();
+        assert!(send_all(&cx, &objects, &mut up).unwrap());
+        assert_eq!(*lock(&fake.haves), 1);
+        assert_eq!(up, BTreeSet::from(["o1".to_string(), "o2".to_string()]));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A `webedits` body as a browser writes it (one new file).
@@ -4197,6 +4665,107 @@ mod tests {
         let mut bad = body;
         bad["files"][0]["path"] = json!("../x");
         assert!(parse_edit(&bad, &tag, &objs, WEB, &tag_of).is_err());
+    }
+
+    /// A `webedits` body that deletes `path` (no objects).
+    fn delete_body(tree: &str, path: &str) -> Value {
+        json!({
+            "v": 1, "kind": "webedits", "seq": 9, "at": 5,
+            "stream": {"machine": WEB, "name": "Firefox", "wt": &tree[..16], "branch": "main"},
+            "repo": {"hash": "sha1"},
+            "target": {"tree": tree, "machine": TEST_MACHINE, "ws": "w1", "tags": [], "n": 3},
+            "files": [{"path": path, "op": "delete"}],
+        })
+    }
+
+    #[test]
+    fn edits_of_devices_never_seen_and_bodies_that_cannot_be_read() {
+        let (core, base) = test_core("web-stray");
+        let key = crate::synckey::test_key();
+        let web = Web::default();
+        let fake = Fake {
+            dev: "s_new".to_string(),
+            ..Fake::default()
+        };
+        {
+            let mut st = lock(&web.st);
+            st.loaded = true;
+            st.file.on = true;
+        }
+        let tree = key.vault_tag(&tree_label(TEST_MACHINE, "0123456789abcdef"));
+        let other = key.vault_tag(&tree_label(TEST_MACHINE, "fedcba9876543210"));
+        let good = key.vault_tag(&edits_label(WEB, &tree));
+        let odd = key.vault_tag(&edits_label(WEB, &other));
+        let wrong = key.vault_tag(&edits_label(WEB, &"c".repeat(32)));
+        // An edit, one with a path that is not valid, one under a tag its ids do not give.
+        let bodies = [
+            (&good, delete_body(&tree, "a.txt")),
+            (&odd, delete_body(&other, "git~1")),
+            (&wrong, delete_body(&tree, "b.txt")),
+        ];
+        for (tag, v) in &bodies {
+            lock(&fake.refs).insert(tag.to_string(), (1, json_bytes(v)));
+        }
+        let entry = |tag: &str, dev: &str| syncnet::VaultEntry {
+            tag: tag.to_string(),
+            ver: 1,
+            dev: dev.to_string(),
+            ..syncnet::VaultEntry::default()
+        };
+        let pc = syncnet::VaultMachine {
+            machine_id: "01JF0000000000000000000000".to_string(),
+            dev: "s_pc".to_string(),
+            ..syncnet::VaultMachine::default()
+        };
+        let refs = [&good, &odd, &wrong].map(|t| entry(t, "s_new"));
+        let listing = VaultListing {
+            web: true,
+            refs: refs.to_vec(),
+            machines: vec![pc],
+            ..VaultListing::default()
+        };
+        let cx = cx(&core, &web, &fake, &key);
+        edits_pass(&cx, &listing, false).unwrap();
+        let st = lock(&web.st);
+        // Its tag is the one its ids give: an edit of that browser (no checkout here: orphan).
+        let e = &st.file.edits[&good];
+        assert_eq!((e.state.as_str(), e.browser.as_str()), ("orphan", WEB));
+        assert_eq!(e.name, "Firefox");
+        assert_eq!(st.strays[&good], (1, true));
+        // Under another tag: not an edit, not read again at that version.
+        assert!(!st.file.edits.contains_key(&wrong));
+        assert_eq!(st.strays[&wrong], (1, false));
+        // A body that cannot be read: kept, and every path it names is acked as waiting.
+        assert_eq!(st.file.edits[&odd].state, "unreadable");
+        let ack = st.file.acks.iter().find(|a| a.tag == odd).unwrap();
+        assert_eq!((ack.seq, ack.done), (9, false));
+        assert_eq!(ack.files, [waiting("git~1", None, "unreadable")]);
+        assert!(st.idx_due.is_some());
+        let next = edit_refs(&st, &listing, &HashMap::new(), EDITS_PER_PASS);
+        assert_eq!(next, [good.clone()]);
+        drop(st);
+        // At most 4 new ones a pass, the verdicts kept per version, never a computer's refs.
+        let each = |i: usize| entry(&format!("t{i}"), "s_new");
+        let mut more: Vec<syncnet::VaultEntry> = (0..7).map(each).collect();
+        more.push(entry("pc", "s_pc"));
+        more.push(entry("known", "s_known"));
+        let listing = VaultListing {
+            refs: more,
+            ..listing
+        };
+        let mut st = State::default();
+        st.strays.insert("t0".to_string(), (1, false));
+        st.strays.insert("t1".to_string(), (1, true));
+        st.strays.insert("t2".to_string(), (0, false));
+        let mut devs = HashMap::new();
+        devs.insert("s_known".to_string(), (WEB.to_string(), String::new()));
+        let picked = edit_refs(&st, &listing, &devs, EDITS_PER_PASS);
+        assert_eq!(picked, ["t1", "t2", "t3", "t4", "t5", "known"]);
+        assert_eq!(edit_refs(&st, &listing, &devs, 2), ["t1", "t2"]);
+        // The ref read longest ago goes last: the same unfinished ones never take every pass.
+        st.looked.insert("t1".to_string(), Instant::now());
+        assert_eq!(edit_refs(&st, &listing, &devs, 2), ["t2", "t3"]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

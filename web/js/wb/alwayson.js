@@ -610,8 +610,38 @@ export function srvFlagText(flag) {
 }
 
 /**
+ * Edits kept in this browser because it was set up again: the relay lets a browser change only the
+ * refs it made, and the one of this project is still the earlier device's until a computer takes it.
+ */
+export const SRV_HELD_TEXT = 'Waiting for your PC or Mac to take your earlier changes.';
+
+/** Why a computer has not applied a change yet: the ack's `why` of how 'waiting' (C3). */
+export const SRV_WAIT_WHY = Object.freeze({
+  unreadable: 'Your PC or Mac could not read these changes.',
+  missing: 'Your PC or Mac could not get these changes from your server.',
+  odd: 'A folder or link on your PC or Mac is in the way.',
+  sparse: 'These files are outside the sparse checkout on your PC or Mac.',
+  orphan: 'Your PC or Mac cannot find this project.',
+});
+/** A `why` word this page does not know (a newer computer). */
+export const SRV_WAIT_OTHER = 'Your PC or Mac could not apply these changes yet.';
+
+/** An ack's `why` → its sentence. */
+export function srvWaitText(why) {
+  return Object.prototype.hasOwnProperty.call(SRV_WAIT_WHY, why) ? SRV_WAIT_WHY[why] : SRV_WAIT_OTHER;
+}
+
+/** The `why` words of the waiting edits → their sentences, 'unreadable' first, each once. */
+const waitTexts = (reasons) => {
+  const words = (Array.isArray(reasons) ? reasons : []).filter((w) => typeof w === 'string' && w);
+  words.sort((a, b) => (b === 'unreadable') - (a === 'unreadable'));
+  return [...new Set(words.map(srvWaitText))];
+};
+
+/**
  * The status bar's remote item on the server copy → {text, tooltip}.
- * st = edits.status(tag): {state, local, sent, waiting, waitFor:[names], by?, needs?:[names]};
+ * st = edits.status(tag): {state, local, sent, waiting, waitFor:[names], by?, needs?:[names], held?,
+ * reasons?:[ack why words]};
  * info = {project, at (the tree's changed), pc (its computer's name), old (an older copy than expected), error?}.
  */
 export function srvStatusText(st, info = {}, now = Date.now()) {
@@ -623,12 +653,26 @@ export function srvStatusText(st, info = {}, now = Date.now()) {
   const needs = listNames(s.needs);
   if (needs.length) tooltip += ` ${needs.join(', ')} ${needs.length === 1 ? 'needs' : 'need'} TermPocket 2.3 to take your changes.`;
   const unsent = Math.max(0, Number(s.local) || 0);
+  const why = waitTexts(s.reasons);
+  if (why.length) {
+    const n = Math.max(1, Math.floor(Number(s.waiting) || 0));
+    tooltip += ` ${changesText(n)} ${n === 1 ? 'is' : 'are'} not applied yet. ${why.join(' ')}`;
+  }
   let text;
   switch (s.state) {
     case 'uploading': text = '$(sync~spin) Saving to the server copy…'; break;
-    case 'waiting': text = `$(cloud-upload) Saved to the server copy · waiting for ${orList(s.waitFor)}`; break;
+    case 'waiting':
+      // Waiting does not help an edit the computers cannot read: the bar says so.
+      if (why.includes(SRV_WAIT_WHY.unreadable)) text = `$(warning) ${SRV_WAIT_WHY.unreadable.slice(0, -1)}`;
+      else text = `$(cloud-upload) Saved to the server copy · waiting for ${orList(s.waitFor)}`;
+      break;
     case 'applied': text = `$(check) Saved to the server copy · on ${nameOr(s.by, orList(s.waitFor))}`; break;
-    case 'local': text = `$(cloud-offline) ${changesText(unsent)} not sent yet`; break;
+    case 'local':
+      if (s.held) {
+        text = `$(cloud-offline) ${SRV_HELD_TEXT.slice(0, -1)}`;
+        tooltip += ` ${SRV_HELD_TEXT} ${changesText(unsent)} ${unsent === 1 ? 'stays' : 'stay'} in this browser until then.`;
+      } else text = `$(cloud-offline) ${changesText(unsent)} not sent yet`;
+      break;
     case 'full': text = `$(warning) The server has no room · ${changesText(unsent)} kept in this browser`; break;
     case 'error':
       text = unsent ? `$(cloud-offline) ${changesText(unsent)} not sent yet` : '$(warning) Server copy';

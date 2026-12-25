@@ -115,6 +115,7 @@ const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return nu
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
 let srvKeysP = null;
 let srvCopyP = null;
+let srvCopyNow = null; // the copy once loaded (beforeunload and visibilitychange cannot wait for srvCopyP)
 let srvWebOn = null; // the connected computer answers sync.web.get().on (null: not asked yet)
 const srvChannels = new WeakMap(); // copy → the BroadcastChannel made for it (closed with it)
 
@@ -166,6 +167,7 @@ function loadSrvKeys() {
   return srvKeysP;
 }
 function disposeSrvCopy(c) {
+  if (srvCopyNow === c) srvCopyNow = null;
   try { c.dispose(); } catch { /* ignore */ }
   const ch = srvChannels.get(c);
   srvChannels.delete(c);
@@ -191,6 +193,7 @@ app.srvCopy = () => {
         throw err;
       }
       if (channel) srvChannels.set(copy, channel);
+      srvCopyNow = copy;
       return copy;
     })();
     const p = srvCopyP;
@@ -794,9 +797,21 @@ function settingsCard() {
 // Desktop keeps several editor tabs alive: Ctrl+W (VS Code habit), F5 or closing the window must not
 // drop their unsaved edits silently.
 window.addEventListener('beforeunload', (e) => {
-  if (reloadingAnyway || !anyEditorDirty()) return;
+  if (reloadingAnyway || (!anyEditorDirty() && !srvUnsent())) return;
   e.preventDefault();
   e.returnValue = '';
+});
+
+// The server copy: a save goes up 2 s later (at least 10 s after the one before). Closing the page before
+// that asks first (it would stay in this browser until the website is opened here again), and a hidden page
+// (another tab, the window closed, the screen locked) sends it at once.
+function srvUnsent() {
+  if (!srvCopyNow || lsGet(SRV_FLAG_KEY) !== '1') return false;
+  try { return srvCopyNow.edits.unsent() === true; } catch { return false; }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'hidden' || !srvCopyNow) return;
+  try { srvCopyNow.edits.hurry(); } catch { /* sent when its time comes */ }
 });
 
 async function reloadForUpdate() {
