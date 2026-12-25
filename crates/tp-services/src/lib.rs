@@ -46,6 +46,7 @@ mod synckey;
 mod synclive;
 mod syncmirror;
 mod syncnet;
+mod syncshelf;
 mod syncstore;
 mod syncup;
 mod text;
@@ -150,6 +151,7 @@ pub fn start(cfg: Config) -> Result<Services, String> {
     }
     syncauto::start(&core);
     syncmirror::start(&core);
+    syncshelf::start(&core);
     let inner = Inner {
         core,
         rt: Mutex::new(Some(rt)),
@@ -285,6 +287,12 @@ impl Services {
             }
         }
         pids
+    }
+
+    /// App quit, before the engine link goes away: a last copy of the terminals whose output
+    /// moved goes to the terminal shelf (PROTOCOL.md §10.15.1), waiting at most `budget`.
+    pub fn flush_shelf(&self, budget: std::time::Duration) {
+        syncshelf::flush(&self.inner.core, budget);
     }
 
     /// Stops the watchers and the runtime (without blocking on it). Safe to call twice.
