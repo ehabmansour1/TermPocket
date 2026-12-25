@@ -170,42 +170,58 @@ export function createVaultNet({
     const lane = opt.write ? writes : gets;
     for (let attempt = 0; ; attempt++) {
       await lane.take();
-      let res;
+      // The lane and the timeout last until the whole answer is read (an object body is up to 1 MiB).
+      let sent = null;
+      let out;
       try {
-        res = await send(m, opt, noAuth);
+        sent = await send(m, opt, noAuth);
+        out = await answer(m, opt, sent.res, noAuth, attempt);
+      } catch (err) {
+        // The body stalled (the timer aborted it) or the connection broke while it came.
+        if (sent && sent.timedOut() && (!(err instanceof RpcError) || err.code === 'E_NET')) throw fail(m, TEXT.timeout, 'E_NET', { timeout: true });
+        if (!(err instanceof RpcError)) throw fail(m, TEXT.net, 'E_NET', { detail: String((err && err.message) || err).slice(0, 200) });
+        throw err;
       } finally {
+        if (sent) sent.done();
         lane.give();
       }
-      if (res.status === 304 && opt.etag) return { status: 304, etag: res.headers.get('ETag') || opt.etag };
-      if (res.ok) {
-        strikes = 0;
-        return read(m, opt, res);
+      if (out.retryIn !== undefined) {
+        await sleep(out.retryIn);
+        continue;
       }
-      if (res.status === 401 && !noAuth) {
-        noteAuthFailed();
-        const err = await errorOf(m, res);
-        throw fail(m, err.message || TEXT.auth, 'E_AUTH', err.data);
-      }
-      if ((res.status === 429 || res.status === 503) && !noAuth) {
-        const err = await errorOf(m, res);
-        const hinted = retryAfterMs(res.headers.get('Retry-After'), now());
-        if (hinted !== null && hinted <= NET.RETRY_SHORT_MS && attempt < 2) {
-          await sleep(hinted);
-          continue;
-        }
-        let wait = hinted;
-        if (wait === null) {
-          wait = Math.min(NET.BACKOFF_MAX_MS, NET.BACKOFF_MIN_MS * 2 ** strikes);
-          strikes++;
-        }
-        const scope = res.status === 429 && err.data && err.data.web === true && opt.scope === 'upload' ? 'upload' : 'all';
-        pause.set(scope, { until: now() + wait, code: err.code, message: err.message });
-        throw fail(m, err.message, err.code, { ...(err.data || {}), retryAfter: wait });
-      }
-      throw await errorOf(m, res);
+      return out.value;
     }
   }
 
+  /** A response → {value}, or {retryIn: ms} for a short Retry-After; else it throws the relay's error. */
+  async function answer(m, opt, res, noAuth, attempt) {
+    if (res.status === 304 && opt.etag) return { value: { status: 304, etag: res.headers.get('ETag') || opt.etag } };
+    if (res.ok) {
+      strikes = 0;
+      return { value: await read(m, opt, res) };
+    }
+    if (res.status === 401 && !noAuth) {
+      noteAuthFailed();
+      const err = await errorOf(m, res);
+      throw fail(m, err.message || TEXT.auth, 'E_AUTH', err.data);
+    }
+    if ((res.status === 429 || res.status === 503) && !noAuth) {
+      const err = await errorOf(m, res);
+      const hinted = retryAfterMs(res.headers.get('Retry-After'), now());
+      if (hinted !== null && hinted <= NET.RETRY_SHORT_MS && attempt < 2) return { retryIn: hinted };
+      let wait = hinted;
+      if (wait === null) {
+        wait = Math.min(NET.BACKOFF_MAX_MS, NET.BACKOFF_MIN_MS * 2 ** strikes);
+        strikes++;
+      }
+      const scope = res.status === 429 && err.data && err.data.web === true && opt.scope === 'upload' ? 'upload' : 'all';
+      pause.set(scope, { until: now() + wait, code: err.code, message: err.message });
+      throw fail(m, err.message, err.code, { ...(err.data || {}), retryAfter: wait });
+    }
+    throw await errorOf(m, res);
+  }
+
+  /** Starts the fetch → {res, done(), timedOut()}; the timer runs on until done() (the body is read). */
   async function send(m, opt, noAuth) {
     const headers = {};
     if (!noAuth) headers.Authorization = auth;
@@ -225,6 +241,7 @@ export function createVaultNet({
       timedOut = true;
       if (ctl) ctl.abort();
     }, ms);
+    const done = () => clearTimeout(timer);
     try {
       const init = {
         method: opt.method,
@@ -240,12 +257,12 @@ export function createVaultNet({
       const url = opt.url || `${root}${opt.path}`;
       const p = fetchFn(url, init);
       // Without AbortController the timer still ends the wait.
-      return await (ctl ? p : Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms))]));
+      const res = await (ctl ? p : Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms))]));
+      return { res, done, timedOut: () => timedOut };
     } catch (err) {
+      done();
       if (timedOut) throw fail(m, TEXT.timeout, 'E_NET', { timeout: true });
       throw fail(m, TEXT.net, 'E_NET', { detail: String((err && err.message) || err).slice(0, 200) });
-    } finally {
-      clearTimeout(timer);
     }
   }
 

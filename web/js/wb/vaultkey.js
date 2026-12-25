@@ -30,7 +30,7 @@ import {
   probe, codeParts, keyFromCode, keyFromParts, vaultTag, parseRef, openVaultJson, TEXT as FMT,
 } from './syncfmt-web.js';
 import { createVaultNet } from './vaultnet.js';
-import { openVaultDb } from './vaultdb.js';
+import { openVaultDb, STORES } from './vaultdb.js';
 import { kidText, SYNC_LEN, COMPUTER_LEN } from './sync.js';
 
 export const FLAG = 'termpocket.vault';
@@ -583,15 +583,25 @@ export function createVaultKeys({ db = null, makeNet = null, storage, channel, n
       if (d) await d.put('meta', { k: 'epoch', v: epoch });
       changed = true;
     }
+    // Only a real change emits: S calls observe() after every GET /vault 200, and a listener that
+    // refreshes on a change must not start a loop of vault reads.
     for (const n of Array.isArray(webidx) ? webidx : []) {
       if (!n || typeof n !== 'object') continue;
       if (n.error && n.error.code === 'E_SYNC_KEY') {
-        await setRotated(n.error.data && n.error.data.kid);
-        changed = true;
+        const kid = n.error.data && KID_RE.test(String(n.error.data.kid)) ? n.error.data.kid : null;
+        if (!rotated || rotated.kid !== kid) {
+          await setRotated(kid);
+          changed = true;
+        }
       } else if (n.ok) {
-        if (rotated || epochMoved) await clearRotated();
-        if (!checked || checked.how !== 'vault') await setChecked('vault');
-        changed = true;
+        if (rotated || epochMoved) {
+          await clearRotated();
+          changed = true;
+        }
+        if (!checked || checked.how !== 'vault') {
+          await setChecked('vault');
+          changed = true;
+        }
       }
     }
     if (epochMoved || rotated) {
@@ -800,7 +810,14 @@ export function createVaultKeys({ db = null, makeNet = null, storage, channel, n
         try { await proxy.removeSelf(); } catch { /* the computer can remove it (Welcome › Server copy) */ }
       }
       if (d) {
-        try { await d.drop(); } catch (err) { console.error(err); }
+        try {
+          await d.drop();
+        } catch (err) {
+          // Never say "Forgotten" while the key, the credential or the files are still here: empty every
+          // store instead; if that fails too, Forget fails (the panel shows it) and can be tried again.
+          console.error(err);
+          await d.clear(Object.keys(STORES));
+        }
       }
       setFlag(false);
       loadGen++;
@@ -819,8 +836,12 @@ export function createVaultKeys({ db = null, makeNet = null, storage, channel, n
     revoked = true;
     gateCache = null;
     emit();
-    post({ t: 'cred' });
-    getDb().then((d) => d.put('meta', { k: 'revoked', v: true })).catch(() => {});
+    // Stored before the other tabs hear of it: a tab that reloads first would try the dead credential
+    // again, and every 401 counts towards the relay's lockout of this address (the computers' too).
+    getDb()
+      .then((d) => d.put('meta', { k: 'revoked', v: true }))
+      .catch(() => {})
+      .then(() => post({ t: 'cred' }));
   }
 
   function state() {

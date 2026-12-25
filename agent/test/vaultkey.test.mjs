@@ -470,4 +470,73 @@ describe('after enrolment', () => {
     a.keys.dispose();
     b.keys.dispose();
   });
+
+  test('observe() calls the listeners only on a real change; a 401 is stored before the other tabs hear of it', async () => {
+    const chans = [];
+    const channel = () => {
+      const ch = {
+        fn: null,
+        postMessage(m) { for (const c of chans) if (c !== ch && c.fn) c.fn({ data: structuredClone(m) }); },
+        addEventListener(type, fn) { if (type === 'message') this.fn = fn; },
+        removeEventListener() { this.fn = null; },
+      };
+      chans.push(ch);
+      return ch;
+    };
+    const relay = fakeRelay();
+    const tag = await putWebidx(relay, K);
+    const db = memoryVaultDb();
+    const storage = memStorage();
+    const a = setup({ relay, db, storage, channel: channel() });
+    const b = setup({ relay, db, storage, channel: channel() });
+    await a.keys.enroll(fakeConn(), CODE);
+    assert.equal((await b.keys.state()).state, 'ready');
+
+    const changes = [];
+    a.keys.onChange((s) => changes.push(s.state));
+    const body = { ok: true, epoch: E1, gen: 1, refs: [{ tag, ver: 1, at: NOW, dev: PCDEV, bytes: 100 }], machines: relay.machines, web: 1 };
+    for (let i = 0; i < 3; i++) await a.keys.observe(body, { webidx: [{ tag, ok: true }] });
+    await a.keys.observe(body);
+    assert.deepEqual(changes, [], 'nothing changed: no listener is called');
+
+    let told = null;
+    b.keys.onMessage((m) => { if (m.t === 'cred') told = db.get('meta', 'revoked'); });
+    relay.authFail = true;
+    await assert.rejects(a.keys.net().vault(), { code: 'E_AUTH' });
+    assert.deepEqual(changes, ['revoked']);
+    await tick();
+    assert.ok(told, 'the other tab was told');
+    assert.equal((await told).v, true, 'stored before the other tab heard of it');
+    const n = relay.log.length;
+    assert.equal((await b.keys.state()).state, 'revoked');
+    await assert.rejects(b.keys.net().vault(), { code: 'E_AUTH' });
+    assert.equal(relay.log.length, n, 'the other tab sends nothing with the dead credential');
+    a.keys.dispose();
+    b.keys.dispose();
+  });
+
+  test('Forget never says forgotten while the key is still stored', async () => {
+    const relay = fakeRelay();
+    await putWebidx(relay, K);
+    const db = memoryVaultDb();
+    const { keys, storage } = setup({ relay, db });
+    await keys.enroll(fakeConn(), CODE);
+    const { drop, clear } = db;
+    db.drop = async () => { throw new Error('blocked'); };
+    assert.deepEqual(await keys.forget(), { lost: 0 });
+    assert.equal(await db.get('key', 'current'), null, 'every store emptied instead');
+    assert.equal(await db.get('cred', ORIGIN), null);
+    assert.equal(storage.getItem(FLAG), null);
+    assert.equal(keys.state().state, 'none');
+
+    await keys.enroll(fakeConn(), CODE);
+    db.clear = async () => { throw new Error('broken store'); };
+    await assert.rejects(keys.forget(), /broken store/);
+    assert.equal(storage.getItem(FLAG), '1', 'not forgotten: it can be tried again');
+    assert.notEqual(await db.get('key', 'current'), null);
+    db.drop = drop;
+    db.clear = clear;
+    assert.deepEqual(await keys.forget(), { lost: 0 });
+    assert.equal(storage.getItem(FLAG), null);
+  });
 });

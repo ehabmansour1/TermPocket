@@ -169,6 +169,28 @@ test('relay errors keep their code, message and data; network errors and timeout
   await assert.rejects(net2.ref(TAG), (err) => err.code === 'E_NET' && err.data.timeout === true);
 });
 
+test('the timeout and the in-flight cap last until the body is read; a broken body is E_NET', async () => {
+  const f = fakeFetch((url, init) => new Response(new ReadableStream({
+    start(c) {
+      c.enqueue(new Uint8Array([1, 2, 3]));
+      init.signal.addEventListener('abort', () => c.error(new DOMException('aborted', 'AbortError')));
+    },
+  }), { status: 200 }));
+  const net = createVaultNet({ cred: CRED, fetchFn: f, timeouts: { obj: 40 } });
+  const all = [0, 1, 2, 3].map(() => net.obj(ID).then(() => null, (err) => err));
+  await tick();
+  assert.deepEqual(net.inflight, { gets: 3, writes: 0, queued: 1 }, 'a body that is still coming holds its lane');
+  for (const err of await Promise.all(all)) {
+    assert.ok(err instanceof RpcError, String(err));
+    assert.equal(err.code, 'E_NET');
+    assert.equal(err.data.timeout, true);
+  }
+  assert.deepEqual(net.inflight, { gets: 0, writes: 0, queued: 0 });
+
+  const g = fakeFetch(() => new Response(new ReadableStream({ start(c) { c.error(new TypeError('connection reset')); } }), { status: 200 }));
+  await assert.rejects(createVaultNet({ cred: CRED, fetchFn: g }).obj(ID), (err) => err instanceof RpcError && err.code === 'E_NET' && /connection reset/.test(err.data.detail));
+});
+
 test('an object answer over the limit is refused', async () => {
   const f = fakeFetch(() => new Response(new Uint8Array(NET.OBJ_MAX + 1), { status: 200 }));
   const net = createVaultNet({ cred: CRED, fetchFn: f });
