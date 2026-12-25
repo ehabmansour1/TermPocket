@@ -27,7 +27,6 @@ import { isDesktop, onLayoutChange, layoutPref, setLayoutPref } from './js/layou
 import { getMirrorDefault, setMirrorDefault, MIRROR_PROFILE } from './js/vsterm.js';
 import { windowsPtyOf } from './js/rtlview.js';
 
-const APP_VERSION = '0.2.0';
 const TABS = [
   { id: 'terminals', label: 'Terminals', iconName: 'terminal', create: createTerminalsTab },
   { id: 'code', label: 'Code', iconName: 'code', create: createCodeTab },
@@ -74,7 +73,6 @@ const vs = createVsState(conn);
 const app = {
   conn,
   vs,
-  version: APP_VERSION,
   /** xterm `windowsPty` option derived from the PC's Windows build (better reflow with ConPTY). */
   windowsPty: null,
   setBadge,
@@ -427,7 +425,6 @@ function showMenu() {
     ['Agent', info.version ? `v${info.version} · ${info.platform || ''}` : '—'],
     ['Address', location.host],
     ['Pairing', online ? pairingLabel(info.deviceId) : '—'],
-    ['App', `v${APP_VERSION}`],
   ];
   machines.refresh();
   const computers = computersCard(() => s.close());

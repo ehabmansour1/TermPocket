@@ -62,8 +62,9 @@ app moves the old install in.
 2. Open the `.dmg` and drag **TermPocket** to Applications.
 3. The app is only ad-hoc signed (not notarized by Apple). The first time, macOS says *"Apple could
    not verify “TermPocket” is free of malware…"*. macOS 15 no longer lets you bypass Gatekeeper with
-   right-click → Open: click **Done**, then **System Settings → Privacy & Security → Open Anyway**. Or
-   clear the download quarantine flag once, in Terminal (this also fixes *"TermPocket is damaged"*):
+   right-click → Open: click **Done**, then **System Settings → Privacy & Security → Open Anyway**.
+   (macOS 14 and older: right-click the app → **Open** → **Open**.) Or clear the download quarantine
+   flag once, in Terminal (this also fixes *"TermPocket is damaged"*):
 
    ```sh
    xattr -cr /Applications/TermPocket.app

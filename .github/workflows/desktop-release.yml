@@ -188,8 +188,8 @@ jobs:
 
           The macOS app is not notarized by Apple. The first time, macOS says "Apple could not verify
           “TermPocket” is free of malware…": click **Done**, then **System Settings → Privacy & Security →
-          Open Anyway**. Or run \`xattr -cr /Applications/TermPocket.app\` once in Terminal (this also fixes
-          "TermPocket is damaged").
+          Open Anyway** (macOS 14 and older: right-click the app → **Open** → **Open**). Or run
+          \`xattr -cr /Applications/TermPocket.app\` once in Terminal (this also fixes "TermPocket is damaged").
 
           Installed apps update themselves: TermPocket finds this version, downloads it in the background
           and shows **Restart to Update** (tray menu and the editor window). Your terminals keep running.

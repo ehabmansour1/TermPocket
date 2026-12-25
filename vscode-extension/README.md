@@ -5,7 +5,7 @@ Control, run commands, and watch and type into your VS Code terminals — **Clau
 included — from an Android phone or a laptop browser. Private over Tailscale, no port forwarding, no cloud
 service.
 
-[![GitHub release](https://img.shields.io/github/v/release/ehabmansour1/TermPocket?label=TermPocket&color=0067D6)](https://github.com/ehabmansour1/TermPocket/releases/latest)
+[![GitHub release](https://img.shields.io/github/v/release/ehabmansour1/TermPocket?label=TermPocket&color=0067D6&display_name=release)](https://github.com/ehabmansour1/TermPocket/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/ehabmansour1/TermPocket)](https://github.com/ehabmansour1/TermPocket/blob/main/LICENSE)
 
 ![TermPocket: VS Code and its terminals on a phone and in a laptop browser](https://raw.githubusercontent.com/ehabmansour1/TermPocket/main/docs/images/social-preview.png)

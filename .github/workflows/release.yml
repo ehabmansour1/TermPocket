@@ -178,8 +178,9 @@ jobs:
             echo "Release $TAG exists: replacing its files"
             gh release upload "$TAG" files/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            flags=()
-            if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); else flags+=(--latest); fi
+            # A 1.x release never becomes the repository's Latest: Latest is the 2.x desktop app.
+            flags=(--latest=false)
+            if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
             gh release create "$TAG" files/* --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "TermPocket $VERSION" --notes-file extras/notes.md --generate-notes "${flags[@]}"
           fi

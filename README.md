@@ -69,8 +69,8 @@ offers **Move** on its Welcome page. Your pairing, phones and running terminals 
 3. **The first time you open it**, macOS says *"Apple could not verify “TermPocket” is free of malware…"*
    (the app is not notarized by Apple). Click **Done**, not *Move to Trash*. Then open **System Settings →
    Privacy & Security**, scroll down to *"TermPocket" was blocked…*, and click **Open Anyway** (macOS asks
-   for your password). You do this only once. Or run this once in Terminal (it also fixes *"TermPocket is
-   damaged and can't be opened"*):
+   for your password). You do this only once. (macOS 14 and older: right-click the app → **Open** →
+   **Open**.) Or run this once in Terminal (it also fixes *"TermPocket is damaged and can't be opened"*):
 
    ```sh
    xattr -cr /Applications/TermPocket.app

@@ -21,7 +21,7 @@ whole phone path step by step. (The old 1.x agent has a green / amber / red tray
 | Symptom | Fix |
 |---|---|
 | "Windows protected your PC" | The installer is not signed. Click **More info** → **Run anyway**. |
-| macOS: "Apple could not verify “TermPocket” is free of malware…" | Click **Done**, then **System Settings → Privacy & Security → Open Anyway**. Or run `xattr -cr /Applications/TermPocket.app`. |
+| macOS: "Apple could not verify “TermPocket” is free of malware…" | Click **Done**, then **System Settings → Privacy & Security → Open Anyway**. (macOS 14 and older: right-click the app → **Open** → **Open**.) Or run `xattr -cr /Applications/TermPocket.app`. |
 | macOS: "TermPocket is damaged and can't be opened" | Run `xattr -cr /Applications/TermPocket.app` once in Terminal. |
 | macOS asks again for keychain or folder access after an update | Expected: the app is not notarized, so macOS asks again. Click **Always Allow**. |
 
