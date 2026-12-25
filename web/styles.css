@@ -196,6 +196,13 @@ code { font-size: 0.88em; background: var(--surface-2); padding: 1px 5px; border
   border: 1px solid currentColor; background: transparent; color: inherit;
   border-radius: 999px; padding: 4px 12px; min-height: 30px; font-size: 12.5px; font-weight: 600;
 }
+/* The computer is off (relay 4503): the whole sentence may wrap; "Use <Mac>" is the main action. */
+.offline-bar.parked .offline-text { white-space: normal; }
+.offline-use {
+  flex: none; max-width: 42vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border: 1px solid var(--accent-line); background: var(--accent-soft); color: var(--accent);
+  border-radius: 999px; padding: 4px 12px; min-height: 30px; font-size: 12.5px; font-weight: 600;
+}
 
 .panels { grid-area: main; position: relative; min-height: 0; }
 .panel {
@@ -1349,6 +1356,30 @@ body.pairing .app { visibility: hidden; }
 .menu-actions { display: flex; flex-direction: column; gap: 8px; }
 .menu-actions .btn { justify-content: flex-start; }
 .menu-foot { margin: 0; color: var(--text-3); font-size: 12px; text-align: center; }
+
+/* Menu › Computers (js/machines.js) */
+.comp-card { gap: 6px; }
+.comp-list { display: flex; flex-direction: column; gap: 2px; margin: 0 -8px; }
+.comp-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.comp-main {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px;
+  min-height: var(--tap); padding: 6px 8px; border: 0; border-radius: var(--r-sm);
+  background: transparent; color: inherit; font: inherit; text-align: left;
+}
+button.comp-main { cursor: pointer; }
+button.comp-main:active { background: var(--surface-3); }
+@media (hover: hover) { button.comp-main:hover { background: var(--surface-2); } }
+.comp-row.current .comp-main > svg { margin-left: auto; color: var(--accent); flex: none; }
+.comp-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.comp-name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.comp-sub { font-size: 12.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.comp-forget {
+  flex: none; min-height: 32px; padding: 4px 10px; border: 0; border-radius: 999px;
+  background: transparent; color: var(--text-3); font-size: 12.5px; font-weight: 600;
+}
+.comp-forget:active { color: var(--err); background: var(--err-soft); }
+@media (hover: hover) { .comp-forget:hover { color: var(--err); background: var(--err-soft); } }
+.comp-add { align-self: flex-start; }
 
 /* -------------------------------------------------------------- animation */
 

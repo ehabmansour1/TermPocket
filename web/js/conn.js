@@ -8,6 +8,11 @@
 //    updates `info.features` (the file services come and go, PROTOCOL §10.6).
 //  * Binary frames are emitted as 'binary' (ArrayBuffer).
 //  * Automatic reconnect with exponential backoff + jitter; liveness probing.
+//  * A relay's close 4503 ('PC offline' / 'unknown PC') with an `onOffline` hook set (the website
+//    sets it, app.js → machines.js): no retry loop; the connection is `parked` (status offline) and
+//    the hook watches the PC (/healthz) and calls reconnect() when it is back. reconnectNow(), a
+//    visible page and the browser's 'online' event still try at once. Without the hook (the desktop
+//    app: its doors never send 4503) a 4503 is retried with the backoff like any other drop.
 //  * vsc(windowId, …) relays to a VS Code window, or — for a pseudo window id 'ws:<ws>' (a folder
 //    opened in TermPocket, no VS Code) — maps the extension's methods onto the native fs.* calls,
 //    and editor.tabs / editor.active onto the folder's shared state (its tabs in TermPocket).
@@ -240,14 +245,22 @@ function baseName(p) {
 
 export class Conn extends Emitter {
   /**
-   * @param {{ getToken: () => string|null, url?: string, device?: string, client?: string }} opts
+   * @param {{ getToken: () => string|null, url?: string, device?: string, client?: string,
+   *           onOffline?: (ctl: {code: number, reason: string, reconnect: () => void}) => (() => void)|void }} opts
    *   device: this device's display name, sent with auth ("Unsaved changes from <device>").
    *   client: the client kind sent with auth ('pwa', or 'desktop' from the desktop app).
+   *   onOffline: called after a close 4503 instead of the retry loop; it returns stop(), called when
+   *   the connection leaves the parked state (any new attempt, or stop()). Also settable later.
    */
-  constructor({ getToken, url = defaultSocketUrl(), device = '', client = 'pwa' }) {
+  constructor({ getToken, url = defaultSocketUrl(), device = '', client = 'pwa', onOffline = null }) {
     super();
     this.url = url;
     this.getToken = getToken;
+    /** The 4503 hook (see the file header), or null. */
+    this.onOffline = typeof onOffline === 'function' ? onOffline : null;
+    /** True after a 4503 while onOffline watches the PC: no retry timer runs. */
+    this.parked = false;
+    this._parkStop = null;
     this.device = typeof device === 'string' ? device.trim().slice(0, 64) : '';
     this.client = typeof client === 'string' && client.trim() ? client.trim().slice(0, 40) : 'pwa';
     /** {code, reason, at} of the last socket close, or null. */
@@ -305,6 +318,7 @@ export class Conn extends Emitter {
   stop() {
     this._stopped = true;
     clearTimeout(this._retryTimer);
+    this._unpark();
     const ws = this._ws;
     if (ws) this._drop(ws, 'stopped', 1000);
     this._setStatus(STATUS.IDLE);
@@ -407,6 +421,7 @@ export class Conn extends Emitter {
 
   _open() {
     clearTimeout(this._retryTimer);
+    this._unpark();
     const token = this.getToken();
     if (!token) {
       this._setStatus(STATUS.UNAUTHORIZED, 'Not paired');
@@ -562,7 +577,50 @@ export class Conn extends Emitter {
       this._scheduleRetry(RATE_LIMIT_DELAY, 'Too many failed attempts — waiting');
       return;
     }
+    if (code === 4503 && typeof this.onOffline === 'function' && this._park(closed)) return;
     this._scheduleRetry(undefined, reason && reason !== 'stopped' ? String(reason) : '');
+  }
+
+  /**
+   * After a relay's 4503: no retry timer; status offline (detail = the close reason) and the
+   * onOffline hook watches the PC. → false when the hook failed (then the backoff runs as before).
+   */
+  _park(closed) {
+    clearTimeout(this._retryTimer);
+    this._retryTimer = null;
+    this.retryAt = 0;
+    this._attempt = 0;
+    this.parked = true;
+    const detail = closed.reason || 'PC offline';
+    // The UI reads `parked` when it renders: report the status even when it did not change.
+    if (this.status === STATUS.OFFLINE && this.detail === detail) this.emit('status', this.status, this.detail);
+    else this._setStatus(STATUS.OFFLINE, detail);
+    let stop;
+    try {
+      stop = this.onOffline({ code: closed.code, reason: closed.reason, reconnect: () => this.reconnectNow() });
+    } catch (err) {
+      console.error('[termpocket] onOffline failed', err);
+      this.parked = false;
+      return false;
+    }
+    if (!this.parked) {
+      // The hook reconnected at once (or stop() ran): it no longer watches.
+      if (typeof stop === 'function') { try { stop(); } catch { /* ignore */ } }
+      return true;
+    }
+    this._parkStop = typeof stop === 'function' ? stop : null;
+    return true;
+  }
+
+  /** Leave the parked state: the hook stops watching. */
+  _unpark() {
+    if (!this.parked) return;
+    this.parked = false;
+    const stop = this._parkStop;
+    this._parkStop = null;
+    if (stop) {
+      try { stop(); } catch (err) { console.error('[termpocket] onOffline stop failed', err); }
+    }
   }
 
   _scheduleRetry(delay, why = '') {
