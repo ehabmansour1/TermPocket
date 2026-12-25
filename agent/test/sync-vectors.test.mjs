@@ -239,3 +239,52 @@ describe('§3.9 records', () => {
     for (const v of variants) assert.throws(() => openRecord(bytes, recA(v)), undefined, JSON.stringify(v));
   });
 });
+
+describe('§3.9 vault refs (always-on, also opened by the browser)', () => {
+  const machine = '01JF0000000000000000000000';
+  const tag = () => hmac(kIndex(), `catalog\n${machine}`).toString('hex').slice(0, 32);
+  const vaultAad = (header, t) => Buffer.concat([header, Buffer.from('tp-vault-v1\n'), Buffer.from(t, 'ascii')]);
+
+  function sealVault({ t, plain, salt, codec = 0 }) {
+    const header = Buffer.concat([Buffer.from('TPV1'), Buffer.from([codec, 0, 0, 0]), kid(), salt]);
+    const okm = hkdf(salt, K, 'termpocket-sync v1 vault', 44);
+    const c = crypto.createCipheriv('aes-256-gcm', okm.subarray(0, 32), okm.subarray(32, 44));
+    c.setAAD(vaultAad(header, t));
+    return Buffer.concat([header, c.update(plain), c.final(), c.getAuthTag()]);
+  }
+
+  function openVault(bytes, t) {
+    const header = bytes.subarray(0, 32);
+    const okm = hkdf(bytes.subarray(16, 32), K, 'termpocket-sync v1 vault', 44);
+    const d = crypto.createDecipheriv('aes-256-gcm', okm.subarray(0, 32), okm.subarray(32, 44));
+    d.setAAD(vaultAad(header, t));
+    d.setAuthTag(bytes.subarray(bytes.length - 16));
+    return Buffer.concat([d.update(bytes.subarray(32, bytes.length - 16)), d.final()]);
+  }
+
+  test('vault vector (codec 0, salt 0x40..): the tag and the exact 55 bytes', () => {
+    assert.equal(tag(), '020b2cd344c0ebd4363953750b7bfcc2');
+    const sealed = sealVault({ t: tag(), plain: Buffer.from('{"v":1}'), salt: seq(0x40, 16) });
+    assert.equal(sealed.length, 55);
+    assert.equal(sealed.toString('hex'), '5450563100000000bdf301efdecf499b404142434445464748494a4b4c4d4e4f'
+      + 'fd3c016e090f661c9ea597b007d134f3a9316201972ecb');
+    assert.equal(openVault(sealed, tag()).toString('utf8'), '{"v":1}');
+  });
+
+  test('negative: another tag, a flipped byte or a cut body fails to open', () => {
+    const sealed = sealVault({ t: tag(), plain: Buffer.from('{"v":1}'), salt: seq(0x40, 16) });
+    const other = hmac(kIndex(), `shelfidx\n${machine}`).toString('hex').slice(0, 32);
+    assert.throws(() => openVault(sealed, other), undefined, 'a body copied to another tag');
+    for (const at of [4, 20, 40, 54]) {
+      const bad = Buffer.from(sealed);
+      bad[at] ^= 0x01;
+      assert.throws(() => openVault(bad, tag()), undefined, `byte ${at}`);
+    }
+    assert.throws(() => openVault(sealed.subarray(0, 47), tag()), undefined, 'cut');
+    // Codec 1 is raw deflate inside the same seal.
+    const plain = Buffer.from('{"v":1,"pad":"' + 'x'.repeat(200) + '"}');
+    const packed = sealVault({ t: tag(), plain: zlib.deflateRawSync(plain), salt: seq(0x50, 16), codec: 1 });
+    assert.equal(packed[4], 1);
+    assert.deepEqual(zlib.inflateRawSync(openVault(packed, tag())), plain);
+  });
+});
