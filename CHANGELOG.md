@@ -4,6 +4,49 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 [vscode-extension/CHANGELOG.md](vscode-extension/CHANGELOG.md); the wire protocol is in
 [PROTOCOL.md](PROTOCOL.md).
 
+## 2.3.0 — 2026-12-25
+
+### Highlights
+
+- **Server copy for the website.** When both your computers are off, the website (for example
+  `https://pc.example.com`) can open an encrypted copy of your projects kept on your relay, and you can
+  edit files there. The changes reach your PC or Mac when one of them turns on.
+- **Off until you turn it on:** Welcome › *Server copy* on a computer. Then, on the website, choose
+  Computers › *Set up this browser for when your computers are off…* and type your Sync Code there, once.
+  The Sync Code is never sent anywhere: the browser proves it has it, and only your computer checks.
+- **Nothing is overwritten.** A clean edit is saved, an edit that can be merged is merged, and anything
+  else (a conflict, an unsaved editor, another branch) is saved next to the file as a copy, for example
+  `app (website 2026-12-25 1402).js`.
+
+### Upgrading
+
+- The server copy needs **relay 1.4** (in `termpocket-relay-2.3.0.tar.gz`). Update your relay first; see
+  [docs/relay.md](docs/relay.md#updating-to-relay-14-browsers). Everything else works with relay 1.2 and 1.3
+  as before.
+
+### Added
+
+- Server copy: each computer keeps, for every project, its committed files plus your changed files, in the
+  same encrypted form as Upload/Get. Text files up to 1 MiB can be edited; Git is read only there, and your
+  computers' saved terminals are shown read only.
+- The website's Code tab offers the server copy when the computer is off, and takes you back when it is on.
+- Welcome › *Server copy* on the desktop app: the switch (for all your computers), the space used, the
+  website's changes still waiting, and the browsers set up, each with *Remove*.
+- Relay 1.4: browser devices that can read the vault and write only their own edit records, with limits
+  (64 records, 32 MB each, 128 MB of uploads a day, at most 8 browsers, no writes once the vault is 85% full).
+  Browsers cannot reset the relay, use the log, write pin sets, or list or add devices.
+
+### Changed
+
+- The website's service worker is v23.
+- The pin sets uploaded by the computers now end with a newline after the last id, as the relay expects.
+
+### Security
+
+- Still end to end: the relay stores only sealed data. It can see which encrypted records a browser reads
+  or writes, their sizes and times. A relay you do not control could change the website's code, so use the
+  server copy only with your own relay. Details in [docs/security.md](docs/security.md).
+
 ## 2.0.0 — 2026-12-25
 
 The first full release of the **TermPocket desktop app** for Windows and macOS. It replaces the 1.x agent (the
