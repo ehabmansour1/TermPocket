@@ -18,7 +18,9 @@
  * Monaco files in the old Monaco cache are moved into the new one first (no second 4.6 MB download).
  */
 
-const VERSION = 'v21'; // Always-on: the offline PC's terminals, read only; + js/wb/alwayson.js
+// v22: always-on step 2, the website uses the Mac: + js/machines.js (Computers, switch, health), and
+// js/wb/sync.js + js/routes.js (pair.js refuses Upload/Get codes with sync.js splitCode()).
+const VERSION = 'v22';
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
@@ -37,6 +39,8 @@ const CORE = [
   'js/device.js',
   'js/pair.js',
   'js/pairing-client.js',
+  'js/machines.js',
+  'js/routes.js',
   'js/ui.js',
   'js/icons.js',
   'js/vsstate.js',
@@ -78,6 +82,7 @@ const CORE = [
   'js/wb/scm.css',
   'js/wb/gitgraph.js',
   'js/wb/autosync.js',
+  'js/wb/sync.js',
   'js/wb/search.js',
   'js/wb/wbc.css',
   'icons/icon.svg',

@@ -13,6 +13,12 @@
 // runs an older engine sits in the relay's legacy slot and is reached through /ws without m. A socket
 // to /ws?m= that the relay closes with 4503 while the token is a master token is retried once
 // without m (the PC went back to an older engine, or the relay was updated first).
+//
+// The pairing screen also has an "add" mode (Computers › Add a computer…, machines.js): the new
+// machine's token is stored but the page stays on the machine it is on.
+//
+// Upload/Get codes (28 characters) and computer codes (38) are never taken as a token: a token is
+// sent in the auth frame, which the relay can read, and those codes carry the sync key.
 
 import { h, btn } from './ui.js';
 import { icon } from './icons.js';
@@ -20,6 +26,7 @@ import { deviceName } from './device.js';
 import {
   MACHINE_RE, DEVICE_TOKEN_RE, normalizeCode, formatCode, parsePairLink, pairSocketUrl, exchangeCode,
 } from './pairing-client.js';
+import { splitCode, normalizeAnyCode } from './wb/sync.js';
 
 const TOKEN_KEY = 'termpocket.token';
 const TOKEN_PREFIX = 'termpocket.token.';
@@ -38,6 +45,22 @@ function remove(key) {
 }
 const validMachine = (m) => (typeof m === 'string' && MACHINE_RE.test(m) ? m : null);
 
+// Another tab of this origin may move to another computer (machines.js writes termpocket.machine
+// just before its reload, a pairing there writes it too). This page stays on its own computer: its
+// socket keeps its address, so its token (and "forget the rejected token") must not follow the other
+// tab. Only another tab's write fires a 'storage' event here: the value this page had is kept.
+let pinnedMachine; // undefined: termpocket.machine as stored
+try {
+  const w = globalThis.window;
+  if (w && typeof w.addEventListener === 'function') {
+    w.addEventListener('storage', (e) => {
+      if (!e || e.key !== MACHINE_KEY || pinnedMachine !== undefined) return;
+      try { if (e.storageArea && e.storageArea !== globalThis.localStorage) return; } catch { /* ignore */ }
+      pinnedMachine = validMachine(e.oldValue);
+    });
+  }
+} catch { /* no window */ }
+
 /** The machine id in the address bar (?m=…), or null. */
 export function urlMachine() {
   try { return validMachine(new URLSearchParams(location.search || '').get('m')); } catch { return null; }
@@ -45,7 +68,7 @@ export function urlMachine() {
 
 /** The PC this page talks to: ?m= from the address, else the stored machine, else null (not known yet). */
 export function currentMachine() {
-  return urlMachine() || validMachine(read(MACHINE_KEY));
+  return urlMachine() || (pinnedMachine !== undefined ? pinnedMachine : validMachine(read(MACHINE_KEY)));
 }
 
 /**
@@ -85,6 +108,7 @@ export function rememberMachine(id) {
   const legacy = read(TOKEN_KEY);
   if (legacy) write(TOKEN_PREFIX + m, legacy);
   write(MACHINE_KEY, m);
+  pinnedMachine = undefined;
   setUrlMachine(m);
   return true;
 }
@@ -123,23 +147,35 @@ export function forgetDevice(m = currentMachine()) {
   resetFallback();
 }
 
-/** Store the result of a pairing exchange ({token, machineId}) and point the page at that PC. */
-export function storePairing({ token, machineId } = {}) {
-  if (typeof token !== 'string' || !token) return;
+/**
+ * Store the result of a pairing exchange ({token, machineId}) and point the page at that PC.
+ * add: Computers › Add a computer…: only the token is stored, the page stays where it is (needs the
+ * machine id). → true when stored.
+ */
+export function storePairing({ token, machineId } = {}, { add = false } = {}) {
+  if (typeof token !== 'string' || !token) return false;
   const m = validMachine(machineId);
+  if (add) {
+    if (!m) return false;
+    write(TOKEN_PREFIX + m, token);
+    return true;
+  }
   if (m) {
     write(TOKEN_PREFIX + m, token);
     write(MACHINE_KEY, m);
+    pinnedMachine = undefined;
     setUrlMachine(m);
   } else {
     write(TOKEN_KEY, token);
   }
   resetFallback();
+  return true;
 }
 
 /** A token pasted or opened through a #token= link: for the PC in the address, else as the legacy token. */
 function storeLinkToken(token) {
   const m = urlMachine();
+  pinnedMachine = undefined;
   if (m) { write(TOKEN_PREFIX + m, token); write(MACHINE_KEY, m); return; }
   // An old-style link reaches whatever PC this origin serves: forget the stored machine so the next
   // auth learns it again.
@@ -205,7 +241,7 @@ export function captureFromHash() {
   }
   let token = '';
   try { token = decodeURIComponent(tm[1]).trim(); } catch { token = tm[1].trim(); }
-  if (!token) return null;
+  if (!token || isSyncCodeLike(token)) return null;
   storeLinkToken(token);
   return { token };
 }
@@ -223,6 +259,26 @@ export function parseTokenInput(text) {
 }
 
 const RAW_TOKEN_RE = /^[A-Za-z0-9_~+/=-]{16,512}$/;
+/** Text shown like an Upload/Get or computer code: 5+ groups of code characters ("XXXX-XXXX-…"). */
+const CODE_GROUPS_RE = /^[0-9A-Za-z]{4,5}(?:[-\s\u00b7]+[0-9A-Za-z]{2,5}){4,}$/;
+/** A master token as the PC makes it: 32 random bytes, base64url (43 characters). */
+const MASTER_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+export const SYNC_CODE_REFUSED = 'This is an Upload/Get code. Use it on a computer, not here.';
+
+/**
+ * True for an Upload/Get code (28 characters), a computer code (38: pairing code + sync code) or
+ * text written like one with a typo (5+ groups of code characters). Such text is never a token.
+ */
+export function isSyncCodeLike(text) {
+  const s = String(text ?? '').trim();
+  if (!s) return false;
+  // A master token with exactly 5 "-" and no "_" or "u" would read as a 38-character computer code
+  // (about 1 in 13,000 of them). Codes are shown in capitals: a mixed-case 43-character text is a
+  // master token, never a code typed in.
+  if (MASTER_TOKEN_RE.test(s) && /[a-z]/.test(s) && /[A-Z]/.test(s)) return false;
+  if (splitCode(s).sync) return true;
+  return CODE_GROUPS_RE.test(s) && normalizeAnyCode(s) != null;
+}
 
 /**
  * What the user typed into the pairing screen:
@@ -230,6 +286,7 @@ const RAW_TOKEN_RE = /^[A-Za-z0-9_~+/=-]{16,512}$/;
  *   {type:'link', code, machineId?}         a #pair= link of this origin
  *   {type:'navigate', href}                 a #pair= link of another address (opened there)
  *   {type:'token', token}                   a #token= link or a raw token
+ *   {type:'refused', text}                  an Upload/Get or computer code (never stored or sent)
  *   null                                    not understood
  */
 export function classifyPairInput(text, here = location.origin) {
@@ -237,6 +294,7 @@ export function classifyPairInput(text, here = location.origin) {
   if (!s) return null;
   if (/[#&?]token=/.test(s)) {
     const token = parseTokenInput(s);
+    if (token && isSyncCodeLike(token)) return { type: 'refused', text: SYNC_CODE_REFUSED };
     return token ? { type: 'token', token } : null;
   }
   const code = normalizeCode(s);
@@ -249,7 +307,10 @@ export function classifyPairInput(text, here = location.origin) {
     return { type: 'navigate', href: `${link.origin}/${q}#pair=${formatCode(link.code)}` };
   }
   // A raw token: a device token, or a master token (≥16 characters, no dots: never a host name).
-  if (DEVICE_TOKEN_RE.test(s) || RAW_TOKEN_RE.test(s)) return { type: 'token', token: s };
+  if (DEVICE_TOKEN_RE.test(s)) return { type: 'token', token: s };
+  // Before the raw token pattern, which an Upload/Get code or a computer code matches too.
+  if (isSyncCodeLike(s)) return { type: 'refused', text: SYNC_CODE_REFUSED };
+  if (RAW_TOKEN_RE.test(s)) return { type: 'token', token: s };
   return null;
 }
 
@@ -297,13 +358,17 @@ let current = null;
 /**
  * Show the full-screen pairing screen.
  * @param {{ error?: string, onPaired: (r: {machineId: string|null, name?: string}) => void,
- *           pair?: {code: string|null, machineId?: string}, onCancel?: () => void }} opts
+ *           pair?: {code: string|null, machineId?: string}, onCancel?: () => void,
+ *           mode?: 'pair'|'add' }} opts
  *   pair: a #pair= link opened at boot: the exchange starts at once.
- *   onCancel: shows "Not now" (the device still has a pairing it can go back to).
+ *   onCancel: shows "Not now" ("Cancel" when adding): the device still has a pairing to go back to.
+ *   mode 'add': Computers › Add a computer…: pairing codes only; the token is stored for the new
+ *   machine and the page is not pointed at it (storePairing add).
  * @returns {{ close(): void }}
  */
-export function showPairScreen({ error, onPaired, pair = null, onCancel = null }) {
+export function showPairScreen({ error, onPaired, pair = null, onCancel = null, mode = 'pair' }) {
   if (current) current.close();
+  const adding = mode === 'add';
   const input = h('input', {
     class: 'input mono pair-input', type: 'text', placeholder: 'Pairing code or link',
     autocomplete: 'off', spellcheck: false, autocapitalize: 'characters', enterKeyHint: 'go',
@@ -332,7 +397,7 @@ export function showPairScreen({ error, onPaired, pair = null, onCancel = null }
   async function runExchange(code, machineId) {
     showError('');
     abort = typeof AbortController === 'function' ? new AbortController() : null;
-    setBusy(true, 'Connecting to your PC…');
+    setBusy(true, adding ? 'Connecting…' : 'Connecting to your PC…');
     try {
       const url = await pairSocketUrl(location.origin, machineId ? { machineId, code } : { code });
       const r = await exchangeCode({
@@ -341,9 +406,17 @@ export function showPairScreen({ error, onPaired, pair = null, onCancel = null }
         name: deviceName(),
         kind: deviceKind(),
         signal: abort ? abort.signal : undefined,
-        onWaiting: (w) => { waitText.textContent = `Waiting for approval on ${w.pc || 'your PC'}… Press Allow there.`; },
+        onWaiting: (w) => { waitText.textContent = `Waiting for approval on ${w.pc || (adding ? 'that computer' : 'your PC')}… Press Allow there.`; },
       });
-      storePairing({ token: r.token, machineId: r.machineId });
+      if (adding) {
+        if (!storePairing({ token: r.token, machineId: r.machineId }, { add: true })) {
+          setBusy(false);
+          showError('That computer runs an older TermPocket. Update it, then try again.');
+          return;
+        }
+      } else {
+        storePairing({ token: r.token, machineId: r.machineId });
+      }
       api.close();
       onPaired({ machineId: r.machineId, name: r.name });
     } catch (err) {
@@ -361,7 +434,19 @@ export function showPairScreen({ error, onPaired, pair = null, onCancel = null }
     if (!what) {
       showError(input.value.trim()
         ? 'That doesn’t look like a pairing code (XXXXX-XXXXX) or a pairing link.'
-        : 'Type the pairing code your PC shows.');
+        : adding ? 'Type the pairing code the other computer shows.' : 'Type the pairing code your PC shows.');
+      input.focus();
+      return;
+    }
+    if (what.type === 'refused') {
+      // A sync key: do not keep it on the screen either.
+      input.value = '';
+      showError(what.text);
+      input.focus();
+      return;
+    }
+    if (adding && what.type !== 'code' && what.type !== 'link') {
+      showError('Type the pairing code here (like 7KQ2M-X9PDA).');
       input.focus();
       return;
     }
@@ -378,25 +463,38 @@ export function showPairScreen({ error, onPaired, pair = null, onCancel = null }
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
 
   const host = location.host || 'this PC';
+  const self = deviceKind() === 'phone' ? 'this phone' : 'this browser';
+  const steps = adding
+    ? h('ol', { class: 'pair-steps' },
+      h('li', null, h('span', { class: 'step-n' }, '1'), h('div', null,
+        h('b', null, 'On the other computer: TermPocket › Pair a device…'),
+        h('span', { class: 'pair-sub' }, 'It shows a code like ', h('code', null, '7KQ2M-X9PDA'), '.'))),
+      h('li', null, h('span', { class: 'step-n' }, '2'), h('div', null,
+        h('b', null, 'Type the code here'))),
+      h('li', null, h('span', { class: 'step-n' }, '3'), h('div', null,
+        h('b', null, 'Press Allow on that computer'))))
+    : h('ol', { class: 'pair-steps' },
+      h('li', null, h('span', { class: 'step-n' }, '1'), h('div', null,
+        h('b', null, 'On your PC: TermPocket tray › Pair a device…'),
+        h('span', { class: 'pair-sub' }, 'It shows a code like ', h('code', null, '7KQ2M-X9PDA'), ' and a QR code. Without the TermPocket app, open ',
+          h('code', null, 'http://localhost:8765/pair'), ' on the PC.'))),
+      h('li', null, h('span', { class: 'step-n' }, '2'), h('div', null,
+        h('b', null, 'Scan the QR code, or type the code here'),
+        h('span', { class: 'pair-sub' }, 'If you started TermPocket from the home screen, type the code here: a scanned link opens the browser, which keeps its own pairing.'))),
+      h('li', null, h('span', { class: 'step-n' }, '3'), h('div', null,
+        h('b', null, 'Press Allow on the PC'),
+        h('span', { class: 'pair-sub' }, 'The PC asks before it adds this device. Older PCs show a pairing link with ', h('code', null, '#token='), ': paste that link here.'))));
   const el = h('div', { class: 'pair-screen', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'pair-title' },
     h('div', { class: 'pair-inner' },
       h('div', { class: 'pair-logo', 'aria-hidden': 'true' }, h('span', { class: 'pair-prompt' }, '>'), h('span', { class: 'pair-cursor' }, '_')),
-      h('h1', { id: 'pair-title', class: 'pair-title' }, 'Pair with your PC'),
-      h('p', { class: 'pair-lead' }, 'TermPocket drives your terminals, VS Code and desktop from this device. Your PC shows a one-time code to pair it.'),
-      h('ol', { class: 'pair-steps' },
-        h('li', null, h('span', { class: 'step-n' }, '1'), h('div', null,
-          h('b', null, 'On your PC: TermPocket tray › Pair a device…'),
-          h('span', { class: 'pair-sub' }, 'It shows a code like ', h('code', null, '7KQ2M-X9PDA'), ' and a QR code. Without the TermPocket app, open ',
-            h('code', null, 'http://localhost:8765/pair'), ' on the PC.'))),
-        h('li', null, h('span', { class: 'step-n' }, '2'), h('div', null,
-          h('b', null, 'Scan the QR code, or type the code here'),
-          h('span', { class: 'pair-sub' }, 'If you started TermPocket from the home screen, type the code here: a scanned link opens the browser, which keeps its own pairing.'))),
-        h('li', null, h('span', { class: 'step-n' }, '3'), h('div', null,
-          h('b', null, 'Press Allow on the PC'),
-          h('span', { class: 'pair-sub' }, 'The PC asks before it adds this device. Older PCs show a pairing link with ', h('code', null, '#token='), ': paste that link here.')))),
+      h('h1', { id: 'pair-title', class: 'pair-title' }, adding ? 'Add a computer' : 'Pair with your PC'),
+      h('p', { class: 'pair-lead' }, adding
+        ? `Pair ${self} with another computer, for example your Mac. This page stays on the computer it is on until you switch.`
+        : 'TermPocket drives your terminals, VS Code and desktop from this device. Your PC shows a one-time code to pair it.'),
+      steps,
       h('div', { class: 'pair-form' }, input, goBtn),
       typeof onCancel === 'function'
-        ? h('div', { class: 'pair-alt' }, btn('Not now', { variant: 'ghost', small: true, onClick: () => { api.close(); onCancel(); } }))
+        ? h('div', { class: 'pair-alt' }, btn(adding ? 'Cancel' : 'Not now', { variant: 'ghost', small: true, onClick: () => { api.close(); onCancel(); } }))
         : null,
       waitEl,
       errEl,

@@ -1,6 +1,12 @@
 // TermPocket PWA — entry point.
 // Boots the shell (status pill, tab bar, menu), the connection, the four tabs,
 // pairing flow, service worker and viewport handling.
+// app.machines (js/machines.js): the computers this browser is paired with, their health and the
+// switch to another one (Menu › Computers, the offline bar's "Use <Mac>"). The Code tab may set
+// app.codeFolder = (machineId, targetId?) => path|null: the folder "Use <Mac>" carries along (that
+// computer's own path; the computer switched to finds its copy), and app.beforeSwitch() (back up
+// its editors). Every switch goes through switchComputer (also app.switchComputer for the Code tab):
+// unsaved edits that are not backed up ask first.
 
 import { Conn, STATUS } from './js/conn.js';
 import { deviceName } from './js/device.js';
@@ -8,6 +14,7 @@ import {
   captureFromHash, getToken, forgetToken, forgetDevice, currentMachine, phoneSocketUrl, maybeRememberMachine,
   fallbackWithoutMachine, usingFallback, endFallback, deviceKind, showPairScreen, isPairScreenOpen,
 } from './js/pair.js';
+import { createMachines, httpHealth, offlineBarText, machineStatusText } from './js/machines.js';
 import { createVsState } from './js/vsstate.js';
 import { createTerminalsTab } from './js/terminals.js';
 import { createCodeTab } from './js/code.js';
@@ -77,6 +84,25 @@ const app = {
     if (w) app.windowsPty = w;
   },
 };
+
+// The computers (built before the tabs: the Code tab reads app.machines when it starts).
+const machines = createMachines({
+  fetchHealth: httpHealth(),
+  current: currentMachine,
+  visible: () => document.visibilityState !== 'hidden',
+  openAdd: () => new Promise((resolve) => {
+    if (isPairScreenOpen()) { resolve(null); return; }
+    showPairScreen({ mode: 'add', onPaired: (r) => resolve(r || null), onCancel: () => resolve(null) });
+  }),
+  notify: (text, opts = {}) => toast(text, { type: 'ok', ...(opts.action ? { action: opts.action, timeout: 10000 } : {}) }),
+  switchComputer: (id, hint) => switchComputer(id, hint),
+});
+app.machines = machines;
+// The relay closed the socket with 4503 (the computer is off): watch /healthz instead of retrying.
+conn.onOffline = () => machines.watchOffline(currentMachine(), () => conn.reconnectNow());
+document.addEventListener('visibilitychange', () => machines.visibilityChanged());
+window.addEventListener('focus', () => machines.refresh());
+window.addEventListener('online', () => machines.refresh());
 
 const statusPill = document.getElementById('statusPill');
 const statusText = statusPill.querySelector('.status-text');
@@ -175,10 +201,71 @@ showTab(store.get('tab', 'terminals'));
 
 let offlineTick = 0;
 const offlineText = h('span', { class: 'offline-text' });
+const offlineUse = h('button', { type: 'button', class: 'offline-use', hidden: true, onClick: () => useOtherComputer() }, '');
 setChildren(offlineBar,
   icon('wifiOff', { size: 16 }),
   offlineText,
+  offlineUse,
   h('button', { type: 'button', class: 'offline-retry', onClick: () => conn.reconnectNow() }, 'Retry now'));
+
+/** The name of a saved computer for texts (the page's own one falls back to the auth result). */
+function computerName(id) {
+  return machines.name(id) || (id === currentMachine() && conn.info && conn.info.hostname) || 'Your PC';
+}
+
+/** Another saved computer that is online now, or null. */
+function otherOnline() {
+  return machines.list().find((m) => !m.current && m.online === true) || null;
+}
+
+/** The offline bar's "Use <Mac>": the whole page moves there, with the Code tab's folder if it has one. */
+function useOtherComputer() {
+  const other = otherOnline();
+  if (!other) return;
+  const from = currentMachine();
+  let path = null;
+  try { path = typeof app.codeFolder === 'function' ? app.codeFolder(from, other.id) : null; } catch { path = null; }
+  switchComputer(other.id, { reason: 'offline', from, ...(typeof path === 'string' && path ? { path } : {}) });
+}
+
+/**
+ * Switch the page to another computer (reload). The Code tab backs up its editors first
+ * (app.beforeSwitch, at most 2.5 s; settled: it did already); unsaved edits that are still not
+ * backed up (the phone editor, an offline PC) ask first. → true when the page is going.
+ */
+let switching = false;
+async function switchComputer(id, hint, { settled = false } = {}) {
+  if (switching) return false;
+  switching = true;
+  try {
+    return await switchComputerNow(id, hint, settled);
+  } finally {
+    switching = false;
+  }
+}
+// The Code tab's [Open] and its move by itself (code.js) back up first, then come here.
+app.switchComputer = (id, hint) => switchComputer(id, hint, { settled: true });
+
+async function switchComputerNow(id, hint, settled) {
+  if (!settled && typeof app.beforeSwitch === 'function') {
+    try {
+      await Promise.race([Promise.resolve(app.beforeSwitch()), new Promise((resolve) => { setTimeout(resolve, 2500); })]);
+    } catch { /* best effort */ }
+  }
+  if (anyEditorDirty()) {
+    const ok = await confirmDialog({
+      title: 'Switch and lose unsaved edits?',
+      message: 'Some open files have changes that are not saved yet. Save them first, or switch anyway.',
+      confirmText: 'Switch anyway', cancelText: 'Cancel', danger: true,
+    });
+    if (!ok) return false;
+    reloadingAnyway = true; // beforeunload must not ask a second time
+  }
+  if (machines.switchTo(id, hint)) return true;
+  reloadingAnyway = false;
+  toast('This browser is not paired with that computer.', { type: 'err' });
+  return false;
+}
 
 function renderStatus() {
   const s = conn.status;
@@ -197,7 +284,7 @@ function renderStatus() {
   statusText.textContent = text;
   statusPill.title = s === STATUS.ONLINE ? `Connected to ${text}` : text;
   sideFoot.dataset.status = s;
-  sideHost.textContent = (conn.info && conn.info.hostname) || 'Your PC';
+  sideHost.textContent = (conn.info && conn.info.hostname) || machines.name(currentMachine()) || 'Your PC';
   sideHost.title = sideHost.textContent;
   sideState.textContent = s === STATUS.ONLINE
     ? `Online${conn.info && conn.info.version ? ` · v${conn.info.version}` : ''}`
@@ -205,8 +292,22 @@ function renderStatus() {
   sideConn.title = s === STATUS.ONLINE ? `Connected to ${text} (${location.host})` : text;
 
   const showBar = s === STATUS.OFFLINE;
+  const parked = showBar && conn.parked;
   offlineBar.hidden = !showBar;
-  if (showBar) {
+  offlineBar.classList.toggle('parked', parked);
+  if (parked) {
+    // The relay said the computer is off (4503): no countdown, machines.js watches it.
+    const cur = currentMachine();
+    const hl = machines.health(cur);
+    offlineText.textContent = offlineBarText(computerName(cur), hl && hl.online === false ? hl.lastSeen : null);
+    const other = otherOnline();
+    offlineUse.hidden = !other;
+    offlineUse.textContent = other ? `Use ${other.name}` : '';
+    offlineUse.title = other ? `Open this page on ${other.name}` : '';
+  } else {
+    offlineUse.hidden = true;
+  }
+  if (showBar && !parked) {
     // Only the countdown text changes every second: rebuilding the Retry button each tick
     // would swallow a tap that lands between pointerdown and click.
     const renderBar = () => {
@@ -217,6 +318,8 @@ function renderStatus() {
     offlineTick = setInterval(renderBar, 1000);
   }
 }
+// Health arrives later than the 4503: "since 12:40" and "Use <Mac>" update the bar.
+machines.onChange(() => { if (conn.status === STATUS.OFFLINE) renderStatus(); });
 
 
 conn.on('status', renderStatus);
@@ -233,6 +336,8 @@ conn.on('ready', ({ info, reconnect }) => {
   }
   // The first auth without a known machine: an M3 PC gives its id; from now on /ws?m=<id>.
   if (maybeRememberMachine(info)) conn.url = phoneSocketUrl();
+  // Computers: its name and platform, and it is online.
+  machines.noteAuth(info);
   if (announcePairing) {
     announcePairing = false;
     toast(`Paired with ${info.hostname || 'your PC'}`, { type: 'ok' });
@@ -242,6 +347,7 @@ conn.on('ready', ({ info, reconnect }) => {
     conn.request('sys.info').then((si) => app.noteSysInfo(si)).catch(() => {});
   }
 });
+conn.on('down', () => machines.noteDown());
 // The PC still runs an older engine (relay legacy slot): /ws?m= gets 4503, so try /ws once (pair.js).
 conn.on('closed', (close) => {
   if (!fallbackWithoutMachine(close)) return;
@@ -275,12 +381,16 @@ conn.on('unauthorized', ({ reason }) => {
 
 function openPairing(error, pair = null) {
   if (isPairScreenOpen()) return;
+  // Other saved computers: "Not now" opens the menu, where Computers can switch to one of them.
+  const others = machines.list().some((m) => !m.current);
   showPairScreen({
     error,
     pair,
     // A #pair= link opened on a device that is already paired: it can go back to that pairing.
-    onCancel: pair && getToken() ? () => { conn.url = phoneSocketUrl(); conn.start(); } : null,
-    onPaired: () => {
+    onCancel: pair && getToken() ? () => { conn.url = phoneSocketUrl(); conn.start(); }
+      : others ? () => showMenu() : null,
+    onPaired: (r) => {
+      machines.notePairing(r);
       announcePairing = true;
       conn.stop();
       conn.url = phoneSocketUrl();
@@ -319,9 +429,12 @@ function showMenu() {
     ['Pairing', online ? pairingLabel(info.deviceId) : '—'],
     ['App', `v${APP_VERSION}`],
   ];
+  machines.refresh();
+  const computers = computersCard(() => s.close());
   const s = sheet({
     title: 'TermPocket',
     subtitle: online ? 'Connected' : conn.status === STATUS.UNAUTHORIZED ? 'Not paired' : 'Not connected',
+    onClose: () => computers.dispose(),
     content: () => h('div', { class: 'menu' },
       h('div', { class: 'menu-card' },
         h('div', { class: 'menu-status' },
@@ -331,6 +444,7 @@ function showMenu() {
         Array.isArray(info.features) && info.features.length
           ? h('div', { class: 'chips' }, info.features.map((f) => pill(f, 'muted')))
           : null),
+      computers.el,
       settingsCard(),
       h('div', { class: 'menu-actions' },
         btn(online ? 'Reconnect' : 'Connect now', {
@@ -373,7 +487,9 @@ function showMenu() {
             try {
               if (own) await conn.request('devices.revoke', { id: own }, { timeout: 3000 }).catch(() => {});
               conn.stop();
-              forgetDevice(currentMachine());
+              const cur = currentMachine();
+              forgetDevice(cur);
+              if (cur) machines.forget(cur);
             } finally {
               forgetting = false;
             }
@@ -383,6 +499,70 @@ function showMenu() {
         })),
       h('p', { class: 'menu-foot' }, 'Your PC is reached over Tailscale or your own relay; nothing passes through third-party servers.')),
   });
+}
+
+/**
+ * Menu › Computers: every computer this browser is paired with (a dot: online / offline / not
+ * known), the one in use marked; a click moves the page there; "Forget" per other computer; "Add a
+ * computer…". Live while the menu is open. → {el, dispose()}
+ */
+function computersCard(closeMenu) {
+  const list = h('div', { class: 'comp-list', role: 'list' });
+  const render = () => {
+    const items = machines.list();
+    setChildren(list, items.length
+      ? items.map((m) => computerRow(m, closeMenu))
+      : h('div', { class: 'field-hint' }, 'No computers saved yet.'));
+  };
+  render();
+  const off = machines.onChange(render);
+  const el = h('div', { class: 'menu-card comp-card' },
+    h('span', { class: 'field-label' }, 'Computers'),
+    list,
+    btn('Add a computer…', {
+      iconName: 'plus', variant: 'ghost', small: true, cls: 'comp-add',
+      onClick: () => { closeMenu(); addComputer(); },
+    }));
+  return { el, dispose: off };
+}
+
+function computerRow(m, closeMenu) {
+  const dot = h('span', {
+    class: 'status-dot', 'aria-hidden': 'true',
+    'data-status': m.online === true ? 'online' : m.online === false ? 'offline' : 'unknown',
+  });
+  const text = h('span', { class: 'comp-text' },
+    h('span', { class: 'comp-name' }, m.name),
+    h('span', { class: 'comp-sub' }, machineStatusText(m)));
+  if (m.current) {
+    return h('div', { class: 'comp-row current', role: 'listitem', 'aria-current': 'true' },
+      h('div', { class: 'comp-main' }, dot, text, icon('check', { size: 16 })));
+  }
+  return h('div', { class: 'comp-row', role: 'listitem' },
+    h('button', {
+      type: 'button', class: 'comp-main', title: `Switch to ${m.name}`,
+      onClick: () => { closeMenu(); switchComputer(m.id, { reason: 'user' }); },
+    }, dot, text),
+    h('button', { type: 'button', class: 'comp-forget', title: `Forget ${m.name}`, onClick: () => forgetComputer(m) }, 'Forget'));
+}
+
+async function forgetComputer(m) {
+  const self = deviceKind() === 'phone' ? 'This phone' : 'This browser';
+  const ok = await confirmDialog({
+    title: `Forget ${m.name}?`,
+    message: `${self} forgets its pairing with ${m.name}. To use it again, pair again.`,
+    confirmText: 'Forget', danger: true, iconName: 'unlink',
+  });
+  if (!ok) return;
+  machines.forget(m.id);
+  toast(`Forgot ${m.name}`, { type: 'ok', timeout: 1800 });
+}
+
+/** Computers › Add a computer…: the pairing screen in "add" mode (the page stays where it is). */
+async function addComputer() {
+  await machines.addComputer();
+  // A refused token while the add screen was open: its pairing screen was not shown.
+  if (conn.status === STATUS.UNAUTHORIZED && !isPairScreenOpen()) openPairing();
 }
 
 /** The menu's "Pairing" row from the auth result's deviceId. */

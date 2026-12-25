@@ -19,6 +19,7 @@ manifest.webmanifest  install metadata + icons
 js/conn.js            WebSocket RPC client: auth-first, request/response, events, binary, backoff
 js/pair.js            pairing screen (code or link), tokens per PC ("termpocket.token.<machine id>"), ?m= in
                       the address, #pair= / #token= links, the one-shot 4503 fallback for older PCs
+js/machines.js        Computers: paired machines ("termpocket.machines"), health (/healthz?m=), switch (?m= + reload)
 js/pairing-client.js  pairing codes (normalise, relay tag = SHA-256 with a pure-JS fallback), pairing links,
                       pair.exchange → device token (shared with the desktop app's "Add a PC")
 js/vsstate.js         shared live list of VS Code windows

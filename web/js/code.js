@@ -22,6 +22,12 @@
 // follow waits while the workbench is in use (input in the last 3 s, a dialog or quick pick open),
 // backs up unsaved editors first (hot exit) and asks [Switch] [Stay] only when that fails; a hidden
 // Code tab switches when it is shown again; the phone never switches under an open editor.
+//
+// Always-on, the website (only with app.machines, the saved computers of app.js): while connected,
+// each computer's open folder and its sync.links are kept (app.codeFolder(id) gives that folder's
+// path); when the page's computer is offline the Code tab offers the copy of that folder on another
+// saved computer that is online, or opens it by itself after 30 s, and on boot after such a switch it
+// opens the folder there ("always-on" section near the end).
 
 import {
   h, btn, iconBtn, toast, toastError, actionSheet, sheet, promptDialog, confirmDialog, setChildren,
@@ -29,8 +35,8 @@ import {
   splitPath, joinPath, relPath, copyText, resizer, clamp,
 } from './ui.js';
 import { icon } from './icons.js';
-import { openEditor } from './editor.js';
-import { isWsWindow, originId } from './conn.js';
+import { openEditor, anyEditorDirty } from './editor.js';
+import { isWsWindow, originId, STATUS } from './conn.js';
 import { deviceName } from './device.js';
 import { createWorkspaceSource } from './wb/backend.js';
 import {
@@ -43,6 +49,11 @@ import {
 import { openTermView } from './termview.js';
 import { createDeck } from './deck.js';
 import { isDesktop, onLayoutChange } from './layout.js';
+import {
+  BOOT_NOTE_MS, TYPING_GUARD_MS, webFolderKey, webLinksKey, WEB_MOVE_KEY, SWITCH_KEY, WEB_FROM_KEY, WEB_OPEN_KEY,
+  WEB_MOVED_KEY, slimLinks, findCopy, readSwitch, bootTargets, offlineAction, backOffer, backText, offerText,
+  onCopyText, backOnText, notFoundText, openOnText, ASK_FIRST_TEXT, moveOnText, updatedAgo,
+} from './wb/alwayson.js';
 
 const PANEL_VIEWS = ['tabs', 'problems', 'commands'];
 // Older builds: 'vscode' → the VS Code window source. Still written for them; read only while this
@@ -84,6 +95,10 @@ export function createCodeTab(panel, app) {
   app.clone = () => cloneWb().catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
   app.newRepo = () => newRepoWb().catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
   app.publishRepo = (p) => publishRepoWb(p).catch((err) => wbNotify(err && err.message ? err.message : String(err), 'error'));
+  /** Always-on: the open folder of computer `id` as last seen here (its path), or null — the offline bar's [Use <Mac>]. */
+  app.codeFolder = (id) => aoFolderPath(id);
+  /** Always-on: back up the workbench before app.js switches the page to another computer (Menu › Computers, [Use <Mac>]). */
+  app.beforeSwitch = () => aoSettle();
   /** The PC can open folders without VS Code (its file services are connected). */
   const hasFolders = () => {
     const f = (conn.info && Array.isArray(conn.info.features)) ? conn.info.features : [];
@@ -298,6 +313,7 @@ export function createCodeTab(panel, app) {
         info = null;
       }
     }
+    if (info) aoRemember(info);
     const factory = createWorkspaceSource({
       name: () => (conn.info && conn.info.hostname) || 'PC',
       info,
@@ -731,7 +747,8 @@ export function createCodeTab(panel, app) {
     return wbLoading;
   }
   function showWb() {
-    ensureWb().then((w) => { if (w && visible && wbActive()) w.show(); });
+    // aoUpdate: an always-on notice moves to the new workbench.
+    ensureWb().then((w) => { if (w && visible && wbActive()) w.show(); aoUpdate(); });
   }
 
   /* ------------------------------------------------------------ mirror (PROTOCOL §10.7 focus) */
@@ -1353,7 +1370,7 @@ export function createCodeTab(panel, app) {
       const info = await conn.vsc(wid, 'workspace.info');
       if (wid !== windowId) return;
       wsInfo = info;
-      if (isWsWindow(wid)) renderTop();
+      if (isWsWindow(wid)) { renderTop(); aoRemember({ ...info, ws: wid.slice(3) }); }
       if (visible && where('files') && !searchQ) renderView('files');
     } catch (err) {
       console.warn('[termpocket] workspace.info failed', err);
@@ -1947,6 +1964,412 @@ export function createCodeTab(panel, app) {
     } catch (err) { toastError(err, 'Save all failed'); }
   }
 
+  /* ------------------------------------------- always-on: the copy on another computer (step 2) */
+  // Only with app.machines (the saved computers: app.js / machines.js); without it nothing here acts.
+  // While connected, this computer's open folder (store termpocket.code.folder.<id>; also
+  // app.codeFolder(id)) and its sync.links (termpocket.links.<id>, slimmed: no key, code or secret)
+  // are kept. When the page's computer is offline (a 4503 close from the relay, or its health says
+  // offline) and another saved computer that is online has a copy of that folder (alwayson.js
+  // findCopy over the two cached link lists): "<PC> is offline. Open the copy on <Mac> (updated 3 min
+  // ago)." [Open]. With the Code tab shown, after 30 s offline as seen by this page, nothing typed for
+  // 3 s, nothing unsaved and "Move to <Mac> when <PC> goes offline" on (termpocket.alwayson.move,
+  // default on), it opens it by itself, once per outage (termpocket.alwayson.moved). Open = back up the
+  // workbench (at most 2 s), then app.machines.switchTo(<Mac>, {reason: 'offline', from, path}): the
+  // page reloads on that computer. On boot the switch record (termpocket.switch) is read once and the
+  // folder opened here (the Code tab's own note of the copy, else the path mapped through the links;
+  // on the way back the path as it is): "You are on the copy on <Mac>. <PC> is offline."; while <PC> is away
+  // (termpocket.alwayson.from) its health is watched: "<PC> is back." [Open on <PC>], never by itself.
+  // Desktop layout: workbench notifications; phone layout: a bar above the files.
+  const aoIcon = h('span', { class: 'code-ao-icon', 'aria-hidden': 'true' });
+  const aoText = h('span', { class: 'offline-text' });
+  const aoBtn = h('button', { type: 'button', class: 'offline-retry', hidden: true });
+  const aoClose = iconBtn('x', 'Close', () => aoDismiss(), { cls: 'sm', size: 16 });
+  const aoBarEl = h('div', { class: 'offline-bar code-ao-bar', role: 'status', hidden: true }, aoIcon, aoText, aoBtn, aoClose);
+  aoText.style.whiteSpace = 'normal';
+  aoBtn.style.flex = 'none';
+  aoClose.style.color = 'inherit';
+  aoBarEl.style.borderRadius = '10px';
+  aoBarEl.style.marginBottom = '10px';
+  side.insertBefore(aoBarEl, top);
+  let aoBarRun = null;      // the bar's button
+  aoBtn.addEventListener('click', () => { const fn = aoBarRun; if (fn) fn(); });
+  let aoBar = null;         // shown: {key, text, icon, tone?, action?: {label, run}, dismiss?, until?}
+  let aoWbNote = null;      // {key, w, n}: the workbench notification that shows it
+  let aoNote = null;        // a passing note (after a switch), shaped like aoBar
+  let aoNoteSeq = 0;
+  let aoSeenAt = 0;         // when this page saw its computer go offline (0: it does not)
+  let aoTypedAt = 0;        // the last key typed on this page
+  let aoTimer = 0;
+  let aoGoing = false;      // a switch is being prepared
+  let aoSubscribed = false;
+  let aoBootDone = false;
+  let aoBoot = null;        // {rec, note}: the switch to finish on this computer
+  for (const type of ['keydown', 'input']) {
+    document.addEventListener(type, () => { aoTypedAt = Date.now(); }, { capture: true, passive: true });
+  }
+
+  function aoMachines() {
+    const m = app.machines;
+    return m && typeof m === 'object' && typeof m.current === 'function' && typeof m.switchTo === 'function' ? m : null;
+  }
+  function aoTry(fn, def) {
+    try { const v = fn(); return v === undefined || v === null ? def : v; } catch { return def; }
+  }
+  /** The computer this page is on (app.machines.current(), else the connected one). */
+  function aoCurrent() {
+    const m = aoMachines();
+    const id = m ? aoTry(() => m.current(), '') : '';
+    return (typeof id === 'string' && id) || machineId() || '';
+  }
+  function aoList() {
+    const m = aoMachines();
+    const list = m && typeof m.list === 'function' ? aoTry(() => m.list(), []) : [];
+    return Array.isArray(list) ? list.filter((e) => e && typeof e === 'object' && typeof e.id === 'string' && e.id) : [];
+  }
+  function aoHealth(id) {
+    const m = aoMachines();
+    const v = m && id && typeof m.health === 'function' ? aoTry(() => m.health(id), null) : null;
+    return v && typeof v === 'object' ? v : null;
+  }
+  /** A saved computer's name ('' when not known). */
+  function aoName(id) {
+    const e = aoList().find((x) => x.id === id);
+    if (e && typeof e.name === 'string' && e.name.trim()) return e.name.trim();
+    return id && id === machineId() && conn.info && typeof conn.info.hostname === 'string' ? conn.info.hostname : '';
+  }
+  function aoFolder(id) {
+    const v = id ? store.get(webFolderKey(id), null) : null;
+    return v && typeof v === 'object' && typeof v.path === 'string' && v.path ? v : null;
+  }
+  function aoFolderPath(id) {
+    const f = aoFolder(id);
+    return f ? f.path : null;
+  }
+  function aoLinks(id) {
+    const v = id ? store.get(webLinksKey(id), null) : null;
+    return v && typeof v === 'object' && Array.isArray(v.links) ? v.links : null;
+  }
+  function ssGet(key) { try { return sessionStorage.getItem(key); } catch { return null; } }
+  function ssJson(key) {
+    const v = ssGet(key);
+    if (!v) return null;
+    try { const o = JSON.parse(v); return o && typeof o === 'object' && !Array.isArray(o) ? o : null; } catch { return null; }
+  }
+  function ssSet(key, value) {
+    try { sessionStorage.setItem(key, typeof value === 'string' ? value : JSON.stringify(value)); } catch { /* storage unavailable */ }
+  }
+  function ssDel(key) { try { sessionStorage.removeItem(key); } catch { /* storage unavailable */ } }
+
+  /** A folder shown here (its workspace.info): this computer's open folder, for its copy elsewhere. */
+  function aoRemember(info) {
+    const id = machineId();
+    if (!aoMachines() || !id || !info || typeof info !== 'object' || info.missing === true) return;
+    const ws = validWs(info.ws || info.id);
+    const f0 = Array.isArray(info.folders) && info.folders[0] && typeof info.folders[0].path === 'string' ? info.folders[0].path : '';
+    const r0 = Array.isArray(info.roots) && typeof info.roots[0] === 'string' ? info.roots[0] : '';
+    const path = f0 || r0;
+    if (!path || !ws) return;
+    store.set(webFolderKey(id), { path, name: String(info.name || folderName(path) || ''), ws, at: Date.now() });
+  }
+
+  /** This computer's sync.links (with auto-sync), kept for the copies; without ws: no folder room joined. */
+  function aoKeepLinks() {
+    const id = machineId();
+    if (!aoMachines() || !id || !conn.online || !conn.has('syncAuto')) return;
+    conn.request('sync.links', {}, { timeout: 15000 }).then((r) => {
+      if (machineId() === id) store.set(webLinksKey(id), { at: Date.now(), links: slimLinks(r) });
+    }, (err) => console.warn('[termpocket] always-on: sync.links failed', err && err.message));
+  }
+  const aoKeepLinksSoon = debounce(() => aoKeepLinks(), 3000);
+
+  /**
+   * The page's computer is offline, as this page sees it: a 4503 close from the relay, or its health
+   * says offline (then it stays offline through other drops). Online (connected, or its health says
+   * so) ends the outage.
+   */
+  function aoOffline(cur) {
+    const mine = !machineId() || machineId() === cur;
+    if (conn.online && mine) { aoOutageOver(cur); return false; }
+    if (conn.status === STATUS.UNAUTHORIZED) return false;
+    const h = aoHealth(cur);
+    const refused = !conn.online && !!conn.lastClose && conn.lastClose.code === 4503;
+    if (!refused && h && h.online === true) { aoOutageOver(cur); return false; }
+    if (refused || (h && h.online === false)) {
+      if (!aoSeenAt) aoSeenAt = Date.now();
+      return true;
+    }
+    return aoSeenAt > 0;
+  }
+
+  /** The outage of computer `id` is over: the 30 s count and the once-per-outage guard start again. */
+  function aoOutageOver(id) {
+    if (id && id === aoCurrent()) aoSeenAt = 0;
+    const g = ssJson(WEB_MOVED_KEY);
+    if (g && g.pc === id) ssDel(WEB_MOVED_KEY);
+  }
+
+  /** Unsaved edits, an open phone editor or a workbench dialog: never moved by itself. */
+  function aoBusy() {
+    if (phoneEditor && !phoneEditor.closed) return true;
+    if (dirtyCount(wb) > 0 || wbHost.querySelector('.wb-dialog, .wb-qi')) return true;
+    try { return anyEditorDirty(); } catch { return false; }
+  }
+
+  /** The copy of this computer's open folder on a saved computer that is online → {to, toName, copy, pcPath} or null. */
+  function aoFindOffer(cur) {
+    const folder = aoFolder(cur);
+    if (!folder) return null;
+    const fromLinks = aoLinks(cur);
+    for (const e of aoList()) {
+      if (e.id === cur || e.online !== true) continue;
+      const copy = findCopy({ path: folder.path, ws: validWs(folder.ws), fromId: cur, toId: e.id, fromLinks, toLinks: aoLinks(e.id) });
+      if (copy) return { to: e.id, toName: aoName(e.id), copy, pcPath: folder.path };
+    }
+    return null;
+  }
+
+  /** Look again: the offer (and the move by itself), the way back, a passing note. */
+  function aoUpdate() {
+    clearTimeout(aoTimer);
+    aoTimer = 0;
+    if (!aoMachines()) { aoShow(null); return; }
+    const cur = aoCurrent();
+    const now = Date.now();
+    const offline = aoOffline(cur);
+    const offer = offline ? aoFindOffer(cur) : null;
+    const guard = ssJson(WEB_MOVED_KEY);
+    const act = offlineAction({
+      offline, seenAt: aoSeenAt, now, copy: offer,
+      shown: visible && document.visibilityState === 'visible',
+      auto: store.get(WEB_MOVE_KEY, true) !== false,
+      typedAt: aoTypedAt, moved: !!guard && guard.pc === cur, busy: aoBusy(),
+    });
+    let wait = act.wait == null ? Infinity : act.wait;
+    // The way back: this page is here because `from` was offline.
+    let from = ssGet(WEB_FROM_KEY);
+    if (from && from === cur) { ssDel(WEB_FROM_KEY); from = null; }
+    const fh = from ? aoHealth(from) : null;
+    if (from && fh && fh.online === true) aoOutageOver(from);
+    if (act.bar === 'offer') {
+      const pc = aoName(cur) || app.machineName();
+      aoShow({
+        key: `offer:${offer.to}:${offer.copy.ws || offer.copy.path || offer.copy.top}`, icon: 'wifiOff', tone: 'warn',
+        text: offerText(pc, offer.toName, updatedAgo(offer.copy.at, now)),
+        action: { label: 'Open', run: () => aoOpenCopy(offer, false) },
+      });
+    } else if (backOffer(from, cur, fh)) {
+      const name = aoName(from) || 'The PC';
+      aoShow({ key: `back:${from}`, icon: 'info', text: backText(name), action: { label: openOnText(name), run: () => aoBack(from) }, dismiss: true });
+    } else if (aoNote && aoNote.until > now) {
+      aoShow(aoNote);
+      wait = Math.min(wait, aoNote.until - now);
+    } else {
+      aoNote = null;
+      aoShow(null);
+    }
+    if (act.move) aoOpenCopy(offer, true);
+    if (offline || from) wait = Math.min(wait, 15000); // health, the copy's age
+    if (Number.isFinite(wait)) aoTimer = setTimeout(aoUpdate, Math.max(250, wait + 50));
+  }
+
+  /** Show `s` (null: nothing): the bar of the phone layout, or a workbench notification (desktop layout). */
+  function aoShow(s) {
+    aoBar = s || null;
+    aoBarEl.hidden = !aoBar;
+    aoBarRun = aoBar && aoBar.action ? aoBar.action.run : null;
+    if (aoBar) {
+      setChildren(aoIcon, icon(aoBar.icon || 'info', { size: 16 }));
+      aoText.textContent = aoBar.text;
+      aoBtn.hidden = !aoBar.action;
+      aoBtn.textContent = aoBar.action ? aoBar.action.label : '';
+      aoClose.hidden = !aoBar.dismiss;
+    }
+    const w = aoBar && visible && wbActive() ? wb : null;
+    const key = w ? aoBar.key : null;
+    if (aoWbNote && (aoWbNote.key !== key || aoWbNote.w !== w)) {
+      try { aoWbNote.n.close(); } catch { /* gone */ }
+      aoWbNote = null;
+    }
+    if (!key || aoWbNote) return;
+    const shown = aoBar;
+    try {
+      const n = w.notify(shown.text, {
+        severity: shown.tone === 'warn' ? 'warning' : 'info',
+        timeout: shown.until ? Math.max(1000, shown.until - Date.now()) : 10 * 60 * 1000,
+        actions: shown.action ? [{ label: shown.action.label, run: () => shown.action.run() }] : [],
+      });
+      aoWbNote = { key, w, n };
+    } catch (err) { console.warn('[termpocket] always-on notice', err); }
+  }
+
+  /** A passing note: 6 s (15 s with a button). When the Code tab is not shown: a toast. */
+  function aoSay(text, { action = null, tone = 'info' } = {}) {
+    const life = action ? 15000 : BOOT_NOTE_MS;
+    if (!visible) {
+      toast(text, { type: tone === 'warn' ? 'warn' : 'info', timeout: life, action: action ? { label: action.label, onClick: () => action.run() } : undefined });
+      return;
+    }
+    aoNote = { key: `note:${++aoNoteSeq}`, text, icon: tone === 'warn' ? 'alert' : 'info', tone, action, dismiss: true, until: Date.now() + life };
+    aoUpdate();
+  }
+
+  /** The bar's X: the way back is not wanted (the page stays here), or a note was read. */
+  function aoDismiss() {
+    const b = aoBar;
+    if (!b) return;
+    if (b.key.startsWith('back:')) ssDel(WEB_FROM_KEY);
+    if (aoNote && b.key === aoNote.key) aoNote = null;
+    aoUpdate();
+  }
+
+  /** Back up the workbench (hot exit, its state) before the page goes: at most 2 s. */
+  function aoSettle() {
+    const w = wb;
+    if (!w) return Promise.resolve();
+    return Promise.race([settleWb(w), new Promise((resolve) => { setTimeout(resolve, 2000); })]);
+  }
+
+  /**
+   * Switch the page to computer `to` after the backup (app.machines.switchTo reloads it there). note:
+   * the folder to open there (the Code tab's own note, termpocket.alwayson.open); still(): asked again
+   * after the backup (a move by itself); ready(): runs just before the switch.
+   */
+  async function aoSwitch(to, hint, note, { still = null, ready = null } = {}) {
+    const m = aoMachines();
+    if (!m || aoGoing) return;
+    aoGoing = true;
+    try {
+      await aoSettle();
+      if (still && !still()) return;
+      if (ready) ready();
+      ssSet(WEB_OPEN_KEY, { ...note, to, at: Date.now() });
+      // app.js's switch asks first about unsaved edits that are not backed up (a reload drops them).
+      const viaApp = typeof app.switchComputer === 'function';
+      const r = viaApp ? await app.switchComputer(to, hint) : await m.switchTo(to, hint);
+      if (r === false && viaApp) { ssDel(WEB_OPEN_KEY); return; } // kept here: app.js said why
+      if (r === false) throw new Error('this browser is not paired with it');
+    } catch (err) {
+      ssDel(WEB_OPEN_KEY);
+      aoSay(`Could not switch to ${aoName(to) || 'that computer'}: ${err && err.message ? err.message : String(err)}`, { tone: 'warn' });
+    } finally {
+      aoGoing = false;
+    }
+  }
+
+  /** [Open], or the move by itself: the copy on the other computer. */
+  function aoOpenCopy(offer, auto) {
+    const cur = aoCurrent();
+    if (!offer || !cur) return;
+    const c = offer.copy;
+    const there = c.path || c.top || null;
+    aoSwitch(offer.to, { reason: 'offline', from: cur, path: there || offer.pcPath }, { path: there, ws: c.ws || null, auto: !!auto }, {
+      still: auto ? () => visible && aoOffline(cur) && !aoBusy() && Date.now() - aoTypedAt >= TYPING_GUARD_MS : null,
+      ready: auto ? () => ssSet(WEB_MOVED_KEY, { pc: cur, at: Date.now() }) : null,
+    });
+  }
+
+  /** [Open on <PC>]: back to `from`, in the same folder there (mapped back through the links) when known. */
+  function aoBack(from) {
+    const cur = aoCurrent();
+    const here = aoFolder(cur);
+    const c = here ? findCopy({ path: here.path, ws: validWs(here.ws), fromId: cur, toId: from, fromLinks: aoLinks(cur), toLinks: aoLinks(from) }) : null;
+    const theirs = aoFolder(from);
+    const path = (c && (c.path || c.top)) || (theirs ? theirs.path : null);
+    aoSwitch(from, { reason: 'back', from: cur, path }, { path, ws: (c && c.ws) || null, auto: false });
+  }
+
+  /** app.machines is there: follow its changes, and finish a switch that brought the page here. */
+  function aoInit() {
+    const m = aoMachines();
+    if (!m) return;
+    if (!aoSubscribed) {
+      aoSubscribed = true;
+      if (typeof m.onChange === 'function') aoTry(() => m.onChange(() => aoUpdate()), null);
+    }
+    aoReadBoot();
+    aoOpenBoot().catch((err) => console.warn('[termpocket] always-on: the folder after the switch', err));
+  }
+
+  /** The switch record (app.machines.switchTo), read once: what to open here, and who this page left offline. */
+  function aoReadBoot() {
+    if (aoBootDone) return;
+    aoBootDone = true;
+    const cur = aoCurrent();
+    const rec = readSwitch(ssGet(SWITCH_KEY), { current: cur });
+    ssDel(SWITCH_KEY);
+    const note = ssJson(WEB_OPEN_KEY);
+    ssDel(WEB_OPEN_KEY);
+    if (rec && rec.reason === 'offline' && rec.from) ssSet(WEB_FROM_KEY, rec.from);
+    else if (rec) ssDel(WEB_FROM_KEY);
+    if (rec && rec.reason !== 'user') aoBoot = { rec, note };
+  }
+
+  /** Once connected (and the file services known): open the switch's folder here, then say where the page is. */
+  async function aoOpenBoot() {
+    const b = aoBoot;
+    if (!b || !conn.online) return; // again on ready
+    aoBoot = null;
+    await featuresKnown();
+    if (!conn.online) { aoBoot = b; return; }
+    const cur = aoCurrent();
+    const here = aoName(cur) || app.machineName();
+    const { rec } = b;
+    const note = b.note && b.note.to === cur ? b.note : null;
+    const fromName = (rec.from && aoName(rec.from)) || 'The PC';
+    let hereLinks = aoLinks(cur);
+    if (conn.has('syncAuto')) {
+      try {
+        hereLinks = slimLinks(await conn.request('sync.links', {}, { timeout: 15000 }));
+        if (machineId()) store.set(webLinksKey(machineId()), { at: Date.now(), links: hereLinks });
+      } catch { /* the kept ones */ }
+    }
+    const targets = bootTargets({
+      rec, note, current: cur, hereLinks,
+      fromFolder: rec.from ? aoFolder(rec.from) : null, fromLinks: rec.from ? aoLinks(rec.from) : null,
+    });
+    let opened = false;
+    for (const t of hasFolders() ? targets : []) {
+      let info = null;
+      try {
+        info = t.ws ? await conn.request('workspace.info', { ws: t.ws }, { timeout: 30000 }) : await openWorkspace(conn, t.path);
+      } catch { info = null; }
+      const ws = info && typeof info === 'object' && info.missing !== true ? validWs(info.ws || info.id) : null;
+      if (!ws) continue;
+      await aoShowFolder(ws);
+      opened = true;
+      break;
+    }
+    if (rec.reason === 'back') {
+      if (opened || !targets.length) aoSay(backOnText(here));
+      else aoSay(notFoundText(here), { tone: 'warn' });
+      return;
+    }
+    if (!opened) { aoSay(notFoundText(here), { tone: 'warn' }); return; }
+    const auto = store.get(WEB_MOVE_KEY, true) !== false;
+    let action = null;
+    if (auto && note && note.auto === true) {
+      action = { label: 'Don\u2019t move by itself', run: () => { store.set(WEB_MOVE_KEY, false); aoSay(ASK_FIRST_TEXT); } };
+    } else if (!auto) {
+      action = { label: 'Move by itself next time', run: () => { store.set(WEB_MOVE_KEY, true); aoSay(moveOnText(fromName)); } };
+    }
+    aoSay(onCopyText(here, fromName), { action });
+  }
+
+  /** Folder `ws` (opened on this computer) in the Code tab, as if chosen here: published as its focus. */
+  async function aoShowFolder(ws) {
+    // The computer's own focus first, so this choice is the newer one.
+    if (hasFocus()) await withTimeout(refreshFocus(), 4000).catch(() => null);
+    if (wbActive()) await chooseWbFolder(ws);
+    else selectWindow(`ws:${ws}`);
+  }
+
+  conn.on('status', () => aoUpdate());
+  conn.on('ready', () => { aoInit(); aoKeepLinksSoon(); aoUpdate(); });
+  for (const ev of ['features.changed', 'sync.mirror.changed', 'sync.changed', 'sync.auto']) conn.on(ev, () => aoKeepLinksSoon());
+  document.addEventListener('visibilitychange', () => aoUpdate());
+  setInterval(() => { if (conn.online && document.visibilityState === 'visible') aoKeepLinks(); }, 5 * 60 * 1000);
+  setTimeout(() => { aoInit(); aoUpdate(); }, 0);
+
   renderTop();
   renderContent();
 
@@ -1954,6 +2377,8 @@ export function createCodeTab(panel, app) {
     onShow() {
       visible = true;
       applyWbMode();
+      aoInit();
+      aoUpdate();
       if (wbActive()) {
         // A follow or a change that came while hidden: rebuilt now (the new workbench is shown then).
         if (!runWbFollow() && !recheckWb()) showWb();
@@ -1968,6 +2393,6 @@ export function createCodeTab(panel, app) {
       showMigrationNote();
       refreshMirror();
     },
-    onHide() { visible = false; if (wb) wb.hide(); },
+    onHide() { visible = false; if (wb) wb.hide(); aoUpdate(); },
   };
 }

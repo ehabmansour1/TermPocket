@@ -9,10 +9,11 @@
 //                  window focus (with fetch, at most every 15 s) and every 2 minutes while visible
 //                  when the server cannot push.
 //
-// The PWA never loads this module (it has no Upload/Get UI): scm.js, statusbar.js and the editor
-// reach it through c-common.js loadSyncLib(), which imports it only in the desktop app
-// (wb.app.syncKey); welcome.js and pcs.js (desktop only) import it directly, autosync.js through
-// loadSyncLib() too.
+// The PWA has no Upload/Get UI, but its pairing screen (pair.js) imports this module for
+// splitCode() and normalizeAnyCode() only, to refuse Upload/Get and computer codes (so it is in
+// sw.js CORE). The Upload/Get UI is desktop-only: scm.js, statusbar.js and the editor reach this
+// module through c-common.js loadSyncLib(), which loads it only in the desktop app (wb.app.syncKey);
+// welcome.js and pcs.js (desktop only) import it directly, autosync.js through loadSyncLib() too.
 //
 // No DOM access at module level (the agent's unit tests import this file in Node).
 
