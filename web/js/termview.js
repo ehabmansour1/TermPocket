@@ -121,6 +121,109 @@ function coarsePointer() {
 }
 
 /**
+ * Read-only mode (always-on: a terminal of an offline PC, its last output kept on the relay — the
+ * shelf, sync.shelf.get): reset, resize to the snapshot's cols × rows, write its vt. No input, no call
+ * to any PC, no fit (the grid keeps the snapshot's size and the pane scrolls); a banner says when the
+ * output is from (snap.note, else "Last output at 14:02"). The same API shape as openTermView's.
+ */
+function openReadOnlyView(ctx, { id, title, embed, onState, snap }) {
+  const embedded = !!(embed && embed.host);
+  const vsLook = ctx.look ? ctx.look === 'vscode' : embedded;
+  const fontKey = vsLook ? DESK_FONT_KEY : FONT_KEY;
+  const defFont = vsLook ? VSCODE_TERM_FONT_SIZE : 13;
+  let fontSize = clamp(Number(store.get(fontKey, defFont)) || defFont, MIN_FONT, MAX_FONT);
+  const cols = Number.isInteger(snap.cols) ? clamp(snap.cols, 2, 1000) : 80;
+  const rows = Number.isInteger(snap.rows) ? clamp(snap.rows, 1, 500) : 24;
+  const vt = typeof snap.vt === 'string' ? snap.vt : '';
+  const at = Number(snap.at);
+  const pad = (n) => String(n).padStart(2, '0');
+  const hm = Number.isFinite(at) && at > 0 ? `${pad(new Date(at).getHours())}:${pad(new Date(at).getMinutes())}` : '';
+  const note = typeof snap.note === 'string' && snap.note ? snap.note : (hm ? `Last output at ${hm}` : 'Last output');
+
+  const host = h('div', { class: 'term-host' });
+  const wrap = h('div', { class: ['term-wrap', 'fixed', 'read-only'] }, host);
+  const root = h('section', { class: ['term-view', 'term-readonly', vsLook && 'vs-look'], 'aria-label': 'Terminal (read only)' },
+    h('header', { class: 'view-head' },
+      embedded ? null : iconBtn('back', 'Back', () => view.back(), { cls: 'back' }),
+      h('div', { class: 'view-titles' },
+        h('div', { class: 'title-row' }, h('div', { class: 'view-title', dir: 'auto' }, title || 'Terminal')),
+        h('div', { class: 'view-sub mono' }, 'Read only')),
+      h('div', { class: 'view-actions' },
+        iconBtn('minus', 'Smaller font', () => setFont(fontSize - 1), { keepFocus: true }),
+        iconBtn('plus', 'Larger font', () => setFont(fontSize + 1), { keepFocus: true }))),
+    h('div', { class: 'banner-slot' }, banner(note, { tone: 'info' })), wrap);
+  const view = openView(root, { onClose: cleanup, embed });
+
+  let term = null;
+  if (typeof window.Terminal === 'function') {
+    try {
+      term = new window.Terminal({
+        fontFamily: ctx.termFont || (vsLook ? VSCODE_TERM_FONT : MONO_FONT),
+        fontSize,
+        lineHeight: 1.12,
+        cursorStyle: 'block',
+        ...(vsLook ? VSCODE_TERM_LOOK : {}),
+        cursorBlink: false,
+        disableStdin: true,
+        cols,
+        rows,
+        scrollback: 5000,
+        theme: ctx.termTheme || (vsLook ? VSCODE_TERM_THEME : TERM_THEME),
+        allowProposedApi: false,
+        ...(ctx.windowsPty ? { windowsPty: ctx.windowsPty } : {}),
+      });
+      term.open(host);
+      term.reset();
+      if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
+      term.write(vt);
+    } catch (err) {
+      console.error('[termpocket] xterm init failed', err);
+      try { if (term) term.dispose(); } catch { /* ignore */ }
+      term = null;
+    }
+  }
+  if (!term) {
+    const pre = h('pre', { class: 'term-fallback mono' });
+    host.append(pre);
+    wrap.classList.add('fallback');
+    renderAnsi(pre, vt);
+  }
+  if (onState) { try { onState(null); } catch { /* ignore */ } }
+
+  function setFont(n) {
+    fontSize = clamp(Math.round(n), MIN_FONT, MAX_FONT);
+    store.set(fontKey, fontSize);
+    if (term) { try { term.options.fontSize = fontSize; } catch { /* ignore */ } }
+  }
+  function cleanup() {
+    try { if (term) term.dispose(); } catch { /* ignore */ }
+    term = null;
+  }
+  const noop = () => {};
+  return {
+    id,
+    readOnly: true,
+    close: () => view.close(),
+    back: () => (view.embedded ? view.back() : (view.back(), true)),
+    focus: () => { if (!view.closed && term) { try { term.focus(); } catch { /* ignore */ } } },
+    onActivate: noop,
+    onDeactivate: noop,
+    fit: noop,
+    setFont: (n) => { if (!view.closed) setFont(n); },
+    get viewing() { return false; },
+    zoomIn: () => { if (!view.closed) setFont(fontSize + 1); },
+    zoomOut: () => { if (!view.closed) setFont(fontSize - 1); },
+    zoomToFit: noop,
+    restart: noop,
+    toggleKeys: noop,
+    get keysShown() { return false; },
+    get fontSize() { return fontSize; },
+    get gone() { return false; },
+    get closed() { return view.closed; },
+  };
+}
+
+/**
  * Open the terminal view.
  * @param {object} ctx   { conn, getSession(id), windowsPty?, vs, look?: 'vscode'|'app' (default: 'vscode' when embedded,
  *                        i.e. desktop), termTheme? (xterm theme), termFont? (font family), phone? (role default),
@@ -129,8 +232,10 @@ function coarsePointer() {
  *           onTitle?: (title: string, tip: string) => void, onState?: (tone: string|null) => void }} opts
  *   embed → desktop split view: the terminal lives in a tab pane, the physical keyboard goes straight
  *   into xterm, the extra-keys row and command line start hidden (toggle in the header / menu).
+ *   readOnly → read-only mode (openReadOnlyView): {cols, rows, vt, at, note?}; no PC is called at all.
  */
-export function openTermView(ctx, { id, title, embed, onTitle, onState }) {
+export function openTermView(ctx, { id, title, embed, onTitle, onState, readOnly }) {
+  if (readOnly && typeof readOnly === 'object') return openReadOnlyView(ctx, { id, title, embed, onState, snap: readOnly });
   const { conn } = ctx;
   const embedded = !!(embed && embed.host);
   // Desktop terminals look like VS Code's integrated terminal (colours, Consolas 14 px, cursor).

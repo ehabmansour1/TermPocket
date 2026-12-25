@@ -8,7 +8,9 @@
 //   <PC> · <status>   one section per saved PC: its folders (cached at once, then probed: pcs.js
 //                     probePc, at most 2 at a time, not a PC whose pairing was rejected, not again
 //                     within 10 s), "<PC> (no folder)"; an offline PC's rows are greyed ("offline
-//                     since 12:40") and choosing one says how to wake it
+//                     since 12:40") and choosing one says how to wake it — unless this computer
+//                     keeps a copy of that folder (always-on: its sync.links, peer = that PC and
+//                     folder): then the row says "Open the copy on This Mac" and opens it
 //   actions           Add a PC…, Clone Repository…, New Repository…
 //
 // Every folder row of this computer and of a PC that answers has an X (quickPick row button, like VS
@@ -24,6 +26,7 @@ import { kbLabel } from './js/wb/base.js';
 import { folderName, endFolder } from './js/wb/folders.js';
 import { cacheGet, cachePut, offlineText, routeLabel, trimRecent } from './js/routes.js';
 import { probePc, placeLabel } from './js/wb/pcs.js';
+import { copyOf, openCopyText } from './js/wb/alwayson.js';
 
 const PROBE_PARALLEL = 2;
 const PROBE_GAP_MS = 10000;  // a PC is not probed again within this time
@@ -109,6 +112,7 @@ export function installSwitcher({ wb, app, bridge }) {
     let localRecent = null;      // this computer's workspace.recent
     let localError = '';
     let ownRecent = null;        // the window's PC (another PC): workspace.recent over this window's socket
+    let localLinks = null;       // this computer's sync.links: the copies here of other PCs' folders
     const states = new Map();    // id → probePc result
     const checking = new Set();
     let ctl = null;
@@ -147,6 +151,14 @@ export function installSwitcher({ wb, app, bridge }) {
       const s = statusOf(id);
       return s.state === 'offline' || s.state === 'rejected';
     };
+    /** The saved PC's engine machineId (the window's own PC: from its auth when known). */
+    const engineOf = (id) => {
+      if (id === ownId && !bridge.machine.local && typeof app.pcEngineId === 'function' && app.pcEngineId()) return app.pcEngineId();
+      const m = (saved || []).find((x) => x.id === id);
+      return m && typeof m.machineId === 'string' ? m.machineId : null;
+    };
+    /** The copy here of an offline PC's folder (always-on), or null. */
+    const copyFor = (id, ws) => (ws && id !== LOCAL_ID && statusOf(id).state === 'offline' ? copyOf(localLinks, engineOf(id), ws) : null);
     const blockedText = (id) => {
       const s = statusOf(id);
       return s.state === 'rejected' ? 'pairing rejected' : offlineSince(savedName(id) || 'PC', s.since);
@@ -160,16 +172,17 @@ export function installSwitcher({ wb, app, bridge }) {
       const pcName = savedName(p.machineId) || p.pcName || 'PC';
       const off = blocked(p.machineId);
       const isCurrent = p.machineId === current.machineId && (p.ws || null) === (current.ws || null);
+      const copy = off ? copyFor(p.machineId, p.ws) : null;
       const notes = Array.isArray(p.notes) ? p.notes : [];
       const label = p.ws ? (p.name || folderName(p.path) || 'Folder') : `${pcName} (no folder)`;
-      const desc = [p.ws ? pcName : '', isCurrent ? 'current' : '', off ? blockedText(p.machineId) : '', p.missing ? '(missing)' : ''].filter(Boolean).join(' · ');
-      const data = { kind: 'place', machineId: p.machineId, ws: p.ws || null, name: p.name || '', path: p.path || '', pcName, current: isCurrent, off, missing: !!p.missing };
+      const desc = [p.ws ? pcName : '', isCurrent ? 'current' : '', off ? blockedText(p.machineId) : '', copy ? openCopyText(app.thisComputerLabel()) : '', p.missing ? '(missing)' : ''].filter(Boolean).join(' · ');
+      const data = { kind: 'place', machineId: p.machineId, ws: p.ws || null, name: p.name || '', path: p.path || '', pcName, current: isCurrent, off, missing: !!p.missing, copy };
       const item = {
         label,
         description: desc,
-        detail: [p.path, ...notes].filter(Boolean).join(' · ') || undefined,
+        detail: [copy ? copy.root : p.path, ...notes].filter(Boolean).join(' · ') || undefined,
         icon: p.ws ? 'folder' : (p.machineId === LOCAL_ID ? 'device-desktop' : 'remote'),
-        disabled: off || !!p.missing,
+        disabled: (off && !copy) || !!p.missing,
         value: valueOf(`${sec}:${p.machineId}/${p.ws || '-'}`, data),
       };
       if (p.ws && removable(p.machineId)) {
@@ -271,6 +284,11 @@ export function installSwitcher({ wb, app, bridge }) {
       localRecent = (Array.isArray(list) ? list : []).filter((e) => e && typeof e.ws === 'string');
       update();
     }, (err) => { localError = errText(err); update(); });
+    // Always-on: the copies here, for the folders of offline PCs (never fatal: the rows stay greyed).
+    app.thisComputer.call('sync.links', {}, { timeout: 15000 }).then((r) => {
+      localLinks = r && Array.isArray(r.links) ? r.links : [];
+      update();
+    }, () => {});
     if (!bridge.machine.local && conn.online && typeof bridge.recent === 'function') {
       Promise.resolve().then(() => bridge.recent()).then((list) => { ownRecent = trimRecent(list); update(); }, () => {});
     }
@@ -303,6 +321,15 @@ export function installSwitcher({ wb, app, bridge }) {
     if (!v) return;
     switch (v.kind) {
       case 'place': {
+        if (v.off && v.copy) {
+          // This window's own folder: the same move as after 30 s offline (unsaved editors carried over).
+          if (v.current && app.alwaysOn && typeof app.alwaysOn.openCopy === 'function') { await app.alwaysOn.openCopy(); return; }
+          await app.switchTo(LOCAL_ID, v.copy.ws, {
+            name: v.name || folderName(v.copy.root), pcName: thisName,
+            copyOf: { id: v.machineId, name: v.pcName, engineId: v.copy.peer.machineId, ws: v.ws },
+          });
+          return;
+        }
         if (v.current) return;
         if (v.off) {
           const s = statusOf(v.machineId);

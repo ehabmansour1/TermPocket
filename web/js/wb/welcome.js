@@ -7,7 +7,8 @@
 //              Back to This PC's Terminals
 //   Continue where you left off
 //              folders of every PC (this window's PC live, the others probed or cached, pcs.js):
-//              open on other devices, terminals running, needing attention; an offline PC greyed
+//              open on other devices, terminals running, needing attention; an offline PC greyed,
+//              or "Open the copy on This Mac" when this computer keeps a copy of that folder
 //   Recent     folders of this window's PC (workspace.recent), Remove (workspace.forget)
 //   This PC    engine state, phone access (relay: version, "Old phone links open another PC",
 //              Stop using the relay / Use the same relay as <PC>; Tailscale), Pair a device…,
@@ -18,7 +19,9 @@
 //   Upload/Get the sync key (show / enter / rotate / forget the sync code), the server, Test upload
 //              size, the sync devices (M4 §12.7; this PC's windows, when its TermPocket has `sync`);
 //              This PC › Pair a computer… shows the 38-character computer code (pairing + sync key)
-//   PCs        other PCs: status, route, Add a PC by pairing code, Remove, Pair again (pcs.js)
+//   PCs        other PCs: status, route, Add a PC by pairing code, Remove, Pair again (pcs.js); in
+//              this computer's windows, per PC: Keep a copy of every project (its folder and each
+//              project's state) and Move to this computer when <PC> goes offline (always-on)
 //
 // Everything OS-level goes through `bridge` (apps/desktop/ui/workbench.js, Tauri invoke), so this
 // module has no Tauri code. Also here: the side views shown while the workbench has no folder
@@ -245,12 +248,14 @@ export function installMachineStatus(wb, bridge) {
  *   mirrorFollowGet?() → boolean, mirrorFollowSet?(on), "Mirror folder changes from other devices"
  *                                                       (desktop app, per device)
  *   machinesList() → Machine[] (machines.json v2), machineSave(input), machineDelete(id),
- *   machineConnect(id, {probe}), openWindow(machineId, ws?) (switches this window), hasFolder?(),
+ *   machineConnect(id, {probe}), openWindow(machineId, ws?, hint?) (switches this window; hint as
+ *   workbench.js switchTo takes it, e.g. {copyOf} for a copy of an offline PC's folder), hasFolder?(),
  *   openFolder?(), openThroughVscode?(),
  *   backToTerminals?(),
  *   deviceName?: string, deviceId?: string,    this device's name / id on the window's PC ("open on")
  *   routeKind?: string, machineState?(), onMachineState?(fn), repair?(id), repaired?(id),
- *   relayShare(id), relaySet(p), relayMakeDefault(), forgetRemote(id),
+ *   relayShare(id), relaySet(p), relayMakeDefault(), forgetRemote(id), syncEnroll?(id),
+ *   pcCall?(id, fn) → fn(call) against that PC (the copies: sync.mirror.set on the other computer),
  *   recent?() → RecentEntry[], forget?(ws),    folders of the PC (workspace.recent / .forget)
  *   openWorkspace?(ws), clone?(), newRepo?()
  * }  (every call may reject; errors are shown on the page). canOpenFolder may be a getter: the page
@@ -295,6 +300,8 @@ export function installWelcome(wb, bridge) {
   const pcs = createPcs({
     wb, bridge,
     onChange: () => { renderContinue(); renderRecent(); renderThisPcSlot(); },
+    // "Keep a copy of every project" needs the same sync key on both computers: the Upload/Get card.
+    showSync: () => { if (syncSlot.firstChild) syncSlot.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); },
   });
   machinesSlot.append(pcs.card());
 

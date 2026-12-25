@@ -14,6 +14,11 @@
 // debounced, while this device is idle, without asking or taking the focus, unsaved editors backed
 // up first ("Mirror folder changes from other devices", Welcome › This PC, per device).
 //
+// Always-on (work continues when the PC is off): a window on another PC's folder moves to the copy of
+// that folder on this computer once the PC has been offline for 30 s, its unsaved editors carried over
+// as buffers of the copy, and the copy offers to go back when the PC is online again (see the section
+// "always-on" below; app.alwaysOn tells the TERMINAL panel whose terminals' last output to list).
+//
 // Boot (blueprint §3, M2 spec §6.1):
 //   1. invoke('window_boot') → {machineId: 'local'|<id>, ws: null|<ws>, device, titleBar, os} (the
 //      window's current target; window.__TP_BOOT__, injected by the Rust side, is the fallback);
@@ -63,6 +68,10 @@ import {
   isVerifiedRoute, routeLabel, cacheGet, cachePut,
 } from './js/routes.js';
 import { addPlace, PLACES_KEY } from './js/wb/pcs.js';
+import { agoText } from './js/wb/sync.js';
+import {
+  offlineMoveIn, planMove, updatedAt, movedText, backText, openCopyText, inSentence, moveKey, modelAuthority,
+} from './js/wb/alwayson.js';
 import { installWindowFrame } from './winframe.js';
 import { installSwitcher } from './switcher.js';
 import { installUpdates } from './updates.js';
@@ -75,6 +84,17 @@ const SOURCE_KEY = 'termpocket.desktop.source'; // sessionStorage (per window): 
  * focus) or 'follow' (it follows another device's focus: never published)).
  */
 const SWITCHING_KEY = 'termpocket.desktop.switching';
+/**
+ * sessionStorage: a switch to a copy on this computer of another PC's folder (always-on) —
+ * {id, name, engineId, ws, localWs, note?}: the saved PC, its engine machineId and folder, the copy's
+ * ws here, and what the page it loads says first (after a move: "<PC> is offline. You are on the copy…").
+ */
+const COPY_KEY = 'termpocket.desktop.copyOf';
+/** buffer.put refuses more than this per file (services §3.12). */
+const BUFFER_MAX_BYTES = 4 * 1024 * 1024;
+/** A copy on this computer checks whether its PC is back this often (while it is offline / online). */
+const COPY_POLL_OFFLINE_MS = 30000;
+const COPY_POLL_ONLINE_MS = 60000;
 /** store key (localStorage termpocket.mirror.follow, per device): follow other devices' folder focus. */
 const MIRROR_KEY = 'mirror.follow';
 /** sessionStorage: {machineId, rev} — the newest folder focus this window applied, published or let pass. */
@@ -834,6 +854,29 @@ async function boot() {
   };
   /** H1: switch this window to another place (see switchTo). */
   app.switchTo = (id, ws, hint) => switchTo(id, ws, hint);
+  /**
+   * Always-on (the section below): offlinePc() → {engineId, name, ws} of the PC whose folder this window
+   * shows (or whose copy it is) while that PC is offline, else null; onChange(fn) → off when that changes.
+   */
+  const aoListeners = new Set();
+  const aoBootAt = Math.floor(Number(globalThis.performance && performance.timeOrigin)) || Date.now(); // this page loaded
+  let aoOfflineAt = 0;       // when this window saw its PC turn offline (0: it is not offline)
+  let aoWasOffline = false;  // what app.alwaysOn last told
+  let aoMoveTimer = 0;
+  let aoMoving = false;
+  let aoMoveDone = false;    // this offline period: a move was tried and told (again only after online)
+  let aoPcLinks = null;      // the PC's sync.links of this folder, read while online (its top folders)
+  let aoSavedEngine = null;  // the saved PC's engine machineId (machines_list): a window that never connected
+  let copyPc = null;         // a copy here: {savedId, engineId, name, ws (the PC's folder), offline, seenOffline}
+  let aoPollTimer = 0;
+  let aoPolling = false;
+  const aoPcEngine = () => app.pcEngineId() || expectedMachine || aoSavedEngine;
+  app.alwaysOn = {
+    offlinePc: () => aoOfflinePc(),
+    onChange(fn) { aoListeners.add(fn); return () => aoListeners.delete(fn); },
+    /** The switcher's "Open the copy on This Mac" on this window's own folder: the move, now. */
+    openCopy: () => aoTryMove({ now: true }),
+  };
 
   /**
    * app.thisComputer: in a window of this computer its own connection; in a window of another PC a
@@ -1093,8 +1136,8 @@ async function boot() {
     machineDelete: (id) => invoke('machine_delete', { id }),
     /** {wsUrl, routes, token, name, machineId}; `probe` leaves "recently used" alone (D20). */
     machineConnect: (id, o) => invoke('machine_connect', o && o.probe ? { id, probe: true } : { id }),
-    /** Switch this window to a PC (and folder): one window (app.switchTo). */
-    openWindow: (id, ws) => switchTo(id, typeof ws === 'string' && ws ? ws : null),
+    /** Switch this window to a PC (and folder): one window (app.switchTo; hint as switchTo takes it). */
+    openWindow: (id, ws, hint) => switchTo(id, typeof ws === 'string' && ws ? ws : null, hint),
     openFolder,
     openLocalFolder,
     openWorkspace: (ws) => switchTo(machineId, String(ws)),
@@ -1292,10 +1335,14 @@ async function boot() {
    * hint.follow: it follows another device (hint.by) and never asks or takes the focus: unsaved
    * editors that cannot be backed up leave the window as it is and offer [Follow] [Stay]
    * (hint.confirmed: the user chose Follow there, so Save All / Don't Save / Cancel may ask).
+   * Always-on: hint.moved — the unsaved editors were already put into the copy this switch opens (the
+   * PC is offline), so nothing is backed up or asked; hint.copyOf {id, name, engineId, ws, note?} — the
+   * target is the copy of that PC folder (the next page watches that PC and shows the note).
    */
   async function switchTo(id, ws, hint) {
     const h0 = hint && typeof hint === 'object' ? hint : {};
     const follow = h0.follow === true;
+    const moved = h0.moved === true;
     const target = { machineId: String(id || ''), ws: typeof ws === 'string' && WS_RE.test(ws) ? ws : null };
     if (!target.machineId) return false;
     if (target.machineId === machine.id && target.ws === (info ? bootWs : null)) { if (!follow) focusWindow(); return true; }
@@ -1304,7 +1351,7 @@ async function boot() {
     try {
       if (wb) {
         const quiet = follow && !h0.confirmed;
-        const ready = quiet ? !dirtyCount() || await backupAll(3000) : await readyToClose(3000);
+        const ready = moved || (quiet ? !dirtyCount() || await backupAll(3000) : await readyToClose(3000));
         if (!ready) {
           if (quiet) offerFollow(target, h0);
           return false;
@@ -1315,13 +1362,15 @@ async function boot() {
       try {
         sessionStorage.removeItem(SOURCE_KEY); // a new place starts on the workspace source
         sessionStorage.setItem(SWITCHING_KEY, JSON.stringify({ label: switchLabel(target, hint), reason: follow ? 'follow' : 'user' }));
+        if (h0.copyOf && typeof h0.copyOf === 'object' && target.ws) sessionStorage.setItem(COPY_KEY, JSON.stringify({ ...h0.copyOf, localWs: target.ws }));
+        else sessionStorage.removeItem(COPY_KEY);
       } catch { /* storage unavailable */ }
       await invoke('window_switch', { machineId: target.machineId, ws: target.ws });
       leaving = true;
       location.reload(); // terminals only detach: they keep running on their PCs
       return true;
     } catch (err) {
-      try { sessionStorage.removeItem(SWITCHING_KEY); } catch { /* storage unavailable */ }
+      try { sessionStorage.removeItem(SWITCHING_KEY); sessionStorage.removeItem(COPY_KEY); } catch { /* storage unavailable */ }
       report(err);
       return false;
     } finally {
@@ -1486,6 +1535,280 @@ async function boot() {
     hadFocusFeature = has;
   });
   syncFocus();
+
+  /* ------------------------------------------------------------ always-on: work continues when the PC is off */
+  // A window on a folder of another PC: once that PC has been offline for 30 s (machine state
+  // 'offline', never a short drop: alwayson.js offlineMoveIn) and "Move to this computer when <PC> goes
+  // offline" is on (Welcome › PCs, per PC, default on), it looks for the copy of the folder here (this
+  // computer's sync.links: peer = that PC and that folder). Found: every unsaved editor is put into the
+  // copy as a buffer (buffer.put on this computer, the path mapped from the PC's top folder of its
+  // repository to the copy's, this WebView's origin, so the copy restores it without asking), then the
+  // window switches without a prompt and says "<PC> is offline. You are on the copy on this Mac
+  // (updated 5 min ago)." An unsaved file that has no place in a copy (or could not be put) stops the
+  // move: the window stays and offers "Open the copy on This Mac" (which asks Save All… as usual).
+  // In a copy here linked to a saved PC: the PC is checked (its relay's /healthz, else a probe socket;
+  // every 30 s while it is offline, every 60 s while online, only while this window is shown), and
+  // "<PC> is back." [Open on <PC>] once it answers again. app.alwaysOn tells the TERMINAL panel
+  // (wbterminal.js) which PC is offline, for its shelf terminals. Nothing here opens a dialog.
+  function aoOfflinePc() {
+    if (!machine.local) {
+      const engineId = aoPcEngine();
+      if (mstate.state !== 'offline' || !bootWs || !engineId) return null;
+      return { engineId, name: machine.name || 'The PC', ws: bootWs };
+    }
+    return copyPc && copyPc.offline ? { engineId: copyPc.engineId, name: copyPc.name, ws: copyPc.ws } : null;
+  }
+  function aoChanged() {
+    for (const fn of [...aoListeners]) {
+      try { fn(); } catch (err) { console.warn('[termpocket] always-on listener failed', err); }
+    }
+  }
+
+  if (!machine.local) {
+    invoke('machines_list').then((list) => {
+      const m = (Array.isArray(list) ? list : []).find((x) => x && x.id === machineId);
+      aoSavedEngine = validMachineId(m && m.machineId);
+      if (!aoWasOffline && aoOfflinePc()) { aoWasOffline = true; aoChanged(); }
+    }, () => {});
+    mstateListeners.add((st) => aoOnState(st));
+    // The PC's top folder of each repository of this folder (the unsaved files' paths are mapped from it).
+    if (bootWs && info) {
+      const readPcLinks = () => {
+        if (!conn.online || !conn.has('syncAuto')) return;
+        conn.request('sync.links', { ws: bootWs }, { timeout: 15000 })
+          .then((r) => { aoPcLinks = r && Array.isArray(r.links) ? r.links : []; }, () => {});
+      };
+      conn.on('ready', readPcLinks);
+      conn.on('sync.mirror.changed', readPcLinks);
+      conn.on('sync.changed', readPcLinks);
+      readPcLinks();
+    }
+    aoOnState(mstate);
+  }
+
+  /**
+   * The machine state as the 30 s rule reads it: a last-seen time from before this page loaded only
+   * says when this computer last looked (app start, a switch), not that the PC has been gone since —
+   * a first route race that fails while the network comes up must not move the window at once — so
+   * the wait then counts from when this page saw the PC offline.
+   */
+  function aoMoveState(st) {
+    return Number(st && st.since) >= aoBootAt ? st : { ...st, since: null };
+  }
+
+  /** The machine state changed: tell the TERMINAL panel, and plan the move (30 s rule). */
+  function aoOnState(st) {
+    if (st.state === 'offline') { if (!aoOfflineAt) aoOfflineAt = Date.now(); }
+    else if (st.state === 'online') { aoOfflineAt = 0; aoMoveDone = false; }
+    const off = !!aoOfflinePc();
+    if (off !== aoWasOffline) { aoWasOffline = off; aoChanged(); }
+    clearTimeout(aoMoveTimer);
+    aoMoveTimer = 0;
+    if (st.state !== 'offline' || !bootWs || aoMoveDone || leaving || sourceKind !== 'workspace') return;
+    const due = offlineMoveIn(aoMoveState(st), { offlineAt: aoOfflineAt });
+    if (due === null) return;
+    aoMoveTimer = setTimeout(() => { aoMoveTimer = 0; aoTryMove(); }, due + 50);
+  }
+
+  /** The PC has been offline for 30 s: move to the copy here (see above). now: the user asked (switcher). */
+  async function aoTryMove({ now = false } = {}) {
+    if (aoMoving || (aoMoveDone && !now) || leaving || switching || mstate.state !== 'offline' || !bootWs || sourceKind !== 'workspace') return;
+    if (!now && offlineMoveIn(aoMoveState(mstate), { offlineAt: aoOfflineAt }) !== 0) { aoOnState(mstate); return; }
+    const engineId = aoPcEngine();
+    if ((!now && store.get(moveKey(machineId), true) === false) || !engineId) return; // turned off (or not known): stay
+    aoMoving = true;
+    const retry = () => { if (!aoMoveTimer && !aoMoveDone) aoMoveTimer = setTimeout(() => { aoMoveTimer = 0; aoTryMove(); }, COPY_POLL_ONLINE_MS); };
+    const pcName = machine.name || 'The PC';
+    const here = app.thisComputerLabel();
+    try {
+      let links;
+      try {
+        const r = await app.thisComputer.call('sync.links', {}, { timeout: 15000 });
+        links = r && Array.isArray(r.links) ? r.links : [];
+      } catch (err) {
+        console.warn('[termpocket] always-on: the links of this computer:', errText(err));
+        if (now) wb.notify(`The copies on ${inSentence(here)} could not be read: ${errText(err)}`, { severity: 'error' });
+        else retry();
+        return;
+      }
+      if (mstate.state !== 'offline' || leaving) return;
+      // The unsaved editors (an editor without dirtyPaths: unsaved, but not known where — never moved silently).
+      const eds = wb && wb.editors;
+      let paths = [];
+      let unknown = false;
+      try {
+        if (eds && typeof eds.dirtyPaths === 'function') paths = eds.dirtyPaths().filter((x) => typeof x === 'string' && x);
+        else unknown = dirtyCount() > 0;
+      } catch { unknown = dirtyCount() > 0; }
+      const roots = info && Array.isArray(info.roots) ? info.roots : [];
+      const plan = planMove({ paths, pcLinks: aoPcLinks, localLinks: links, pcEngineId: engineId, thisEngineId: app.thisEngineId(), pcWs: bootWs, roots });
+      if (!plan.target) { // no copy of this folder here (yet): look again in a minute
+        if (now) wb.notify(`There is no copy of this folder on ${inSentence(here)} yet.`, { severity: 'info' });
+        else retry();
+        return;
+      }
+      const failed = unknown ? [...plan.left, ''] : [...plan.left];
+      const sent = new Map(); // path → the text put into the copy
+      const putOne = async (put) => {
+        const content = aoDirtyText(put.path);
+        if (!(await aoPutBuffer(put, content))) return false;
+        sent.set(put.path, content);
+        return true;
+      };
+      for (const put of plan.puts) {
+        if (!(await putOne(put))) failed.push(put.path);
+        if (mstate.state !== 'offline' || leaving) return; // back meanwhile: stay (the copy keeps what was put)
+      }
+      // Typed while the copies were written: put again (no keystroke is left behind by the switch); a
+      // file that became unsaved meanwhile has no place yet, so the window stays.
+      if (!failed.length) {
+        for (const put of plan.puts) {
+          const text = aoDirtyText(put.path);
+          if (typeof text === 'string' && text !== sent.get(put.path) && !(await putOne(put))) failed.push(put.path);
+        }
+        try {
+          if (eds && typeof eds.dirtyPaths === 'function') for (const p of eds.dirtyPaths()) if (typeof p === 'string' && p && !sent.has(p)) failed.push(p);
+        } catch { /* as listed before */ }
+        if (mstate.state !== 'offline' || leaving) return;
+      }
+      const target = plan.target;
+      const copyOf = { id: machineId, name: pcName, engineId, ws: bootWs };
+      const name = folderName(target.root) || currentPlace().name;
+      const hint = { name, pcName: app.thisComputerName(), copyOf };
+      aoMoveDone = true;
+      if (failed.length) {
+        const n = failed.length;
+        wb.notify(`${pcName} is offline. ${n === 1 ? 'An unsaved file' : `${n} unsaved files`} could not be copied to the copy on ${inSentence(here)}, so this window stays on ${pcName}.`, {
+          severity: 'warning', timeout: 120000,
+          actions: [{ label: openCopyText(here), run: () => switchTo('local', target.ws, hint) }],
+        });
+        return;
+      }
+      const ago = agoText(updatedAt(target));
+      await switchTo('local', target.ws, { ...hint, moved: true, copyOf: { ...copyOf, note: movedText(pcName, here, ago) } });
+    } finally {
+      aoMoving = false;
+    }
+  }
+
+  /** The unsaved text of `path` in this window (its Monaco model), or null. */
+  function aoDirtyText(path) {
+    const m = window.monaco;
+    if (!m || !m.editor || !m.Uri || typeof path !== 'string' || !path) return null;
+    const uriPath = `/${path.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+    const authority = modelAuthority(wb.windowKey || 'none');
+    try {
+      const model = m.editor.getModel(m.Uri.from({ scheme: 'termpocket', authority, path: uriPath }));
+      if (model && !model.isDisposed()) return model.getValue();
+    } catch { /* look through the models */ }
+    const win = /^[A-Za-z]:/.test(path);
+    const same = (a) => (win ? String(a).toLowerCase() === uriPath.toLowerCase() : String(a) === uriPath);
+    for (const model of m.editor.getModels()) {
+      const u = model && model.uri;
+      if (u && u.scheme === 'termpocket' && u.authority === authority && same(u.path) && !model.isDisposed()) return model.getValue();
+    }
+    return null;
+  }
+
+  /** One unsaved file (`content`) into the copy here: buffer.put on this computer, based on the copy's file. */
+  async function aoPutBuffer(put, content) {
+    if (typeof content !== 'string' || content.length > BUFFER_MAX_BYTES) return false;
+    let baseHash = null; // a file the copy does not have yet: created when saved
+    try {
+      const r = await app.thisComputer.call('fs.read', { ws: put.ws, path: put.to }, { timeout: 15000 });
+      if (r && typeof r.hash === 'string') baseHash = r.hash;
+    } catch { /* not there (or not readable): no base */ }
+    try {
+      await app.thisComputer.call('buffer.put', { ws: put.ws, path: put.to, baseHash, content, origin: originId() }, { timeout: 15000 });
+      return true;
+    } catch (err) {
+      console.warn('[termpocket] always-on: buffer.put failed', put.to, errText(err));
+      return false;
+    }
+  }
+
+  // A copy on this computer: whose copy (the switch that opened it, else this computer's link of this
+  // folder), then watch that PC.
+  if (machine.local && info && bootWs && sourceKind === 'workspace') aoWatchCopy().catch((err) => console.warn('[termpocket] always-on: copy', errText(err)));
+
+  async function aoWatchCopy() {
+    let opened = null;
+    try {
+      opened = JSON.parse(sessionStorage.getItem(COPY_KEY) || 'null');
+      sessionStorage.removeItem(COPY_KEY);
+    } catch { opened = null; }
+    if (!opened || typeof opened !== 'object' || opened.localWs !== bootWs) opened = null;
+    if (opened && typeof opened.note === 'string' && opened.note) wb.notify(opened.note.slice(0, 300), { severity: 'info', timeout: 15000 });
+    let link = null;
+    if (conn.has('syncAuto')) {
+      try {
+        const r = await conn.request('sync.links', { ws: bootWs }, { timeout: 15000 });
+        const links = (r && Array.isArray(r.links) ? r.links : []).filter((l) => l && l.peer && validMachineId(l.peer.machineId) && typeof l.peer.ws === 'string' && l.peer.ws);
+        link = (opened && links.find((l) => l.peer.machineId === opened.engineId)) || links[0] || null;
+      } catch { link = null; }
+    }
+    const engineId = link ? link.peer.machineId : validMachineId(opened && opened.engineId);
+    const pcWs = link ? link.peer.ws : (opened && typeof opened.ws === 'string' ? opened.ws : null);
+    if (!engineId || !pcWs || leaving) return;
+    // Only a copy of another PC (the copy's own computer does not count), and without the always-on
+    // features only when the user came here because that PC was offline.
+    if (!opened && !conn.has('syncMirror') && !conn.has('syncShelf')) return;
+    const saved = await app.savedPcFor(engineId).catch(() => null);
+    if (!saved || saved.id === 'local' || leaving) return;
+    const name = saved.name || (link && link.peer && link.peer.name) || (opened && opened.name) || 'The PC';
+    copyPc = { savedId: saved.id, engineId, name, ws: pcWs, offline: !!opened, seenOffline: !!opened };
+    if (copyPc.offline) aoChanged();
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && copyPc && !aoPollTimer && !aoPolling) aoPoll();
+    });
+    aoPoll();
+  }
+
+  /** Is the copy's PC online? Then (after it was seen offline) "<PC> is back." [Open on <PC>]. */
+  async function aoPoll() {
+    clearTimeout(aoPollTimer);
+    aoPollTimer = 0;
+    if (!copyPc || leaving || aoPolling || document.visibilityState === 'hidden') return; // shown again: visibilitychange
+    aoPolling = true;
+    let online = null;
+    try { online = await aoPcOnline(copyPc); } finally { aoPolling = false; }
+    if (!copyPc || leaving) return;
+    if (online === false && !copyPc.offline) {
+      copyPc.offline = true;
+      copyPc.seenOffline = true;
+      aoChanged();
+    } else if (online === true && copyPc.offline) {
+      copyPc.offline = false;
+      aoChanged();
+      if (copyPc.seenOffline) {
+        const pc = copyPc;
+        wb.notify(backText(pc.name), {
+          severity: 'info', timeout: 120000,
+          actions: [{ label: `Open on ${pc.name}`, run: () => switchTo(pc.savedId, pc.ws, { pcName: pc.name, name: currentPlace().name }) }],
+        });
+      }
+    }
+    aoPollTimer = setTimeout(aoPoll, copyPc.offline ? COPY_POLL_OFFLINE_MS : COPY_POLL_ONLINE_MS);
+  }
+
+  /** true / false: the saved PC answers (its relay's /healthz, else a probe socket); null: cannot tell. */
+  async function aoPcOnline(pc) {
+    let m = null;
+    try {
+      const list = await invoke('machines_list');
+      m = (Array.isArray(list) ? list : []).find((x) => x && x.id === pc.savedId) || null;
+    } catch { return null; }
+    if (!m) return null;
+    const relay = m.routes && typeof m.routes === 'object' && typeof m.routes.relay === 'string' ? m.routes.relay : '';
+    if (relay) {
+      const health = await relayHealth(httpOrigin(relay), validMachineId(m.machineId) || pc.engineId);
+      if (health) return health.online === true;
+    }
+    try {
+      await shortCall(pc.savedId, () => true);
+      return true;
+    } catch { return false; }
+  }
 
   /** Quit (tray or menu): the host stops the engine right after; back up first (≤ timeoutMs). */
   function prepareQuit(timeoutMs) {

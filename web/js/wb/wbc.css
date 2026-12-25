@@ -524,3 +524,10 @@ html.os-mac {
 .wbc-term-pane .term-float .term-size-chip::before { content: none; }
 .wbc-term-pane .term-float .term-size-fit { color: #4daafc; }
 .wbc-term-pane .term-float .term-sub-note { color: #89d185; }
+
+/* terminal panel, always-on: "Terminals on <PC>" while that PC is offline (their last output, read only) */
+.wbc-term-shelf-head { cursor: default; }
+.wbc-term-shelf-head:hover { background: none; }
+.wbc-term-shelf .wbc-term-ico { opacity: 0.7; }
+.wbc-term-empty .wbc-term-shelf-note { max-width: 520px; }
+.wbc-term-pane .term-readonly .term-wrap { cursor: default; }
