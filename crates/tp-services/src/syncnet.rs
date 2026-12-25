@@ -11,15 +11,15 @@ use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::error::SvcError;
 use crate::svccore::{to_line, Core};
-use crate::syncfmt::Sealed;
-use crate::util::{is_lower_hex, lock, str_of};
+use crate::syncfmt::{Sealed, VAULT_BODY_MAX};
+use crate::util::{hex, is_lower_hex, lock, sha256, str_of};
 
 /// tp-services waits this long for each answer (the engine gives up at 60 s).
 pub(crate) const NET_WAIT_MS: u64 = 65_000;
@@ -619,6 +619,196 @@ pub(crate) fn devices(core: &Core) -> Result<Vec<Value>, SvcError> {
     Ok(list.cloned().unwrap_or_default())
 }
 
+// ---- the vault (relay 1.3) --------------------------------------------------------------------
+
+/// Object ids per vault ref, and pin sets per ref (relay limits).
+const VAULT_OBJS_MAX: usize = 256;
+const VAULT_PINS_MAX: usize = 16;
+/// Ids per pin set.
+const PIN_IDS_MAX: usize = 65_536;
+
+/// One vault ref as `GET /sync/v1/vault/<tag>` returns it (`body` decoded: the sealed bytes).
+#[cfg_attr(not(test), allow(dead_code))] // objs / pins: read by the terminal shelf (C4)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VaultRef {
+    pub tag: String,
+    pub ver: u64,
+    pub at: u64,
+    pub dev: String,
+    pub body: Vec<u8>,
+    pub objs: Vec<String>,
+    pub pins: Vec<String>,
+}
+
+/// A vault tag: 32 lowercase hex.
+pub(crate) fn valid_tag(tag: &str) -> bool {
+    tag.len() == 32 && tag.bytes().all(is_lower_hex)
+}
+
+fn relay_old() -> SvcError {
+    SvcError::new(
+        "E_RELAY_OLD",
+        "your server does not keep copies for your other computers yet: update the relay to 1.3 \
+         (docs/relay.md)",
+    )
+}
+
+/// A relay older than 1.3 answers 404 without `E_NOREF`; an engine without the vault routes
+/// refuses them ("not allowed"). Both are `E_RELAY_OLD`; the rest maps as usual.
+fn vault_error(core: &Core, res: &NetRes) -> SvcError {
+    let unknown = res.status == 404 && res.relay_code() != "E_NOREF";
+    let refused = res.status == 0 && res.e == "not allowed";
+    if unknown || refused {
+        return relay_old();
+    }
+    map_error(core, res)
+}
+
+/// `ver` of a 2xx or 409 answer.
+fn ver_of(res: &NetRes) -> Option<u64> {
+    res.json.as_ref()?.get("ver")?.as_u64()
+}
+
+/// `GET /sync/v1/vault` → `{epoch, gen, refs:[{tag, ver, at, dev, bytes}], machines}`.
+pub(crate) fn vault_list(core: &Core) -> Result<Value, SvcError> {
+    let res = call(core, "GET", "/sync/v1/vault", None, None, None);
+    if !(200..300).contains(&res.status) {
+        return Err(vault_error(core, &res));
+    }
+    match res.json {
+        Some(answer) if answer.get("refs").is_some_and(Value::is_array) => Ok(answer),
+        _ => Err(bad_answer()),
+    }
+}
+
+/// `GET /sync/v1/vault/<tag>` → the ref, or `None` when there is none (404 `E_NOREF`).
+pub(crate) fn vault_get(core: &Core, tag: &str) -> Result<Option<VaultRef>, SvcError> {
+    if !valid_tag(tag) {
+        return Err(SvcError::bad_param("tag"));
+    }
+    let path = format!("/sync/v1/vault/{tag}");
+    let res = call(core, "GET", &path, None, None, None);
+    if res.status == 404 && res.relay_code() == "E_NOREF" {
+        return Ok(None);
+    }
+    if !(200..300).contains(&res.status) {
+        return Err(vault_error(core, &res));
+    }
+    let parsed = res.json.as_ref().and_then(|v| parse_ref(tag, v));
+    parsed.map(Some).ok_or_else(bad_answer)
+}
+
+/// A list of object (or pin set) ids; absent is empty.
+fn id_list(v: Option<&Value>) -> Option<Vec<String>> {
+    let Some(v) = v else {
+        return Some(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in v.as_array()? {
+        let id = item.as_str().filter(|id| valid_obj_id(id))?;
+        out.push(id.to_string());
+    }
+    Some(out)
+}
+
+fn parse_ref(tag: &str, v: &Value) -> Option<VaultRef> {
+    if str_of(v, "tag") != tag {
+        return None;
+    }
+    let text = str_of(v, "body").trim_end_matches('=');
+    let body = URL_SAFE_NO_PAD.decode(text).ok()?;
+    if body.len() > VAULT_BODY_MAX {
+        return None;
+    }
+    Some(VaultRef {
+        tag: tag.to_string(),
+        ver: v.get("ver")?.as_u64()?,
+        at: v.get("at").and_then(Value::as_u64).unwrap_or(0),
+        dev: str_of(v, "dev").chars().take(64).collect(),
+        body,
+        objs: id_list(v.get("objs"))?,
+        pins: id_list(v.get("pins"))?,
+    })
+}
+
+/// `PUT /sync/v1/vault/<tag> {expect, body, objs, pins}` (`expect` 0: the ref must not exist).
+/// `Ok(Ok(ver))` stored; `Ok(Err(ver))` when the ref is at another version (`E_STALE`);
+/// `E_MISSING {missing}` when a listed object or pin set is not on the relay.
+pub(crate) fn vault_put(
+    core: &Core,
+    tag: &str,
+    expect: u64,
+    body: &[u8],
+    objs: &[String],
+    pins: &[String],
+) -> Result<Result<u64, u64>, SvcError> {
+    if !valid_tag(tag) {
+        return Err(SvcError::bad_param("tag"));
+    }
+    let ids_ok = objs.iter().chain(pins).all(|id| valid_obj_id(id));
+    if !ids_ok {
+        return Err(SvcError::bad_param("objs"));
+    }
+    if body.len() > VAULT_BODY_MAX || objs.len() > VAULT_OBJS_MAX || pins.len() > VAULT_PINS_MAX {
+        let message = "a copy is larger than your server keeps";
+        return Err(SvcError::new("E_TOOBIG", message));
+    }
+    let path = format!("/sync/v1/vault/{tag}");
+    let encoded = URL_SAFE_NO_PAD.encode(body);
+    let json = json!({"expect": expect, "body": encoded, "objs": objs, "pins": pins});
+    let res = call(core, "PUT", &path, None, Some(json), None);
+    if (200..300).contains(&res.status) {
+        return ver_of(&res).map(Ok).ok_or_else(bad_answer);
+    }
+    if res.status == 409 && res.relay_code() == "E_STALE" {
+        return Ok(Err(ver_of(&res).unwrap_or(0)));
+    }
+    Err(vault_error(core, &res))
+}
+
+/// `DELETE /sync/v1/vault/<tag> {expect}`; a ref that is not there is fine. `E_STALE {ver}` when
+/// it is at another version.
+#[cfg_attr(not(test), allow(dead_code))] // the terminal shelf (C4) removes its refs
+pub(crate) fn vault_delete(core: &Core, tag: &str, expect: u64) -> Result<(), SvcError> {
+    if !valid_tag(tag) {
+        return Err(SvcError::bad_param("tag"));
+    }
+    let path = format!("/sync/v1/vault/{tag}");
+    let body = json!({"expect": expect});
+    let res = call(core, "DELETE", &path, None, Some(body), None);
+    let gone = res.status == 404 && res.relay_code() == "E_NOREF";
+    if (200..300).contains(&res.status) || gone {
+        return Ok(());
+    }
+    if res.status == 409 && res.relay_code() == "E_STALE" {
+        let data = json!({"ver": ver_of(&res).unwrap_or(0)});
+        let message = "the copy on your server changed meanwhile";
+        return Err(SvcError::new("E_STALE", message).with_data(data));
+    }
+    Err(vault_error(core, &res))
+}
+
+/// `PUT /sync/v1/pins/<id>`: the sorted, unique object ids one per line (no newline at the end);
+/// the pin set id is the sha256 hex of that text. `E_MISSING {missing}` when one is absent.
+#[cfg_attr(not(test), allow(dead_code))] // for refs that keep many objects (C2)
+pub(crate) fn put_pins(core: &Core, ids: &[String]) -> Result<String, SvcError> {
+    let mut sorted: Vec<&str> = ids.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let ok = !sorted.is_empty() && sorted.len() <= PIN_IDS_MAX;
+    if !ok || !sorted.iter().all(|id| valid_obj_id(id)) {
+        return Err(SvcError::bad_param("ids"));
+    }
+    let text = sorted.join("\n");
+    let id = hex(&sha256(text.as_bytes()));
+    let path = format!("/sync/v1/pins/{id}");
+    let res = call(core, "PUT", &path, None, None, Some(text.as_bytes()));
+    if (200..300).contains(&res.status) {
+        return Ok(id);
+    }
+    Err(vault_error(core, &res))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,5 +999,83 @@ mod tests {
         assert_eq!(odd.epoch, "");
         assert_eq!(odd.limits, Limits::defaults());
         assert!(!odd.push);
+    }
+
+    /// A fake relay 1.3 vault: ref `a…a` at ver 4, nothing else.
+    fn vault_relay(req: &Value) -> Option<Value> {
+        let tag = "a".repeat(32);
+        let path = req["path"].as_str().unwrap();
+        let mine = format!("/sync/v1/vault/{tag}");
+        let ok = |json: Value| Some(json!({"status": 200, "json": json}));
+        match (req["method"].as_str().unwrap(), path) {
+            ("GET", "/sync/v1/vault") => {
+                ok(json!({"epoch": "e", "gen": 3, "refs": [], "machines": []}))
+            }
+            ("GET", p) if p == mine => {
+                let body = URL_SAFE_NO_PAD.encode(b"sealed");
+                let pins = ["f".repeat(64)];
+                ok(json!({"tag": tag, "ver": 4, "prev": 3, "at": 9, "dev": "s_x", "body": body,
+                          "objs": [], "pins": pins}))
+            }
+            ("GET", p) if p.starts_with("/sync/v1/vault/") => {
+                Some(json!({"status": 404, "json": {"ok": false, "code": "E_NOREF"}}))
+            }
+            ("PUT", p) if p == mine => match req["json"]["expect"].as_u64() {
+                Some(4) => ok(json!({"ok": true, "ver": 5})),
+                _ => Some(json!({"status": 409, "json": {"code": "E_STALE", "ver": 4}})),
+            },
+            ("DELETE", p) if p == mine => ok(json!({"ok": true})),
+            ("PUT", p) if p.starts_with("/sync/v1/pins/") => ok(json!({"ok": true})),
+            _ => Some(json!({"status": 0, "e": "not allowed"})),
+        }
+    }
+
+    #[test]
+    fn vault_calls() {
+        let (core, base) = test_core("syncnet-vault");
+        let engine = fake_engine(&core, 9, vault_relay);
+        let tag = "a".repeat(32);
+        assert_eq!(vault_list(&core).unwrap()["gen"], 3);
+        let got = vault_get(&core, &tag).unwrap().unwrap();
+        assert_eq!((got.tag.as_str(), got.ver, got.at), (tag.as_str(), 4, 9));
+        assert_eq!(got.body, b"sealed");
+        assert_eq!(got.dev, "s_x");
+        assert!(got.objs.is_empty());
+        assert_eq!(got.pins, vec!["f".repeat(64)]);
+        assert_eq!(vault_get(&core, &"b".repeat(32)).unwrap(), None);
+        assert_eq!(vault_get(&core, "../x").unwrap_err().code, "E_BADPARAM");
+        let objs = vec!["c".repeat(64)];
+        let put = vault_put(&core, &tag, 4, b"next", &objs, &[]).unwrap();
+        assert_eq!(put, Ok(5));
+        let put = vault_put(&core, &tag, 1, b"next", &[], &[]).unwrap();
+        assert_eq!(put, Err(4));
+        let big = vec![0u8; VAULT_BODY_MAX + 1];
+        let e = vault_put(&core, &tag, 4, &big, &[], &[]).unwrap_err();
+        assert_eq!(e.code, "E_TOOBIG");
+        vault_delete(&core, &tag, 5).unwrap();
+        // A relay without the vault: E_RELAY_OLD.
+        let e = vault_delete(&core, &"c".repeat(32), 1).unwrap_err();
+        assert_eq!(e.code, "E_RELAY_OLD");
+        let old = vault_error(&core, &res(404, json!({"code": "E_NOTFOUND"})));
+        assert_eq!(old.code, "E_RELAY_OLD");
+        let down = vault_error(&core, &NetRes::fail("timeout"));
+        assert_eq!(down.code, "E_SYNC_OFFLINE");
+        // Pin sets: sorted, unique, one id per line.
+        let ids = vec!["d".repeat(64), "c".repeat(64), "d".repeat(64)];
+        let text = format!("{}\n{}", "c".repeat(64), "d".repeat(64));
+        let id = put_pins(&core, &ids).unwrap();
+        assert_eq!(id, hex(&sha256(text.as_bytes())));
+        assert_eq!(put_pins(&core, &[]).unwrap_err().code, "E_BADPARAM");
+        detach(&core, 9);
+        let seen = engine.join().unwrap();
+        let first_put = |r: &&Value| r["method"] == "PUT" && r["json"]["expect"] == 4;
+        let put = seen.iter().find(first_put).unwrap();
+        assert_eq!(put["json"]["body"], URL_SAFE_NO_PAD.encode(b"next"));
+        assert_eq!(put["json"]["objs"], json!(objs));
+        let pins = seen.last().unwrap();
+        assert_eq!(pins["path"], format!("/sync/v1/pins/{id}"));
+        let sent = STANDARD.decode(pins["b64"].as_str().unwrap()).unwrap();
+        assert_eq!(sent, text.as_bytes());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

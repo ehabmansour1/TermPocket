@@ -3,10 +3,14 @@
 //! file can be taken without a choice. Never writes over a local change, a conflict or an unsaved
 //! editor: those pause the link and say why.
 //!
-//! The links live in `<data>/sync/links.json`; the thread `sync-auto` works on them every 15 s,
-//! and sooner after file activity in a linked folder (3 s of quiet, at most 20 s of postponement),
-//! a finished fetch, `sync.hold`, `sync.link` and `sync.auto`. The lock `Core::auto` is a leaf: it
+//! The links live in `<data>/sync/links.json`; the thread `sync-auto` works on them every 15 s
+//! (every 5 minutes once a link was idle for 10 minutes; the links' looks are staggered), and
+//! sooner after file activity in a linked folder (3 s of quiet, at most 20 s of postponement), a
+//! finished fetch, `sync.hold`, `sync.link` and `sync.auto`. The lock `Core::auto` is a leaf: it
 //! is never held while running git, using the network or emitting.
+//!
+//! The unsaved editor buffers of a linked folder go along (`buffers` records): the peer restores
+//! them as another computer's buffers, never into a file and never over its own editors'.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,6 +20,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::buffer::{self, ForeignBuffer};
 use crate::error::{SvcError, SvcResult};
 use crate::fs::set_field;
 use crate::git;
@@ -23,23 +28,30 @@ use crate::gitparse::Entry;
 use crate::params::{opt_bool, opt_str, req_str};
 use crate::svccore::{Caller, Core, Workspace};
 use crate::syncget::{self, ApplyReq};
-use crate::syncgit::{self, RepoRef};
+use crate::syncgit::{self, HashMode, RepoRef};
 use crate::synckey::SyncKey;
 use crate::syncstore::{self, StreamState, UploadMark};
-use crate::syncup::{self, Cand, Op, UploadCtx, UploadReq};
+use crate::syncup::{self, BufferUp, Cand, Op, UploadCtx, UploadReq};
 use crate::util::{atomic_write, display, hex, load_json, lock, now_ms, path_starts_with, sha256};
 use crate::workspace::valid_ws;
 
 const LINKS_FILE: &str = "links.json";
 /// Links per computer.
-const MAX_LINKS: usize = 32;
+const MAX_LINKS: usize = 128;
 /// Paths per `sync.hold`.
 const MAX_HOLD_PATHS: usize = 1000;
 const MAX_PATH_LEN: usize = 4096;
 /// A peer's display name, in characters.
 const NAME_MAX: usize = 64;
-/// Every link is looked at this often.
+/// Every link is looked at this often …
 const TICK: Duration = Duration::from_secs(15);
+/// … and this often once nothing happened on it for `IDLE_AFTER` (activity and fetches still
+/// bring a look at once).
+const IDLE_TICK: Duration = Duration::from_secs(300);
+const IDLE_AFTER: Duration = Duration::from_secs(600);
+/// Unsaved buffers uploaded per link: each at most 1 MiB, 8 MiB together (newest first).
+const BUFFER_UP_MAX: u64 = 1024 * 1024;
+const BUFFERS_UP_TOTAL: u64 = 8 * 1024 * 1024;
 /// The worker checks for due work this often.
 const SLICE: Duration = Duration::from_secs(1);
 /// Changes are uploaded once the folder has been quiet (and the changes stable) this long …
@@ -59,7 +71,8 @@ const GONE: &str = "the folder is gone";
 const OTHER_REPO: &str = "the folder holds another repository now";
 const NO_TAGS: &str = "Upload needs a first commit or a remote";
 const NOT_LINKED: &str = "this folder is not linked to another computer";
-const TOO_MANY: &str = "too many linked folders (at most 32): stop syncing one first";
+const TOO_MANY: &str = "too many linked folders (at most 128): stop syncing one first";
+const OTHER_PEER: &str = "this repository is linked to another computer";
 
 /// One linked repository of a workspace (`links.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,9 +290,45 @@ struct Runtime {
     /// The state as last announced, and a step announced as running.
     told: Option<String>,
     running: bool,
+    /// The next tick look, and when something last happened on the link (activity, an upload,
+    /// a Get that took something).
+    next_look: Option<Instant>,
+    worked: Option<Instant>,
+    /// The fingerprint of the unsaved buffers last uploaded, and the peer's buffers version
+    /// (stream id, at) last restored.
+    bufs_sent: Option<String>,
+    bufs_got: Option<(String, u64)>,
+    /// The peer HEAD a quiet fetch already ran for.
+    fetched_for: Option<String>,
 }
 
 impl Runtime {
+    /// A tick look is due: every 15 s, every 5 minutes once the link was idle for 10 minutes.
+    /// The first look comes one tick after the start plus `stagger`, so the links spread out.
+    fn tick_due(&mut self, now: Instant, stagger: Duration) -> bool {
+        let Some(next) = self.next_look else {
+            self.next_look = Some(now + TICK + stagger);
+            return false;
+        };
+        if now < next {
+            return false;
+        }
+        let since = self.worked.map(|w| now.saturating_duration_since(w));
+        let active = since.is_some_and(|d| d < IDLE_AFTER);
+        let every = if active { TICK } else { IDLE_TICK };
+        self.next_look = Some(now + every);
+        true
+    }
+
+    /// Something happened on the link: it is looked at every 15 s again.
+    fn touched(&mut self, now: Instant) {
+        self.worked = Some(now);
+        let soon = now + TICK;
+        if self.next_look.is_none_or(|n| n > soon) {
+            self.next_look = Some(soon);
+        }
+    }
+
     fn due(&self, now: Instant, tick: bool) -> Due {
         if self.backoff.is_some_and(|b| now < b) {
             return Due::default();
@@ -617,10 +666,31 @@ pub(crate) fn link(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
         return unlink(core, p);
     }
     let w = core.workspace(p)?;
-    git::require_git()?;
     let root = opt_str(p, "root")?.filter(|r| !r.is_empty());
     let peer = read_peer(p)?;
-    let loc = syncgit::pick_repo(&w, root)?;
+    let made = make_link(core, &w, root, peer, false)?;
+    Ok(made.value)
+}
+
+/// What [`make_link`] did.
+struct Made {
+    value: Value,
+    key: String,
+    /// False when the repository was linked to that computer already.
+    new: bool,
+}
+
+/// Links the repository at `root` of folder `w` (its first one without `root`) with the peer.
+/// `keep_other`: a link of that repository to another computer stays (`E_EXISTS`).
+fn make_link(
+    core: &Arc<Core>,
+    w: &Workspace,
+    root: Option<&str>,
+    peer: Peer,
+    keep_other: bool,
+) -> Result<Made, SvcError> {
+    git::require_git()?;
+    let loc = syncgit::pick_repo(w, root)?;
     let key = syncstore::key(core)?;
     let found = syncgit::scan(&loc.top, &loc.sub)?;
     let repo = syncgit::repo_from(&w.machine_id, &loc, &found.info, Some(&*key))?;
@@ -643,20 +713,78 @@ pub(crate) fn link(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
         last_stream: None,
     };
     let rec_key = rec.key();
-    let value = {
+    let (value, new) = {
         let mut st = state(core);
         let s = &mut *st;
+        let old = s.links.iter().find(|l| l.key() == rec_key);
+        let old_peer = old.map(|l| l.peer_machine.clone());
+        if keep_other && old_peer.as_ref().is_some_and(|m| *m != rec.peer_machine) {
+            return Err(SvcError::new("E_EXISTS", OTHER_PEER));
+        }
+        let new = old_peer.as_ref() != Some(&rec.peer_machine);
         let i = upsert(&mut s.links, rec)?;
         save(core, &s.links);
-        let rt = s.runtime.entry(rec_key).or_default();
+        let rt = s.runtime.entry(rec_key.clone()).or_default();
         rt.get_due = true;
+        rt.touched(Instant::now());
         s.wake = true;
         let saved = s.links.get(i);
-        saved.map(|l| link_value(l, Some(&*rt)))
+        (saved.map(|l| link_value(l, Some(&*rt))), new)
     };
     core.auto_wake.notify_all();
     core.log(&format!("sync-auto: linked {}", display(&repo.top)));
-    Ok(value.unwrap_or(Value::Null))
+    Ok(Made {
+        value: value.unwrap_or(Value::Null),
+        key: rec_key,
+        new,
+    })
+}
+
+/// The mirror's link (`sync.mirror`): the repository at `root` of folder `w` with the computer
+/// `peer` = (machineId, name), whose copy is in its folder `peer_ws`. A link of that repository
+/// to another computer stays (`E_EXISTS`). Returns the link's key, and whether it is new (false:
+/// it was linked to that computer already).
+pub(crate) fn link_for_mirror(
+    core: &Arc<Core>,
+    w: &Workspace,
+    root: &str,
+    peer: (&str, &str),
+    peer_ws: Option<&str>,
+) -> Result<(String, bool), SvcError> {
+    let peer = Peer {
+        machine: peer.0.to_string(),
+        name: crate::syncfmt::clean_text(peer.1.trim(), NAME_MAX),
+        ws: peer_ws.filter(|ws| valid_ws(ws)).map(str::to_string),
+    };
+    let made = make_link(core, w, Some(root), peer, true)?;
+    Ok((made.key, made.new))
+}
+
+/// Removes the links with these keys (the mirror of a computer was turned off).
+pub(crate) fn unlink_keys(core: &Core, keys: &[String]) {
+    drop_links(core, |l| keys.contains(&l.key()));
+}
+
+/// Removes the links `gone` picks and announces them.
+fn drop_links(core: &Core, gone: impl FnMut(&LinkRec) -> bool) {
+    let removed: Vec<LinkRec> = {
+        let mut st = state(core);
+        let s = &mut *st;
+        let (out, keep): (Vec<LinkRec>, Vec<LinkRec>) = s.links.drain(..).partition(gone);
+        s.links = keep;
+        for l in &out {
+            s.runtime.remove(&l.key());
+        }
+        if !out.is_empty() {
+            save(core, &s.links);
+        }
+        out
+    };
+    for l in &removed {
+        let v = json!({"ws": l.ws, "root": l.top, "state": "off", "at": now_ms()});
+        core.emit_ws(&l.ws, "sync.auto", v);
+        core.log(&format!("sync-auto: stopped syncing {}", l.top));
+    }
 }
 
 /// `sync.link {on:false}`: the link of `root`'s repository is removed, or every link of the
@@ -682,24 +810,7 @@ fn unlink(core: &Arc<Core>, p: &Value) -> SvcResult {
             (None, None) => true,
         }
     };
-    let removed: Vec<LinkRec> = {
-        let mut st = state(core);
-        let s = &mut *st;
-        let (out, keep): (Vec<LinkRec>, Vec<LinkRec>) = s.links.drain(..).partition(gone);
-        s.links = keep;
-        for l in &out {
-            s.runtime.remove(&l.key());
-        }
-        if !out.is_empty() {
-            save(core, &s.links);
-        }
-        out
-    };
-    for l in &removed {
-        let v = json!({"ws": l.ws, "root": l.top, "state": "off", "at": now_ms()});
-        core.emit_ws(&l.ws, "sync.auto", v);
-        core.log(&format!("sync-auto: stopped syncing {}", l.top));
-    }
+    drop_links(core, gone);
     Ok(Value::Null)
 }
 
@@ -876,6 +987,7 @@ pub(crate) fn on_activity(core: &Core, w: &Workspace) {
         if rt.burst.is_none() {
             rt.burst = Some(now);
         }
+        rt.touched(now);
     }
 }
 
@@ -937,8 +1049,7 @@ pub(crate) fn start(core: &Arc<Core>) {
 // ---- the worker ------------------------------------------------------------------------------
 
 fn worker(weak: &Weak<Core>) {
-    // The first look comes one tick after the start (no keychain prompt at start).
-    let mut last_tick = Instant::now();
+    // The first looks come one tick after the start (no keychain prompt at start).
     loop {
         let Some(core) = weak.upgrade() else {
             return;
@@ -950,12 +1061,18 @@ fn worker(weak: &Weak<Core>) {
         if core.is_stopping() {
             return;
         }
-        let tick = last_tick.elapsed() >= TICK;
-        if tick {
-            last_tick = Instant::now();
-        }
-        pass(&core, tick);
+        pass(&core);
     }
+}
+
+/// Where in the tick a link's looks fall (from its key: stable, spread over 15 s).
+fn stagger(key: &str) -> Duration {
+    let digest = sha256(key.as_bytes());
+    let mut n: u64 = 0;
+    for b in digest.iter().take(8) {
+        n = (n << 8) | u64::from(*b);
+    }
+    Duration::from_millis(n % (TICK.as_secs() * 1000))
 }
 
 /// Sleeps up to a second, or until woken.
@@ -969,14 +1086,17 @@ fn wait_slice(core: &Core) {
 }
 
 /// One look at every link whose steps are due.
-fn pass(core: &Arc<Core>, tick: bool) {
+fn pass(core: &Arc<Core>) {
     let now = Instant::now();
     let todo: Vec<(LinkRec, Due)> = {
         let mut st = state(core);
         let s = &mut *st;
         let mut out = Vec::new();
         for l in &s.links {
-            let rt = s.runtime.entry(l.key()).or_default();
+            let key = l.key();
+            let spread = stagger(&key);
+            let rt = s.runtime.entry(key).or_default();
+            let tick = rt.tick_due(now, spread);
             let due = rt.due(now, tick);
             if due.get {
                 rt.get_due = false;
@@ -1052,6 +1172,9 @@ fn run_link(core: &Arc<Core>, rec: &LinkRec, due: Due, force: bool) -> bool {
             let mut up = Ok(None);
             if due.up {
                 up = upload_step(core, rec, &o, force);
+                if !matches!(up, Err(Stop::Pause(_))) {
+                    buffers_up(core, rec, &o);
+                }
             }
             let mut get = Ok(GetDone::NotRun);
             if due.get {
@@ -1211,6 +1334,228 @@ fn upload_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> UpRe
     syncstore::emit_changed(core, &rec.ws, "upload");
     core.log(&format!("sync-auto: uploaded {n} files of {}", rec.top));
     Ok(Some(n))
+}
+
+// ---- unsaved buffers -------------------------------------------------------------------------
+
+/// `path` relative to `top`, '/'-joined (`None` when it is not inside).
+fn rel_in(top: &Path, path: &str) -> Option<String> {
+    let path = Path::new(path);
+    if !path_starts_with(path, top) {
+        return None;
+    }
+    let skip = top.components().count();
+    let parts: Vec<String> = path
+        .components()
+        .skip(skip)
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// This computer's unsaved buffers in the repository that may go, newest first: (rel, path as
+/// stored, savedAt). No secrets; at most 1 MiB each and 8 MiB together.
+fn own_buffers(core: &Core, o: &Opened) -> Vec<(String, String, u64)> {
+    let mut out = Vec::new();
+    let mut total: u64 = 0;
+    for (path, at, size) in buffer::own_list(core, &o.w) {
+        let Some(rel) = rel_in(&o.repo.top, &path) else {
+            continue;
+        };
+        let big = size > BUFFER_UP_MAX || total + size > BUFFERS_UP_TOTAL;
+        let odd = syncup::bad_name(&rel) || syncup::is_secret(&rel);
+        if big || odd || !crate::syncfmt::valid_path(&rel) {
+            continue;
+        }
+        total += size;
+        out.push((rel, path, at));
+    }
+    out
+}
+
+/// Uploads the folder's unsaved buffers when they changed since the last upload (one `buffers`
+/// record; an empty one once they are all gone). A failure is tried again on the next look.
+fn buffers_up(core: &Arc<Core>, rec: &LinkRec, o: &Opened) {
+    if crate::syncnet::net_state(core).state != "ok" {
+        return;
+    }
+    let mine = own_buffers(core, o);
+    let row = |(rel, _, at): &(String, String, u64)| format!("{rel}\0{at}");
+    let rows: Vec<String> = mine.iter().map(row).collect();
+    let fp = hex(&sha256(rows.join("\n").as_bytes()));
+    let key = rec.key();
+    {
+        let mut st = lock(&core.auto);
+        let rt = st.runtime.entry(key.clone()).or_default();
+        // Nothing uploaded since the start and nothing unsaved: there is nothing to clear.
+        let fresh = rt.bufs_sent.is_none() && mine.is_empty();
+        if fresh || rt.bufs_sent.as_deref() == Some(fp.as_str()) {
+            rt.bufs_sent = Some(fp);
+            return;
+        }
+    }
+    let list = buffer_uploads(core, o, &mine);
+    let limits = match crate::sync::require_server(core) {
+        Ok(limits) => limits,
+        Err(e) => {
+            core.log(&format!("sync-auto: unsaved buffers not uploaded: {}", e.message));
+            return;
+        }
+    };
+    match syncup::upload_buffers(core, &o.key, &o.repo, &limits, list) {
+        Ok(_) => {
+            let mut st = lock(&core.auto);
+            st.runtime.entry(key).or_default().bufs_sent = Some(fp);
+        }
+        Err(e) => core.log(&format!("sync-auto: unsaved buffers not uploaded: {}", e.message)),
+    }
+}
+
+/// The upload entries of the unsaved buffers: the content, its oid, and the version it was
+/// edited from while the working file is still that one.
+fn buffer_uploads(core: &Core, o: &Opened, mine: &[(String, String, u64)]) -> Vec<BufferUp> {
+    let repo = &o.repo;
+    let mut out = Vec::new();
+    for (rel, path, _) in mine {
+        let Some((content, base_hash, origin)) = buffer::read_one(core, &o.w, path) else {
+            continue;
+        };
+        let bytes = content.into_bytes();
+        let Ok(oid) = syncgit::hash_bytes(&repo.top, &bytes, HashMode::Exact) else {
+            continue;
+        };
+        let base = edited_from(repo, rel, base_hash.as_deref());
+        out.push(BufferUp {
+            rel: rel.clone(),
+            bytes,
+            oid,
+            base,
+            origin,
+        });
+    }
+    out
+}
+
+/// The version an unsaved buffer was edited from: the working file's oid and size, when the
+/// file is still the one the editor loaded (its sha256 is the buffer's `baseHash`).
+fn edited_from(repo: &RepoRef, rel: &str, base_hash: Option<&str>) -> Option<(String, u64)> {
+    let want = base_hash?;
+    let disk = std::fs::read(repo.abs(rel)).ok()?;
+    if hex(&sha256(&disk)) != want {
+        return None;
+    }
+    let rels = [rel.to_string()];
+    let oids = syncgit::local_oids(repo, &rels).ok()?;
+    let oid = oids.get(rel).cloned().flatten()?;
+    Some((oid, disk.len() as u64))
+}
+
+/// The peer's unsaved buffers (its newest `buffers` record) as another computer's buffers here,
+/// once per version: never into a file and never over a buffer of this computer's editors. The
+/// ones the peer no longer has go.
+fn restore_buffers(core: &Core, rec: &LinkRec, o: &Opened, theirs: &[StreamState]) {
+    let with_buffers = theirs.iter().filter(|s| s.buffers.is_some());
+    let Some(stream) = with_buffers.max_by_key(|s| s.buffers.as_ref().map(|b| b.at)) else {
+        return;
+    };
+    let Some(bufs) = &stream.buffers else {
+        return;
+    };
+    let version = (stream.id.clone(), bufs.at);
+    let key = rec.key();
+    let got = {
+        let st = lock(&core.auto);
+        st.runtime.get(&key).and_then(|r| r.bufs_got.clone())
+    };
+    if got.as_ref() == Some(&version) {
+        return;
+    }
+    let repo = &o.repo;
+    let machine = rec.peer_machine.as_str();
+    let device = if rec.peer_name.is_empty() {
+        stream.name.as_str()
+    } else {
+        rec.peer_name.as_str()
+    };
+    let mut done = true;
+    for f in bufs.files.values() {
+        let text = match peer_text(core, o, f) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(e) => {
+                let why = e.message;
+                core.log(&format!("sync-auto: a buffer from {device} was not restored: {why}"));
+                done = false;
+                continue;
+            }
+        };
+        let path = display(&repo.abs(&f.path));
+        let b = ForeignBuffer {
+            path: &path,
+            base_hash: base_here(repo, f),
+            content: &text,
+            origin: bufs.origins.get(&f.path).map_or("", String::as_str),
+            device,
+            machine,
+        };
+        if let Err(e) = buffer::put_foreign(core, &o.w, &b) {
+            let why = e.message;
+            core.log(&format!("sync-auto: a buffer from {device} was not restored: {why}"));
+        }
+    }
+    for path in buffer::foreign_paths(core, &o.w, machine) {
+        let gone = rel_in(&repo.top, &path).is_some_and(|rel| !bufs.files.contains_key(&rel));
+        if gone {
+            buffer::drop_foreign(core, &o.w, machine, &path);
+        }
+    }
+    if done {
+        lock(&core.auto).runtime.entry(key).or_default().bufs_got = Some(version);
+    }
+}
+
+/// The text of one of the peer's unsaved buffers with the line ends of the file here (`None`:
+/// not text, or its objects are gone).
+fn peer_text(
+    core: &Core,
+    o: &Opened,
+    f: &crate::syncfmt::FileEntry,
+) -> Result<Option<String>, SvcError> {
+    let (Some(oid), Some(objs)) = (&f.oid, &f.objs) else {
+        return Ok(None);
+    };
+    let (size, chunk) = (f.size.unwrap_or(0), f.chunk.unwrap_or(1));
+    let Some(bytes) = syncget::download(core, &o.key, oid, size, chunk, objs)? else {
+        return Ok(None);
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    let here = std::fs::read(o.repo.abs(&f.path)).ok();
+    let crlf = here.map(|b| b.windows(2).any(|w| w == b"\r\n"));
+    Ok(Some(with_line_ends(&text, crlf)))
+}
+
+/// `text` with CRLF (`Some(true)`) or LF (`Some(false)`) line ends; `None` keeps them.
+fn with_line_ends(text: &str, crlf: Option<bool>) -> String {
+    match crlf {
+        None => text.to_string(),
+        Some(false) => text.replace("\r\n", "\n"),
+        Some(true) => text.replace("\r\n", "\n").replace('\n', "\r\n"),
+    }
+}
+
+/// The hash of the file here when it is the version the peer's buffer was edited from.
+fn base_here(repo: &RepoRef, f: &crate::syncfmt::FileEntry) -> Option<String> {
+    let base = f.base.as_ref()?;
+    let rels = [f.path.clone()];
+    let oids = syncgit::local_oids(repo, &rels).ok()?;
+    let here = oids.get(&f.path).cloned().flatten()?;
+    if here != base.oid {
+        return None;
+    }
+    let disk = std::fs::read(repo.abs(&f.path)).ok()?;
+    Some(hex(&sha256(&disk)))
 }
 
 // ---- the Get step ----------------------------------------------------------------------------
@@ -1390,11 +1735,24 @@ struct Plan {
 
 /// Takes the peer's newest upload when nothing is in the way.
 fn get_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> Result<GetDone, Stop> {
+    get_from(core, rec, o, force, true)
+}
+
+/// [`get_step`]; `may_fetch`: when the upload is based on commits this computer lacks, a quiet
+/// fetch (and fast-forward) runs first and the stream is looked at again.
+fn get_from(
+    core: &Arc<Core>,
+    rec: &LinkRec,
+    o: &Opened,
+    force: bool,
+    may_fetch: bool,
+) -> Result<GetDone, Stop> {
     let repo = &o.repo;
     let streams = syncstore::streams_for(core, &repo.tags, &repo.hash);
     let peer = rec.peer_machine.as_str();
-    let theirs = streams.into_iter().filter(|s| s.machine == peer);
-    let Some(stream) = theirs.max_by_key(|s| s.at) else {
+    let theirs: Vec<StreamState> = streams.into_iter().filter(|s| s.machine == peer).collect();
+    restore_buffers(core, rec, o, &theirs);
+    let Some(stream) = theirs.into_iter().max_by_key(|s| s.at) else {
         return Ok(GetDone::NotRun);
     };
     let version = (stream.id.clone(), stream.at);
@@ -1413,6 +1771,11 @@ fn get_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> Result<
         return Ok(GetDone::NotRun);
     };
     let mut files = stream_files(value);
+    let fetch = may_fetch && needs_fetch(repo, &stream, value, &files.branch);
+    if fetch && quiet_fetch(core, rec, o, &stream) {
+        let again = open_link(core, rec)?;
+        return get_from(core, rec, &again, true, false);
+    }
     absolute_origs(&mut files, repo);
     let marks = syncstore::uploads_for(core, &repo.wt);
     let (holds, in_repo) = {
@@ -1453,6 +1816,61 @@ fn get_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> Result<
             take(core, rec, o, plan)
         }
     }
+}
+
+/// The peer's upload is based on commits this computer does not have (same branch): its HEAD
+/// was pushed and is not here, or a file's original version or the commits' base is missing.
+fn needs_fetch(repo: &RepoRef, stream: &StreamState, value: &Value, branch: &str) -> bool {
+    if repo.branch.as_deref() != Some(branch) {
+        return false;
+    }
+    let commits = value.get("commits").and_then(|c| c.get("state"));
+    let base_commits = commits.and_then(Value::as_str) == Some("needs-base");
+    let no_base = |f: &Value| f.get("reason").and_then(Value::as_str) == Some(syncget::NO_BASE);
+    let list = value.get("files").and_then(Value::as_array);
+    let base_files = list.is_some_and(|l| l.iter().any(no_base));
+    let head = stream.head.as_deref().filter(|_| stream.pushed);
+    let missing = head.is_some_and(|h| {
+        let spec = format!("{h}^{{commit}}");
+        let found = syncgit::rev_parse(&repo.top, &spec).ok().flatten();
+        found.is_none()
+    });
+    base_commits || base_files || missing
+}
+
+/// A quiet `git fetch` and a fast-forward of the branch (only the fetch while an editor of the
+/// repository has unsaved changes), once per version of the peer's stream. True when it ran.
+fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState) -> bool {
+    let version = format!("{}\n{}", stream.id, stream.at);
+    let repo = &o.repo;
+    let held = {
+        let mut st = lock(&core.auto);
+        let s = &mut *st;
+        let rt = s.runtime.entry(rec.key()).or_default();
+        if rt.fetched_for.as_deref() == Some(version.as_str()) {
+            return false;
+        }
+        rt.fetched_for = Some(version);
+        !held_in(&s.holds, &repo.top).is_empty()
+    };
+    let Ok(guard) = crate::sync::lock_repo(&repo.repo_key, "get", &repo.top) else {
+        return false;
+    };
+    let auth = |url: &str| crate::github::token_auth(core, url);
+    let p = json!({"root": display(&repo.top)});
+    let pulled = !held && crate::gitnet::pull_in(&o.w, &p, &auth).is_ok();
+    let fetched = pulled || crate::gitnet::fetch_in(&o.w, &p, &auth).is_ok();
+    drop(guard);
+    if fetched {
+        git::on_activity_now(core, &o.w);
+        let how = if pulled {
+            "fetched and fast-forwarded"
+        } else {
+            "fetched"
+        };
+        core.log(&format!("sync-auto: {how} {} for {}", rec.top, rec.peer_name));
+    }
+    fetched
 }
 
 /// `sync.apply` of the chosen files (and commits), then the echo and the version are noted.
@@ -1615,6 +2033,9 @@ fn finish(core: &Core, rec: &LinkRec, up: &UpResult, get: &GetResult) {
         } else if worked {
             rt.strikes = 0;
             rt.backoff = None;
+        }
+        if worked {
+            rt.touched(now);
         }
         let after = rt.signature();
         if let Some(n) = up_files {
@@ -2007,5 +2428,78 @@ mod tests {
         assert_eq!(Stop::of(&SvcError::new("E_BUSY", "busy")), Stop::Busy);
         assert!(State::Conflict.get_pause());
         assert!(State::NoServer.net_pause());
+    }
+
+    #[test]
+    fn idle_links_slow_down_and_spread() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut rt = Runtime::default();
+        let spread = Duration::from_secs(2);
+        // The first look: one tick and the link's share after the start.
+        assert!(!rt.tick_due(t0, spread));
+        assert!(!rt.tick_due(at(16), spread));
+        assert!(rt.tick_due(at(17), spread));
+        // Nothing happened: the next look is 5 minutes later.
+        assert!(!rt.tick_due(at(300), spread));
+        assert!(rt.tick_due(at(317), spread));
+        // Something happened: every 15 s again, until it was quiet for 10 minutes.
+        rt.touched(at(400));
+        assert!(!rt.tick_due(at(414), spread));
+        assert!(rt.tick_due(at(415), spread));
+        assert!(rt.tick_due(at(430), spread));
+        assert!(rt.tick_due(at(1001), spread));
+        assert!(!rt.tick_due(at(1100), spread));
+        assert!(rt.tick_due(at(1301), spread));
+        // Each link has its own share of the tick, the same every time.
+        let a = stagger("0123456789abcdef\n1");
+        assert_eq!(a, stagger("0123456789abcdef\n1"));
+        assert!(a < TICK);
+        let share = |i: u32| stagger(&format!("k{i}")).as_millis();
+        let shares: BTreeSet<u128> = (0..8).map(share).collect();
+        assert!(shares.len() > 1);
+    }
+
+    #[test]
+    fn buffer_paths_and_line_ends() {
+        let top = std::env::temp_dir().join("tp-r");
+        let rel = rel_in(&top, &display(&top.join("src").join("a.txt")));
+        assert_eq!(rel.as_deref(), Some("src/a.txt"));
+        assert_eq!(rel_in(&top, &display(&top)), None);
+        let outside = std::env::temp_dir().join("tp-other").join("a.txt");
+        assert_eq!(rel_in(&top, &display(&outside)), None);
+        assert_eq!(with_line_ends("a\r\nb\n", Some(true)), "a\r\nb\r\n");
+        assert_eq!(with_line_ends("a\r\nb\n", Some(false)), "a\nb\n");
+        assert_eq!(with_line_ends("a\r\nb\n", None), "a\r\nb\n");
+    }
+
+    #[test]
+    fn missing_commits_bring_a_quiet_fetch() {
+        let Some(dir) = test_repo("auto-needs-fetch", &["a.txt"]) else {
+            return;
+        };
+        let repo = crate::syncgit::test_ref(&dir);
+        let main = repo.branch.clone().unwrap_or_default();
+        let mut theirs = StreamState {
+            branch: main.clone(),
+            head: repo.head.clone(),
+            pushed: true,
+            ..StreamState::default()
+        };
+        let plain = json!({"files": [{"reason": null}], "commits": {"state": "fast-forward"}});
+        // The peer's pushed HEAD is here: nothing to fetch.
+        assert!(!needs_fetch(&repo, &theirs, &plain, &main));
+        // A pushed HEAD that is not here, on this branch.
+        theirs.head = Some("b".repeat(40));
+        assert!(needs_fetch(&repo, &theirs, &plain, &main));
+        assert!(!needs_fetch(&repo, &theirs, &plain, "other"));
+        theirs.pushed = false;
+        assert!(!needs_fetch(&repo, &theirs, &plain, &main));
+        // Get needs the original version of a file, or the commits' base.
+        let base = json!({"commits": {"state": "needs-base"}});
+        assert!(needs_fetch(&repo, &theirs, &base, &main));
+        let no_base = json!({"files": [{"reason": syncget::NO_BASE}]});
+        assert!(needs_fetch(&repo, &theirs, &no_base, &main));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

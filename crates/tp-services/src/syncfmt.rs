@@ -32,6 +32,14 @@ const REC_HEADER: usize = 32;
 const GCM_TAG: usize = 16;
 const OBJ_INFO: &[u8] = b"termpocket-sync v1 obj";
 const REC_INFO: &[u8] = b"termpocket-sync v1 rec";
+const VAULT_MAGIC: &[u8; 4] = b"TPV1";
+const VAULT_HEADER: usize = 32;
+const VAULT_INFO: &[u8] = b"termpocket-sync v1 vault";
+const VAULT_AAD: &str = "tp-vault-v1\n";
+/// A sealed vault ref body (relay 1.3 limit, decoded).
+pub(crate) const VAULT_BODY_MAX: usize = 65_536;
+/// Unsaved buffers per `buffers` record.
+const BUFFERS_MAX: usize = 64;
 /// Characters of a record `body` (relay limit).
 const BODY_MAX: usize = 65_536;
 /// JSON of one packed record before sealing.
@@ -380,7 +388,7 @@ pub(crate) struct Commits {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Body {
     pub v: u32,
-    /// "put", "set", "retract" or "bundle".
+    /// "put", "set", "retract", "bundle" or "buffers".
     pub kind: String,
     #[serde(default)]
     pub at: u64,
@@ -396,6 +404,9 @@ pub(crate) struct Body {
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commits: Option<Commits>,
+    /// `buffers`: the editor origin of each unsaved buffer (path → origin).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origins: BTreeMap<String, String>,
 }
 
 /// A sealed record, ready for `POST /sync/v1/log` (the relay-readable header plus `body`).
@@ -541,6 +552,108 @@ fn open_record_json(key: &SyncKey, line: &RelayLine) -> Result<Vec<u8>, SvcError
     }
 }
 
+// ---- vault refs (relay 1.3) -------------------------------------------------------------------
+
+/// `header ‖ "tp-vault-v1\n" ‖ tag`: a body copied to another tag does not open.
+fn vault_aad(header: &[u8], tag: &str) -> Vec<u8> {
+    let mut aad = header.to_vec();
+    aad.extend_from_slice(VAULT_AAD.as_bytes());
+    aad.extend_from_slice(tag.as_bytes());
+    aad
+}
+
+fn sealing_failed(e: String) -> SvcError {
+    SvcError::new("E_IO", format!("sync: {e}"))
+}
+
+/// Seals the body of a vault ref: `TPV1`, codec, kid and a fresh salt (32 bytes), then
+/// AES-256-GCM of the (deflated when smaller) plaintext with a key from HKDF(K, salt).
+pub(crate) fn seal_vault(key: &SyncKey, tag: &str, plain: &[u8]) -> Result<Vec<u8>, SvcError> {
+    let salt = random_bytes::<16>().map_err(sealing_failed)?;
+    seal_vault_salted(key, tag, plain, salt).map_err(sealing_failed)
+}
+
+/// [`seal_vault`] with a given salt (the test vector).
+fn seal_vault_salted(
+    key: &SyncKey,
+    tag: &str,
+    plain: &[u8],
+    salt: [u8; 16],
+) -> Result<Vec<u8>, String> {
+    let (codec, packed) = compress(plain)?;
+    let mut out = Vec::with_capacity(VAULT_HEADER + packed.len() + GCM_TAG);
+    out.extend_from_slice(VAULT_MAGIC);
+    out.extend_from_slice(&[codec, 0, 0, 0]);
+    out.extend_from_slice(&key.kid());
+    out.extend_from_slice(&salt);
+    let aad = vault_aad(&out, tag);
+    let (k, nonce) = derive(key.k(), &salt, VAULT_INFO)?;
+    let ct = encrypt(&k, &nonce, &packed, &aad)?;
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Opens a vault ref body sealed for `tag`: E_SYNC_DAMAGED, or E_SYNC_KEY when another sync key
+/// sealed it.
+pub(crate) fn open_vault(key: &SyncKey, tag: &str, sealed: &[u8]) -> Result<Vec<u8>, SvcError> {
+    if sealed.len() < VAULT_HEADER + GCM_TAG || sealed.len() > VAULT_BODY_MAX {
+        return Err(damaged());
+    }
+    let header = sealed.get(..VAULT_HEADER).ok_or_else(damaged)?;
+    if header.get(..4) != Some(VAULT_MAGIC.as_slice()) {
+        return Err(damaged());
+    }
+    let codec = header.get(4).copied().unwrap_or(255);
+    if codec == 2 {
+        return Err(newer());
+    }
+    if codec > 1 || header.get(5..8) != Some([0u8, 0, 0].as_slice()) {
+        return Err(damaged());
+    }
+    let kid = header.get(8..16).unwrap_or_default();
+    if kid != key.kid().as_slice() {
+        return Err(other_key(kid));
+    }
+    let salt = salt_of(header).ok_or_else(damaged)?;
+    let aad = vault_aad(header, tag);
+    let (k, nonce) = derive(key.k(), &salt, VAULT_INFO).map_err(|_| damaged())?;
+    let ct = sealed.get(VAULT_HEADER..).unwrap_or_default();
+    let plain = decrypt(&k, &nonce, ct, &aad).ok_or_else(damaged)?;
+    match codec {
+        1 => inflate(&plain, JSON_INFLATE_CAP).ok_or_else(damaged),
+        _ => Ok(plain),
+    }
+}
+
+// ---- unsaved buffers ------------------------------------------------------------------------
+
+/// The one `buffers` record of an upload: its entries (and their origins) are cut from the end
+/// until the record fits (≤ 64 buffers, ≤ 256 object ids, a body ≤ 65 536 characters).
+pub(crate) fn fit_buffers(
+    key: &SyncKey,
+    dev: &str,
+    tags: &[String],
+    mut body: Body,
+) -> Result<Body, String> {
+    body.kind = "buffers".to_string();
+    body.files.truncate(BUFFERS_MAX);
+    loop {
+        while body_objs(&body).len() > OBJS_MAX {
+            body.files.pop();
+        }
+        let kept: BTreeSet<String> = body.files.iter().map(|f| f.path.clone()).collect();
+        body.origins.retain(|p, _| kept.contains(p));
+        let sealed = seal_record(key, dev, u64::MAX, tags, &body)?;
+        if sealed.body.len() <= BODY_MAX {
+            return Ok(body);
+        }
+        if body.files.is_empty() {
+            return Err("the unsaved buffers do not fit in an upload record".to_string());
+        }
+        body.files.truncate(body.files.len() / 2);
+    }
+}
+
 /// Packs file entries into sealed records of `kind` ("put" or "set", §5.8 step 3): each record
 /// has at most 256 object ids and about 120 KiB of JSON, and a body over 65 536 characters is
 /// split in two and sealed again. `base` gives `stream`, `repo`, `at` (and `set.scope`). The
@@ -606,6 +719,7 @@ fn record_body(base: &Body, kind: &str, files: Vec<FileEntry>, set: Option<SetIn
         set,
         paths: Vec::new(),
         commits: None,
+        origins: BTreeMap::new(),
     }
 }
 
@@ -740,6 +854,11 @@ pub(crate) fn valid_machine(id: &str) -> bool {
     (8..=64).contains(&id.len()) && id.bytes().all(is_id_byte)
 }
 
+/// An editor origin (`buffer.put`'s rule): `^[A-Za-z0-9_-]{8,64}$`.
+pub(crate) fn valid_origin(origin: &str) -> bool {
+    (8..=64).contains(&origin.len()) && origin.bytes().all(is_id_byte)
+}
+
 /// A short display text from the network: no control characters, at most `max` characters.
 pub(crate) fn clean_text(text: &str, max: usize) -> String {
     text.chars().filter(|c| !c.is_control()).take(max).collect()
@@ -855,8 +974,21 @@ pub(crate) fn validate_body(body: &mut Body, header_objs: &[String]) -> Result<u
                 return Err("its commits are not valid".to_string());
             }
         }
+        "buffers" => {
+            let before = body.files.len();
+            let put = |f: &FileEntry| f.op == "put" && valid_entry(f, &hash);
+            body.files.retain(put);
+            body.files.truncate(BUFFERS_MAX);
+            dropped += before - body.files.len();
+        }
         _ => return Err("of an unknown kind".to_string()),
     }
+    let kept: BTreeSet<String> = body.files.iter().map(|f| f.path.clone()).collect();
+    if body.kind != "buffers" {
+        body.origins.clear();
+    }
+    let keep = |p: &String, o: &mut String| kept.contains(p) && valid_origin(o);
+    body.origins.retain(keep);
     if body.kind == "set" {
         let set_ok = body.set.as_ref().is_some_and(|set| {
             let scope_ok = set.scope.is_empty() || valid_path(&set.scope);
@@ -911,6 +1043,20 @@ pub(crate) struct StreamState {
     /// Computed per receiving repository by `syncstore::streams_for` (RV22).
     #[serde(rename = "otherRemote")]
     pub other_remote: bool,
+    /// The uploader's unsaved editors (its newest `buffers` record).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffers: Option<StreamBuffers>,
+}
+
+/// The unsaved buffers of a stream: top-relative path → entry (its content and base), and the
+/// editor origin of each.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct StreamBuffers {
+    /// The uploader's clock of the record.
+    pub at: u64,
+    pub files: BTreeMap<String, FileEntry>,
+    pub origins: BTreeMap<String, String>,
 }
 
 /// The parts of one `set` received so far.
@@ -958,6 +1104,9 @@ pub(crate) fn apply_record(
     if rec.body.kind == "set" {
         return buffer_set(streams, pending, rec, source, &id, now);
     }
+    if rec.body.kind == "buffers" {
+        return take_buffers(streams, rec, source, &id, now);
+    }
     let stream = streams.entry(id.clone()).or_default();
     touch(stream, &id, source, &rec, now);
     let body = rec.body;
@@ -987,6 +1136,32 @@ fn upsert(stream: &mut StreamState, f: FileEntry) {
         }
     }
     stream.files.insert(f.path.clone(), f);
+}
+
+/// A `buffers` record replaces the stream's unsaved buffers. The stream's version (`at`, dseq)
+/// stays as it was: dismissals and the auto-sync Get compare it for files and commits only.
+fn take_buffers(
+    streams: &mut BTreeMap<String, StreamState>,
+    rec: Incoming,
+    source: &str,
+    id: &str,
+    now: u64,
+) -> Option<String> {
+    let stream = streams.entry(id.to_string()).or_default();
+    if stream.id.is_empty() {
+        touch(stream, id, source, &rec, now);
+    }
+    let body = rec.body;
+    let mut files = BTreeMap::new();
+    for f in body.files {
+        files.insert(f.path.clone(), f);
+    }
+    stream.buffers = Some(StreamBuffers {
+        at: body.at,
+        files,
+        origins: body.origins,
+    });
+    Some(id.to_string())
 }
 
 /// The stream's metadata from the newest applied record.
@@ -1725,5 +1900,108 @@ mod tests {
         let later = 2 + SEEN_TTL_MS;
         assert_eq!(check_dseq(&mut x, &mut seen, DEV, 9, later), Seen::New);
         assert_eq!(seen.get(DEV).unwrap().len(), 1);
+    }
+
+    const VAULT: &str = "5450563100000000bdf301efdecf499b404142434445464748494a4b4c4d4e4f\
+                         fd3c016e090f661c9ea597b007d134f3a9316201972ecb";
+
+    #[test]
+    fn vault_vector_and_binding() {
+        let key = test_key();
+        let tag = key.vault_tag("catalog\n01JF0000000000000000000000");
+        assert_eq!(tag, "020b2cd344c0ebd4363953750b7bfcc2");
+        let sealed = seal_vault_salted(&key, &tag, b"{\"v\":1}", salt(0x40)).unwrap();
+        assert_eq!(sealed.len(), 55);
+        assert_eq!(hex(&sealed), VAULT);
+        assert_eq!(open_vault(&key, &tag, &sealed).unwrap(), b"{\"v\":1}");
+        // Another tag, a changed byte, a short body: not opened.
+        let other = key.vault_tag("shelfidx\n01JF0000000000000000000000");
+        let e = open_vault(&key, &other, &sealed).unwrap_err();
+        assert_eq!(e.code, "E_SYNC_DAMAGED");
+        for byte in [4, 20, 40, 54] {
+            let mut bad = sealed.clone();
+            bad[byte] ^= 1;
+            assert!(open_vault(&key, &tag, &bad).is_err(), "byte {byte}");
+        }
+        assert!(open_vault(&key, &tag, &sealed[..47]).is_err());
+        // Another sync key.
+        let mut kid = sealed.clone();
+        kid[8] ^= 0xff;
+        assert_eq!(open_vault(&key, &tag, &kid).unwrap_err().code, "E_SYNC_KEY");
+        let mut codec = sealed.clone();
+        codec[4] = 2;
+        let e = open_vault(&key, &tag, &codec).unwrap_err();
+        assert!(e.message.contains("newer TermPocket"));
+        // A larger body is deflated, with a fresh salt each time.
+        let big = b"{\"name\":\"repo\",\"branch\":\"main\"},".repeat(200);
+        let a = seal_vault(&key, &tag, &big).unwrap();
+        let b = seal_vault(&key, &tag, &big).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a[4], 1);
+        assert!(a.len() < big.len());
+        assert_eq!(open_vault(&key, &tag, &a).unwrap(), big);
+        assert_eq!(open_vault(&key, &tag, &b).unwrap(), big);
+    }
+
+    #[test]
+    fn buffers_records_round_trip() {
+        let key = test_key();
+        let mut body = base_body("buffers");
+        let mut entry = put_entry(&key, "src/app.js", 1234);
+        entry.base = Some(BaseRef {
+            oid: "e".repeat(40),
+            size: 1000,
+            objs: None,
+        });
+        body.files.push(entry.clone());
+        body.files.push(put_entry(&key, "../bad", 5));
+        let origin = "origin-1234".to_string();
+        for p in ["src/app.js", "gone.txt"] {
+            body.origins.insert(p.to_string(), origin.clone());
+        }
+        let tags = vec![ROOT_TAG.to_string()];
+        let fitted = fit_buffers(&key, DEV, &tags, body).unwrap();
+        assert_eq!(fitted.kind, "buffers");
+        assert_eq!(fitted.files.len(), 2);
+        assert_eq!(fitted.origins.len(), 1, "only the origins of its files");
+        let sealed = seal_record(&key, DEV, 7, &tags, &fitted).unwrap();
+        let mut opened = open_all(&key, std::slice::from_ref(&sealed)).remove(0);
+        assert_eq!(opened, fitted);
+        assert_eq!(validate_body(&mut opened, &sealed.objs).unwrap(), 1);
+        assert_eq!(opened.files, vec![entry.clone()]);
+        let mut streams: Streams = BTreeMap::new();
+        let mut pending: Pending = BTreeMap::new();
+        let rec = incoming(7, opened);
+        let id = apply_record(&mut streams, &mut pending, rec, "server", 5).unwrap();
+        let st = streams.get(&id).unwrap();
+        let buffers = st.buffers.clone().unwrap();
+        assert_eq!(buffers.files.get("src/app.js"), Some(&entry));
+        assert_eq!(buffers.origins.get("src/app.js"), Some(&origin));
+        assert!(st.files.is_empty(), "buffers are not files");
+        let at = st.at;
+        // A newer snapshot without buffers clears them; the stream's version stays.
+        let mut empty = base_body("buffers");
+        empty.at += 10;
+        validate_body(&mut empty, &[]).unwrap();
+        let again = apply_record(&mut streams, &mut pending, incoming(8, empty), "server", 6);
+        assert_eq!(again.as_deref(), Some(id.as_str()));
+        let st = streams.get(&id).unwrap();
+        assert!(st.buffers.as_ref().unwrap().files.is_empty());
+        assert_eq!(st.at, at);
+        // Too many buffers are cut to fit one record.
+        let mut many = base_body("buffers");
+        for i in 0..80 {
+            many.files.push(put_entry(&key, &format!("f{i}.txt"), 10));
+        }
+        let fitted = fit_buffers(&key, DEV, &tags, many).unwrap();
+        assert_eq!(fitted.files.len(), BUFFERS_MAX);
+        // Other kinds carry no origins.
+        let mut put = base_body("put");
+        put.origins.insert("a.txt".to_string(), origin);
+        validate_body(&mut put, &[]).unwrap();
+        assert!(put.origins.is_empty());
+        // Old inbox files (without buffers) still load.
+        let old: StreamState = serde_json::from_str("{\"id\":\"x\"}").unwrap();
+        assert!(old.buffers.is_none());
     }
 }

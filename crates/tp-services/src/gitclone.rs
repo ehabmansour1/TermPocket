@@ -1,8 +1,10 @@
 //! `git.clone` (Continue on this Mac): clones a repository into a new folder `<parent>/<name>`
 //! and opens it as a workspace. The URL is checked first (no `ext::` / `fd::` transports, no
 //! `file://` and no local paths), git runs with argv only and never prompts, and only the folder
-//! this call created is ever removed.
+//! this call created is ever removed. The mirror (`sync.mirror`) clones the same way, with the
+//! saved GitHub token, into the first free folder name.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::error::{SvcError, SvcResult};
 use crate::git::{self, run_git_env, GitOut, OnTimeout};
+use crate::github::{redact, TokenAuth};
 use crate::params::{opt_str, req_str};
 use crate::svccore::{Caller, Core};
 use crate::util::{display, path_starts_with, same_path};
@@ -64,7 +67,7 @@ fn clone_with(core: &Arc<Core>, p: &Value, opts: Opts) -> SvcResult {
     // The workspace is opened at the end: fail before anything is created.
     core.machine_id()?;
     let target = make_folder(&parent, &name)?;
-    let missing = match run_clone(&parent, &target, url, branch, opts) {
+    let missing = match run_clone(&parent, &target, url, branch, opts, None) {
         Ok(missing) => missing,
         Err(e) => {
             remove_new(core, &target);
@@ -87,6 +90,43 @@ fn clone_with(core: &Arc<Core>, p: &Value, opts: Opts) -> SvcResult {
     // Never the URL: it may hold a credential.
     core.log(&format!("cloned a repository into {}", display(&target)));
     Ok(v)
+}
+
+/// The mirror's clone (`sync.mirror`): `url` into a new folder `<parent>/<name>` (`<name> (2)`,
+/// … when that is taken; `parent` is made when it is missing), on `branch` when the remote has
+/// it, with the saved GitHub token (once more without it when it is refused). Returns the new
+/// folder; `E_GIT_AUTH` when git could not sign in.
+pub(crate) fn clone_for_mirror(
+    core: &Core,
+    parent: &Path,
+    name: &str,
+    url: &str,
+    branch: Option<&str>,
+) -> Result<PathBuf, SvcError> {
+    let opts = Opts {
+        allow_file: cfg!(test),
+    };
+    check_url(url, opts.allow_file)?;
+    let branch = branch.filter(|b| check_branch(b).is_ok());
+    git::require_git()?;
+    if let Err(e) = std::fs::create_dir_all(parent) {
+        return Err(SvcError::io("create", &display(parent), &e));
+    }
+    let parent = parent_dir(core, &display(parent))?;
+    let target = free_folder(&parent, name)?;
+    let auth = crate::github::token_auth(core, url);
+    let mut result = run_clone(&parent, &target, url, branch, opts, auth.as_ref());
+    let refused = result.as_ref().is_err_and(|e| e.code == "E_GIT_AUTH");
+    if auth.is_some() && refused {
+        let again = reset_folder(&target);
+        result = again.and_then(|()| run_clone(&parent, &target, url, branch, opts, None));
+    }
+    if let Err(e) = result {
+        remove_new(core, &target);
+        return Err(e);
+    }
+    core.log(&format!("cloned a repository into {}", display(&target)));
+    Ok(target)
 }
 
 // ---- checks ----------------------------------------------------------------------------------
@@ -213,6 +253,23 @@ fn make_folder(parent: &Path, name: &str) -> Result<PathBuf, SvcError> {
     }
 }
 
+/// [`make_folder`] with the first free name: `name`, then `name (2)`, `name (3)`, … (99 at most).
+fn free_folder(parent: &Path, name: &str) -> Result<PathBuf, SvcError> {
+    let mut last = SvcError::exists(&display(&parent.join(name)));
+    for n in 1..100 {
+        let candidate = if n == 1 {
+            name.to_string()
+        } else {
+            format!("{name} ({n})")
+        };
+        match make_folder(parent, &candidate) {
+            Err(e) if e.code == "E_EXISTS" => last = e,
+            other => return other,
+        }
+    }
+    Err(last)
+}
+
 /// Removes the folder this call created, after a failure.
 fn remove_new(core: &Core, target: &Path) {
     if let Err(why) = std::fs::remove_dir_all(target) {
@@ -238,19 +295,20 @@ fn reset_folder(target: &Path) -> Result<(), SvcError> {
 // ---- git -------------------------------------------------------------------------------------
 
 /// The clone; one more try without `--branch` when the remote does not have the branch. True
-/// when the branch was missing.
+/// when the branch was missing. `auth`: the GitHub token's environment.
 fn run_clone(
     parent: &Path,
     target: &Path,
     url: &str,
     branch: Option<&str>,
     opts: Opts,
+    auth: Option<&TokenAuth>,
 ) -> Result<bool, SvcError> {
-    match clone_once(parent, target, url, branch, opts) {
+    match clone_once(parent, target, url, branch, opts, auth) {
         Ok(()) => Ok(false),
         Err(e) if branch.is_some() && e.code == NO_BRANCH => {
             reset_folder(target)?;
-            clone_once(parent, target, url, None, opts)?;
+            clone_once(parent, target, url, None, opts, auth)?;
             Ok(true)
         }
         Err(e) => Err(e),
@@ -263,6 +321,7 @@ fn clone_once(
     url: &str,
     branch: Option<&str>,
     opts: Opts,
+    auth: Option<&TokenAuth>,
 ) -> Result<(), SvcError> {
     let file_rule = if opts.allow_file {
         "protocol.file.allow=always"
@@ -276,11 +335,34 @@ fn clone_once(
         args.extend(["--branch", b]);
     }
     args.extend(["--", url, target_s.as_str()]);
-    let out = run_git_env(parent, &args, None, CLONE_TIMEOUT, OnTimeout::Kill, &[])?;
+    let out = match auth {
+        Some(token) => clone_with_token(parent, &args, token)?,
+        None => run_git_env(parent, &args, None, CLONE_TIMEOUT, OnTimeout::Kill, &[])?,
+    };
     if out.code != 0 {
         return Err(clone_error(&out));
     }
     Ok(())
+}
+
+/// git with the token's environment; the token never shows in what git printed.
+fn clone_with_token(parent: &Path, args: &[&str], token: &TokenAuth) -> Result<GitOut, SvcError> {
+    let env: Vec<(&str, &OsStr)> = token
+        .env
+        .iter()
+        .map(|(k, v)| (*k, OsStr::new(v.as_str())))
+        .collect();
+    let secrets: Vec<&str> = token.secrets.iter().map(String::as_str).collect();
+    match run_git_env(parent, args, None, CLONE_TIMEOUT, OnTimeout::Kill, &env) {
+        Ok(mut out) => {
+            out.stderr = redact(&out.stderr, &secrets);
+            Ok(out)
+        }
+        Err(e) => {
+            let message = redact(&e.message, &secrets);
+            Err(SvcError { message, ..e })
+        }
+    }
 }
 
 /// E_GIT_NOBRANCH (internal), E_GIT_AUTH or E_GIT with the last line git printed.
@@ -309,6 +391,28 @@ fn current_branch(target: &Path) -> Option<String> {
     let out = git::git_op(target, &args).ok()?;
     let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.code == 0 && !name.is_empty()).then_some(name)
+}
+
+/// A local HTTP server that answers every request with 401 (a remote that wants a sign-in);
+/// returns a repository address on it.
+#[cfg(test)]
+pub(crate) fn refusing_server() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(16) {
+            let Ok(mut s) = stream else {
+                continue;
+            };
+            let mut buf = [0u8; 8192];
+            let _ = s.read(&mut buf);
+            let answer = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"\r\n\
+                          Content-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = s.write_all(answer.as_bytes());
+        }
+    });
+    format!("http://127.0.0.1:{port}/o/private.git")
 }
 
 #[cfg(test)]
@@ -448,6 +552,34 @@ mod tests {
         let p = json!({"parent": display(&core.data_dir), "url": url, "name": "x"});
         std::fs::create_dir_all(&core.data_dir).unwrap();
         assert_eq!(code(clone_with(&core, &p, allow)), "E_REFUSED");
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mirror_clones_take_a_free_name_and_report_sign_in() {
+        let Some((bare, src)) = test_pushed("gitclone-mirror") else {
+            return;
+        };
+        let (core, base) = test_core("gitclone-mirror-core");
+        let parent = base.join("TermPocket Projects").join("WINDOWS-PC");
+        std::fs::create_dir_all(parent.join("proj")).unwrap();
+        let url = file_url(&bare);
+        let made = clone_for_mirror(&core, &parent, "proj", &url, Some("main")).unwrap();
+        assert!(made.ends_with("proj (2)"), "{}", display(&made));
+        assert!(made.join("a.txt").is_file());
+        assert_eq!(current_branch(&made).as_deref(), Some("main"));
+        let next = clone_for_mirror(&core, &parent, "proj", &url, Some("gone")).unwrap();
+        assert!(next.ends_with("proj (3)"));
+        assert_eq!(current_branch(&next).as_deref(), Some("main"));
+        // A remote that wants a sign-in: E_GIT_AUTH, and nothing is left behind.
+        let url = refusing_server();
+        let e = clone_for_mirror(&core, &parent, "private", &url, None).unwrap_err();
+        assert_eq!(e.code, "E_GIT_AUTH", "{}", e.message);
+        assert!(!parent.join("private").exists());
+        let e = clone_for_mirror(&core, &parent, "x", "ext::sh", None).unwrap_err();
+        assert_eq!(e.code, "E_BADPARAM");
         let _ = std::fs::remove_dir_all(&bare);
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&base);

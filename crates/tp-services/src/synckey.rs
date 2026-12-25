@@ -88,6 +88,13 @@ impl SyncKey {
         hex(tag.get(..16).unwrap_or_default())
     }
 
+    /// The relay tag of a vault ref (relay 1.3): `hex(HMAC(K_index, label))[0..32]`. Labels:
+    /// `"catalog\n" + machineId`, `"shelfidx\n" + machineId`, `"shelf\n" + machineId + "\n" + sid`.
+    pub(crate) fn vault_tag(&self, label: &str) -> String {
+        let tag = self.mac(label);
+        hex(tag.get(..16).unwrap_or_default())
+    }
+
     /// The relay id of chunk `i` of `o` (a blob oid or `bundle:<sha256 hex>`) cut at `chunk`
     /// bytes: `hex(HMAC(K_index, "obj\n" + O + "\n" + C + "\n" + i))`.
     pub(crate) fn obj_id(&self, o: &str, chunk: u64, i: u32) -> String {
@@ -390,6 +397,10 @@ mod tests {
         assert_eq!(remote, "fbfa57677ef63f874b0136c646e75471");
         let remote = key.remote_tag("gitlab.example.com/group/sub/proj");
         assert_eq!(remote, "3b42ad19f945d59381fc0c2156d43c56");
+        let catalog = key.vault_tag("catalog\n01JF0000000000000000000000");
+        assert_eq!(catalog, "020b2cd344c0ebd4363953750b7bfcc2");
+        let shelf = key.vault_tag("shelfidx\n01JF0000000000000000000000");
+        assert_ne!(shelf, catalog);
         let machine = "01JF0000000000000000000000";
         let wt = worktree_id(machine, Path::new(r"c:\users\me\proj\.git"));
         assert_eq!(wt, "8137a7268401bf52");

@@ -44,6 +44,7 @@ mod syncget;
 mod syncgit;
 mod synckey;
 mod synclive;
+mod syncmirror;
 mod syncnet;
 mod syncstore;
 mod syncup;
@@ -148,6 +149,7 @@ pub fn start(cfg: Config) -> Result<Services, String> {
         return Err(e);
     }
     syncauto::start(&core);
+    syncmirror::start(&core);
     let inner = Inner {
         core,
         rt: Mutex::new(Some(rt)),

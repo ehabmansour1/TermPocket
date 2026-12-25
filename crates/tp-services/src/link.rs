@@ -37,8 +37,9 @@ pub(crate) const FEATURES: [&str; 8] = [
     "gitClone",
 ];
 /// Advertised after the terminal host's features, so no earlier feature changes its place
-/// (`wsFocus`: `workspace.focus` / `workspace.focused`, the machine's focus).
-const LAST_FEATURES: [&str; 1] = ["wsFocus"];
+/// (`wsFocus`: `workspace.focus` / `workspace.focused`, the machine's focus; `syncMirror`:
+/// `sync.mirror.get` / `sync.mirror.set`, PROTOCOL §10.15).
+const LAST_FEATURES: [&str; 2] = ["wsFocus", "syncMirror"];
 /// A client id is at most this long: a phone ("c12") or a VS Code window's pseudo client
 /// `vs:<windowId>` (a UUID; the engine caps window ids at 200 characters), never cut.
 const CLIENT_ID_MAX: usize = 256;
@@ -176,6 +177,7 @@ pub(crate) fn on_message(ctx: &LinkCtx, msg: &Value) {
         "net.res" => crate::syncnet::on_response(&ctx.core, msg),
         "sync.net" => crate::syncnet::on_state(&ctx.core, msg),
         "sync.push" => crate::syncstore::on_push(&ctx.core, msg),
+        "sync.vault" => crate::syncmirror::on_vault_push(&ctx.core, msg),
         _ => {}
     }
 }
@@ -649,7 +651,7 @@ mod tests {
         assert_eq!(ready["features"][8], "pty2");
         assert_eq!(ready["pty"], pty);
         let last = ready["features"].as_array().unwrap().last().cloned();
-        assert_eq!(last, Some(json!("wsFocus")), "wsFocus comes last");
+        assert_eq!(last, Some(json!("syncMirror")), "syncMirror comes last");
         // The Node host (basic mode): no pty2.
         core.host.connect(host, status("node", "1.0.0", 43));
         announce(&core);
