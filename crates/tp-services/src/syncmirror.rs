@@ -42,8 +42,10 @@ const SLICE: Duration = Duration::from_secs(1);
 /// A pass runs at least this often; the sync key is asked for at most this often.
 const PASS_EVERY: Duration = Duration::from_secs(600);
 const KEY_EVERY: Duration = Duration::from_secs(600);
-/// A failed put is tried again after this long; a relay without the vault after an hour.
+/// A failed put is tried again after this long (15 minutes when the relay refused it); a relay
+/// without the vault after an hour.
 const PUT_RETRY: Duration = Duration::from_secs(60);
+const REFUSED_RETRY: Duration = Duration::from_secs(900);
 const OLD_RELAY_RETRY: Duration = Duration::from_secs(3600);
 /// Mirrored computers, and repositories per catalogue.
 const PEERS_MAX: usize = 8;
@@ -279,22 +281,26 @@ fn peer_value(p: &PeerRec) -> Value {
     v
 }
 
-// ---- handlers --------------------------------------------------------------------------------
-
-/// `sync.mirror.get {}` → `{peers:[{machineId, name, on, parent, repos:[{name, remote, state,
-/// ws?, top?, error?}], error?}], error?}`.
-pub(crate) fn get(core: &Arc<Core>, _p: &Value, _caller: &Caller) -> SvcResult {
-    let st = state(core);
+/// The answer of `sync.mirror.get` (and `sync.mirror.set`).
+fn mirror_value(st: &MirrorState) -> Value {
     let peers: Vec<Value> = st.peers.iter().map(peer_value).collect();
     let mut v = json!({ "peers": peers });
     if let Some(note) = &st.relay_note {
         set_field(&mut v, "error", Value::from(note.as_str()));
     }
-    Ok(v)
+    v
 }
 
-/// `sync.mirror.set {peer:{machineId, name}, on, parent?}` → the computer as `sync.mirror.get`
-/// lists it. On: its repositories are copied here (into `parent`, by default `~/TermPocket
+// ---- handlers --------------------------------------------------------------------------------
+
+/// `sync.mirror.get {}` → `{peers:[{machineId, name, on, parent, repos:[{name, remote, state,
+/// ws?, top?, error?}], error?}], error?}`.
+pub(crate) fn get(core: &Arc<Core>, _p: &Value, _caller: &Caller) -> SvcResult {
+    Ok(mirror_value(&state(core)))
+}
+
+/// `sync.mirror.set {peer:{machineId, name}, on, parent?}` → as `sync.mirror.get`. On: the
+/// computer's repositories are copied here (into `parent`, by default `~/TermPocket
 /// Projects/<name>`) and linked to it. Off: the links the mirror made go; the copies stay.
 pub(crate) fn set(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     let Some(peer) = p.get("peer").filter(|v| v.is_object()) else {
@@ -364,10 +370,13 @@ pub(crate) fn set(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
             rec.error = None;
         }
         rec.on = on;
-        let value = peer_value(rec);
         s.pass_due = s.pass_due || on;
+        if on {
+            // The relay may have been updated meanwhile: ask it again now, not within the hour.
+            s.old_until = None;
+        }
         save(core, s);
-        (value, removed)
+        (mirror_value(s), removed)
     };
     if !removed.is_empty() {
         crate::syncauto::unlink_keys(core, &removed);
@@ -487,10 +496,17 @@ fn worker(weak: &Weak<Core>) {
             match publish(&core, &key, first_put) {
                 Ok(()) => {
                     first_put = false;
-                    state(&core).relay_note = None;
+                    // The relay keeps copies now (it was updated): `sync.mirror.get` says so.
+                    if state(&core).relay_note.take().is_some() {
+                        emit_changed(&core);
+                    }
                 }
                 Err(e) => {
-                    next_put = now + PUT_RETRY;
+                    // A relay that cannot be reached is asked again soon; one that refused the
+                    // catalogue (full, too large) is not asked every minute.
+                    let offline = e.code == "E_SYNC_OFFLINE";
+                    let wait = if offline { PUT_RETRY } else { REFUSED_RETRY };
+                    next_put = now + wait;
                     put_failed(&core, &e, now);
                 }
             }
@@ -606,7 +622,8 @@ fn build_catalog(core: &Core) -> Result<Catalog, SvcError> {
             Some(seen) => seen.clone(),
             None => (e.branch.clone(), syncgit::rev_parse(top, "HEAD").ok().flatten()),
         };
-        let remote = syncgit::remote_info(top, branch.as_deref()).map(|(_, url)| url);
+        let raw = syncgit::remote_url(top, branch.as_deref()).ok().flatten();
+        let remote = raw.map(|url| catalog_remote(&url));
         repos.push(CatRepo {
             name: folder,
             remote: remote.unwrap_or_default(),
@@ -627,6 +644,30 @@ fn build_catalog(core: &Core) -> Result<Catalog, SvcError> {
     })
 }
 
+/// A remote URL as the catalogue carries it: never a password, and no user name except in an
+/// `ssh://` address (there it is the account to sign in as, such as `git@`); `user@host:path`
+/// and local paths stay as they are.
+fn catalog_remote(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    if !scheme.to_ascii_lowercase().contains("ssh") {
+        return syncgit::strip_userinfo(url);
+    }
+    let end = rest.find('/').unwrap_or(rest.len());
+    let authority = rest.get(..end).unwrap_or_default();
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let user = authority.get(..at).unwrap_or_default();
+    let user = user.split(':').next().unwrap_or_default();
+    let host = rest.get(at + 1..).unwrap_or_default();
+    if user.is_empty() {
+        return format!("{scheme}://{host}");
+    }
+    format!("{scheme}://{user}@{host}")
+}
+
 fn repo_json(r: &CatRepo) -> Value {
     json!({
         "name": r.name, "remote": r.remote, "root": r.root, "branch": r.branch, "head": r.head,
@@ -643,7 +684,8 @@ fn catalog_json(c: &Catalog) -> Value {
 }
 
 /// The sealed catalogue (repositories dropped from the end until it fits in a vault ref) and its
-/// fingerprint (without the time).
+/// fingerprint (without the time, and without the order: the most recently used repository
+/// coming first is no change to put on the relay).
 fn seal_catalog(key: &SyncKey, tag: &str, mut c: Catalog) -> Result<(Vec<u8>, String), SvcError> {
     loop {
         let value = catalog_json(&c);
@@ -651,6 +693,9 @@ fn seal_catalog(key: &SyncKey, tag: &str, mut c: Catalog) -> Result<(Vec<u8>, St
         if sealed.len() <= VAULT_BODY_MAX || c.repos.is_empty() {
             let mut timeless = value;
             set_field(&mut timeless, "at", Value::from(0));
+            if let Some(list) = timeless.get_mut("repos").and_then(Value::as_array_mut) {
+                list.sort_by_key(|r| str_of(r, "top").to_string());
+            }
             let fp = hex(&sha256(timeless.to_string().as_bytes()));
             return Ok((sealed, fp));
         }
@@ -835,8 +880,10 @@ fn pass_peer(core: &Arc<Core>, key: &SyncKey, machine: &str) {
     }
     let first = list.clone();
     note_peer(core, machine, |p| {
-        p.error = None;
-        p.repos = first;
+        if p.on {
+            p.error = None;
+            p.repos = first;
+        }
     });
     for (i, repo) in catalog.repos.iter().enumerate() {
         if core.is_stopping() || peer_on(core, machine).is_none() {
@@ -847,7 +894,13 @@ fn pass_peer(core: &Arc<Core>, key: &SyncKey, machine: &str) {
         if let Some(slot) = list.get_mut(i) {
             slot.clone_from(&status);
         }
+        let mut orphan: Option<String> = None;
         note_peer(core, machine, |p| {
+            if !p.on {
+                // Turned off while this repository was being copied: its new link goes too.
+                orphan = status.link;
+                return;
+            }
             if let Some(link) = &status.link {
                 if !p.links.contains(link) {
                     p.links.push(link.clone());
@@ -857,6 +910,10 @@ fn pass_peer(core: &Arc<Core>, key: &SyncKey, machine: &str) {
                 *slot = status;
             }
         });
+        if let Some(key) = orphan {
+            crate::syncauto::unlink_keys(core, &[key]);
+            return;
+        }
     }
 }
 
@@ -1043,6 +1100,16 @@ mod tests {
         };
         let (_, again) = seal_catalog(&key, &tag, later).unwrap();
         assert_eq!(again, fp, "the time is not a change");
+        // Nor is another order of the same repositories (the most recently used comes first).
+        let mut two = c.clone();
+        let mut second = c.repos[0].clone();
+        second.top = format!("{}-2", second.top);
+        two.repos.push(second);
+        let (_, ab) = seal_catalog(&key, &tag, two.clone()).unwrap();
+        two.repos.reverse();
+        let (_, ba) = seal_catalog(&key, &tag, two).unwrap();
+        assert_eq!(ab, ba, "the order is not a change");
+        assert_ne!(ab, fp);
         // The same head again is no change; a new one is.
         lock(&core.sync.mirror).dirty = None;
         let top = display(&repo.top);
@@ -1116,8 +1183,8 @@ mod tests {
         let peer = json!({"machineId": PEER, "name": "WINDOWS-PC"});
         let p = json!({"peer": peer, "on": true, "parent": display(&parent)});
         let v = set(&core, &p, &me).unwrap();
-        assert_eq!(v["on"], true);
-        assert_eq!(v["parent"], display(&parent));
+        assert_eq!(v["peers"][0]["on"], true, "as sync.mirror.get: {v}");
+        assert_eq!(v["peers"][0]["parent"], display(&parent));
         assert!(state(&core).pass_due);
         pass_peer(&core, &key, PEER);
         let got = get(&core, &json!({}), &me).unwrap();
@@ -1151,8 +1218,8 @@ mod tests {
         // Off: the mirror's links go, the copies stay.
         let off = json!({"peer": peer, "on": false});
         let v = set(&core, &off, &me).unwrap();
-        assert_eq!(v["on"], false);
-        assert_eq!(v["parent"], display(&parent));
+        assert_eq!(v["peers"][0]["on"], false);
+        assert_eq!(v["peers"][0]["parent"], display(&parent));
         let links = crate::syncauto::links(&core, &json!({}), &me).unwrap();
         assert!(links["links"].as_array().unwrap().is_empty());
         assert!(copy.join("a.txt").is_file());
@@ -1175,5 +1242,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&bare);
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn catalogue_remotes_carry_no_password() {
+        let cases = [
+            ("https://me:tok@github.com/o/r.git", "https://github.com/o/r.git"),
+            ("https://tok@github.com/o/r.git", "https://github.com/o/r.git"),
+            ("ssh://git:pw@host.example:2222/o/r.git", "ssh://git@host.example:2222/o/r.git"),
+            ("ssh://git@github.com/o/r.git", "ssh://git@github.com/o/r.git"),
+            ("ssh://:pw@host.example/r.git", "ssh://host.example/r.git"),
+            ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+            ("/srv/git/r.git", "/srv/git/r.git"),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(catalog_remote(raw), want, "{raw}");
+        }
     }
 }

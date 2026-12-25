@@ -655,8 +655,7 @@ pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
         entry.root = prev.as_ref().and_then(|p| p.root.clone());
     }
     entry.last_seen = now;
-    let same = prev.as_ref().is_some_and(|p| {
-        let recent = now.saturating_sub(p.last_seen) < 600_000;
+    let unchanged = prev.as_ref().is_some_and(|p| {
         let old = RepoEntry {
             last_seen: 0,
             ..p.clone()
@@ -665,8 +664,12 @@ pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
             last_seen: 0,
             ..entry.clone()
         };
-        recent && old == new
+        old == new
     });
+    let recent = prev
+        .as_ref()
+        .is_some_and(|p| now.saturating_sub(p.last_seen) < 600_000);
+    let same = recent && unchanged;
     let ws = entry.ws.clone();
     let wt = entry.wt.clone();
     s.repos.repos.insert(repo_key.to_string(), entry);
@@ -687,7 +690,11 @@ pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
     }
     let _ = save_repos(core, &s);
     drop(s);
-    crate::syncmirror::catalog_dirty(core);
+    // The mirror's catalogue changes with the entry, not with its lastSeen (saved every 10
+    // minutes): no catalogue rebuild for every repository in use.
+    if !unchanged {
+        crate::syncmirror::catalog_dirty(core);
+    }
 }
 
 /// Every known repository, the most recently seen first (the mirror's catalogue).

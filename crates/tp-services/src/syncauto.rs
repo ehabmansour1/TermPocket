@@ -756,6 +756,21 @@ pub(crate) fn link_for_mirror(
         name: crate::syncfmt::clean_text(peer.1.trim(), NAME_MAX),
         ws: peer_ws.filter(|ws| valid_ws(ws)).map(str::to_string),
     };
+    // A pass comes every 10 minutes: a link that is already as the catalogue has it stays as it
+    // is (no status scan, no write, and its looks keep slowing down while it is idle).
+    let loc = syncgit::pick_repo(w, Some(root))?;
+    let key = link_key(&w.ws, &syncgit::repo_key(&loc.common));
+    {
+        let st = state(core);
+        if let Some(l) = st.links.iter().find(|l| l.key() == key) {
+            if l.peer_machine != peer.machine {
+                return Err(SvcError::new("E_EXISTS", OTHER_PEER));
+            }
+            if l.peer_name == peer.name && l.peer_ws == peer.ws {
+                return Ok((key, false));
+            }
+        }
+    }
     let made = make_link(core, w, Some(root), peer, true)?;
     Ok((made.key, made.new))
 }

@@ -1486,10 +1486,11 @@ either side can go on while the other is off.
 ```text
 Catalogue (vault ref, label "catalog\n" + machineId):
   {v:1, machine:{id, name, os}, at, repos:[{name, remote, root, branch, head, ws, top, tags}]}
-  remote without a user name or password ("" without one); at most 128 repositories, the newest first
+  remote without a password, and without a user name except in ssh:// ("" without one);
+  at most 128 repositories, the newest first
 sync.mirror.get {} → {peers:[Peer], error?}       the computers mirrored here (error: the relay
                                                  keeps no vault, E_RELAY_OLD)
-sync.mirror.set {peer:{machineId, name}, on, parent?} → Peer
+sync.mirror.set {peer:{machineId, name}, on, parent?} → as sync.mirror.get
                                                  on: copy and link that computer's repositories
                                                  into parent (absolute; default ~/TermPocket
                                                  Projects/<name>, %USERPROFILE% on Windows);

@@ -654,14 +654,34 @@ fn relay_old() -> SvcError {
 }
 
 /// A relay older than 1.3 answers 404 without `E_NOREF`; an engine without the vault routes
-/// refuses them ("not allowed"). Both are `E_RELAY_OLD`; the rest maps as usual.
+/// refuses them ("not allowed"). Both are `E_RELAY_OLD`. A full vault share (507 `{vault:true}`)
+/// is not the Upload/Get space being full (that one stays as it was); the rest maps as usual.
 fn vault_error(core: &Core, res: &NetRes) -> SvcError {
     let unknown = res.status == 404 && res.relay_code() != "E_NOREF";
     let refused = res.status == 0 && res.e == "not allowed";
     if unknown || refused {
         return relay_old();
     }
+    let body = res.json.as_ref();
+    let vault = body.and_then(|b| b.get("vault")).and_then(Value::as_bool) == Some(true);
+    if res.status == 507 && vault {
+        return vault_full(body);
+    }
     map_error(core, res)
+}
+
+/// 507 `{code:"E_FULL", vault:true, used, quota}`: the relay's share for copies is full.
+fn vault_full(body: Option<&Value>) -> SvcError {
+    let get = |k: &str| body.and_then(|b| b.get(k)).and_then(Value::as_u64);
+    let (used, quota) = (get("used").unwrap_or(0), get("quota").unwrap_or(0));
+    let message = format!(
+        "the space for copies on your server is full ({} of {} MB): raise VAULT_QUOTA_MB on the \
+         relay",
+        used / MIB,
+        quota / MIB
+    );
+    let data = json!({"used": used, "quota": quota, "vault": true});
+    SvcError::new("E_SYNC_FULL", message).with_data(data)
 }
 
 /// `ver` of a 2xx or 409 answer.
@@ -670,6 +690,7 @@ fn ver_of(res: &NetRes) -> Option<u64> {
 }
 
 /// `GET /sync/v1/vault` → `{epoch, gen, refs:[{tag, ver, at, dev, bytes}], machines}`.
+#[cfg_attr(not(test), allow(dead_code))] // the terminal shelf (C4) lists the refs
 pub(crate) fn vault_list(core: &Core) -> Result<Value, SvcError> {
     let res = call(core, "GET", "/sync/v1/vault", None, None, None);
     if !(200..300).contains(&res.status) {
@@ -1060,6 +1081,11 @@ mod tests {
         assert_eq!(old.code, "E_RELAY_OLD");
         let down = vault_error(&core, &NetRes::fail("timeout"));
         assert_eq!(down.code, "E_SYNC_OFFLINE");
+        // The vault's share is full: said as such.
+        let body = json!({"code": "E_FULL", "vault": true, "used": 3 * MIB, "quota": 2 * MIB});
+        let full = vault_error(&core, &res(507, body));
+        assert_eq!(full.code, "E_SYNC_FULL");
+        assert!(full.message.contains("copies") && full.message.contains("3 of 2 MB"));
         // Pin sets: sorted, unique, one id per line.
         let ids = vec!["d".repeat(64), "c".repeat(64), "d".repeat(64)];
         let text = format!("{}\n{}", "c".repeat(64), "d".repeat(64));

@@ -434,7 +434,7 @@ fn root_commit(
 
 /// The URL of the current branch's remote, else of `origin` (never logged: it may hold a
 /// credential).
-fn remote_url(top: &Path, branch: Option<&str>) -> Result<Option<String>, SvcError> {
+pub(crate) fn remote_url(top: &Path, branch: Option<&str>) -> Result<Option<String>, SvcError> {
     let pattern = r"^(branch|remote)\..*\.(remote|url)$";
     let args = ["config", "-z", "--get-regexp", pattern];
     let out = sgit(top, &args, None, SHORT)?;
