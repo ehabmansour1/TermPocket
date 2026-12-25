@@ -22,6 +22,8 @@ pub(crate) const SYNC_NET_MAX_INFLIGHT: usize = 4;
 pub(crate) const MAX_QUEUE: usize = 64;
 const MAX_JSON_BODY: usize = 1_153_433; // Math.floor(1.1 * 1024 * 1024)
 const MAX_BIN_BODY: usize = 1024 * 1024 + 64 * 1024;
+/// A relay 1.3 pin set: at most 65,536 object ids of 64 hex characters, each followed by "\n".
+const MAX_PINS_BODY: usize = 65_536 * 65;
 const MAX_JSON_ANSWER: usize = 2 * 1024 * 1024;
 const MAX_BIN_ANSWER: usize = 1536 * 1024;
 const MAX_QUERY_VALUES: usize = 32;
@@ -36,7 +38,7 @@ pub(crate) const BUSY: &str = "your server is busy: try again in a moment";
 
 /// The relay's own error codes (relay/server.js, relay/sync.js) passed on as they are; any other
 /// `E_…` code becomes `E_RELAY` (a `DoorError` code is a static string).
-const RELAY_CODES: [&str; 15] = [
+const RELAY_CODES: [&str; 17] = [
     "E_AUTH",
     "E_BADREQ",
     "E_BUSY",
@@ -47,11 +49,13 @@ const RELAY_CODES: [&str; 15] = [
     "E_LIMIT",
     "E_METHOD",
     "E_MISSING",
+    "E_NOREF",
     "E_NOTFOUND",
     "E_RATE",
     "E_STALE",
     "E_SYNC_OFF",
     "E_TOOBIG",
+    "E_TOOMANY",
 ];
 
 // ---- small text helpers ---------------------------------------------------------------------
@@ -93,6 +97,11 @@ pub(crate) fn clean_device(v: Option<&Value>) -> String {
 
 fn is_lower_hex(b: u8) -> bool {
     b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+}
+
+/// `^[0-9a-f]{n}$`
+fn lower_hex_len(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(is_lower_hex)
 }
 
 /// `^s_[0-9a-f]{24}$`
@@ -239,13 +248,19 @@ pub(crate) fn allowed_net(method: &str, path: &str) -> bool {
         if id == "have" {
             return method == "POST";
         }
-        return (method == "PUT" || method == "GET")
-            && id.len() == 64
-            && id.bytes().all(is_lower_hex);
+        return (method == "PUT" || method == "GET") && lower_hex_len(id, 64);
+    }
+    // Relay 1.3: the vault (one ref by its 32-hex tag) and pin sets (by their 64-hex id).
+    if let Some(tag) = path.strip_prefix("/sync/v1/vault/") {
+        return matches!(method, "GET" | "PUT" | "DELETE") && lower_hex_len(tag, 32);
+    }
+    if let Some(id) = path.strip_prefix("/sync/v1/pins/") {
+        return method == "PUT" && lower_hex_len(id, 64);
     }
     matches!(
         (method, path),
-        ("POST", "/sync/v1/log")
+        ("GET", "/sync/v1/vault")
+            | ("POST", "/sync/v1/log")
             | ("GET", "/sync/v1/log")
             | ("POST", "/sync/v1/ack")
             | ("GET", "/sync/v1/usage")
@@ -345,6 +360,15 @@ fn refused(e: &str) -> Answer {
     Answer::fail(e)
 }
 
+/// The largest binary body for `path` (an allowed one): a pin set may be larger than an object.
+fn bin_cap(path: &str) -> usize {
+    if path.starts_with("/sync/v1/pins/") {
+        MAX_PINS_BODY
+    } else {
+        MAX_BIN_BODY
+    }
+}
+
 /// Validates a services request (syncNet.js:626-658): the prepared request, or the answer.
 pub(crate) fn prepare(req: Option<&Value>) -> Result<Prepared, Answer> {
     let not_allowed = || refused("not allowed");
@@ -384,14 +408,15 @@ pub(crate) fn prepare(req: Option<&Value>) -> Result<Prepared, Answer> {
         let Some(text) = b.as_str() else {
             return Err(not_allowed());
         };
-        if text.len() > MAX_BIN_BODY.div_ceil(3) * 4 + 4 {
+        let cap = bin_cap(path);
+        if text.len() > cap.div_ceil(3) * 4 + 4 {
             return Err(too_large());
         }
         if !b64_text_ok(text) {
             return Err(not_allowed());
         }
         let bytes = b64_decode_lenient(text);
-        if bytes.len() > MAX_BIN_BODY {
+        if bytes.len() > cap {
             return Err(too_large());
         }
         body = Some(bytes);
@@ -962,8 +987,75 @@ mod tests {
         );
         assert_eq!(relay_error(&a(429, json!({}))).message, BUSY);
         assert_eq!(relay_error(&a(507, json!({}))).code, Some("E_SYNC_FULL"));
+        // Relay 1.3: a missing vault ref and too many refs pass as they are.
+        let e = relay_error(&a(404, json!({"code": "E_NOREF", "e": "none"})));
+        assert_eq!((e.code, e.message.as_str()), (Some("E_NOREF"), "none"));
+        let e = relay_error(&a(409, json!({"code": "E_TOOMANY", "e": "too many"})));
+        assert_eq!(e.code, Some("E_TOOMANY"));
         let e = relay_error(&a(400, json!({"code": "E_WHATEVER"})));
         assert_eq!((e.code, e.message.as_str()), (Some("E_RELAY"), "HTTP 400"));
+    }
+
+    #[test]
+    fn vault_routes() {
+        let tag = "0123456789abcdef0123456789abcdef";
+        let upper = tag.to_uppercase();
+        let id = "a".repeat(64);
+        assert!(allowed_net("GET", "/sync/v1/vault"));
+        for m in ["GET", "PUT", "DELETE"] {
+            assert!(allowed_net(m, &format!("/sync/v1/vault/{tag}")), "{m}");
+        }
+        assert!(allowed_net("PUT", &format!("/sync/v1/pins/{id}")));
+        let never = [
+            ("PUT", "/sync/v1/vault".to_string()),
+            ("POST", format!("/sync/v1/vault/{tag}")),
+            ("GET", format!("/sync/v1/vault/{upper}")),
+            ("GET", format!("/sync/v1/vault/{tag}0")),
+            ("GET", format!("/sync/v1/vault/{tag}/x")),
+            ("GET", "/sync/v1/vault/".to_string()),
+            ("GET", format!("/sync/v1/pins/{id}")),
+            ("DELETE", format!("/sync/v1/pins/{id}")),
+            ("PUT", format!("/sync/v1/pins/{tag}")),
+            ("PUT", "/sync/v1/pins".to_string()),
+        ];
+        for (m, p) in never {
+            assert!(!allowed_net(m, &p), "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn vault_bodies() {
+        let path = "/sync/v1/vault/0123456789abcdef0123456789abcdef";
+        let put = json!({"method": "PUT", "path": path, "json": {"expect": 0, "body": "AAAA"}});
+        let p = prepare(Some(&put)).ok();
+        assert_eq!(p.and_then(|r| r.content_type), Some("application/json"));
+        // DELETE /vault/<tag> carries {expect}.
+        let del = json!({"method": "DELETE", "path": path, "json": {"expect": 7}});
+        let p = prepare(Some(&del)).ok();
+        assert_eq!(p.and_then(|r| r.body), Some(br#"{"expect":7}"#.to_vec()));
+        let get = json!({"method": "GET", "path": path, "query": {"ver": "12"}});
+        let p = prepare(Some(&get)).ok();
+        assert_eq!(p.map(|r| r.search).as_deref(), Some("?ver=12"));
+        let get = json!({"method": "GET", "path": path, "json": {"expect": 7}});
+        assert!(prepare(Some(&get)).is_err());
+    }
+
+    /// A PUT of `n` zero bytes (base64).
+    fn bin_put(path: &str, n: usize) -> Value {
+        json!({"method": "PUT", "path": path, "b64": STANDARD.encode(vec![0u8; n])})
+    }
+
+    #[test]
+    fn pin_sets_may_be_larger_than_objects() {
+        let pins = format!("/sync/v1/pins/{}", "b".repeat(64));
+        let obj = format!("/sync/v1/obj/{}", "b".repeat(64));
+        assert_eq!(MAX_PINS_BODY, 4_259_840);
+        assert!(prepare(Some(&bin_put(&pins, MAX_PINS_BODY))).is_ok());
+        let e = prepare(Some(&bin_put(&pins, MAX_PINS_BODY + 1))).err();
+        assert_eq!(e.and_then(|a| a.e).as_deref(), Some("request too large"));
+        assert!(prepare(Some(&bin_put(&obj, MAX_BIN_BODY))).is_ok());
+        let e = prepare(Some(&bin_put(&obj, MAX_BIN_BODY + 1))).err();
+        assert_eq!(e.and_then(|a| a.e).as_deref(), Some("request too large"));
     }
 
     #[test]

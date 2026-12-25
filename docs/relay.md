@@ -13,8 +13,8 @@ TermPocket service: you run the relay yourself, on your own server and your own 
 - [4. HTTPS reverse proxy](#4-https-reverse-proxy) — [Caddy](#caddy) · [nginx](#nginx)
 - [5. Connect the PC](#5-connect-the-pc)
 - [Several PCs on one relay](#several-pcs-on-one-relay)
-- [Upload/Get storage](#uploadget-storage-relay-12)
-- [Updating](#updating) — [to relay 1.1](#updating-to-relay-11-several-pcs) · [to relay 1.2](#updating-to-relay-12-uploadget)
+- [Upload/Get storage](#uploadget-storage-relay-12) · [the vault](#the-vault-relay-13)
+- [Updating](#updating) — [to relay 1.1](#updating-to-relay-11-several-pcs) · [to relay 1.2](#updating-to-relay-12-uploadget) · [to relay 1.3](#updating-to-relay-13-the-vault)
 - [Security notes](#security-notes)
 - [Troubleshooting the relay](#troubleshooting-the-relay)
 
@@ -125,8 +125,9 @@ The relay reads its settings from the environment or from a `.env` file next to 
 | `SYNC_MAX_OBJ` | no | `1048576` | Largest encrypted piece per request, in bytes (65536–1048576). Set `524288` if your proxy refuses 1 MB request bodies (see [Updating to relay 1.2](#updating-to-relay-12-uploadget), step 6). |
 | `SYNC_SWEEP_MS` | no | `21600000` | How often expired uploads are deleted (every 6 hours; the first time 30 s after the start). |
 | `SYNC_MAX_DEVICES` | no | `32` | How many computers may use Upload/Get on this relay (1–256). |
+| `VAULT_QUOTA_MB` | no | `256` | Relay 1.3: the part of `SYNC_QUOTA_MB` the [vault](#the-vault-relay-13) may keep (1–65536; never more than `SYNC_QUOTA_MB`, a larger value is logged as a `WARN` and cut). When it is full, vault changes that keep more are refused (`507`); uploads are not affected. |
 
-A `SYNC_*` value that is out of range is logged as a `WARN` and replaced by its default.
+A `SYNC_*` or `VAULT_QUOTA_MB` value that is out of range is logged as a `WARN` and replaced by its default.
 
 Make a key:
 
@@ -147,6 +148,8 @@ PORT=8080
 # SYNC_QUOTA_MB=512
 # SYNC_TTL_DAYS=30
 # SYNC_MAX_OBJ=1048576
+# the vault (relay 1.3), a share of SYNC_QUOTA_MB:
+# VAULT_QUOTA_MB=256
 ```
 
 Create the state folder once (the relay creates it too, if it may):
@@ -164,13 +167,13 @@ cd relay
 npm start            # = node server.js
 ```
 
-It logs `TermPocket relay 1.2.0 on 127.0.0.1:8080, web …/relay/web, data …/relay/data`, then
-`sync: ready (epoch …, 0 device(s), quota 512 MB, uploads kept 30 days, objects ≤ 1048576 bytes)`. Check it
-locally:
+It logs `TermPocket relay 1.3.0 on 127.0.0.1:8080, web …/relay/web, data …/relay/data`, then
+`sync: ready (epoch …, 0 device(s), quota 512 MB, uploads kept 30 days, objects ≤ 1048576 bytes, vault 0 ref(s), ≤ 256 MB)`.
+Check it locally:
 
 ```sh
 curl http://127.0.0.1:8080/healthz
-# {"ok":true,"relay":"1.2.0","multi":true,"pcOnline":false,"sync":1}
+# {"ok":true,"relay":"1.3.0","multi":true,"pcOnline":false,"sync":1}
 ```
 
 Keep it running with one of the options below.
@@ -284,7 +287,9 @@ The proxy must: terminate TLS for your domain, forward everything to `http://127
 WebSocket upgrades, keep connections open for hours (the relay pings every 25 s, so a 60 s idle timeout is
 enough), append the client address to `X-Forwarded-For`, and accept request bodies of at least **1.1 MB**
 for Upload/Get (one encrypted piece of up to 1 MB per request: Caddy has no limit by default, nginx needs
-`client_max_body_size` as below). If you cannot raise the proxy's limit, set `SYNC_MAX_OBJ=524288`.
+`client_max_body_size` as below). If you cannot raise the proxy's limit, set `SYNC_MAX_OBJ=524288`. The
+[vault](#the-vault-relay-13) (relay 1.3) sends a list of up to 4.2 MB once in a while for a very large
+project (most are far smaller); nginx: `client_max_body_size 5m;` covers it.
 
 ### Caddy
 
@@ -312,8 +317,9 @@ server {
     ssl_certificate     /etc/letsencrypt/live/pc.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/pc.example.com/privkey.pem;
 
-    # Upload/Get sends encrypted pieces of up to 1 MB (SYNC_MAX_OBJ) per request
-    client_max_body_size 2m;
+    # Upload/Get sends encrypted pieces of up to 1 MB (SYNC_MAX_OBJ) per request; the vault (relay 1.3)
+    # sends lists of up to 4.2 MB
+    client_max_body_size 5m;
 
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -342,7 +348,7 @@ Check from anywhere:
 
 ```sh
 curl https://pc.example.com/healthz
-# {"ok":true,"relay":"1.2.0","multi":true,"pcOnline":false,"sync":1}
+# {"ok":true,"relay":"1.3.0","multi":true,"pcOnline":false,"sync":1}
 ```
 
 The relay answers `/healthz` with `Access-Control-Allow-Origin: *` (the desktop app reads it to show
@@ -397,7 +403,7 @@ Relay 1.1 serves several PCs with the same `RELAY_KEY`, for example your desktop
   10 minutes).
 - "Old phone links open this PC" in the app (Welcome › This PC) makes the PC it runs on the default.
 - Check a PC: `curl "https://pc.example.com/healthz?m=<machineId>"` →
-  `{"ok":true,"relay":"1.2.0","multi":true,"online":true,"pcOnline":true,"lastSeen":…,"default":true,"sync":1}`.
+  `{"ok":true,"relay":"1.3.0","multi":true,"online":true,"pcOnline":true,"lastSeen":…,"default":true,"sync":1}`.
 
 A relay **1.0** ignores all of this and keeps a single PC: two PCs with the same relay would push each
 other out (each retries only every 30 s after being replaced). Update the relay first.
@@ -427,6 +433,27 @@ With Upload/Get, a computer **uploads** changed files of a repository and your o
   losing the folder loses only uploads nobody has got yet.
 - `SYNC=0` turns it off. The app then says the server has no Upload/Get; **Get directly from an online PC**
   (which stores nothing on the relay) still works.
+
+## The vault (relay 1.3)
+
+Relay 1.3 adds a **vault** to the same storage: a few small encrypted records per computer that are
+replaced in place, for example the list of a computer's projects or the last output of its terminals, so
+your other devices can still see them while that computer is off. It uses the same credentials, the same
+encryption on the computer (the relay never sees what a record says) and `SYNC=0` turns it off with the rest.
+
+- Each record has a random-looking name (32 hex characters) and a version number; a change names the version
+  it replaces, so two computers can never overwrite each other unseen. The relay keeps the current version
+  and the 9 before it.
+- What a kept version lists (encrypted pieces, and lists of pieces) **does not expire**, unlike uploads; it
+  goes `SYNC_TTL_DAYS` after no kept version lists it any more. The vault may keep at most `VAULT_QUOTA_MB`
+  (256 MB, part of `SYNC_QUOTA_MB`); a full vault refuses changes that keep more (`507`), uploads still work.
+  Each computer may have at most 256 records.
+- What the relay **can** see in addition: how many records there are, their size, when and from which
+  computer they change, and which of your computers are online.
+- Layout: `sync/vault/refs/<name>.json` (the current version) and `<name>.hist.jsonl` (the ones before),
+  `sync/vault/pins/` (lists of pieces). A **reset** of the storage (in the app) empties the vault too.
+- **Back it up** with the rest of `RELAY_DATA/sync/` if your devices should see an offline computer's
+  projects after the server is lost; without a backup, each computer has to write its records again.
 
 ## Updating
 
@@ -521,6 +548,24 @@ app on your computers:
    restart; the app then says the server needs relay 1.2 for Upload/Get and everything else works as
    before. `data/sync/` can stay or be deleted.
 
+### Updating to relay 1.3 (the vault)
+
+Relay 1.3 adds the [vault](#the-vault-relay-13); Upload/Get and every older app work as before, so update the
+relay **before** the app on your computers:
+
+1. Back up `relay/.env`, `relay/server.js` and `relay/sync.js` (rolling back = copying them back and
+   restarting; relay 1.2 ignores `data/sync/vault/`).
+2. Upload `relay/server.js`, `relay/sync.js`, `relay/package.json` and `relay/package-lock.json` (from a
+   desktop release: all in `termpocket-relay-<version>.tar.gz`, see [Updating](#updating)). There is no new
+   file and no new dependency.
+3. Optional, in `.env`: `VAULT_QUOTA_MB` (256 by default, part of `SYNC_QUOTA_MB`).
+4. nginx: raise `client_max_body_size` to `5m` (see [nginx](#nginx)) and reload it.
+5. Restart the relay; its log shows `sync: ready (…, vault 0 ref(s), ≤ 256 MB)`. Check
+   `curl https://pc.example.com/healthz` → `"relay":"1.3.0"`, `"sync":1`.
+6. Then update the app on your computers. Rollback: restore the three files and restart; the app then says
+   the server needs relay 1.3 for what uses the vault, and everything else works as before.
+   `data/sync/vault/` can stay or be deleted.
+
 ## Security notes
 
 - **`RELAY_KEY` lets a PC register with the relay; it gives no access to the PC.** Keep it secret anyway:
@@ -579,8 +624,9 @@ More: [security.md](security.md).
 | Phone gets `4504 PC did not answer` | The PC did not open its data socket within 15 s: the PC is asleep or its connection is very slow. |
 | Blank page or missing styles from the relay | `relay/web` is missing or has no `vendor/` folder (see step 1). |
 | `/healthz` says `"sync":0`, or the app says the server has no Upload/Get | The relay log line `sync: off: …` says why: `SYNC=0` in `.env`, or `RELAY_DATA` is not writable or lies inside `WEB_ROOT`. A relay older than 1.2 has no `"sync"` field at all: update it ([Updating to relay 1.2](#updating-to-relay-12-uploadget)). |
-| Upload: "your server's proxy refuses 1 MB uploads" / `413` | The proxy caps request bodies: nginx `client_max_body_size 2m;`, or set `SYNC_MAX_OBJ=524288` and restart the relay. |
+| Upload: "your server's proxy refuses 1 MB uploads" / `413` | The proxy caps request bodies: nginx `client_max_body_size 5m;`, or set `SYNC_MAX_OBJ=524288` and restart the relay. |
 | Upload: the server is full (`507`) | `SYNC_QUOTA_MB` is used up, or the disk has less than `SYNC_MIN_FREE_MB` free. Raise the quota, free disk space, or wait: uploads expire after `SYNC_TTL_DAYS`. |
+| The vault is full (`507` with `"vault":true`) | `VAULT_QUOTA_MB` is used up (relay 1.3). Raise it (within `SYNC_QUOTA_MB`) and restart the relay. What old versions alone kept is freed `SYNC_TTL_DAYS` after the change. |
 | Relay log: `sync: bad credential from …` | A removed computer, or an old credential. After 10 in 10 minutes that address waits (`429`). In the app: Welcome › Upload/Get › "this computer was removed: Set up again". |
 | Connections drop after about a minute | The proxy's idle timeout is too short; set `proxy_read_timeout 3600s` (nginx) or the panel's equivalent. |
 | Desktop app: `relay refused the connection` | Same causes as with the agent: the key (`401`), the address waiting after bad keys (`429`), or the proxy (`502`). The app's log (`engine.log`) has the `[relay]` lines. |

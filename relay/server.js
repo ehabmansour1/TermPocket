@@ -30,6 +30,8 @@
 //   SYNC, SYNC_QUOTA_MB, SYNC_TTL_DAYS, SYNC_MIN_FREE_MB, SYNC_MAX_OBJ, SYNC_SWEEP_MS, SYNC_MAX_DEVICES
 //               Relay 1.2 Upload/Get storage under RELAY_DATA/sync (sync.js; PROTOCOL.md §10.16). SYNC=0 turns
 //               it off; it is off as well when RELAY_DATA is memory-only.
+//   VAULT_QUOTA_MB  Relay 1.3: the vault's share of SYNC_QUOTA_MB (default 256): encrypted named refs whose
+//               objects are kept (the catalogue of each computer's projects, the terminals' last output).
 //
 // The PC side is configured in <agent config dir>/relay.json: { "url": "wss://pc.example.com", "key": "<RELAY_KEY>" }.
 
@@ -94,7 +96,7 @@ function readVersion() {
     const v = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8')).version;
     if (typeof v === 'string' && v) return v;
   } catch { /* falls through */ }
-  return '1.2.0';
+  return '1.3.0';
 }
 
 function readMaxMachines() {
@@ -285,7 +287,8 @@ const pending = new Map();    // id → { client, machine: key, queue, bytes, ti
 const perMachine = new Map(); // key → open client count
 let clientCount = 0;
 
-// Relay 1.2: /sync/v1 (Upload/Get). createSync touches no file; start() runs once the port is ours.
+// Relay 1.2: /sync/v1 (Upload/Get; the vault since 1.3). createSync touches no file; start() runs once the port
+// is ours.
 const sync = createSync({
   dataDir: persist ? path.join(RELAY_DATA, 'sync') : null,
   env: process.env,
@@ -296,6 +299,9 @@ const sync = createSync({
   notify: (msg, exceptMachine) => {
     for (const [k, m] of machines) if (k !== LEGACY && k !== exceptMachine && m.ws.readyState === 1) m.ws.send(JSON.stringify(msg));
   },
+  // GET /sync/v1/vault lists the sync computers with these (as /healthz?m= answers).
+  isOnline: (m) => machines.has(m),
+  lastSeen: (m) => (machines.has(m) ? Date.now() : (state.machines[m]?.lastSeen ?? null)),
 });
 
 /** The default machine id (may be offline), or null. */
