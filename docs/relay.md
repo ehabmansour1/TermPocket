@@ -492,7 +492,9 @@ there (no terminals, Git or Claude); the edits reach your computers when they ar
   only the records it made itself (the edits it sends). It cannot list or register devices, use the
   Upload/Get log, store lists of pieces, or remove other devices or records. When a computer writes a record
   that a browser made, the record is the computer's from then on. Your computers may remove any browser
-  device (Welcome › Server copy › Remove).
+  device (Welcome › Server copy › Remove). A removed browser that is set up again gets the same device back,
+  with a new credential, so the edits it had sent are its own again (`sync/devices.json` keeps the last 256
+  removed browser devices for this).
 - Limits for each browser: at most `WEB_DEVICE_MB` (32 MB) kept in the vault, in at most 64 records, and at
   most `WEB_UPLOAD_MB` (128 MB) of new pieces a day (UTC; the count starts again when the relay restarts).
   Browsers may not use the last 15% of `VAULT_QUOTA_MB`: that room is kept for your computers. At most

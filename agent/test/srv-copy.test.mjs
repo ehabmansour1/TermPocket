@@ -17,7 +17,10 @@ import * as realFmt from '../../web/js/wb/syncfmt-web.js';
 import {
   openSrvCopy, groupProjects, validPath, isGitName, globMatch, searchPaths, chunksOf, SRV_LIMITS,
 } from '../../web/js/wb/srvcopy.js';
-import { srvFlagText, SRV_TOOBIG_TEXT, SRV_TOOMANY_TEXT, SRV_CASE_TEXT } from '../../web/js/wb/alwayson.js';
+import {
+  srvFlagText, srvStatusText, srvWaitText, SRV_TOOBIG_TEXT, SRV_TOOMANY_TEXT, SRV_CASE_TEXT, SRV_HELD_TEXT, SRV_WAIT_WHY,
+  SRV_WAIT_OTHER,
+} from '../../web/js/wb/alwayson.js';
 
 const K = 'K1';
 const CHUNK = 65536;
@@ -556,6 +559,89 @@ test('srvcopy: the ref is gone with no ack: after 2 min, done when the tree has 
   assert.ok(relay.st.bodies.at(-1).files.some((f) => f.path === 'src/b.js'));
 });
 
+test('srvcopy: a ref gone long after its body went up was applied (its ack is gone too): done, never sent twice', async () => {
+  for (const reset of [false, true]) {
+    const { copy, relay, clock, db, keys, wtag } = await setup();
+    await copy.refresh();
+    await copy.edits.put(T1, 'a.txt', enc.encode('mine\n'));
+    await clock.advance(2000);
+    assert.equal(relay.st.bodies.length, 1);
+    // The tab is closed. Weeks later the computer applies it (a copy file, say), acks it, deletes the ref,
+    // and drops the ack after 30 days; then the website is opened again.
+    copy.dispose();
+    relay.del(wtag);
+    if (reset) relay.st.epoch = 'E2'; // the vault was reset instead: the ref went unread
+    await clock.advance(SRV_LIMITS.SENT_OLD_MS + 1000);
+    const again = openSrvCopy({ keys, db, fmt, net: relay.net, now: clock.now, setTimer: clock.setTimer, visible: () => true });
+    await again.refresh();
+    await clock.advance(SRV_LIMITS.FALLBACK_MS + 1000);
+    await again.refresh();
+    await clock.advance(20000);
+    const r = (await again.edits.list(T1)).find((x) => x.path === 'a.txt');
+    if (reset) {
+      assert.equal(relay.st.bodies.length, 2, 'a new epoch: sent again');
+      assert.equal(r.state, 'sent');
+    } else {
+      assert.equal(r.state, 'done');
+      assert.equal(relay.st.bodies.length, 1, 'not sent a second time');
+    }
+    again.dispose();
+  }
+});
+
+test('srvcopy: a rename keeps the text, so it can go up after the relay lost the tree\'s objects of the file', async () => {
+  const { copy, relay, clock } = await setup();
+  await copy.refresh();
+  await copy.edits.rename(T1, 'src/b.js', 'src/c.js');
+  const bb = enc.encode('let b = 1;\n');
+  const ids = (await fmt.planBlob(K, gitOid(bb), bb.length, CHUNK)).ids;
+  for (const id of ids) relay.objs.delete(id); // swept: the computer wrote 10 newer trees meanwhile
+  await clock.advance(2000);
+  assert.equal(relay.st.bodies.length, 1);
+  assert.deepEqual(relay.st.bodies[0].files.find((f) => f.op === 'rename').objs, ids);
+  assert.ok(ids.every((id) => relay.objs.has(id)), 'put again from the text kept with the rename');
+  assert.equal(copy.edits.status(T1).state, 'waiting');
+  // Without the text here (the objects were gone before the rename): that rename waits, the other edits go.
+  const s2 = await setup();
+  await s2.copy.refresh();
+  for (const id of ids) s2.relay.objs.delete(id);
+  await s2.copy.edits.rename(T1, 'src/b.js', 'src/c.js');
+  await s2.copy.edits.put(T1, 'a.txt', enc.encode('new\n'));
+  await s2.clock.advance(2000);
+  assert.deepEqual(s2.relay.st.bodies.map((b) => b.files.map((f) => f.path)), [['a.txt']]);
+  assert.equal((await s2.copy.edits.list(T1)).find((x) => x.path === 'src/c.js').state, 'local');
+  await s2.clock.advance(20000);
+  assert.equal(s2.relay.st.bodies.length, 1, 'no body every 10 s for it');
+});
+
+test('srvcopy: a save waiting for its send is unsent; a hidden page sends it at once, 10 s after the last PUT at the earliest', async () => {
+  const { copy, relay, clock } = await setup();
+  await copy.refresh();
+  assert.equal(copy.edits.unsent(), false);
+  await copy.edits.put(T1, 'a.txt', enc.encode('one\n'));
+  assert.equal(copy.edits.unsent(), true, 'it waits 2 s');
+  copy.edits.hurry();
+  await clock.advance(0);
+  assert.equal(relay.st.bodies.length, 1, 'hidden: sent at once');
+  assert.equal(copy.edits.unsent(), false);
+  await copy.edits.put(T1, 'a.txt', enc.encode('two\n'));
+  copy.edits.hurry();
+  await clock.advance(5000);
+  assert.equal(relay.st.bodies.length, 1, 'not within 10 s of the last PUT');
+  assert.equal(copy.edits.unsent(), true);
+  await clock.advance(5000);
+  assert.equal(relay.st.bodies.length, 2);
+  // A retry after a failure is not hurried and does not hold the page.
+  relay.st.failPut = new RpcError('full', 'sync', 'E_FULL', { web: true });
+  await copy.edits.put(T1, 'a.txt', enc.encode('three\n'));
+  await clock.advance(10000);
+  assert.equal(copy.edits.status(T1).state, 'full');
+  assert.equal(copy.edits.unsent(), false);
+  copy.edits.hurry();
+  await clock.advance(1000);
+  assert.equal(relay.st.bodies.length, 2);
+});
+
 /* ------------------------------------------------------------------ polling, epoch */
 
 test('srvcopy: polls every 30 s while watched and visible; none while hidden', async () => {
@@ -824,6 +910,124 @@ test('srvcopy: dispose stops listening to the other tabs', async () => {
   assert.equal(added.length, 1);
   copy.dispose();
   assert.deepEqual(removed, added);
+});
+
+test('srvcopy: 403 E_FORBIDDEN {web} (set up again: the earlier device still owns the ref) keeps the edits here and tries again', async () => {
+  const { copy, relay, clock, wtag } = await setup();
+  // The device this browser had before it was set up again made this tree's ref; no computer took it yet.
+  relay.put(wtag, enc.encode(JSON.stringify({ v: 1, kind: 'webedits', seq: 1, at: clock.now(), files: [] })), 'OLDWEBDEV');
+  await copy.refresh();
+  const putRef = relay.net.putRef;
+  let refused = 0;
+  relay.net.putRef = async (tag, o) => {
+    const cur = relay.refs.get(tag);
+    if (cur && cur.dev !== 'WEBDEV') {
+      refused++;
+      throw new RpcError('a browser may not change a ref another device made', 'sync', 'E_FORBIDDEN', { web: true });
+    }
+    return putRef(tag, o);
+  };
+  await copy.edits.put(T1, 'a.txt', enc.encode('typed after the new setup\n'));
+  await clock.advance(2000);
+  assert.equal(refused, 1);
+  let st = copy.edits.status(T1);
+  assert.equal(st.state, 'local', 'not an error: kept in this browser');
+  assert.equal(st.held, true);
+  assert.equal(st.local, 1);
+  assert.equal(st.error, undefined);
+  assert.equal((await copy.edits.list(T1)).find((r) => r.path === 'a.txt').state, 'local');
+  const info = { project: 'app', at: clock.now(), pc: 'WINDOWS-PC' };
+  const shown = srvStatusText(st, info, clock.now());
+  assert.equal(shown.text, '$(cloud-offline) Waiting for your PC or Mac to take your earlier changes');
+  assert.equal(SRV_HELD_TEXT, 'Waiting for your PC or Mac to take your earlier changes.');
+  assert.ok(shown.tooltip.endsWith(` ${SRV_HELD_TEXT} 1 change stays in this browser until then.`), shown.tooltip);
+  // Tried again every 5 min (like E_TOOMANY {web}) while the earlier device's ref is there.
+  await clock.advance(SRV_LIMITS.FULL_RETRY_MS - 1000);
+  assert.equal(refused, 1, 'not before 5 min');
+  await clock.advance(1000);
+  assert.equal(refused, 2);
+  assert.equal(copy.edits.status(T1).held, true);
+  assert.equal(relay.st.bodies.length, 0);
+  // A computer applies it and frees the ref: sent after the next vault read, not 5 min later.
+  relay.del(wtag);
+  await copy.refresh();
+  await clock.advance(2000);
+  assert.equal(refused, 2);
+  assert.equal(relay.st.bodies.length, 1);
+  assert.equal(relay.refs.get(wtag).dev, 'WEBDEV', 'the ref is this device\'s now');
+  st = copy.edits.status(T1);
+  assert.equal(st.state, 'waiting');
+  assert.equal(st.held, false);
+  // A 403 without {web}: an error, as before (no retry).
+  relay.net.putRef = putRef;
+  relay.st.failPut = new RpcError('forbidden', 'sync', 'E_FORBIDDEN');
+  await copy.edits.put(T1, 'src/b.js', enc.encode('y\n'));
+  await clock.advance(10000);
+  st = copy.edits.status(T1);
+  assert.equal(st.state, 'error');
+  assert.equal(st.held, false);
+  assert.equal(st.error, 'forbidden');
+  await clock.advance(SRV_LIMITS.FULL_RETRY_MS);
+  assert.equal(relay.st.bodies.length, 1, 'not sent again by itself');
+});
+
+test('srvcopy: a waiting ack shows its why: unreadable in the bar, every word the computers write in the tooltip', async () => {
+  const { copy, relay, clock, pc, wtag } = await setup();
+  await copy.refresh();
+  const nb = enc.encode('one\n');
+  await copy.edits.put(T1, 'a.txt', nb);
+  await copy.edits.put(T1, 'src/b.js', enc.encode('two\n'));
+  await clock.advance(2000);
+  const seq = relay.st.bodies[0].seq;
+  const ack = (files) => pc.index({ projects: [pc.project(T1)], acks: [{ tag: wtag, seq, at: clock.now(), done: false, files }] });
+  const info = { project: 'app', at: clock.now(), pc: 'WINDOWS-PC' };
+  // The computers could not read the body: the ref stays and so does each change of it.
+  await clock.advance(1000);
+  await ack([{ path: 'a.txt', how: 'waiting', why: 'unreadable' }, { path: 'src/b.js', how: 'waiting', why: 'unreadable' }]);
+  await copy.refresh();
+  let st = copy.edits.status(T1);
+  assert.equal(st.state, 'waiting');
+  assert.equal(st.waiting, 2);
+  assert.deepEqual(st.reasons, ['unreadable']);
+  assert.equal(copy.edits.pending(T1), 2, 'nothing was applied');
+  let shown = srvStatusText(st, info, clock.now());
+  assert.equal(shown.text, '$(warning) Your PC or Mac could not read these changes');
+  assert.ok(shown.tooltip.endsWith(' 2 changes are not applied yet. Your PC or Mac could not read these changes.'), shown.tooltip);
+  // Other words: the bar waits for the computer, the tooltip says why.
+  await clock.advance(1000);
+  await ack([{ path: 'a.txt', how: 'waiting', why: 'sparse' }, { path: 'src/b.js', how: 'waiting', why: 'orphan' }]);
+  await copy.refresh();
+  st = copy.edits.status(T1);
+  assert.deepEqual([...st.reasons].sort(), ['orphan', 'sparse']);
+  shown = srvStatusText(st, info, clock.now());
+  assert.equal(shown.text, '$(cloud-upload) Saved to the server copy \u00b7 waiting for WINDOWS-PC');
+  assert.ok(shown.tooltip.includes(' 2 changes are not applied yet. '), shown.tooltip);
+  assert.ok(shown.tooltip.includes(SRV_WAIT_WHY.sparse) && shown.tooltip.includes(SRV_WAIT_WHY.orphan), shown.tooltip);
+  await clock.advance(1000);
+  await ack([{ path: 'a.txt', how: 'saved', oid: gitOid(nb) }, { path: 'src/b.js', how: 'waiting', why: 'missing' }]);
+  await copy.refresh();
+  st = copy.edits.status(T1);
+  assert.deepEqual([st.waiting, st.reasons], [1, ['missing']]);
+  assert.ok(srvStatusText(st, info, clock.now()).tooltip.endsWith(' 1 change is not applied yet. Your PC or Mac could not get these changes from your server.'));
+  // The texts: C3's words, 'unreadable' first, each sentence once; a word from a newer computer.
+  assert.deepEqual(Object.keys(SRV_WAIT_WHY).sort(), ['missing', 'odd', 'orphan', 'sparse', 'unreadable']);
+  for (const [w, t] of Object.entries(SRV_WAIT_WHY)) assert.equal(srvWaitText(w), t);
+  assert.equal(SRV_WAIT_WHY.unreadable, 'Your PC or Mac could not read these changes.');
+  assert.equal(srvWaitText('later'), SRV_WAIT_OTHER);
+  const mixed = srvStatusText({ state: 'waiting', waiting: 3, waitFor: ['WINDOWS-PC'], reasons: ['odd', 'later', 'unreadable', 'other'] }, info, clock.now());
+  assert.equal(mixed.text, '$(warning) Your PC or Mac could not read these changes');
+  assert.ok(mixed.tooltip.endsWith(` 3 changes are not applied yet. ${SRV_WAIT_WHY.unreadable} ${SRV_WAIT_WHY.odd} ${SRV_WAIT_OTHER}`), mixed.tooltip);
+  assert.equal(srvStatusText({ state: 'waiting', waitFor: ['WINDOWS-PC'] }, info, clock.now()).tooltip.includes('not applied'), false);
+  // Every why word the computers write (syncweb.rs: waiting(…, "<why>") and how_of) has a text here.
+  const rs = new URL('../../crates/tp-services/src/syncweb.rs', import.meta.url);
+  if (fs.existsSync(rs)) {
+    const src = fs.readFileSync(rs, 'utf8');
+    const words = new Set();
+    for (const m of src.matchAll(/\bwaiting\((?:[^()]|\([^()]*\))*?"([a-z_]+)"\)/g)) words.add(m[1]);
+    for (const m of src.matchAll(/"waiting",\s*Some\("([a-z_]+)"\)/g)) words.add(m[1]);
+    assert.ok(words.size >= 4, [...words].join(' '));
+    for (const w of words) assert.ok(Object.prototype.hasOwnProperty.call(SRV_WAIT_WHY, w), `a text for why '${w}' (syncweb.rs)`);
+  }
 });
 /* ------------------------------------------------------------------ the shared vectors (Rust ↔ JS) */
 

@@ -635,6 +635,9 @@ export function createVaultKeys({ db = null, makeNet = null, storage, channel, n
       return await conn.request('syncnet.enrollWeb', params, { timeout: ENROLL_TIMEOUT_MS });
     } catch (err) {
       if (err && typeof err.code === 'string' && err.code) throw keyError(err.code, errorText(err), err.data);
+      // No answer in time while still connected (the computer may wait for its keychain): try again.
+      const late = err && err.name === 'ConnError' && /timed out/i.test(String(err.message));
+      if (late && conn.online !== false) throw keyError('E_NONCE', TEXTS.nonce);
       throw keyError(/unknown method/i.test(String(err && err.message)) ? 'E_OLDPC' : 'E_NOCONN', errorText(err));
     }
   }

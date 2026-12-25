@@ -15,7 +15,7 @@ import {
 import { memoryVaultDb } from '../../web/js/wb/vaultdb.js';
 import { createVaultNet } from '../../web/js/wb/vaultnet.js';
 import { keyFromBytes, vaultTag, sealVault, b64urlEncode, TEXT as FMT } from '../../web/js/wb/syncfmt-web.js';
-import { RpcError } from '../../web/js/conn.js';
+import { RpcError, ConnError } from '../../web/js/conn.js';
 
 const ORIGIN = 'https://pc.example.com';
 const K = Buffer.from('000102030405060708090a0b0c0d0e0f', 'hex');
@@ -306,6 +306,10 @@ describe('enrolment', () => {
     await assert.rejects(keys.enroll(fakeConn({ online: false }), CODE), { code: 'E_NOCONN', message: TEXTS.needComputer });
     await assert.rejects(keys.enroll(null, CODE), { code: 'E_NOCONN' });
     await assert.rejects(keys.enroll(fakeConn({ features: [] }), CODE), { code: 'E_OLDPC', message: TEXTS.oldComputer });
+    // No answer in time while the computer is still connected (its keychain asks first, say): try again.
+    const timedOut = () => Promise.reject(new ConnError('Timed out waiting for the PC (syncnet.enrollWeb)'));
+    const slow = fakeConn({ answer: (p) => (p.nonce ? timedOut() : undefined) });
+    await assert.rejects(keys.enroll(slow, CODE), { code: 'E_NONCE', message: TEXTS.nonce });
 
     await assert.rejects(keys.enroll(fakeConn({ k16: K2 }), CODE), (err) => {
       assert.equal(err.code, 'E_SYNC_KEY');

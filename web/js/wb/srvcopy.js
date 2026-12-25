@@ -27,6 +27,7 @@ export const SRV_LIMITS = Object.freeze({
   DEBOUNCE_MS: 2000,
   SPACING_MS: 10000,
   FALLBACK_MS: 120000,
+  SENT_OLD_MS: 24 * 3600000,
   NET_RETRY_MS: 30000,
   RATE_RETRY_MS: 60000,
   FULL_RETRY_MS: 5 * 60000,
@@ -970,7 +971,10 @@ export function openSrvCopy({
     const prev = liveRec(tag, from);
     const eff = baseOf(t);
     const baseF = eff.get(from) || null;
-    const bytes = prev && prev.bytes instanceof Uint8Array ? prev.bytes : f.layer === 'done' ? doneBytes(tag, f.oid) : null;
+    let bytes = prev && prev.bytes instanceof Uint8Array ? prev.bytes : f.layer === 'done' ? doneBytes(tag, f.oid) : null;
+    // The text goes with the rename, as with a put: the relay may drop the tree's objects of the file before
+    // the rename is sent (10 newer trees), and then only this browser can send them again.
+    if (!bytes && f.flag === 'k' && int(f.size) <= L.MAX_TEXT) bytes = await blobOf(t, f.oid, f.size).catch(() => null);
     // The new name is kept first, then the old one goes: a failed write never loses the text.
     if (prev && prev.op === 'rename' && !prev.sentSeq) {
       // Renamed again before it was sent: one rename from the first name (or none, back to it).
@@ -1024,8 +1028,8 @@ export function openSrvCopy({
   }
 
   /* ------------------------------------------------------------ upload */
-  const ups = new Map(); // tree tag → {cancel, due, inflight, again, lastPut, state, error, goneAt}
-  const upOf = (tag) => { if (!ups.has(tag)) ups.set(tag, { cancel: null, due: 0, inflight: null, again: false, lastPut: 0, state: null, error: '', goneAt: 0 }); return ups.get(tag); };
+  const ups = new Map(); // tree tag → {cancel, due, soon, inflight, again, lastPut, state, error, goneAt}
+  const upOf = (tag) => { if (!ups.has(tag)) ups.set(tag, { cancel: null, due: 0, soon: false, inflight: null, again: false, lastPut: 0, state: null, error: '', goneAt: 0 }); return ups.get(tag); };
   const vers = new Map(); // webedits tag → last ver
 
   function schedule(tag, ms = L.DEBOUNCE_MS) {
@@ -1034,7 +1038,20 @@ export function openSrvCopy({
     if (u.cancel) u.cancel();
     const wait = Math.max(ms, u.lastPut + L.SPACING_MS - now());
     u.due = now() + wait;
+    // soon: the send of a save (2 s, at least 10 s after the last PUT), not a retry after a failure.
+    u.soon = ms <= L.SPACING_MS;
     u.cancel = setTimer(() => { u.cancel = null; u.due = 0; upload(tag).catch(() => {}); }, wait);
+  }
+
+  /** A save waits for its send, or is on its way: closing the page now would leave it in this browser only. */
+  function unsent() {
+    for (const u of ups.values()) if (u.inflight || (u.cancel && u.soon)) return true;
+    return false;
+  }
+
+  /** The page is hidden (another tab, closed, the screen locked): a save that waits goes now, 10 s after the last PUT at the earliest. */
+  function hurry() {
+    for (const [tag, u] of [...ups]) if (u.cancel && u.soon && !u.inflight) schedule(tag, 0);
   }
 
   function upload(tag) {
@@ -1056,7 +1073,7 @@ export function openSrvCopy({
    * base made of one of them goes without `objs` (syncfmt BaseRef objs: None, "not uploaded"), and the
    * owner reads it from its own git (or makes a copy).
    */
-  async function entryFor(t, r, noBase = null) {
+  async function entryFor(t, r, noBase = null, noContent = null) {
     const chunk = t.chunk;
     const ids = [];
     let content = null;
@@ -1075,6 +1092,8 @@ export function openSrvCopy({
     }
     if (!OID_RE.test(str(r.oid)) || int(r.size, -1) < 0 || r.size > L.MAX_SIZE) return null;
     const plan = await planOf(r.oid, r.size, chunk);
+    // Content the relay no longer has and this browser has no text of: that edit waits here, the others go.
+    if (!(r.bytes instanceof Uint8Array) && noContent && plan.ids.some((id) => noContent.has(id))) return null;
     ids.push(...plan.ids);
     if (r.bytes instanceof Uint8Array) content = { plan, bytes: r.bytes };
     const e = { path: r.path, op: r.op === 'rename' ? 'rename' : 'put' };
@@ -1146,6 +1165,7 @@ export function openSrvCopy({
     let retriedMissing = false;
     let retriedStale = false;
     const noBase = new Set();
+    const noContent = new Set();
     for (let attempt = 0; attempt < 4; attempt++) {
       const recs = [...recsOf(tag).values()].filter(isPending).sort((a, b) => int(a.at) - int(b.at));
       if (!recs.length) { u.state = null; emit('edits', { tag }); return; }
@@ -1155,7 +1175,7 @@ export function openSrvCopy({
       const contents = [];
       for (const r of recs) {
         if (files.length >= L.MAX_FILES) break;
-        const x = await entryFor(t, r, noBase);
+        const x = await entryFor(t, r, noBase, noContent);
         if (!x) continue;
         const more = x.ids.filter((id) => !idSet.has(id));
         if (idSet.size + more.length > L.MAX_IDS) continue;
@@ -1213,9 +1233,23 @@ export function openSrvCopy({
           retriedMissing = true;
           const miss = Array.isArray(err.data && err.data.missing) ? err.data.missing : [];
           const ours = new Set(contentIds);
+          // An edit sent without its text (a rename kept from before, or one back to its first name) has
+          // the tree's objects as content: when the relay lost them, the text comes from this browser's
+          // cache and goes up with the next body; without it that edit waits here (noContent).
+          const gone = new Set(miss);
+          const back = new Set();
+          for (const r of used) {
+            if (r.op === 'delete' || r.bytes instanceof Uint8Array) continue;
+            const plan = await planOf(r.oid, r.size, t.chunk);
+            if (!plan.ids.some((id) => gone.has(id))) continue;
+            const bytes = await blobOf(t, r.oid, r.size).catch(() => null);
+            if (bytes) await saveState({ ...r, bytes });
+            const into = bytes ? back : noContent;
+            for (const id of plan.ids) into.add(id);
+          }
           // Only content can be uploaded from here. A base the relay no longer has (the owner's
           // sweep or a newer tree removed it) goes without its objects in the next body.
-          for (const id of miss) if (!ours.has(id)) noBase.add(id);
+          for (const id of miss) if (!ours.has(id) && !back.has(id)) noBase.add(id);
           try { await putMissing(usedContents, miss.filter((id) => ours.has(id))); } catch (e2) { return failed(tag, u, e2); }
           continue;
         }
@@ -1234,7 +1268,7 @@ export function openSrvCopy({
         const same = r.state === 'sent' || (r.sentOp === r.op && r.sentOid === sentOid);
         await saveState({
           ...r, state: 'sent', sentSeq: seq, sentOp: r.op, sentOid, sentSize: r.op === 'delete' ? null : r.size,
-          sentFrom: same && int(r.sentFrom) ? r.sentFrom : seq,
+          sentFrom: same && int(r.sentFrom) ? r.sentFrom : seq, sentEpoch: epoch,
         });
       }
       emit('edits', { tag });
@@ -1255,6 +1289,10 @@ export function openSrvCopy({
     if (code === 'E_FULL') { u.state = 'full'; schedule(tag, Math.max(after, L.FULL_RETRY_MS)); }
     // 64 refs of this browser on the relay (relay 1.4): kept here until the computers take some.
     else if (code === 'E_TOOMANY' && err.data && err.data.web === true) { u.state = 'local'; schedule(tag, Math.max(after, L.FULL_RETRY_MS)); }
+    // 403 {web}: this browser was set up again, and the edit ref of this tree is still the one its
+    // earlier device made (a browser changes only refs it made). It goes once a computer applies and
+    // frees it: kept here until then, tried again in 5 min, or at once when settle() sees it gone.
+    else if (code === 'E_FORBIDDEN' && err.data && err.data.web === true) { u.state = 'held'; schedule(tag, Math.max(after, L.FULL_RETRY_MS)); }
     else if (code === 'E_RATE' || code === 'E_BUSY') { u.state = 'local'; schedule(tag, Math.max(after, L.RATE_RETRY_MS)); }
     else if (code === 'E_NET') { u.state = 'local'; schedule(tag, Math.max(after, L.NET_RETRY_MS)); }
     else if (code === 'E_AUTH') { u.state = 'error'; u.error = err.message; emit('auth', { state: 'revoked' }); }
@@ -1359,7 +1397,12 @@ export function openSrvCopy({
             for (const r of left) {
               const f = t.base.get(r.path);
               const same = r.op === 'delete' ? !f : !!f && f.oid === r.sentOid;
-              if (same) {
+              // A computer deletes a ref only after its webidx acked it, and keeps acks 30 days (the 32
+              // newest): a body sent more than a day ago to this same vault was applied, and its ack is
+              // gone. Sent again, it would be applied a second time (the computer forgets it a day after
+              // applying it). A new epoch (the vault was reset) dropped the ref unread: that one goes again.
+              const old = now() - int(r.sentSeq) > L.SENT_OLD_MS && epoch !== null && r.sentEpoch === epoch;
+              if (same || old) {
                 await saveState({ ...r, state: 'done', how: 'saved', by: machineName(t.owner), doneAt: now(), bytes: null });
                 done.push({ path: r.path, how: 'saved', by: machineName(t.owner) });
               } else { await saveState({ ...r, state: 'local', sentSeq: 0 }); again = true; }
@@ -1381,6 +1424,13 @@ export function openSrvCopy({
       changed(tag, { done });
       // Room in the next body for what did not fit in the last one.
       if ([...recs.values()].some((r) => isPending(r) && r.state === 'local')) schedule(tag);
+    }
+    // Held by the ref of this browser's earlier device (403 {web}): sent as soon as that ref is gone.
+    const uh = ups.get(tag);
+    if (uh && uh.state === 'held' && !uh.inflight) {
+      let gone = false;
+      try { gone = !refIndex.has(wtag || (await editsTag(tag))); } catch { gone = false; }
+      if (gone) schedule(tag);
     }
   }
 
@@ -1458,6 +1508,8 @@ export function openSrvCopy({
     const sent = recs.filter((r) => r.state === 'sent').length;
     const doneRecs = recs.filter((r) => r.state === 'done');
     const waiting = recs.filter((r) => r.state === 'sent' && r.why).length;
+    // The ack `why` words of what waits (C3: missing, odd, sparse, orphan, unreadable), once each.
+    const reasons = [...new Set(recs.filter((r) => r.state === 'sent' && r.why).map((r) => r.why))];
     const u = ups.get(tag) || {};
     const w = waitInfo(tag);
     let state = 'idle';
@@ -1465,7 +1517,7 @@ export function openSrvCopy({
       // A retry after a failure (no room, too many calls, no network) keeps them here: not "saving".
       if (u.state === 'full') state = 'full';
       else if (u.state === 'error') state = 'error';
-      else if (u.state === 'local') state = 'local';
+      else if (u.state === 'local' || u.state === 'held') state = 'local';
       else state = u.inflight || u.cancel ? 'uploading' : 'local';
     } else if (sent) state = 'waiting';
     else if (u.state === 'error') state = 'error';
@@ -1473,6 +1525,8 @@ export function openSrvCopy({
     const last = doneRecs.sort((a, b) => int(b.doneAt) - int(a.doneAt))[0];
     return {
       state, local, sent, waiting, done: doneRecs.length, waitFor: w.names, needs: w.needs,
+      // held: kept here until a computer takes what this browser sent before it was set up again.
+      held: state === 'local' && u.state === 'held', reasons,
       by: last ? last.by : undefined, error: u.error || undefined,
     };
   }
@@ -1657,6 +1711,8 @@ export function openSrvCopy({
       status,
       flush,
       pending: (tag) => pendingCount(tag),
+      unsent,
+      hurry,
     },
     buffers,
     shelves,

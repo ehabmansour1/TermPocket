@@ -372,6 +372,21 @@ test('2 a browser may not list or register devices, use the log, acks, reset or 
   assert.equal((await vlist(relay, w)).status, 401);
   const left = (await request(relay, 'GET', '/sync/v1/devices', { auth: devAuth(a) })).json.devices.map((d) => d.id).sort();
   assert.deepEqual(left, [a.id, b.id].sort());
+
+  // Set up again after Remove (by any computer): the same device id with a new secret, so the refs it made are
+  // its own again; the old secret stays dead.
+  const gone = await browser(relay, 3, a);
+  const tag = randTag();
+  const made = await vput(relay, gone, tag, 0);
+  assert.equal(made.status, 200, JSON.stringify(made.json));
+  assert.equal((await request(relay, 'DELETE', `/sync/v1/devices/${gone.id}`, { auth: devAuth(a) })).status, 200);
+  const again = await browser(relay, 3, b);
+  assert.equal(again.id, gone.id);
+  assert.equal((await vlist(relay, gone)).status, 401);
+  assert.equal((await vput(relay, again, tag, made.json.ver)).status, 200, 'its ref');
+  assert.equal((await browser(relay, 2, a)).id, v.id, 'removed by a computer');
+  assert.equal((await browser(relay, 1, a)).id, w.id, 'removed itself');
+  assert.notEqual((await browser(relay, 4, a)).id, gone.id, 'another browser');
 });
 
 test('3 browser refs: new or its own; not another device\'s; a computer\'s PUT takes one over; DELETE its own only; no pin sets; 64 refs', { skip: SKIP, timeout: 120_000 }, async () => {
