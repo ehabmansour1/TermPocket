@@ -4848,7 +4848,7 @@ mod tests {
         assert_eq!(ack.files, [waiting("git~1", None, "unreadable")]);
         assert!(st.idx_due.is_some());
         let next = edit_refs(&st, &listing, &HashMap::new(), EDITS_PER_PASS);
-        assert_eq!(next, [good.clone()]);
+        assert_eq!(next, std::slice::from_ref(&good));
         drop(st);
         // At most 4 new ones a pass, the verdicts kept per version, never a computer's refs.
         let each = |i: usize| entry(&format!("t{i}"), "s_new");
