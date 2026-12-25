@@ -77,6 +77,8 @@ struct Store {
 
 /// What `devices.list` shows of the pending pairing requests (set by the door: pairing's list).
 pub(crate) type PendingFn = Arc<dyn Fn() -> Vec<Value> + Send + Sync>;
+/// Called with the id of a revoked paired device (its browser sync device goes too).
+pub(crate) type RevokeFn = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// `^d_[0-9A-HJKMNP-TV-Z]{26}$`.
 pub(crate) fn device_id_ok(id: &str) -> bool {
@@ -266,6 +268,7 @@ pub(crate) struct Devices {
     clock: Clock,
     st: Mutex<Store>,
     pending: Mutex<Option<PendingFn>>,
+    on_revoke: Mutex<Option<RevokeFn>>,
 }
 
 /// The `devices.*` methods (pair.* are pairing's).
@@ -293,12 +296,19 @@ impl Devices {
             clock,
             st: Mutex::new(st),
             pending: Mutex::new(None),
+            on_revoke: Mutex::new(None),
         })
     }
 
     /// Where `devices.list` gets this PC's pending pairing requests.
     pub(crate) fn set_pending_source(&self, f: Option<PendingFn>) {
         *lock(&self.pending) = f;
+    }
+
+    /// What runs after `devices.revoke` (the sync transport removes the device's browser sync
+    /// device, PROTOCOL.md §10.13).
+    pub(crate) fn set_revoke_hook(&self, f: Option<RevokeFn>) {
+        *lock(&self.on_revoke) = f;
     }
 
     /// Writes the file now; a failure is logged, kept dirty and retried by the next flush.
@@ -605,6 +615,10 @@ impl Devices {
         let Some(d) = self.remove(&id) else {
             return Err(no_device(&id));
         };
+        let hook = lock(&self.on_revoke).clone();
+        if let Some(f) = hook {
+            f(&id);
+        }
         let closed = cl.close_device(&id, CLOSE_UNAUTHORIZED, "revoked", Some(c.client.as_str()));
         let by = if c.device_id == id {
             "itself"
@@ -844,6 +858,37 @@ mod tests {
         let removed = store.remove(&id).unwrap();
         assert!(removed.relay_key_shared);
         assert!(store.verify(&token).is_none());
+    }
+
+    #[test]
+    fn a_revoke_runs_the_hook() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let store = Devices::new(None, quiet(), Clock::default());
+            let (d, _) = store.mint("Tablet", "browser", "relay").unwrap();
+            let id = d["id"].as_str().unwrap().to_string();
+            let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+            let s2 = Arc::clone(&seen);
+            let hook: RevokeFn = Arc::new(move |id: &str| {
+                s2.lock().unwrap().push(id.to_string());
+            });
+            store.set_revoke_hook(Some(hook));
+            let clients = Clients::new(quiet());
+            let me = Caller {
+                local: true,
+                ..Caller::default()
+            };
+            let p = json!({ "id": id });
+            let out = store.revoke_call(&p, &me, &clients).unwrap();
+            assert_eq!(out["revoked"], true);
+            assert_eq!(*seen.lock().unwrap(), vec![id.clone()]);
+            // An unknown device: no hook.
+            assert!(store.revoke_call(&p, &me, &clients).is_err());
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        });
     }
 
     /// agent/test/vectors/devices.json (m67 §11.2; shared with devices.test.mjs).

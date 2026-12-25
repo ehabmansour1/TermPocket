@@ -49,6 +49,7 @@ mod syncnet;
 mod syncshelf;
 mod syncstore;
 mod syncup;
+mod syncweb;
 mod text;
 mod trash;
 mod util;
@@ -152,6 +153,7 @@ pub fn start(cfg: Config) -> Result<Services, String> {
     syncauto::start(&core);
     syncmirror::start(&core);
     syncshelf::start(&core);
+    syncweb::start(&core);
     let inner = Inner {
         core,
         rt: Mutex::new(Some(rt)),
@@ -293,6 +295,12 @@ impl Services {
     /// moved goes to the terminal shelf (PROTOCOL.md §10.15.1), waiting at most `budget`.
     pub fn flush_shelf(&self, budget: std::time::Duration) {
         syncshelf::flush(&self.inner.core, budget);
+    }
+
+    /// App quit, after [`Services::flush_shelf`]: the server copy's dirty trees are put (the last
+    /// manifest is reused; PROTOCOL.md §10.15.2), waiting at most `budget`.
+    pub fn flush_web(&self, budget: std::time::Duration) {
+        syncweb::flush(&self.inner.core, budget);
     }
 
     /// Stops the watchers and the runtime (without blocking on it). Safe to call twice.

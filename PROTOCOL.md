@@ -1383,7 +1383,9 @@ itself); `devices.rename {id, name}`, `devices.kick {id}`, `devices.legacy {enab
 {scope?}`, `pair.approve {req, allow}` (this PC only). `relay.share {}` → `{url, key}` (this PC or a paired computer);
 `relay.set {url|null, key?, default?}` and `relay.makeDefault {}` (this PC only). Events to this PC's own clients:
 `pair.pending {req, name, kind, via, ip, expires}`, `pair.done {req, result, deviceId?}`, `devices.changed {}`,
-`device.connected {deviceId, name, kind, via}`. Revoking closes that device's sockets with 4401 `revoked`.
+`device.connected {deviceId, name, kind, via}`. Revoking closes that device's sockets with 4401 `revoked`. Revoking a
+paired phone or browser also deletes the browser sync device this PC made for it (§10.15.2); while the relay cannot
+be reached its id waits in `sync.json` `removeLater` and is tried again hourly.
 
 ### 10.14 Relay 1.1 (several PCs on one relay)
 
@@ -1513,13 +1515,16 @@ computer: the engine passes `{t:"vault", tag, ver, dev}` to the services as `{"o
 State: `<data>/sync/mirror.json`.
 
 Vault refs: the tag of a label is `hex(HMAC-SHA256(K_index, label))[..32]` (labels: `"catalog\n" + machineId`,
-`"shelfidx\n" + machineId`, `"shelf\n" + machineId + "\n" + sessionId`); the body is sealed as `"TPV1"`, codec
+`"shelfidx\n" + machineId`, `"shelf\n" + machineId + "\n" + sessionId`; the server copy's `"webidx\n" + machineId`,
+`"tree\n" + machineId + "\n" + repoKey`, `"webedits\n" + webMachineId + "\n" + treeTag`, §10.15.2); the body is sealed as `"TPV1"`, codec
 (0 raw, 1 deflate), three zero bytes, kid (8), salt (16), then AES-256-GCM with key and nonce from HKDF-SHA256(K,
 salt, "termpocket-sync v1 vault") and AAD = the 32 header bytes + `"tp-vault-v1\n"` + tag; at most 65 536 bytes
 sealed. `E_RELAY_OLD`: the relay has no `/sync/v1/vault` (older than 1.3).
 
 Engine-only methods (this PC): `syncnet.status/ensure/set/forget/devices/remove`; `syncnet.enroll {machineId, name}`
-(this PC or a paired computer) → a relay sync credential for that computer.
+(this PC or a paired computer) → a relay sync credential for that computer; `syncnet.webList {}` and
+`syncnet.webRemove {id}` (this PC) and `syncnet.enrollWeb` (a paired phone or browser): the server copy's browser
+devices, §10.15.2.
 
 Services pipe: the host may send `{"t":"net","id","req":{method, path, query?, json?|b64?}}` for an allowlisted
 `/sync/v1` path; the engine answers `{"op":"net.res","id","status","json"|"b64"|"e"}` and reports
@@ -1567,6 +1572,124 @@ Services pipe: the engine passes the relay's vault push as `{"op":"sync.vault","
 generation of its hello as `{"op":"sync.vault","gen"}` (a new generation: every shelf is read again). `syncShelf` is
 advertised after `wsFocus`.
 
+#### 10.15.2 Server copy for the website (feature `syncWeb`)
+
+With Server copy on (Welcome › Server copy, off by default), a computer keeps an end-to-end encrypted copy of its
+projects in the relay's vault (relay 1.4, §10.16), so the website can open and edit them while every computer is
+off; the edits reach the computer when it is on again. Nothing is written, read or applied while it is off. K never
+leaves a computer or a browser: the website gets it only when the user types the sync code there. `syncWeb` is
+advertised after `syncShelf`; it only says the methods exist (the website looks at `sync.web.get().on`).
+
+```
+sync.web.get {} → {on, state, detail?, budget:{limit, used, files},
+                   projects:[{key, name, top, ws, state, files, kept, bytes, at, changed, why?}],
+                   edits:[{tag, browser:{machine, name}, project:{name, top}, seq,
+                           state:"waiting"|"applied"|"orphan"|"unreadable", files:[{path, how, copy?, why?}], at}],
+                   pending}                      state off | ok | old (the relay has no web:1; checked
+                                                 hourly) | nokey | full | error; pending = files not applied
+sync.web.set {on} → as get                      local windows and paired devices; turning it off applies
+                                                 the waiting edits first (≤ 30 s), deletes the trees and
+                                                 writes the index with on:false
+sync.web.flush {budgetMs?} → {done, left}       puts the dirty trees now
+sync.web.proof {machineId, nonce, proof} → {ok, kid}
+                                                 the door's own call only (local, no socket; the door
+                                                 refuses it from /ws); ok = constant-time equal to
+                                                 vault_tag("web-enroll\n" + nonce + "\n" + machineId);
+                                                 no key → E_SYNC_NOKEY
+Event sync.web.changed {}
+```
+
+State: `<data>/sync/web.json` `{v:1, on, kid, machine, idx, trees:{<repoKey>:…}, browsers:{<web id>:{dev, name,
+seen}}, seqs:{<tag>:seq}, edits:{<tag>:…}, acks:[…]}`. At quit the desktop host calls `Services::flush_web` (5 s,
+after `flush_shelf`): the dirty roots are put with the last manifest.
+
+**Refs.** Every body is sealed with `seal_vault` (the AAD holds its tag) and has `n`, a counter of its writer that
+only grows; readers keep the highest `n` per tag and show the sealed `changed`/`at` time. A reader uses a `webidx` or
+`tree` ref (and a `shelfidx`/`shelf` ref) only when `ref.dev` is the `dev` of that machine in `GET /vault machines`
+and the body's `machine.id` is the machine of the label. Per computer: one `webidx` and one `tree` per checkout
+(≤ 128). `machineId` is the computer's machineId, `repoKey` is its `syncgit::repo_key` (it differs per computer, so
+browsers take tree tags from `webidx` and never compute them).
+
+```text
+webidx  {v:1, kind:"webidx", n, at, on, machine:{id, name, os:"windows"|"mac"|"linux"},
+         budget:{limit, used, files},
+         projects:[{key, tag, name, remote, tags, ws, top, branch, head, changed, at, ver, n, files, kept, bytes,
+                    state:"ok"|"partial"|"too-big"|"error", why?, links:[{machine, ws}]}],
+         acks:[{tag, seq, at, done, files:[{path, how, oid?, copy?, why?}], more?}]}
+tree    {v:1, kind:"tree", n, at, changed, machine:{id, name},
+         repo:{name, hash:"sha1"|"sha256", tags, remote, top, ws, key}, branch, head, treeOid, chunk,
+         base:{o:"manifest:<64 hex>", size, files, kept, bytes},
+         overlay:{files:[[path, op, mode, oid, size, flag]]} | {o:"overlay:<64 hex>", size},
+         state:"ok"|"partial", why?}
+webedits {v:1, kind:"webedits", seq, at, stream:{machine:"web_<20 hex>", name, wt:<treeTag[0..16]>, branch, head},
+         repo:{hash}, target:{tree:<treeTag>, machine:<owner machineId>, ws, tags, key, n}, files:[FileEntry…]}
+```
+
+`webidx`: ≤ 128 projects, ≤ 32 acks kept 30 days, ≤ 64 files listed per ack (`more`: the rest). A sealed body over
+65,536 bytes drops `done` acks oldest first, then lists 16 files per ack, then keeps 3/4 of the projects (the oldest
+`changed` go). `how` is `saved | merged | same | copy | kept | waiting`; `why` (waiting) is `missing | odd | sparse |
+orphan | unreadable`; `links` are the checkout's auto-sync peers. Put 10 s after a change of its summary, 2 s after an
+ack, not at all when nothing but `at`/`n` would change. An index with `on:false` is deleted 30 days later.
+
+**Tree content.** The manifest object is the HEAD tree as JSON without spaces, files sorted by path bytes:
+`{"v":1,"kind":"manifest","hash":"sha1","commit":"<oid>","tree":"<oid>","chunk":<C>,"files":[[path,mode,oid,size,flag],…]}`,
+object `O = "manifest:" + sha256hex(plaintext)`, sealed in the `plan_blob(key, O, size, chunk)` objects. The overlay
+is the working tree as saved: the files Upload would send (modified, deleted, untracked and not ignored), hashed into
+the computer's object database (so the owner always has the bases); `op` `put` or `delete` (a rename is both), `oid`
+and `size` null for a delete; more than 5,000 entries: no tree (state `too-big`). When the root would be over 8 KiB
+the overlay moves to an object `{"v":1,"kind":"overlay","files":[…]}` (`"overlay:" + sha256hex`). `chunk` is
+`limits.obj - 1024` when the tree is written; every object of the tree uses it. Flags: `k` = content kept (text,
+≤ 1 MiB); not kept: `binary`, `large`, `secret`, `lfs`, `link`, `module`, `name` (not a valid path), `quota` (no
+room). Content is in git blob form, in the same objects Upload makes (`plan_blob(key, oid, size, chunk)`); readers
+check the blob oid (sha256 for `manifest:` and `overlay:`). Kept first: the overlay's content, then the HEAD versions
+of the overlay's paths (newest `changed` project first), then the other HEAD files, smallest first. The budget per
+computer is `floor(0.5 × vault quota / max(1, webidx refs))` (object bytes + 10 × root and index bytes), at most
+50,000 objects; the kept set changes only when it is more than 10% over; no new content above 85% of the vault.
+Base content is pinned by up to 8 stable pin sets (by the id's first hex digit), rebuilt at most daily or when more
+than 20% of their ids are no longer kept; the rest goes in `objs` (≤ 256), then up to 4 delta pin sets.
+
+Puts: 60 s after the last change, at most 5 minutes late, 10 s after a HEAD move or an applied web edit, at least
+60 s apart per tree, at most 20 vault writes a minute, one build at a time; the first copy one project at a time at
+≤ 150 KB/s, `have` before every upload. A repository that is gone (24 h), a turned-off Server copy, another key or
+machineId delete the refs; a computer missing from `GET /vault machines` for 7 days loses its index and trees.
+E_STALE: the relay's `ver`, 3 tries; E_MISSING: upload, then once more; 507: state `full` for 15 minutes.
+
+**Edits.** A browser writes one `webedits` ref per tree it edits (no pins; ≤ 128 files, ≤ 256 ids, `objs` = every
+content and base id of the body, `seq = max(last + 1, now ms)`). A computer applies them when it owns the tree
+(`target.machine`); a computer linked with the owner's checkout applies them only while the owner is offline or its
+index is missing, off or without that tree. Checks: the writer is a browser device with that `web_` id (`GET
+/devices`, cached 10 minutes; browsers remembered 90 days), the tag, ≤ 128 files and ≤ 256 ids, the ids equal
+`ref.objs`, every entry passes `valid_entry`; a ref that cannot be opened is `unreadable` and never deleted. A lower
+`seq` than seen is ignored, the same `seq` retries only waiting paths, and a path another computer already acked with
+the same oid is skipped. Get applies the body as a stream (`source:"web"`) with the choice `copy` for every path:
+clean → `saved`, a clean merge → `merged`, the same → `same`; a conflict, binary file, missing base, unsaved editor,
+case collision or another branch → `copy`: theirs is written next to the file as `<stem> (website YYYY-MM-DD
+HHMM)<ext>` (`… HHMM 2)` when taken, up to 99; the edit's time in this computer's local time), through the apply log;
+the local file is untouched. A delete of a file changed here is `kept`; gone objects, a folder or link in the way, a
+path outside the sparse checkout or no matching checkout stay `waiting` (`missing`, `odd`, `sparse`, `orphan`). The ack
+goes into the computer's `webidx` (`done` when nothing waits); then the ref is deleted with `expect = ver` (also when
+the ack put got 507). Before a key rotation every waiting edit is applied with copies for anything not clean (choice
+`copy-clean`, ≤ 60 s): the reset drops the refs, and the browsers send their edits again after the new code.
+
+**Enrolment** (door). A browser gets its own `/sync/v1` device, never K:
+
+1. `syncnet.enrollWeb {machineId, name?}` from a paired phone or browser over `/ws` (this PC and computers:
+   `E_FORBIDDEN`; `machineId` must be `^web_[0-9a-f]{20}$`) → `{nonce}` (32 hex, 2 minutes, single use, ≤ 4 open per
+   paired device). `E_WEB_OFF` "Turn on Server copy on this computer first (Welcome › Server copy).",
+   `E_SYNC_NOSERVER` (no credential of its own), `E_RELAY_OLD` "Your server needs relay 1.4 for the server copy."
+   (`GET /vault` has no `web:1`).
+2. `syncnet.enrollWeb {machineId, name?, nonce, proof}` with `proof = vaultTag(K, "web-enroll\n" + nonce + "\n" +
+   machineId)` → `{url, id, secret, epoch, kid}`. The door asks `sync.web.proof`; a wrong proof → `E_SYNC_KEY {kid}`
+   (the computers' kid); 5 wrong proofs from one paired device within 10 minutes → `E_RATE`; an unknown or old nonce →
+   `E_NONCE` "That took too long. Try again.". Then `POST /sync/v1/devices {machineId, name, kind:"browser", kid}`
+   with this PC's own credential; the browser device this PC made before for that paired device is deleted;
+   `sync.json` keeps `web: {"<paired id>": {machineId, id, name, at}}`; event `syncnet.web {kind:"enrolled", name, id}`
+   to this PC's windows. `name` defaults to the paired device's name (≤ 64 characters).
+
+`syncnet.webList {}` → `{browsers:[{id, machineId, name, lastSeen, kid, createdBy, mine, paired}]}`;
+`syncnet.webRemove {id}` → `DELETE /sync/v1/devices/<id>`, event `syncnet.web {kind:"removed", id}`. Rule change:
+the browser's own credential (id and secret, issued by the relay) crosses `/ws` once, at enrolment; K never does.
+
 ### 10.16 Relay 1.2: /sync/v1
 
 Authorization: `"TP-Sync <deviceId>.<secret>"` (devices) or `"Bearer <RELAY_KEY>"` (registration, device list,
@@ -1608,6 +1731,27 @@ the other PCs' control sockets, once per tag per second (the newest change); `he
 of relay 1.2 is a computer) and the device list shows it; `GET /sync/v1/usage` gains
 `vault:{used, quota, refs}`. Reset empties the vault too (the push is `{t:"sync", reset:true, epoch}` only).
 A relay before 1.3 answers these routes 404 `E_NOTFOUND` (a 1.3 relay never does).
+
+**Relay 1.4: browser devices** (the server copy, §10.15.2). A browser device is a `/sync/v1` device with
+`kind:"browser"` and a `machineId` matching `^web_[0-9a-f]{20}$`; rules for computers and the relay key stay as above
+unless a row says so.
+
+| Route | computer device | browser device |
+|---|---|---|
+| POST /devices | as 1.3; `kind:"browser"` needs a `web_` id; a computer may not use one (400 `E_BADREQ`); a stored kind changes only with the relay key (403); more than `SYNC_MAX_BROWSERS` browsers → 409 `E_TOOMANY {web:true}` | 403 `E_FORBIDDEN {web:true}` |
+| GET /devices | yes | 403 |
+| POST /devices/self | yes | yes |
+| DELETE /devices/:id | itself, devices it created, any browser device | itself only |
+| GET/PUT obj, have | yes | yes; more than `WEB_UPLOAD_MB` stored in one UTC day → 429 `E_RATE {web:true}` |
+| log, ack, reset, PUT pins | yes | 403 |
+| GET usage | yes | yes, plus `web:{refs, bytes, limit, today, uploadLimit}` |
+| GET vault, vault/:tag | yes | yes |
+| PUT vault/:tag | yes; a computer's PUT of a browser's ref makes the computer its owner | a new tag or its own ref only; `pins` must be `[]`; ≤ 64 own refs (409 `E_TOOMANY {web:true}`); its refs ≤ `WEB_DEVICE_MB` (507 `E_FULL {web:true, used, limit}`); refused above 85% of the vault (507 `E_FULL {vault:true, web:true, used, quota}`) |
+| DELETE vault/:tag | any ref | its own refs only |
+
+`GET /sync/v1/vault` gains `web:1` and `machines[].dev` (the computer's device id); `hello.sync` gains `web:1`;
+`/healthz` answers relay `1.4.0`. Settings `WEB_DEVICE_MB` (32), `WEB_UPLOAD_MB` (128, counted in memory) and
+`SYNC_MAX_BROWSERS` (8). Clients of 1.2 and 1.3 see no change.
 
 ### 10.17 Terminals v2 (feature `pty2`)
 

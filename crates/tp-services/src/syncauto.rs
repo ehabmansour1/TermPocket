@@ -990,6 +990,8 @@ pub(crate) fn forget_holds(core: &Core, link: u64, client: Option<&str>) {
 
 /// File activity in a workspace (git.rs): the links of its folder upload once it is quiet.
 pub(crate) fn on_activity(core: &Core, w: &Workspace) {
+    // The server copy of the workspace's checkouts gets dirty too (PROTOCOL.md §10.15.2).
+    crate::syncweb::on_activity(core, w);
     let mut st = lock(&core.auto);
     let s = &mut *st;
     if s.links.is_empty() {
@@ -1014,6 +1016,12 @@ fn touches(l: &LinkRec, w: &Workspace) -> bool {
     let top = Path::new(&l.top);
     let related = |r: &PathBuf| path_starts_with(r, top) || path_starts_with(top, r);
     w.roots.iter().any(related)
+}
+
+/// Every link as `links.json` holds it (the server copy lists a checkout's peers and decides who
+/// applies a website edit with them).
+pub(crate) fn links_snapshot(core: &Core) -> Vec<LinkRec> {
+    state(core).links.clone()
 }
 
 /// A fetch ended (syncstore): every link looks for its peer's uploads.

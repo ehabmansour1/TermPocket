@@ -682,6 +682,62 @@ pub(crate) fn blob_sizes(top: &Path, oids: &[String]) -> Result<HashMap<String, 
     Ok(sizes)
 }
 
+/// One entry of [`ls_tree_long`]: `kind` is `blob` or `commit` (a submodule); `size` is None
+/// for a submodule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TreeItem {
+    pub mode: String,
+    pub kind: String,
+    pub oid: String,
+    pub size: Option<u64>,
+    pub path: String,
+}
+
+/// Every file of `commit` (`git ls-tree -r -l -z --full-tree <commit>`), top-relative paths in
+/// git's order (the server copy's manifest, PROTOCOL.md §10.15.2).
+pub(crate) fn ls_tree_long(top: &Path, commit: &str) -> Result<Vec<TreeItem>, SvcError> {
+    if !valid_oid(commit) {
+        return Err(SvcError::bad_param("commit"));
+    }
+    let args = ["ls-tree", "-r", "-l", "-z", "--full-tree", commit];
+    let out = sgit_ok(top, "ls-tree", &args, None, LONG)?;
+    Ok(parse_ls_tree(&out))
+}
+
+/// `<mode> SP <type> SP <oid> SP+ <size>\t<path>\0` records; a record that does not parse is
+/// left out.
+pub(crate) fn parse_ls_tree(raw: &[u8]) -> Vec<TreeItem> {
+    let mut items = Vec::new();
+    for record in raw.split(|b| *b == 0) {
+        let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let (Some(head), Some(path)) = (record.get(..tab), record.get(tab + 1..)) else {
+            continue;
+        };
+        let (Ok(head), Ok(path)) = (std::str::from_utf8(head), std::str::from_utf8(path)) else {
+            continue;
+        };
+        let mut parts = head.split_whitespace();
+        let (Some(mode), Some(kind), Some(oid), Some(size)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if path.is_empty() || !valid_oid(oid) || !matches!(kind, "blob" | "commit") {
+            continue;
+        }
+        items.push(TreeItem {
+            mode: mode.to_string(),
+            kind: kind.to_string(),
+            oid: oid.to_string(),
+            size: size.parse::<u64>().ok(),
+            path: path.to_string(),
+        });
+    }
+    items
+}
+
 /// Blob contents (`cat-file --batch`, ≤ 48 MiB per run). Every oid must exist (else E_GIT).
 pub(crate) fn read_blobs(
     top: &Path,
@@ -1209,6 +1265,38 @@ pub(crate) fn test_pushed(name: &str) -> Option<(PathBuf, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ls_tree_records() {
+        let a = "ce013625030ba8dba906f756967f9e9ca394464a";
+        let m = "1111111111111111111111111111111111111111";
+        let raw = format!(
+            "100644 blob {a}       6\tsrc/a b.txt\x00160000 commit {m}       -\tlib\x00\
+             100755 blob {a} 6\tbad\x00junk\x00"
+        );
+        let items = parse_ls_tree(raw.as_bytes());
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert_eq!(items[0].path, "src/a b.txt");
+        assert_eq!(items[0].size, Some(6));
+        assert_eq!(items[0].mode, "100644");
+        assert_eq!(items[1].kind, "commit");
+        assert_eq!(items[1].size, None);
+        assert_eq!(items[2].mode, "100755");
+        let Some(dir) = test_repo("ls-tree", &["a.txt", "d/b.txt"]) else {
+            return;
+        };
+        let head = rev_parse(&dir, "HEAD").unwrap().unwrap();
+        let items = ls_tree_long(&dir, &head).unwrap();
+        let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt", "d/b.txt"]);
+        assert_eq!(items[0].oid, oid_of_text(&dir, "a.txt\n"));
+        assert_eq!(items[0].size, Some(6));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn oid_of_text(dir: &Path, text: &str) -> String {
+        hash_bytes(dir, text.as_bytes(), HashMode::Store).unwrap()
+    }
 
     #[test]
     fn sub_folders_slugs_and_labels() {

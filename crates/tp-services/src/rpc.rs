@@ -108,6 +108,10 @@ fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
         "sync.shelf.list" => crate::syncshelf::list(core, p),
         "sync.shelf.get" => crate::syncshelf::get(core, p),
         "sync.shelf.set" => crate::syncshelf::set(core, p),
+        "sync.web.get" => crate::syncweb::get(core, p),
+        "sync.web.set" => crate::syncweb::set(core, p),
+        "sync.web.flush" => crate::syncweb::flush_call(core, p),
+        "sync.web.proof" => crate::syncweb::proof(core, p, caller),
         _ if m.starts_with("pty.") => crate::ptyrpc::call(core, m, p, caller),
         _ => Err(SvcError::new("E_NOMETHOD", format!("unknown method: {m}"))),
     }

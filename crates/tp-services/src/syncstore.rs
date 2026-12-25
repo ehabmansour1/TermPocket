@@ -565,6 +565,9 @@ pub(crate) fn rotate_key(core: &Arc<Core>, stored: &str) -> Result<String, Strin
     if net.state != "ok" {
         return Err("your server must be reachable to rotate the key".to_string());
     }
+    // The website's edits that wait on the relay are applied first (copies for anything that is
+    // not clean): the reset drops them (PROTOCOL.md §10.15.2).
+    crate::syncweb::before_reset(core);
     let mut epoch = net.epoch;
     if epoch.is_empty() {
         let usage = syncnet::usage(core).map_err(|e| e.message)?;
@@ -1312,6 +1315,7 @@ fn fetch(core: &Arc<Core>, only: Option<&BTreeSet<String>>, reason: &str) {
         ));
     }
     announce_changes(core, &done.streams);
+    crate::syncweb::after_fetch(core);
     if done.records > 0 {
         crate::syncauto::after_fetch(core);
     }

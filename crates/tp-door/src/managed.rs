@@ -721,7 +721,9 @@ impl Serve {
         }
     }
 
-    /// The sync transport (Upload/Get), with this PC's identity and the store's device kinds.
+    /// The sync transport (Upload/Get), with this PC's identity and the store's device kinds; its
+    /// `syncnet.enrollWeb` calls tp-services as this PC, tells this PC's windows, and a revoked
+    /// paired device loses its browser sync device (PROTOCOL.md §10.15.2).
     fn start_sync(&self) {
         let Some(tls) = self.tls.as_ref().ok().map(Arc::clone) else {
             return;
@@ -744,7 +746,33 @@ impl Serve {
         sync.set_kind_source(Some(Arc::new(move |id: &str| {
             devices.upgrade().and_then(|d| d.kind_of(id))
         })));
-        *lock(&self.sync) = Some(Arc::new(sync));
+        let bus = Arc::downgrade(&self.bus);
+        let services: syncnet::SvcFn = Arc::new(move |m: &'static str, p: Value| {
+            let bus = bus.upgrade();
+            let call: syncnet::SvcFuture = Box::pin(async move {
+                let Some(bus) = bus else {
+                    return Err(shutting_down());
+                };
+                let me = syncnet::door_caller();
+                bus.call(m, p, &me).await
+            });
+            call
+        });
+        sync.set_services(Some(services));
+        let serve = self.me.clone();
+        sync.set_notify(Some(Arc::new(move |ev: &str, p: Value| {
+            if let Some(clients) = serve.upgrade().and_then(|s| s.clients()) {
+                clients.notify_local(ev, p);
+            }
+        })));
+        let sync = Arc::new(sync);
+        let revoked = Arc::downgrade(&sync);
+        self.devices.set_revoke_hook(Some(Arc::new(move |id: &str| {
+            if let Some(sync) = revoked.upgrade() {
+                sync.device_revoked(id);
+            }
+        })));
+        *lock(&self.sync) = Some(sync);
     }
 
     /// A line from the sync transport (`sync.net`, `net.res`) to tp-services.

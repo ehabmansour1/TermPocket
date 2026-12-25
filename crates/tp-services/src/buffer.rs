@@ -303,8 +303,28 @@ pub(crate) fn has_buffer(w: &Workspace, rel_or_abs: &std::path::Path) -> bool {
     buffer_file(w, &key).is_file()
 }
 
-/// `buffer.changed`; a change by an editor here also tells auto-sync (the buffers of a linked
-/// repository go to the peer). `by`: (client, device).
+/// Tests: `abs` has an unsaved editor buffer in `w` (as `has_buffer` sees it).
+#[cfg(test)]
+pub(crate) fn test_hold(w: &Workspace, abs: &std::path::Path) {
+    let target = resolve(w, &display(abs), Access::Read).unwrap();
+    let meta = BufMeta {
+        path: target.display.clone(),
+        base_hash: None,
+        saved_at: now_ms(),
+        device: "test".to_string(),
+        origin: "test-origin".to_string(),
+        size: 0,
+        client: String::new(),
+    };
+    let mut guard = lock(&w.buffers);
+    let index = guard.get_or_insert_with(|| BufferIndex {
+        entries: HashMap::new(),
+    });
+    index.entries.insert(key_for(&target.display), meta);
+}
+
+/// `buffer.changed`; a change by an editor here also tells auto-sync and the server copy (the
+/// buffers of a linked repository go to the peer). `by`: (client, device).
 fn emit_changed(core: &Core, w: &Workspace, by: (&str, &str), path: &str, op: &str, at: u64) {
     let (client, device) = by;
     let payload = json!({

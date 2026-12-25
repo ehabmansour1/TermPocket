@@ -408,6 +408,10 @@ fn conflict(res: &NetRes, code: &str) -> SvcError {
             let msg = "your server is missing uploaded parts";
             SvcError::new("E_MISSING", msg).with_data(json!({"missing": missing}))
         }
+        "E_TOOMANY" => {
+            let msg = "your server keeps no more copies (too many)";
+            SvcError::new("E_TOOMANY", msg).with_data(body)
+        }
         _ => {
             let e = short(str_of(&body, "e"));
             SvcError::new("E_SYNC_OFFLINE", format!("your server refused this: {e}"))
@@ -689,8 +693,7 @@ fn ver_of(res: &NetRes) -> Option<u64> {
     res.json.as_ref()?.get("ver")?.as_u64()
 }
 
-/// `GET /sync/v1/vault` → `{epoch, gen, refs:[{tag, ver, at, dev, bytes}], machines}`.
-#[cfg_attr(not(test), allow(dead_code))] // the terminal shelf (C4) lists the refs
+/// `GET /sync/v1/vault` → `{epoch, gen, web?, refs:[{tag, ver, at, dev, bytes}], machines}`.
 pub(crate) fn vault_list(core: &Core) -> Result<Value, SvcError> {
     let res = call(core, "GET", "/sync/v1/vault", None, None, None);
     if !(200..300).contains(&res.status) {
@@ -699,6 +702,96 @@ pub(crate) fn vault_list(core: &Core) -> Result<Value, SvcError> {
     match res.json {
         Some(answer) if answer.get("refs").is_some_and(Value::is_array) => Ok(answer),
         _ => Err(bad_answer()),
+    }
+}
+
+/// One ref of `GET /sync/v1/vault`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct VaultEntry {
+    pub tag: String,
+    pub ver: u64,
+    #[cfg_attr(not(test), allow(dead_code))] // listed by the relay; nothing reads it yet
+    pub at: u64,
+    pub dev: String,
+    #[cfg_attr(not(test), allow(dead_code))] // listed by the relay; nothing reads it yet
+    pub bytes: u64,
+}
+
+/// One computer of `GET /sync/v1/vault` (`dev`, its sync device id: relay 1.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct VaultMachine {
+    pub machine_id: String,
+    pub online: bool,
+    #[cfg_attr(not(test), allow(dead_code))] // listed by the relay; nothing reads it yet
+    pub last_seen: u64,
+    pub dev: String,
+}
+
+/// `GET /sync/v1/vault` read: `web` is relay 1.4's `web:1` (browser devices, `machines[].dev`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct VaultListing {
+    #[cfg_attr(not(test), allow(dead_code))] // listed by the relay; nothing reads it yet
+    pub epoch: String,
+    pub gen: u64,
+    pub web: bool,
+    pub refs: Vec<VaultEntry>,
+    pub machines: Vec<VaultMachine>,
+}
+
+impl VaultListing {
+    /// The sync device id of computer `machine` (relay 1.4), if the relay lists one.
+    pub(crate) fn dev_of(&self, machine: &str) -> Option<&str> {
+        let found = self.machines.iter().find(|m| m.machine_id == machine);
+        found.map(|m| m.dev.as_str()).filter(|d| !d.is_empty())
+    }
+}
+
+/// [`vault_list`], read: refs with a bad tag and machines without an id are left out.
+pub(crate) fn vault_listing(core: &Core) -> Result<VaultListing, SvcError> {
+    vault_list(core).map(|v| parse_listing(&v))
+}
+
+pub(crate) fn parse_listing(v: &Value) -> VaultListing {
+    let num = |x: &Value, k: &str| x.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let dev = |x: &Value| -> String { str_of(x, "dev").chars().take(64).collect() };
+    let mut refs = Vec::new();
+    for r in v["refs"].as_array().into_iter().flatten() {
+        let tag = str_of(r, "tag");
+        if !valid_tag(tag) {
+            continue;
+        }
+        refs.push(VaultEntry {
+            tag: tag.to_string(),
+            ver: num(r, "ver"),
+            at: num(r, "at"),
+            dev: dev(r),
+            bytes: num(r, "bytes"),
+        });
+    }
+    let mut machines = Vec::new();
+    for m in v["machines"].as_array().into_iter().flatten() {
+        let id = str_of(m, "machineId");
+        if id.is_empty() || id.len() > 64 {
+            continue;
+        }
+        machines.push(VaultMachine {
+            machine_id: id.to_string(),
+            online: m.get("online").and_then(Value::as_bool) == Some(true),
+            last_seen: num(m, "lastSeen"),
+            dev: dev(m),
+        });
+    }
+    let web = match v.get("web") {
+        Some(Value::Bool(b)) => *b,
+        Some(x) => x.as_u64().is_some_and(|n| n >= 1),
+        None => false,
+    };
+    VaultListing {
+        epoch: str_of(v, "epoch").chars().take(64).collect(),
+        gen: num(v, "gen"),
+        web,
+        refs,
+        machines,
     }
 }
 
@@ -809,18 +902,13 @@ pub(crate) fn vault_delete(core: &Core, tag: &str, expect: u64) -> Result<(), Sv
     Err(vault_error(core, &res))
 }
 
-/// `PUT /sync/v1/pins/<id>`: the sorted, unique object ids one per line (no newline at the end);
-/// the pin set id is the sha256 hex of that text. `E_MISSING {missing}` when one is absent.
-#[cfg_attr(not(test), allow(dead_code))] // for refs that keep many objects (C2)
+/// `PUT /sync/v1/pins/<id>`: the sorted, unique object ids, each followed by `"\n"` (so the text
+/// is 65 bytes per id, as the relay checks); the pin set id is the sha256 hex of that text.
+/// `E_MISSING {missing}` when one is absent.
 pub(crate) fn put_pins(core: &Core, ids: &[String]) -> Result<String, SvcError> {
-    let mut sorted: Vec<&str> = ids.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let ok = !sorted.is_empty() && sorted.len() <= PIN_IDS_MAX;
-    if !ok || !sorted.iter().all(|id| valid_obj_id(id)) {
+    let Some(text) = pins_text(ids) else {
         return Err(SvcError::bad_param("ids"));
-    }
-    let text = sorted.join("\n");
+    };
     let id = hex(&sha256(text.as_bytes()));
     let path = format!("/sync/v1/pins/{id}");
     let res = call(core, "PUT", &path, None, None, Some(text.as_bytes()));
@@ -828,6 +916,19 @@ pub(crate) fn put_pins(core: &Core, ids: &[String]) -> Result<String, SvcError> 
         return Ok(id);
     }
     Err(vault_error(core, &res))
+}
+
+/// A pin set's text: the sorted, unique ids, each followed by `"\n"`; None when the list is empty,
+/// too long or has a bad id.
+pub(crate) fn pins_text(ids: &[String]) -> Option<String> {
+    let mut sorted: Vec<&str> = ids.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let ok = !sorted.is_empty() && sorted.len() <= PIN_IDS_MAX;
+    if !ok || !sorted.iter().all(|id| valid_obj_id(id)) {
+        return None;
+    }
+    Some(sorted.iter().map(|id| format!("{id}\n")).collect())
 }
 
 #[cfg(test)]
@@ -1088,9 +1189,11 @@ mod tests {
         let full = vault_error(&core, &res(507, body));
         assert_eq!(full.code, "E_SYNC_FULL");
         assert!(full.message.contains("copies") && full.message.contains("3 of 2 MB"));
-        // Pin sets: sorted, unique, one id per line.
+        // Pin sets: sorted, unique, every id followed by a newline (65 bytes per id).
         let ids = vec!["d".repeat(64), "c".repeat(64), "d".repeat(64)];
-        let text = format!("{}\n{}", "c".repeat(64), "d".repeat(64));
+        let text = format!("{}\n{}\n", "c".repeat(64), "d".repeat(64));
+        assert_eq!(text.len() % 65, 0);
+        assert_eq!(pins_text(&ids).as_deref(), Some(text.as_str()));
         let id = put_pins(&core, &ids).unwrap();
         assert_eq!(id, hex(&sha256(text.as_bytes())));
         assert_eq!(put_pins(&core, &[]).unwrap_err().code, "E_BADPARAM");
@@ -1104,6 +1207,34 @@ mod tests {
         assert_eq!(pins["path"], format!("/sync/v1/pins/{id}"));
         let sent = STANDARD.decode(pins["b64"].as_str().unwrap()).unwrap();
         assert_eq!(sent, text.as_bytes());
+        assert_eq!(sent.len() % 65, 0);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_relay_14_listing_has_web_and_machine_devices() {
+        let v = json!({
+            "ok": true, "epoch": "e1", "gen": 7, "web": 1,
+            "refs": [
+                {"tag": "a".repeat(32), "ver": 3, "at": 9, "dev": "s_pc", "bytes": 120},
+                {"tag": "../x", "ver": 1}
+            ],
+            "machines": [
+                {"machineId": "01PC", "online": false, "lastSeen": 5, "dev": "s_pc"},
+                {"online": true}
+            ]
+        });
+        let l = parse_listing(&v);
+        assert!(l.web);
+        assert_eq!((l.epoch.as_str(), l.gen), ("e1", 7));
+        assert_eq!(l.refs.len(), 1);
+        assert_eq!(l.refs[0].bytes, 120);
+        assert_eq!(l.machines.len(), 1);
+        assert_eq!(l.dev_of("01PC"), Some("s_pc"));
+        assert_eq!(l.dev_of("01MAC"), None);
+        // Relay 1.3: no `web`, no `dev`.
+        let old = parse_listing(&json!({"refs": [], "machines": [{"machineId": "01PC"}]}));
+        assert!(!old.web);
+        assert_eq!(old.dev_of("01PC"), None);
     }
 }
