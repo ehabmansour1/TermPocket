@@ -2465,10 +2465,13 @@ fn root_value(
 /// object `overlay:<sha256>` (returned with its text).
 type Spill = Option<(String, String)>;
 
+/// What a seal of the vault key gives.
+type Sealed = Result<Vec<u8>, SvcError>;
+
 fn with_overlay(
     root: Value,
     rows: Vec<Value>,
-    seal: &dyn Fn(&[u8]) -> Result<Vec<u8>, SvcError>,
+    seal: &dyn Fn(&[u8]) -> Sealed,
 ) -> Result<(Vec<u8>, Value, Spill), SvcError> {
     let mut inline = root.clone();
     set_field(&mut inline, "overlay", json!({"files": rows}));
@@ -3414,7 +3417,7 @@ fn fit_idx(
     head: &Value,
     mut projects: Vec<Value>,
     mut acks: Vec<Ack>,
-    seal: &dyn Fn(&[u8]) -> Result<Vec<u8>, SvcError>,
+    seal: &dyn Fn(&[u8]) -> Sealed,
 ) -> Result<(Vec<u8>, Value), SvcError> {
     let mut per_ack = ACK_FILES;
     loop {
@@ -4093,7 +4096,7 @@ mod tests {
             how: "saved".into(),
             ..AckFile::default()
         };
-        assert!(all_done(&[saved.clone()]));
+        assert!(all_done(std::slice::from_ref(&saved)));
         assert!(!all_done(&[saved, waiting("x", None, "orphan")]));
         let copy = copy_rel("src/a.js", "/r/src/a (website 2024-12-25 1400).js");
         assert_eq!(copy.as_deref(), Some("src/a (website 2024-12-25 1400).js"));

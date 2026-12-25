@@ -1625,9 +1625,8 @@ fn put_copy(
 /// None when all 99 are taken or not allowed.
 fn free_copy_name(repo: &RepoRef, rel: &str, at_ms: u64) -> Option<String> {
     let stamp = copy_stamp(at_ms, local_offset(&repo.top));
-    let free = |c: &String| {
-        syncfmt::valid_path(c) && std::fs::symlink_metadata(repo.abs(c)).is_err()
-    };
+    let free =
+        |c: &String| syncfmt::valid_path(c) && std::fs::symlink_metadata(repo.abs(c)).is_err();
     (1..=COPY_NAMES)
         .map(|n| copy_name(rel, &stamp, n))
         .find(free)

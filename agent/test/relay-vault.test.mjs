@@ -521,7 +521,8 @@ test('5 GET /vault: ETag and 304, machines; {t:"vault"} pushed to the other PCs 
   assert.equal(pcA.hello.sync.vault, gen0);
   const machines = [...l0.json.machines].sort((p, q) => (p.machineId < q.machineId ? -1 : 1));
   assert.deepEqual(machines.map((m) => [m.machineId, m.online]), [[ID_A, true], [ID_B, true]]);
-  assert.ok(machines.every((m) => Number.isSafeInteger(m.lastSeen) && m.lastSeen <= Date.now()));
+  // The relay's clock and this process's may differ by a few ms (Windows): 1 s of slack.
+  assert.ok(machines.every((m) => Number.isSafeInteger(m.lastSeen) && m.lastSeen <= Date.now() + 1000));
   for (const inm of [`"${gen0}"`, `W/"${gen0}"`, `"1", "${gen0}"`, '*']) {
     const r = await vlist(relay, b, { 'If-None-Match': inm });
     assert.equal(r.status, 304, inm);
