@@ -17,8 +17,14 @@
 //              (Move / Not now / Revert)
 //   Devices    paired devices, legacy pairing, pending requests (devices.js; this PC's windows)
 //   Upload/Get the sync key (show / enter / rotate / forget the sync code), the server, Test upload
-//              size, the sync devices (M4 §12.7; this PC's windows, when its TermPocket has `sync`);
+//              size, the sync devices (M4 §12.7; this PC's windows, when its TermPocket has `sync`;
+//              browser devices of the server copy show as "browser · key bdf3 01ef");
 //              This PC › Pair a computer… shows the 38-character computer code (pairing + sync key)
+//   Server copy for the website (always-on step 3, webcopy.js; this PC's windows, when its
+//              TermPocket has `syncWeb`): the switch on this computer and the saved ones, the status,
+//              the website's waiting changes, the browsers with Remove; "<name> can now open the
+//              server copy. [Remove]" after a browser was set up; the Rotate sync key dialog warns
+//              about the website's changes that no computer has applied yet
 //   PCs        other PCs: status, route, Add a PC by pairing code, Remove, Pair again (pcs.js); in
 //              this computer's windows, per PC: Keep a copy of every project (its folder and each
 //              project's state) and Move to this computer when <PC> goes offline (always-on)
@@ -37,6 +43,9 @@ import { createPcs } from './pcs.js';
 import { renderDevicesCard, installDeviceNotices } from './devices.js';
 import { offlineText, othersOpenOn, routeLabel } from '../routes.js';
 import { splitCode, normalizeAnyCode, formatSyncCode, formatComputerCode, kidText, agoText } from './sync.js';
+import {
+  WEB_FEATURE, REMOVED_TEXT, createWebCopy, webPending, rotatePendingText, enrolledText, removeWebBrowser, isBrowserDevice,
+} from './webcopy.js';
 
 // Shown only when the PC has no file services (the previous TermPocket install serves it, or an
 // older version): folders open through the services (PROTOCOL §10.7).
@@ -255,7 +264,8 @@ export function installMachineStatus(wb, bridge) {
  *   deviceName?: string, deviceId?: string,    this device's name / id on the window's PC ("open on")
  *   routeKind?: string, machineState?(), onMachineState?(fn), repair?(id), repaired?(id),
  *   relayShare(id), relaySet(p), relayMakeDefault(), forgetRemote(id), syncEnroll?(id),
- *   pcCall?(id, fn) → fn(call) against that PC (the copies: sync.mirror.set on the other computer),
+ *   pcCall?(id, fn) → fn(call) against that PC (the copies: sync.mirror.set on the other computer;
+ *                     the server copy: sync.web.set there),
  *   recent?() → RecentEntry[], forget?(ws),    folders of the PC (workspace.recent / .forget)
  *   openWorkspace?(ws), clone?(), newRepo?()
  * }  (every call may reject; errors are shown on the page). canOpenFolder may be a getter: the page
@@ -274,8 +284,9 @@ export function installWelcome(wb, bridge) {
   const pcSlot = h('div', { class: 'tpw-slot' });
   const devicesSlot = h('div', { class: 'tpw-slot' });
   const syncSlot = h('div', { class: 'tpw-slot' });
+  const webSlot = h('div', { class: 'tpw-slot' }); // Server copy for the website (webcopy.js)
   const machinesSlot = h('div', { class: 'tpw-slot' });
-  const sideCol = h('div', { class: 'tpw-col' }, migSlot, pcSlot, devicesSlot, syncSlot, machinesSlot);
+  const sideCol = h('div', { class: 'tpw-col' }, migSlot, pcSlot, devicesSlot, syncSlot, webSlot, machinesSlot);
   page.append(closeBtn, h('div', { class: 'tpw-inner' },
     h('header', { class: 'tpw-head' },
       h('span', { class: 'tpw-mark', 'aria-hidden': 'true' }, h('span', null, '>'), h('i', null, '_')),
@@ -294,6 +305,8 @@ export function installWelcome(wb, bridge) {
   let recentSeq = 0;
   let relayBusy = false;    // a relay action of the This PC card is running
   let devCard = null;       // the Devices card (devices.js), while the engine supports it
+  let webCard = null;       // the Server copy card (webcopy.js), while the engine lists syncWeb
+  let webRefreshAt = 0;     // its last refresh (refreshWeb)
 
   // PCs card + Continue (pcs.js). Its card updates in place (a half-filled Add form survives
   // re-renders); Continue, Recent and This PC (relay offers) follow its changes.
@@ -311,9 +324,9 @@ export function installWelcome(wb, bridge) {
     const wasHidden = page.hidden;
     page.hidden = !on;
     closeBtn.hidden = !hasEditors();
-    if (wasHidden && on) { pcs.refresh(); loadSync(); }
+    if (wasHidden && on) { pcs.refresh(); loadSync(); refreshWeb(); }
   }
-  function show() { forced = true; render(); sync(); loadSync(); }
+  function show() { forced = true; render(); sync(); loadSync(); refreshWeb(); }
   function hide() { forced = false; sync(); if (!page.hidden) return; wb.focusEditor(); }
   try { wb.editors.onTabsChange(() => { if (hasEditors()) forced = false; sync(); }); } catch { /* older editor service */ }
 
@@ -648,7 +661,7 @@ export function installWelcome(wb, bridge) {
     if (syncUi.server && syncUi.server.state === 'ok') {
       let list = syncUi.devices;
       try { const r = await syncnet('syncnet.devices'); list = r && Array.isArray(r.devices) ? r.devices : list; } catch { /* use what we have */ }
-      if ((Array.isArray(list) ? list : []).some((d) => d && !d.you && typeof d.kid === 'string' && d.kid)) {
+      if ((Array.isArray(list) ? list : []).some((d) => d && !d.you && !isBrowserDevice(d) && typeof d.kid === 'string' && d.kid)) {
         const i = await wb.dialog({
           message: 'Your other PCs already use a sync key.',
           detail: 'Enter its sync code (shown on that PC in Welcome › Upload/Get › Show sync code).',
@@ -692,9 +705,11 @@ export function installWelcome(wb, bridge) {
   }
 
   async function rotateSyncKey() {
+    // The server copy: the website's changes that no computer has applied yet become copies here first.
+    const waiting = rotatePendingText(await webPending(conn));
     const i = await wb.dialog({
       message: 'Rotate the sync key?',
-      detail: 'A new key makes every upload on your server unreadable and clears it. Each of your other computers then needs the new sync code.',
+      detail: `A new key makes every upload on your server unreadable and clears it. Each of your other computers then needs the new sync code.${waiting ? ` ${waiting}` : ''}`,
       buttons: ['Rotate Key', 'Cancel'], type: 'warning', cancelId: 1,
     });
     if (i !== 0) return;
@@ -765,6 +780,7 @@ export function installWelcome(wb, bridge) {
   }
 
   async function removeSyncDevice(d) {
+    if (isBrowserDevice(d)) { await removeBrowserDevice(d); return; }
     const name = String(d.name || 'That computer');
     const i = await wb.dialog({
       message: `Remove ${name} from Upload/Get?`,
@@ -773,6 +789,23 @@ export function installWelcome(wb, bridge) {
     });
     if (i !== 0) return;
     await syncAct(() => syncnet('syncnet.remove', { id: d.id }));
+  }
+
+  /** A browser of the server copy: syncnet.webRemove (also drops this computer's record of it), else syncnet.remove. */
+  async function removeBrowserDevice(d) {
+    const name = String(d.name || 'That browser');
+    const i = await wb.dialog({
+      message: `Remove ${name} from the server copy?`,
+      detail: 'It can no longer open the copy of your projects on your server.',
+      buttons: ['Remove', 'Cancel'], type: 'warning', cancelId: 1,
+    });
+    if (i !== 0) return;
+    await syncAct(async () => {
+      if (webAvailable()) await removeWebBrowser(conn, d.id);
+      else await syncnet('syncnet.remove', { id: d.id });
+      syncUi.note = { tone: 'warn', text: `${name} was removed. ${REMOVED_TEXT}` };
+      refreshWeb({ force: true });
+    });
   }
 
   function renderSync() {
@@ -785,7 +818,8 @@ export function installWelcome(wb, bridge) {
     // Other keys first: uploads this computer cannot read.
     if (kid && Array.isArray(u.devices)) {
       for (const d of u.devices) {
-        if (!d || d.you || typeof d.kid !== 'string' || !d.kid || d.kid.toLowerCase() === kid) continue;
+        // A browser of the server copy with another key: the website asks for the new code itself.
+        if (!d || d.you || isBrowserDevice(d) || typeof d.kid !== 'string' || !d.kid || d.kid.toLowerCase() === kid) continue;
         const name = String(d.name || 'another computer');
         card.append(statusRow('warning', 'warn', `Uploads from ${name} use a different sync key. Enter ${name}'s sync code here.`));
       }
@@ -879,17 +913,26 @@ export function installWelcome(wb, bridge) {
     if (Array.isArray(u.devices) && u.devices.length) {
       card.append(h('div', { class: 'tpw-sub-h' }, 'Sync devices'));
       const rows = u.devices.filter(Boolean).map((d) => {
-        const name = String(d.name || d.machineId || 'A computer');
+        const browser = isBrowserDevice(d);
+        const name = String(d.name || (browser ? 'A browser' : d.machineId) || 'A computer');
         const notes = [];
-        if (d.you) notes.push('this computer');
-        else if (Number(d.lastSeen) > 0) notes.push(`seen ${agoText(Number(d.lastSeen))}`);
-        if (typeof d.kid === 'string' && d.kid) notes.push(!kid ? `uses ${kidText(d.kid)}` : d.kid.toLowerCase() === kid ? 'same key ✓' : 'different key');
-        else notes.push('no key yet');
+        if (browser) {
+          // "browser · key bdf3 01ef · seen 2 h ago": a browser that opens the server copy (relay 1.4).
+          notes.push('browser');
+          if (typeof d.kid === 'string' && d.kid) notes.push(kidText(d.kid));
+          if (Number(d.lastSeen) > 0) notes.push(`seen ${agoText(Number(d.lastSeen))}`);
+        } else {
+          if (d.you) notes.push('this computer');
+          else if (Number(d.lastSeen) > 0) notes.push(`seen ${agoText(Number(d.lastSeen))}`);
+          if (typeof d.kid === 'string' && d.kid) notes.push(!kid ? `uses ${kidText(d.kid)}` : d.kid.toLowerCase() === kid ? 'same key ✓' : 'different key');
+          else notes.push('no key yet');
+        }
         let tail = null;
-        if (!d.you && d.removable) tail = button('Remove', { disabled: busy, onClick: () => removeSyncDevice(d) });
+        // A computer may remove any browser device on relay 1.4 (syncnet.webRemove).
+        if (!d.you && (d.removable || (browser && webAvailable()))) tail = button('Remove', { disabled: busy, onClick: () => removeSyncDevice(d) });
         else if (!d.you) tail = h('span', { class: 'tpw-note tpw-sync-hint' }, 'remove it on the PC that has your relay key');
         return h('li', { class: 'tpw-sync-device' },
-          ci(d.you ? 'vm' : 'remote'),
+          ci(d.you ? 'vm' : browser ? 'window' : 'remote'),
           h('span', { class: 'tpw-entry-text' }, h('span', { class: 'tpw-entry-label' }, name), h('span', { class: 'tpw-entry-sub' }, notes.join(' · '))),
           tail);
       });
@@ -904,6 +947,61 @@ export function installWelcome(wb, bridge) {
   function renderThisPcSlot() {
     if (!bridge.machine.local) { setChildren(pcSlot); return; }
     setChildren(pcSlot, renderThisPc(bridge.status()));
+  }
+
+  /* -------------------------------------------------------------- Server copy for the website (webcopy.js) */
+  // Only in windows of this computer, while its TermPocket lists syncWeb (always-on step 3).
+  const webAvailable = () => bridge.machine.local
+    && !!(conn.info && Array.isArray(conn.info.features) && conn.info.features.includes(WEB_FEATURE));
+  /** Read the card's status again while the page is shown (at most once a second unless forced). */
+  function refreshWeb({ force = false } = {}) {
+    if (!webCard || page.hidden) return;
+    if (!force && Date.now() - webRefreshAt < 1000) return;
+    webRefreshAt = Date.now();
+    webCard.refresh().catch((err) => console.warn('[termpocket] server copy', errText(err)));
+  }
+  function renderWeb() {
+    if (!webAvailable()) {
+      if (webCard) {
+        try { webCard.dispose(); } catch { /* ignore */ }
+        webCard = null;
+      }
+      setChildren(webSlot);
+      return;
+    }
+    if (webCard) return; // it updates in place
+    try {
+      webCard = createWebCopy({
+        wb, conn, bridge,
+        isShown: () => !page.hidden,
+        // After a browser was removed: "To lock it out for good, rotate the sync key." (Upload/Get)
+        onRotate: syncAvailable()
+          ? () => { requestAnimationFrame(() => { if (syncSlot.isConnected) syncSlot.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }); return rotateSyncKey(); }
+          : null,
+      });
+    } catch (err) {
+      console.warn('[termpocket] Server copy card', err);
+      webCard = null;
+    }
+    setChildren(webSlot, webCard ? webCard.node : null);
+    refreshWeb({ force: true });
+  }
+  /** "<name> can now open the server copy. [Remove]" (syncnet.web {kind:'enrolled', name, id}). */
+  function onWebEvent(p) {
+    if (!p || typeof p !== 'object' || p.kind !== 'enrolled' || !bridge.machine.local) return;
+    const name = String(p.name || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 64) || 'A browser';
+    const id = typeof p.id === 'string' && p.id ? p.id : null;
+    wb.notify(enrolledText(name), {
+      severity: 'info', timeout: 20000,
+      actions: id ? [{ label: 'Remove', run: () => run(removeEnrolled(id, name)) }] : [],
+    });
+    if (syncAvailable() && !page.hidden) loadSync();
+  }
+  async function removeEnrolled(id, name) {
+    await removeWebBrowser(conn, id);
+    wb.notify(`${name} was removed. ${REMOVED_TEXT}`, { severity: 'warning', timeout: 15000 });
+    refreshWeb({ force: true });
+    if (syncAvailable() && !page.hidden) loadSync();
   }
 
   /** The engine of this window serves devices/pairing/relay.* (M3; not the previous install). */
@@ -1095,7 +1193,9 @@ export function installWelcome(wb, bridge) {
     renderThisPcSlot();
     renderDevices();
     renderSync();
-    // The PCs card (pcs.card()) updates itself: a half-filled Add form survives status changes.
+    renderWeb();
+    // The PCs card (pcs.card()) and the Server copy card (webcopy.js) update themselves: a
+    // half-filled Add form survives status changes.
   }
 
   bridge.onStatus(() => { if (!page.hidden) render(); else renderDevices(); });
@@ -1106,6 +1206,8 @@ export function installWelcome(wb, bridge) {
     // Upload/Get: the key or the server changed (this PC's own events).
     conn.on('sync.changed', (p) => { if (p && (p.reason === 'key' || p.reason === 'server') && !page.hidden) loadSync(); });
     conn.on('workspace.changed', (p) => { if (p && !p.ws && p.reason === 'recent') loadRecentList(); });
+    // Server copy: a browser was set up through this computer (this PC's own events).
+    if (bridge.machine.local) conn.on('syncnet.web', onWebEvent);
   } catch { /* ignore */ }
   wb.commands.register('workbench.action.openWelcome', 'Welcome', () => show(), { category: 'Help' });
   if (bridge.machine.local) {
