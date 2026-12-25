@@ -529,6 +529,44 @@ An older relay says *"your server does not keep copies for your other computers 
 - The pairing screen takes only pairing codes and links. It refuses an Upload/Get sync code or a computer
   code, so a sync key is never sent by mistake.
 
+### When both computers are off: the server copy
+
+New in 2.3. When neither the PC nor the Mac is on, the website can still open your projects: an
+end-to-end encrypted copy that your computers keep on your relay.
+
+1. On a computer, open Welcome › **Server copy for the website** and turn on **Let the website edit my
+   projects when my computers are off**. It is turned on on your other computers too. The card shows the
+   space used, the website's changes that are still waiting, and the browsers that are set up.
+2. On the website, while that computer is on, choose Menu › **Computers** › **Set up this browser for
+   when your computers are off…** and type your sync code (the one you entered in Welcome › Upload/Get).
+   You type it only there, and it is never sent anywhere: the browser proves it has it, and your
+   computer checks.
+3. When every computer is off, the Code tab says *"WINDOWS-PC is offline. You can edit the server copy
+   of your files."* and opens it. The status bar shows **Server copy**.
+
+What you can do there:
+
+- Open, edit, create, rename and delete files and folders (text files up to 1 MB). Git is read only:
+  commit and push on a computer. The terminal panel shows the last output each computer saved.
+- Your changes stay in this browser until they are sent to your relay, a few seconds after you save.
+  Leaving the page asks first while a change is not sent yet.
+- When a computer turns on, it applies them. A clean change is saved, a change that can be merged is
+  merged, and anything else (a conflict, an unsaved editor there, another branch checked out) is saved
+  next to the file as a copy, for example `app (website 2026-12-25 1402).js`. Nothing is overwritten,
+  and the website shows what happened to each file. Check copy files before you commit.
+- On a phone the server copy does not open yet: use a tablet or a computer browser.
+
+Good to know:
+
+- It needs your own relay at **version 1.4** ([Updating to relay 1.4](relay.md#updating-to-relay-14-browsers))
+  and the same sync code on your computers. An older relay is refused when you set up a browser.
+- The first upload of each project is slow on purpose (one project at a time, to spare your relay).
+  After that, a computer keeps the copy current within a few minutes while it is on.
+- To remove a browser: Welcome › Server copy › **Remove**. It still knows your sync code: to lock it out
+  for good, rotate the sync key.
+- Your relay sees only encrypted data, its sizes and times. Details:
+  [security](security.md#the-server-copy-in-a-browser-termpocket-23-relay-14).
+
 ## Screen and Remote Desktop mode
 
 Windows PCs only. On a Mac these features say they need Windows.

@@ -231,7 +231,9 @@ Yes. Pick a monitor or **All displays**; coordinates follow Windows' display sca
 Yes. A sleeping or hibernated PC can't be reached, and TermPocket can't wake it (no Wake-on-LAN). Set
 Windows' sleep timer accordingly when you plan to work remotely. With a second computer (for example a Mac)
 and your own relay 1.3, you can keep working while the PC is off:
-[Keep a copy of every project](user-guide.md#mirror-and-working-when-the-pc-is-off).
+[Keep a copy of every project](user-guide.md#mirror-and-working-when-the-pc-is-off). With relay 1.4 the
+website can also edit an encrypted copy of your projects when both computers are off:
+[the server copy](user-guide.md#when-both-computers-are-off-the-server-copy).
 
 ### Does it keep working when the PC is locked?
 Terminals, files, VS Code and system actions keep working; the screen view shows nothing until it is

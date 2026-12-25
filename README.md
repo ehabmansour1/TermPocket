@@ -86,7 +86,7 @@ offers **Move** on its Welcome page. Your pairing, phones and running terminals 
 | Desktop app | Windows 10 or 11 (x64), or macOS 11 or newer on Apple Silicon or Intel |
 | Phone | Android with Chrome (other modern mobile browsers work in the browser; installing as an app is tested with Chrome) |
 | Laptop browser | Chrome or Edge on any OS |
-| Network | Your own [self-hosted relay](docs/relay.md) or [Tailscale](https://tailscale.com/download) (free for personal use) · Upload / Get and auto-sync need your own relay; working when the PC is off needs relay 1.3 |
+| Network | Your own [self-hosted relay](docs/relay.md) or [Tailscale](https://tailscale.com/download) (free for personal use) · Upload / Get and auto-sync need your own relay; working when the PC is off needs relay 1.3; editing when both computers are off needs relay 1.4 |
 | VS Code | Only for the optional extension: VS Code 1.93 or newer |
 | Git | For Source Control, Clone and New Repository |
 
@@ -167,6 +167,14 @@ encrypted through your own relay. Details: [user guide](docs/user-guide.md#conti
 - The copies and working when the PC is off need your own relay at **version 1.3**
   ([update guide](docs/relay.md#updating-to-relay-13-the-vault)) and the same sync code on both
   computers. Details: [user guide](docs/user-guide.md#mirror-and-working-when-the-pc-is-off).
+- **Both computers off? The server copy.** Turn on Welcome › **Server copy for the website** on a
+  computer, then on the website choose Menu › Computers › **Set up this browser for when your computers
+  are off…** and type your sync code there once. When every computer is off, the website opens an
+  end-to-end encrypted copy of your projects kept on your relay, and you can edit files (Git is read only
+  there). Your PC or Mac applies the changes when it turns on and never overwrites your work: a conflict
+  is saved next to the file, for example `app (website 2026-12-25 1402).js`. It needs relay
+  **1.4** ([update guide](docs/relay.md#updating-to-relay-14-browsers)) and, for now, a tablet or computer
+  browser. Details: [user guide](docs/user-guide.md#when-both-computers-are-off-the-server-copy).
 
 ### Welcome page and in-app updates
 
@@ -253,7 +261,7 @@ For a phone or laptop that can't run Tailscale (a work laptop, a locked-down net
 in `relay/` on **your own server and domain**, for example `https://pc.example.com`. The PC keeps an
 **outbound** connection to it, so it still needs no open port, and the pairing token still protects every
 connection. One relay can serve several PCs, and it also stores your encrypted Upload / Get changes and,
-from relay 1.3, the encrypted copies that let you work when the PC is off. There is no hosted TermPocket
+from relay 1.3, the encrypted copies that let you work when the PC is off; from relay 1.4, the server copy the website can edit when both computers are off. There is no hosted TermPocket
 service.
 
 ```json
