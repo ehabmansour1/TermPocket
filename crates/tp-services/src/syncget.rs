@@ -2808,6 +2808,56 @@ mod tests {
         }
     }
 
+    fn mtime(dir: &Path, rel: &str) -> std::time::SystemTime {
+        let meta = std::fs::metadata(dir.join(rel)).unwrap();
+        meta.modified().unwrap()
+    }
+
+    /// E1: a file changed and a file made on the source are copied here, then committed there:
+    /// the Get of those commits fast-forwards and writes neither file again.
+    #[test]
+    fn commit_after_copy_fast_forwards() {
+        let Some((bare, src)) = syncgit::test_pushed("get-copy-ff") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-copy-ff-core");
+        let key = crate::synckey::test_key();
+        let dir = clone_of(&bare, "get-copy-ff-b");
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        // The source changes a.txt and makes b.txt (not committed); this computer gets both.
+        twrite(&src, "a.txt", b"a, changed\n");
+        twrite(&src, "b.txt", b"b, new\n");
+        let files = stream(vec![
+            put(&dir, "a.txt", Some(b"a.txt\n"), b"a, changed\n"),
+            put(&dir, "b.txt", None, b"b, new\n"),
+        ]);
+        let both = req(Some(&["a.txt", "b.txt"]));
+        let out = apply(&core, &w, &test_ref(&dir), &key, &files, &both).unwrap();
+        assert_eq!(out["applied"].as_array().map(Vec::len), Some(2), "{out}");
+        let before = (mtime(&dir, "a.txt"), mtime(&dir, "b.txt"));
+        // The source commits them: the next Get brings a commit with the same content.
+        tgit(&src, &["add", "-A"]);
+        tgit(&src, &["commit", "-q", "-m", "The copied files"]);
+        let s = commits_stream(&src);
+        let tip = s.commits.as_ref().unwrap().tip.clone();
+        let out = match apply(&core, &w, &test_ref(&dir), &key, &s, &commits_req()) {
+            Ok(out) => out,
+            Err(e) => panic!("no fast-forward: {}: {}", e.code, e.message),
+        };
+        assert_eq!(out["commits"]["how"], "ff", "{out}");
+        assert_eq!(out["conflicts"].as_array().map(Vec::len), Some(0), "{out}");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(tgit(&dir, &["status", "--porcelain"]), "");
+        assert_eq!(read(&dir, "a.txt"), b"a, changed\n");
+        assert_eq!(read(&dir, "b.txt"), b"b, new\n");
+        // Staged, not written again.
+        let after = (mtime(&dir, "a.txt"), mtime(&dir, "b.txt"));
+        assert_eq!(before, after, "a.txt and b.txt were written again");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     #[test]
     fn preview_shows_theirs_the_base_and_the_merge() {
         let Some(dir) = test_repo("get-preview", &["a.txt"]) else {
