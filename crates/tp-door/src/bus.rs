@@ -33,7 +33,7 @@ const SVC_LOCAL: [&str; 1] = ["pty.list"];
 const SVC_FEATURES: [&str; 5] = ["fs", "git", "workspace", "state", "buffer"];
 /// The features passed on when tp-services advertises them (`wsFocus`: the machine's focus,
 /// `workspace.focus` / `workspace.focused`, PROTOCOL.md §10.7).
-const SVC_DYNAMIC: [&str; 8] = [
+const SVC_DYNAMIC: [&str; 9] = [
     "sync",
     "syncAuto",
     "gitClone",
@@ -42,7 +42,11 @@ const SVC_DYNAMIC: [&str; 8] = [
     "wsFocus",
     "syncMirror",
     "syncShelf",
+    "syncWeb",
 ];
+/// Forwarded methods only the door itself may call, never a `/ws` socket: the browser proof is
+/// checked by `syncnet.enrollWeb` (PROTOCOL.md §10.15.2).
+const DOOR_ONLY: [&str; 1] = ["sync.web.proof"];
 /// Terminal input methods with their own, larger cap.
 const SVC_EXEMPT: [&str; 5] = [
     "pty.input",
@@ -444,6 +448,11 @@ impl Bus {
 
     /// A forwarded `/ws` request: its reply frame goes onto `out` (inside the reader step).
     pub(crate) fn call_forward(&self, m: &str, p: Value, c: &Caller, id: Value, out: ConnOut) {
+        if DOOR_ONLY.contains(&m) {
+            let refused = coded("only TermPocket on this PC can do that", "E_FORBIDDEN");
+            out.text(Bytes::from(res_text(&id, &Err(refused))));
+            return;
+        }
         // The pty facade learns from a `pty.*` reply in the same step (ptyFacade.js).
         let tap = lock(&self.tap).clone().filter(|_| m.starts_with("pty."));
         let seen = tap.map(|t| (t, m.to_string(), p.clone(), c.client.clone()));
@@ -456,8 +465,7 @@ impl Bus {
         self.call_with(m, p, Some(c), done);
     }
 
-    /// A call as `c`, awaited (m67 §13.0; nothing awaits one yet).
-    #[allow(dead_code)]
+    /// A call as `c`, awaited (m67 §13.0; the sync transport's `sync.web.*` calls).
     pub(crate) async fn call(&self, m: &str, p: Value, c: &Caller) -> Reply {
         let rx = self.call_rx(m, p, Some(c));
         rx.await.unwrap_or_else(|_| Err(no_svc()))
@@ -784,6 +792,36 @@ mod tests {
             selftest: false,
             connected_at: 1,
         }
+    }
+
+    #[test]
+    fn the_browser_proof_is_never_forwarded() {
+        rt().block_on(async {
+            let (bus, lines) = bus_with_lines();
+            let (t, mut end) = pipe();
+            let conn = ConnHandle::start(t, "a", Log::new(Arc::new(|_: &str| {})));
+            let p = json!({"machineId": "web_0123456789abcdef0123"});
+            bus.call_forward("sync.web.proof", p, &caller("c1"), json!(7), conn.out());
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            assert!(lines.lock().unwrap().is_empty(), "not sent to tp-services");
+            let frames = frames_of(&mut end);
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["id"], 7);
+            assert_eq!(frames[0]["code"], "E_FORBIDDEN");
+            // The door's own call goes through.
+            let me = Caller {
+                local: true,
+                ..Caller::default()
+            };
+            let rx = bus.call_rx("sync.web.proof", json!({}), Some(&me));
+            let sent = lines.lock().unwrap()[0].clone();
+            assert_eq!(sent["m"], "sync.web.proof");
+            assert_eq!(sent["client"]["local"], true);
+            assert_eq!(sent["client"]["id"], "");
+            drop(rx);
+        });
     }
 
     /// The text frames a client got so far, parsed.

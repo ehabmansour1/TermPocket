@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -37,6 +38,21 @@ const FROM_BRANCHES: u32 = 50;
 const DAMAGED: &str = "an uploaded file was damaged or changed on your server; it was not used";
 pub(crate) const NO_BASE: &str =
     "the original version is not here: fetch the branch first, or choose";
+/// The choices of the website's edits (server copy, PROTOCOL.md §10.15.2). `copy`: a clean file
+/// is written, a clean merge is merged, anything else goes to a copy file next to it. `copy-clean`:
+/// only clean files are written (every merge becomes a copy). `copy-all`: everything that is not
+/// the same becomes a copy (another branch is checked out here).
+pub(crate) const COPY: &str = "copy";
+pub(crate) const COPY_CLEAN: &str = "copy-clean";
+pub(crate) const COPY_ALL: &str = "copy-all";
+/// The skip reasons of the copy choices: nothing can be written there (a folder or a link on the
+/// way, or every copy name is taken), and a deleted file that was changed here stays.
+const ODD: &str = "odd";
+const KEPT: &str = "kept";
+/// Copy names end in ` 2)` … ` 99)` when the first one is taken.
+const COPY_NAMES: u32 = 99;
+/// The UTC offset git reports is asked again after this long.
+const OFFSET_TTL: Duration = Duration::from_secs(600);
 
 static EXPIRED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static CHECKS: Mutex<VecDeque<CheckJob>> = Mutex::new(VecDeque::new());
@@ -1115,6 +1131,19 @@ impl Out {
         let path = display(&repo.abs(rel));
         self.skipped.push(json!({"path": path, "reason": reason}));
     }
+
+    /// Theirs went to the copy file `copy` (the file at `rel` is untouched).
+    fn copied(&mut self, repo: &RepoRef, rel: &str, copy: &str) {
+        let path = display(&repo.abs(rel));
+        let copy = display(&repo.abs(copy));
+        self.applied
+            .push(json!({"path": path, "how": COPY, "copy": copy}));
+    }
+}
+
+/// One of the website's choices (`copy`, `copy-clean`, `copy-all`).
+fn copy_choice(choice: Option<&str>) -> bool {
+    matches!(choice, Some(COPY | COPY_CLEAN | COPY_ALL))
 }
 
 /// Everything one apply works with.
@@ -1228,8 +1257,10 @@ pub(crate) fn apply(
     };
     let mut out = Out::default();
     let targets = targets(&cx, req, &mut out)?;
-    // `expect` first (RV14), then unsaved buffers (RV30): before the commits move anything.
+    // `expect` first (RV14), then unsaved buffers (RV30): before the commits move anything. With
+    // a copy choice an unsaved file gets a copy instead.
     let mut checked: Vec<String> = Vec::new();
+    let mut unsaved: HashSet<String> = HashSet::new();
     for rel in targets {
         if let Some(want) = req.expect.get(&rel) {
             let now = read_here(repo, &rel).ok().and_then(|h| h.oid);
@@ -1245,6 +1276,11 @@ pub(crate) fn apply(
             }
         }
         if crate::buffer::has_buffer(w, &repo.abs(&rel)) {
+            if copy_choice(req.choices.get(&rel).map(String::as_str)) {
+                unsaved.insert(rel.clone());
+                checked.push(rel);
+                continue;
+            }
             if single {
                 let path = display(&repo.abs(&rel));
                 let msg = format!("{path} has unsaved changes in an editor: save or revert it");
@@ -1267,8 +1303,14 @@ pub(crate) fn apply(
     let collide = case_collisions(stream);
     for rel in &checked {
         let choice = req.choices.get(rel).map(String::as_str);
-        let collides = collide.contains(rel);
-        apply_file(&cx, &mut batch, &mut out, rel, choice, collides)?;
+        let forced = if unsaved.contains(rel) {
+            Some("it has unsaved changes in an editor here")
+        } else if collide.contains(rel) {
+            Some("two uploaded files differ only in upper/lower case")
+        } else {
+            None
+        };
+        apply_file(&cx, &mut batch, &mut out, rel, choice, forced)?;
     }
     let group = batch.group.clone();
     let id = batch.finish(&stream.id, &stream.name, &stream.branch)?;
@@ -1335,14 +1377,15 @@ fn commits_ready(repo: &RepoRef, stream: &StreamState) -> bool {
 }
 
 /// One file of an apply; errors only for a broken apply log or a `markers` choice that cannot be
-/// followed on a single path.
+/// followed on a single path. `forced`: why the file is a conflict whatever the rule says (a case
+/// collision, or an unsaved editor with a copy choice).
 fn apply_file(
     cx: &Cx<'_>,
     batch: &mut Batch,
     out: &mut Out,
     rel: &str,
     choice: Option<&str>,
-    collides: bool,
+    forced: Option<&str>,
 ) -> Result<(), SvcError> {
     let (repo, stream) = (cx.repo, cx.stream);
     let Some(e) = stream.files.get(rel) else {
@@ -1372,6 +1415,11 @@ fn apply_file(
             out.skip(repo, rel, &reason);
             return Ok(());
         }
+        // The website's edits: nothing is written next to a link or a folder either.
+        Err(Odd::Conflict(_)) if copy_choice(choice) => {
+            out.skip(repo, rel, ODD);
+            return Ok(());
+        }
         Err(Odd::Conflict(reason)) => return conflict_choice(cx, batch, out, &f, reason),
     };
     f.here = Some(&here);
@@ -1380,6 +1428,10 @@ fn apply_file(
             Ok(h) => Some(h),
             Err(Odd::Skip(reason)) => {
                 out.skip(repo, rel, &reason);
+                return Ok(());
+            }
+            Err(Odd::Conflict(_)) if copy_choice(choice) => {
+                out.skip(repo, rel, ODD);
                 return Ok(());
             }
             Err(Odd::Conflict(reason)) => return conflict_choice(cx, batch, out, &f, reason),
@@ -1392,13 +1444,20 @@ fn apply_file(
         out.skip(repo, rel, "have");
         return Ok(());
     }
-    if collides {
-        let reason = "two uploaded files differ only in upper/lower case";
+    if let Some(reason) = forced {
         return conflict_choice(cx, batch, out, &f, reason);
     }
     let marked = applylog::markers(&repo.common, &repo.wt);
     if l.is_some() && marked.get(rel).map(String::as_str) == l {
         return conflict_choice(cx, batch, out, &f, "it still has conflict markers");
+    }
+    if choice == Some(COPY_ALL) {
+        // Another branch is checked out here: the website's version only goes to a copy (a
+        // delete keeps the file), unless there is nothing at the path to keep.
+        let gone_here = l.is_none() && e.op == "delete";
+        if !gone_here {
+            return conflict_choice(cx, batch, out, &f, "another branch is checked out here");
+        }
     }
     let lo = f.orig_here.and_then(|h| h.oid.as_deref());
     match rule(rel, e, l, lo, &who(stream)) {
@@ -1424,7 +1483,7 @@ fn apply_file(
 fn take_theirs(cx: &Cx<'_>, batch: &mut Batch, out: &mut Out, f: &One<'_>, how: &str) {
     let (repo, rel) = (cx.repo, f.rel);
     let Some(here) = f.here else {
-        out.conflict(repo, rel, false);
+        undecided(cx, batch, out, f, false);
         return;
     };
     if f.e.op == "delete" {
@@ -1496,10 +1555,171 @@ fn conflict_choice(
             let msg = "conflict markers are not possible for this file";
             out.skip(repo, rel, msg);
         }
+        c if copy_choice(c) => copy_or_keep(cx, batch, out, f),
         Some(_) => out.skip(repo, rel, reason),
         None => out.conflict(repo, rel, false),
     }
     Ok(())
+}
+
+/// A file left for the dialog, or with a copy choice its copy.
+fn undecided(cx: &Cx<'_>, batch: &mut Batch, out: &mut Out, f: &One<'_>, binary: bool) {
+    if copy_choice(f.choice) {
+        copy_or_keep(cx, batch, out, f);
+    } else {
+        out.conflict(cx.repo, f.rel, binary);
+    }
+}
+
+/// The website's version cannot be written over the file: it goes to a copy file next to it (the
+/// file stays as it is here). A delete keeps the file (`kept`).
+fn copy_or_keep(cx: &Cx<'_>, batch: &mut Batch, out: &mut Out, f: &One<'_>) {
+    let (repo, rel) = (cx.repo, f.rel);
+    if f.e.op == "delete" {
+        out.skip(repo, rel, KEPT);
+        return;
+    }
+    let theirs = match theirs_bytes(cx.core, cx.key, repo, f.e) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            out.skip(repo, rel, "expired");
+            return;
+        }
+        Err(err) => {
+            out.skip(repo, rel, &failure(&err));
+            return;
+        }
+    };
+    let Some(copy) = free_copy_name(repo, rel, cx.stream.at) else {
+        out.skip(repo, rel, ODD);
+        return;
+    };
+    match put_copy(cx, batch, f, &copy, &theirs) {
+        Ok(()) => out.copied(repo, rel, &copy),
+        Err(err) => out.skip(repo, rel, &failure(&err)),
+    }
+}
+
+/// Writes normalised `bytes` as the new file `copy` in OS form, through the apply log (Undo
+/// removes it again).
+fn put_copy(
+    cx: &Cx<'_>,
+    batch: &mut Batch,
+    f: &One<'_>,
+    copy: &str,
+    bytes: &[u8],
+) -> Result<(), SvcError> {
+    let repo = cx.repo;
+    let oid = syncgit::hash_bytes(&repo.top, bytes, HashMode::Store)?;
+    let os = syncgit::os_form(&repo.top, copy, &oid)?;
+    let before = batch.before(copy, COPY, None)?;
+    let abs = repo.abs(copy);
+    before_write(&abs);
+    let exec = f.e.mode.as_deref() == Some("100755");
+    let info = crate::fs::write_bytes(cx.w, &abs, &os, exec, Some(FileStamp::missing()))?;
+    batch.wrote(copy, COPY, &before, Some((&info.sha256, &oid)));
+    Ok(())
+}
+
+/// The first free copy name of `rel` for an edit made at `at_ms` (this computer's local time);
+/// None when all 99 are taken or not allowed.
+fn free_copy_name(repo: &RepoRef, rel: &str, at_ms: u64) -> Option<String> {
+    let stamp = copy_stamp(at_ms, local_offset(&repo.top));
+    let free = |c: &String| {
+        syncfmt::valid_path(c) && std::fs::symlink_metadata(repo.abs(c)).is_err()
+    };
+    (1..=COPY_NAMES).map(|n| copy_name(rel, &stamp, n)).find(free)
+}
+
+/// `<stem> (website <stamp>)<ext>` next to `rel`, `<stem> (website <stamp> <n>)<ext>` from 2 on.
+/// The extension starts at the last `.` of the name unless that is its first character.
+pub(crate) fn copy_name(rel: &str, stamp: &str, n: u32) -> String {
+    let (dir, name) = match rel.rsplit_once('/') {
+        Some((dir, name)) => (Some(dir), name),
+        None => (None, rel),
+    };
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (name.get(..i).unwrap_or(name), name.get(i..).unwrap_or("")),
+        _ => (name, ""),
+    };
+    let label = if n <= 1 {
+        format!("website {stamp}")
+    } else {
+        format!("website {stamp} {n}")
+    };
+    let file = format!("{stem} ({label}){ext}");
+    match dir {
+        Some(dir) => format!("{dir}/{file}"),
+        None => file,
+    }
+}
+
+/// `YYYY-MM-DD HHMM` of `at_ms` moved by `offset` seconds (the local time of the copy names).
+pub(crate) fn copy_stamp(at_ms: u64, offset: i64) -> String {
+    let secs = i64::try_from(at_ms / 1000)
+        .unwrap_or(0)
+        .saturating_add(offset);
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (y, m, d) = civil_from_days(days);
+    let (hh, mm) = (rest / 3600, rest % 3600 / 60);
+    format!("{y:04}-{m:02}-{d:02} {hh:02}{mm:02}")
+}
+
+/// Days since 1970-01-01 → (year, month, day) in the proleptic Gregorian calendar.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+
+/// This computer's UTC offset in seconds as git sees it (`git var GIT_COMMITTER_IDENT` ends in
+/// `<seconds> <+hhmm>`; the services have no other source of local time); 0 when git cannot say.
+/// Asked at most every 10 minutes.
+fn local_offset(top: &Path) -> i64 {
+    static CACHE: Mutex<Option<(Instant, i64)>> = Mutex::new(None);
+    let cached = *lock(&CACHE);
+    if let Some((at, offset)) = cached {
+        if at.elapsed() < OFFSET_TTL {
+            return offset;
+        }
+    }
+    let args = [
+        "-c",
+        "user.name=TermPocket",
+        "-c",
+        "user.email=termpocket@localhost",
+        "var",
+        "GIT_COMMITTER_IDENT",
+    ];
+    let out = syncgit::sgit_ok(top, "var", &args, None, Duration::from_secs(20));
+    let text = out.map(|o| String::from_utf8_lossy(&o).into_owned());
+    let offset = text.ok().and_then(|t| parse_offset(&t)).unwrap_or(0);
+    *lock(&CACHE) = Some((Instant::now(), offset));
+    offset
+}
+
+/// The offset of a git ident line (`… <seconds> +0130`) in seconds.
+pub(crate) fn parse_offset(ident: &str) -> Option<i64> {
+    let tz = ident.split_whitespace().last()?;
+    let sign = match tz.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let digits = tz.get(1..)?;
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i64 = digits.get(..2)?.parse().ok()?;
+    let minutes: i64 = digits.get(2..)?.parse().ok()?;
+    Some(sign * (hours * 3600 + minutes * 60))
 }
 
 /// `mine`: nothing is written; the file is dismissed at their version (until Undo).
@@ -1533,10 +1753,14 @@ fn merge_one(
             keep_mine(cx, batch, out, f);
             return Ok(());
         }
+        Some(COPY_CLEAN | COPY_ALL) => {
+            copy_or_keep(cx, batch, out, f);
+            return Ok(());
+        }
         _ => {}
     }
     let (Some(here), Some(mine_here)) = (f.here, f.orig_here.or(f.here)) else {
-        out.conflict(repo, rel, false);
+        undecided(cx, batch, out, f, false);
         return Ok(());
     };
     let (core, key) = (cx.core, cx.key);
@@ -1567,7 +1791,7 @@ fn merge_one(
         f.e.oid.as_deref(),
     );
     let (Some(read), Some(l), Some(t)) = mine_read else {
-        out.conflict(repo, rel, false);
+        undecided(cx, batch, out, f, false);
         return Ok(());
     };
     let mine = mine_bytes(repo, mine_rel(rel, f.e), read)?;
@@ -1579,6 +1803,10 @@ fn merge_one(
     syncstore::mark_merge(core, l, b, t, n);
     let how = match (n, f.choice) {
         (0, _) => "merge",
+        (_, Some(COPY)) => {
+            copy_or_keep(cx, batch, out, f);
+            return Ok(());
+        }
         (BINARY_MARK, Some("markers")) => {
             if cx.single {
                 return Err(SvcError::bad_param("choices"));
@@ -1830,6 +2058,220 @@ mod tests {
 
     fn read(dir: &Path, rel: &str) -> Vec<u8> {
         std::fs::read(dir.join(rel)).unwrap()
+    }
+
+    /// The copy files of `stem` in `dir` (their names).
+    fn copies(dir: &Path, stem: &str) -> Vec<String> {
+        let prefix = format!("{stem} (website ");
+        let mut out: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&prefix))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn copy_names_and_local_times() {
+        let stamp = "2024-12-25 1400";
+        assert_eq!(
+            copy_name("src/a.js", stamp, 1),
+            "src/a (website 2024-12-25 1400).js"
+        );
+        assert_eq!(
+            copy_name("a.js", stamp, 2),
+            "a (website 2024-12-25 1400 2).js"
+        );
+        assert_eq!(copy_name(".env", "S", 1), ".env (website S)");
+        let name = copy_name("x/archive.tar.gz", "S", 1);
+        assert_eq!(name, "x/archive.tar (website S).gz");
+        assert_eq!(copy_name("Makefile", "S", 99), "Makefile (website S 99)");
+        assert_eq!(copy_stamp(1_735_135_200_000, 0), "2024-12-25 1400");
+        assert_eq!(copy_stamp(1_735_135_200_000, 3600), "2024-12-25 1500");
+        assert_eq!(copy_stamp(1_735_135_200_000, -15 * 3600), "2024-12-24 2300");
+        assert_eq!(copy_stamp(0, 0), "1970-01-01 0000");
+        assert_eq!(copy_stamp(951_782_400_000, 0), "2000-02-29 0000");
+        let ident = "TermPocket <termpocket@localhost> 1735135200 +0100";
+        assert_eq!(parse_offset(ident), Some(3600));
+        assert_eq!(parse_offset("x <y> 1 -0530"), Some(-(5 * 3600 + 30 * 60)));
+        assert_eq!(parse_offset("x <y> 1"), None);
+        assert_eq!(parse_offset("x <y> 1 +01"), None);
+    }
+
+    #[test]
+    fn the_website_copy_choice() {
+        let files = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+        let Some(dir) = test_repo("get-copy", &files) else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-copy-core");
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        let key = crate::synckey::test_key();
+        let ten = lines(10, None);
+        twrite(&dir, "m.txt", &ten);
+        twrite(&dir, "x.txt", &ten);
+        tgit(&dir, &["add", "-A"]);
+        tgit(&dir, &["commit", "-q", "-m", "ten"]);
+        let repo = test_ref(&dir);
+        twrite(&dir, "m.txt", &edit(1, "mine"));
+        twrite(&dir, "x.txt", &edit(5, "mine"));
+        twrite(&dir, "b.txt", b"changed here\n");
+        twrite(&dir, "d.txt", b"changed here too\n");
+        // b.txt: the website's base is not in this repository and was not uploaded.
+        let mut missing = put(&dir, "b.txt", None, b"web b\n");
+        missing.base = Some(BaseRef {
+            oid: oid_of(&dir, b"a base this repository never had\n"),
+            size: 33,
+            objs: None,
+        });
+        let mut s = stream(vec![
+            put(&dir, "a.txt", Some(b"a.txt\n"), b"web a\n"),
+            put(&dir, "m.txt", Some(&ten), &edit(10, "web")),
+            put(&dir, "x.txt", Some(&ten), &edit(5, "web")),
+            missing,
+            del(&dir, "d.txt", b"d.txt\n"),
+            put(&dir, "c.txt", Some(b"c.txt\n"), b"c.txt\n"),
+            put(&dir, "e.txt", Some(b"e.txt\n"), b"web e\n"),
+        ]);
+        s.source = "web".to_string();
+        s.at = 1_735_135_200_000;
+        // e.txt has unsaved changes in an editor here.
+        crate::buffer::test_hold(&w, &repo.abs("e.txt"));
+        let all = [
+            "a.txt", "m.txt", "x.txt", "b.txt", "d.txt", "c.txt", "e.txt",
+        ];
+        let mut r = req(Some(&all));
+        for p in all {
+            r.choices.insert(p.to_string(), COPY.to_string());
+        }
+        let out = apply(&core, &w, &repo, &key, &s, &r).unwrap();
+        let how = |list: &str, rel: &str, field: &str| -> String {
+            let path = display(&repo.abs(rel));
+            let items = out[list].as_array().unwrap();
+            let item = items.iter().find(|i| i["path"] == path.as_str());
+            item.map(|i| i[field].as_str().unwrap_or("").to_string())
+                .unwrap_or_default()
+        };
+        // Clean: written; a clean merge stays a merge.
+        assert_eq!(how("applied", "a.txt", "how"), "clean", "{out}");
+        assert_eq!(read(&dir, "a.txt"), b"web a\n");
+        assert_eq!(how("applied", "m.txt", "how"), "merge", "{out}");
+        // A conflict, a missing base and an unsaved editor: copies, the files stay.
+        for rel in ["x.txt", "b.txt", "e.txt"] {
+            assert_eq!(how("applied", rel, "how"), "copy", "{rel}: {out}");
+            assert!(how("applied", rel, "copy").contains(" (website "), "{out}");
+        }
+        assert_eq!(read(&dir, "x.txt"), edit(5, "mine"));
+        assert_eq!(read(&dir, "b.txt"), b"changed here\n");
+        assert_eq!(read(&dir, "e.txt"), b"e.txt\n");
+        let x = copies(&dir, "x");
+        assert_eq!(x.len(), 1, "{x:?}");
+        assert!(x[0].ends_with(").txt"), "{x:?}");
+        assert_eq!(read(&dir, &x[0]), edit(5, "web"));
+        assert_eq!(read(&dir, &copies(&dir, "e")[0]), b"web e\n");
+        // The website deleted a file changed here: kept. The same content: same.
+        assert_eq!(how("skipped", "d.txt", "reason"), "kept", "{out}");
+        assert_eq!(read(&dir, "d.txt"), b"changed here too\n");
+        assert_eq!(how("skipped", "c.txt", "reason"), "have", "{out}");
+        // Again: the first copy name is taken, so " 2".
+        let mut again = req(Some(&["x.txt"]));
+        again.choices.insert("x.txt".to_string(), COPY.to_string());
+        let out2 = apply(&core, &w, &repo, &key, &s, &again).unwrap();
+        assert_eq!(out2["applied"][0]["how"], "copy", "{out2}");
+        let x = copies(&dir, "x");
+        assert_eq!(x.len(), 2, "{x:?}");
+        assert!(x.iter().any(|n| n.ends_with(" 2).txt")), "{x:?}");
+        // Undo removes the copies again.
+        applylog::undo(&w, &repo, None, false).unwrap();
+        assert_eq!(copies(&dir, "x").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_all_and_case_collisions() {
+        let Some(dir) = test_repo("get-copy-all", &["a.txt", "g.txt"]) else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-copy-all-core");
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        let key = crate::synckey::test_key();
+        let repo = test_ref(&dir);
+        // Another branch is checked out: even a clean file only goes to a copy, a delete stays.
+        let s = stream(vec![
+            put(&dir, "a.txt", Some(b"a.txt\n"), b"web a\n"),
+            del(&dir, "g.txt", b"g.txt\n"),
+        ]);
+        let mut r = req(Some(&["a.txt", "g.txt"]));
+        for p in ["a.txt", "g.txt"] {
+            r.choices.insert(p.to_string(), COPY_ALL.to_string());
+        }
+        let out = apply(&core, &w, &repo, &key, &s, &r).unwrap();
+        assert_eq!(out["applied"][0]["how"], "copy", "{out}");
+        assert_eq!(out["skipped"][0]["reason"], "kept", "{out}");
+        assert_eq!(read(&dir, "a.txt"), b"a.txt\n");
+        assert!(dir.join("g.txt").exists());
+        if cfg!(any(windows, target_os = "macos")) {
+            // Two website files that differ only in case: copies, not an overwrite.
+            let s = stream(vec![
+                put(&dir, "K.txt", None, b"upper\n"),
+                put(&dir, "k.txt", None, b"lower\n"),
+            ]);
+            let mut r = req(Some(&["K.txt", "k.txt"]));
+            for p in ["K.txt", "k.txt"] {
+                r.choices.insert(p.to_string(), COPY.to_string());
+            }
+            let out = apply(&core, &w, &repo, &key, &s, &r).unwrap();
+            let applied = out["applied"].as_array().unwrap();
+            assert!(applied.iter().all(|a| a["how"] == "copy"), "{out}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_clean_writes_only_clean_files() {
+        let Some(dir) = test_repo("get-copy-clean", &["a.txt"]) else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-copy-clean-core");
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        let key = crate::synckey::test_key();
+        let ten = lines(10, None);
+        twrite(&dir, "m.txt", &ten);
+        tgit(&dir, &["add", "-A"]);
+        tgit(&dir, &["commit", "-q", "-m", "ten"]);
+        let repo = test_ref(&dir);
+        twrite(&dir, "m.txt", &edit(1, "mine"));
+        // Before a key rotation: a clean file is written; a change that would merge cleanly
+        // only goes to a copy.
+        let mut s = stream(vec![
+            put(&dir, "a.txt", Some(b"a.txt\n"), b"web a\n"),
+            put(&dir, "m.txt", Some(&ten), &edit(10, "web")),
+        ]);
+        s.source = "web".to_string();
+        let mut r = req(Some(&["a.txt", "m.txt"]));
+        for p in ["a.txt", "m.txt"] {
+            r.choices.insert(p.to_string(), COPY_CLEAN.to_string());
+        }
+        let out = apply(&core, &w, &repo, &key, &s, &r).unwrap();
+        let applied = out["applied"].as_array().unwrap();
+        let how = |rel: &str| {
+            let path = display(&repo.abs(rel));
+            let item = applied.iter().find(|i| i["path"] == path.as_str());
+            item.map_or(Value::Null, |i| i["how"].clone())
+        };
+        assert_eq!(how("a.txt"), "clean", "{out}");
+        assert_eq!(read(&dir, "a.txt"), b"web a\n");
+        assert_eq!(how("m.txt"), "copy", "{out}");
+        assert_eq!(read(&dir, "m.txt"), edit(1, "mine"));
+        let m = copies(&dir, "m");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(read(&dir, &m[0]), edit(10, "web"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

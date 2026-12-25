@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! {v:1, url:"https://pc.example.com", id:"s_…", secret, how:"relay-key"|"enrolled",
-//!  enrolled?: {"d_…": machineId}, created?: ["s_…"]}
+//!  enrolled?: {"d_…": machineId}, created?: ["s_…"],
+//!  web?: {"d_…": {machineId:"web_…", id:"s_…", name, at}}, removeLater?: ["s_…"]}
 //! ```
 //!
 //! * tp-services sends `{"t":"net","id","req"}` on the door link; [`SyncNet::on_net_request`]
@@ -13,6 +14,9 @@
 //! * Whenever `[state, dev, epoch, limits, push]` changes, `{"op":"sync.net",…}` goes the same way
 //!   (and once at start, as the engine did after every `ready`).
 //! * `syncnet.*` (`/ws` methods of TermPocket on this PC) are answered by [`SyncNet::call`].
+//! * `syncnet.enrollWeb` gives a paired phone or browser its own browser sync device for the
+//!   server copy (PROTOCOL.md §10.15.2) once tp-services checked its proof of the sync key;
+//!   `web` remembers one per paired device, `removeLater` the ones still to delete.
 //!
 //! Locks: `st` is never held across `.await`, a log line or `to_services`; `save_gate` (taken
 //! before `st`) only orders the writes of `sync.json`.
@@ -21,7 +25,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -34,7 +38,7 @@ use crate::log::Log;
 use crate::syncreq::{
     self as req, coded, Answer, HttpReq, Limits, Prepared, BUSY, DEFAULT_LIMITS, NO_SERVER, REFUSED,
 };
-use crate::util::{lock, random_bytes};
+use crate::util::{lock, now_ms, random_bytes};
 
 type BoxFut = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 type ToServices = Arc<dyn Fn(&str) + Send + Sync>;
@@ -53,9 +57,26 @@ const UNREACHABLE_RETRY_MS: u64 = 30_000;
 const UNREACHABLE_RETRY_MAX_MS: u64 = 300_000;
 /// JS `Number.MAX_SAFE_INTEGER`.
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
+/// `syncnet.enrollWeb`: a nonce is good for 2 minutes, once.
+const NONCE_TTL: Duration = Duration::from_secs(120);
+/// Open nonces per paired device (the oldest goes first) and in all.
+const NONCES_PER_DEVICE: usize = 4;
+const NONCES_MAX: usize = 64;
+/// This many wrong proofs from one paired device in 10 minutes: `E_RATE` until they are older.
+const WRONG_MAX: usize = 5;
+const WRONG_WINDOW: Duration = Duration::from_secs(600);
+/// `removeLater` is tried 2 minutes after the start, then hourly.
+const REMOVE_LATER_FIRST: Duration = Duration::from_secs(120);
+const REMOVE_LATER_EVERY: Duration = Duration::from_secs(3600);
+const WEB_OFF: &str = "Turn on Server copy on this computer first (Welcome › Server copy).";
+const RELAY_OLD: &str = "Your server needs relay 1.4 for the server copy.";
+const NONCE_OLD: &str = "That took too long. Try again.";
+const WRONG_CODE: &str = "That sync code is not the sync code of this computer.";
+const TOO_MANY: &str = "Too many wrong sync codes. Wait 10 minutes and try again.";
 
-/// The `/ws` methods answered here (server.js:1503-1549).
-pub(crate) const METHODS: [&str; 7] = [
+/// The `/ws` methods answered here (server.js:1503-1549; `syncnet.enrollWeb`, `webList` and
+/// `webRemove`: PROTOCOL.md §10.15.2).
+pub(crate) const METHODS: [&str; 10] = [
     "syncnet.status",
     "syncnet.ensure",
     "syncnet.enroll",
@@ -63,6 +84,9 @@ pub(crate) const METHODS: [&str; 7] = [
     "syncnet.forget",
     "syncnet.devices",
     "syncnet.remove",
+    "syncnet.enrollWeb",
+    "syncnet.webList",
+    "syncnet.webRemove",
 ];
 
 #[derive(Debug, Clone)]
@@ -112,6 +136,119 @@ struct St {
     register_retry_at: Option<Instant>,
     probed_at: Option<Instant>,
     stopped: bool,
+    /// Browser sync devices made for paired devices, and those still to delete.
+    web: WebDevs,
+    /// `syncnet.enrollWeb` nonces not used yet.
+    nonces: Vec<Nonce>,
+    /// Wrong proofs: (paired device, when).
+    wrong: Vec<(String, Instant)>,
+}
+
+/// A browser sync device this PC made for a paired device (`sync.json web`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WebDev {
+    machine_id: String,
+    id: String,
+    name: String,
+    at: u64,
+}
+
+/// `sync.json` `web` (paired device `d_…` → its browser device, file order kept) and
+/// `removeLater` (browser devices to delete once the relay can be reached).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct WebDevs {
+    by_paired: Vec<(String, WebDev)>,
+    remove_later: Vec<String>,
+}
+
+impl WebDevs {
+    /// The browser device of `paired`; true when it replaces one (that one waits for deletion).
+    fn put(&mut self, paired: &str, dev: WebDev) -> bool {
+        let found = self.by_paired.iter_mut().find(|(d, _)| d == paired);
+        let old = match found {
+            Some(e) => std::mem::replace(&mut e.1, dev).id,
+            None => {
+                self.by_paired.push((paired.to_string(), dev));
+                return false;
+            }
+        };
+        self.later(&old);
+        true
+    }
+
+    /// A paired device was revoked: its browser device waits for deletion. False: it had none.
+    fn revoke(&mut self, paired: &str) -> bool {
+        let Some(at) = self.by_paired.iter().position(|(d, _)| d == paired) else {
+            return false;
+        };
+        let (_, w) = self.by_paired.remove(at);
+        self.later(&w.id);
+        true
+    }
+
+    /// Browser device `id` is gone from the relay.
+    fn drop_id(&mut self, id: &str) {
+        self.by_paired.retain(|(_, w)| w.id != id);
+        self.remove_later.retain(|x| x != id);
+    }
+
+    fn later(&mut self, id: &str) {
+        if !self.remove_later.iter().any(|x| x == id) {
+            self.remove_later.push(id.to_string());
+        }
+    }
+
+    /// The paired device a browser device was made for.
+    fn paired_of(&self, id: &str) -> Option<&str> {
+        let found = self.by_paired.iter().find(|(_, w)| w.id == id);
+        found.map(|(p, _)| p.as_str())
+    }
+}
+
+/// An enrolment nonce: single use, for one paired device and one browser id.
+struct Nonce {
+    nonce: String,
+    paired: String,
+    machine: String,
+    until: Instant,
+}
+
+/// The open nonces of a paired device.
+fn open_for(nonces: &[Nonce], paired: &str) -> usize {
+    nonces.iter().filter(|n| n.paired == paired).count()
+}
+
+impl St {
+    /// Keeps a new nonce (at most 4 open per paired device and 64 in all: the oldest goes).
+    fn add_nonce(&mut self, nonce: Nonce, now: Instant) {
+        self.nonces.retain(|n| n.until > now);
+        if open_for(&self.nonces, &nonce.paired) >= NONCES_PER_DEVICE {
+            if let Some(at) = self.nonces.iter().position(|n| n.paired == nonce.paired) {
+                self.nonces.remove(at);
+            }
+        }
+        if self.nonces.len() >= NONCES_MAX {
+            self.nonces.remove(0);
+        }
+        self.nonces.push(nonce);
+    }
+
+    /// Uses up a nonce; true when it was open and given to `paired` for `machine`.
+    fn take_nonce(&mut self, nonce: &str, paired: &str, machine: &str, now: Instant) -> bool {
+        self.nonces.retain(|n| n.until > now);
+        let Some(at) = self.nonces.iter().position(|n| n.nonce == nonce) else {
+            return false;
+        };
+        let n = self.nonces.remove(at);
+        n.paired == paired && n.machine == machine
+    }
+
+    /// `paired` gave too many wrong proofs in the last 10 minutes.
+    fn too_many_wrong(&mut self, paired: &str, now: Instant) -> bool {
+        let fresh = |t: &Instant| now.saturating_duration_since(*t) < WRONG_WINDOW;
+        self.wrong.retain(|(_, t)| fresh(t));
+        self.wrong.iter().filter(|(d, _)| d == paired).count() >= WRONG_MAX
+    }
 }
 
 impl St {
@@ -140,6 +277,9 @@ impl St {
             register_retry_at: None,
             probed_at: None,
             stopped: false,
+            web: WebDevs::default(),
+            nonces: Vec::new(),
+            wrong: Vec::new(),
         }
     }
 
@@ -203,6 +343,7 @@ struct Loaded {
     cred: Cred,
     enrolled: Vec<(String, String)>,
     created: Vec<String>,
+    web: WebDevs,
 }
 
 /// A field of a JSON object (the last one wins, as in `JSON.parse`).
@@ -264,6 +405,22 @@ fn parse_file(doc: Option<&OValue>) -> Result<Loaded, Option<String>> {
             }
         }
     }
+    let mut web = WebDevs::default();
+    if let Some(OValue::Obj(pairs)) = field(j, "web") {
+        for (d, w) in pairs {
+            if let Some(dev) = web_dev(w).filter(|_| req::device_id_ok(d)) {
+                web.by_paired.retain(|(k, _)| k != d);
+                web.by_paired.push((d.clone(), dev));
+            }
+        }
+    }
+    if let Some(OValue::Arr(items)) = field(j, "removeLater") {
+        for x in items {
+            if let Some(s) = ostr(Some(x)).filter(|s| req::sync_id_ok(s)) {
+                web.later(s);
+            }
+        }
+    }
     Ok(Loaded {
         cred: Cred {
             url,
@@ -273,11 +430,46 @@ fn parse_file(doc: Option<&OValue>) -> Result<Loaded, Option<String>> {
         },
         enrolled,
         created,
+        web,
     })
 }
 
-/// The file `{v, url, id, secret, how, enrolled?, created?}` in this key order (syncNet.js:294-305).
-fn file_doc(cred: &Cred, enrolled: &[(String, String)], created: &[String]) -> OValue {
+/// One `sync.json web` entry: `{machineId, id, name, at}`.
+fn web_dev(o: &OValue) -> Option<WebDev> {
+    let machine_id = ostr(field(o, "machineId")).filter(|m| web_id_ok(m))?;
+    let id = ostr(field(o, "id")).filter(|s| req::sync_id_ok(s))?;
+    let name = ostr(field(o, "name")).unwrap_or_default();
+    let at = match field(o, "at") {
+        Some(OValue::Num(n)) => n.as_u64().unwrap_or(0),
+        _ => 0,
+    };
+    Some(WebDev {
+        machine_id: machine_id.to_string(),
+        id: id.to_string(),
+        name: req::cut_utf16(name, 64),
+        at,
+    })
+}
+
+fn web_doc(w: &WebDev) -> OValue {
+    let s = |x: &str| OValue::Str(x.to_string());
+    let at = OValue::Num(serde_json::Number::from(w.at));
+    OValue::Obj(vec![
+        ("machineId".to_string(), s(&w.machine_id)),
+        ("id".to_string(), s(&w.id)),
+        ("name".to_string(), s(&w.name)),
+        ("at".to_string(), at),
+    ])
+}
+
+/// The file `{v, url, id, secret, how, enrolled?, created?, web?, removeLater?}` in this key
+/// order (syncNet.js:294-305; `web` and `removeLater`: PROTOCOL.md §10.15.2).
+fn file_doc(
+    cred: &Cred,
+    enrolled: &[(String, String)],
+    created: &[String],
+    web: &WebDevs,
+) -> OValue {
     let s = |x: &str| OValue::Str(x.to_string());
     let mut o: Vec<(String, OValue)> = vec![
         ("v".to_string(), OValue::Num(serde_json::Number::from(1u64))),
@@ -293,6 +485,15 @@ fn file_doc(cred: &Cred, enrolled: &[(String, String)], created: &[String]) -> O
     if !created.is_empty() {
         let items = created.iter().map(|c| s(c)).collect();
         o.push(("created".to_string(), OValue::Arr(items)));
+    }
+    if !web.by_paired.is_empty() {
+        let row = |(d, w): &(String, WebDev)| (d.clone(), web_doc(w));
+        let pairs = web.by_paired.iter().map(row).collect();
+        o.push(("web".to_string(), OValue::Obj(pairs)));
+    }
+    if !web.remove_later.is_empty() {
+        let items = web.remove_later.iter().map(|c| s(c)).collect();
+        o.push(("removeLater".to_string(), OValue::Arr(items)));
     }
     OValue::Obj(o)
 }
@@ -343,6 +544,105 @@ fn bad_param(name: &str) -> DoorError {
     )
 }
 
+fn lower_hex(b: u8) -> bool {
+    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+}
+
+/// `^[0-9a-f]{n}$`
+fn hex_of_len(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(lower_hex)
+}
+
+/// A browser's machineId: `^web_[0-9a-f]{20}$`.
+fn web_id_ok(m: &str) -> bool {
+    m.strip_prefix("web_").is_some_and(|h| hex_of_len(h, 20))
+}
+
+/// `syncnet.enrollWeb` callers: a paired phone or browser over `/ws` (not this PC, not a
+/// computer).
+fn web_caller_ok(c: &Caller, kind: &str) -> bool {
+    !c.local && req::device_id_ok(&c.device_id) && matches!(kind, "phone" | "browser")
+}
+
+/// The browser device's name: the one given, else the paired device's (64 characters at most).
+fn web_name(given: Option<&Value>, device: &str) -> String {
+    let name = req::clean_device(given);
+    if !name.is_empty() {
+        return name;
+    }
+    let name = req::clean_device(Some(&Value::from(device)));
+    if name.is_empty() {
+        "Browser".to_string()
+    } else {
+        name
+    }
+}
+
+/// The `POST /sync/v1/devices` body of a browser device (relay 1.4).
+fn browser_body(machine: &str, name: &str, kid: &str) -> Value {
+    json!({"machineId": machine, "name": name, "kind": "browser", "kid": kid})
+}
+
+/// A DELETE left the device gone (deleted now, or unknown to the relay).
+fn device_gone(r: &Answer) -> bool {
+    (200..300).contains(&r.status) || (r.status == 404 && r.is_relay_code())
+}
+
+/// `syncnet.webList` rows: the relay's browser devices, `mine` when this PC made them.
+fn browsers_of(list: &[Value], own: Option<&str>, web: &WebDevs) -> Vec<Value> {
+    let mut out = Vec::new();
+    for d in list {
+        if req::str_field(d, "kind") != Some("browser") {
+            continue;
+        }
+        let Some(id) = req::str_field(d, "id").filter(|s| req::sync_id_ok(s)) else {
+            continue;
+        };
+        let by = req::str_field(d, "createdBy").filter(|s| req::sync_id_ok(s));
+        let paired = web.paired_of(id);
+        let mine = paired.is_some() || (by.is_some() && by == own);
+        out.push(json!({
+            "id": id,
+            "machineId": req::str_field(d, "machineId").filter(|m| web_id_ok(m)),
+            "name": req::clean_device(d.get("name")),
+            "lastSeen": req::finite_or_null(d.get("lastSeen")),
+            "kid": req::str_field(d, "kid").filter(|k| req::epoch_ok(k)),
+            "createdBy": by,
+            "mine": mine,
+            "paired": paired,
+        }));
+    }
+    out
+}
+
+/// The door's own calls to tp-services: this PC, no socket (`sync.web.proof` wants exactly that).
+pub(crate) fn door_caller() -> Caller {
+    Caller {
+        local: true,
+        device_id: "local".to_string(),
+        ..Caller::default()
+    }
+}
+
+/// `removeLater` is tried 2 minutes after the start, then hourly.
+async fn remove_later_loop(weak: Weak<Inner>) {
+    let mut wait = REMOVE_LATER_FIRST;
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = REMOVE_LATER_EVERY;
+        let Some(me) = weak.upgrade() else {
+            return;
+        };
+        if me.stopped() {
+            return;
+        }
+        let waiting = !lock(&me.st).web.remove_later.is_empty();
+        if waiting {
+            me.remove_later_run().await;
+        }
+    }
+}
+
 // ---- the transport ----------------------------------------------------------------------------
 
 struct Inner {
@@ -366,10 +666,19 @@ struct Inner {
     probe_runs: AtomicU64,
     /// M7: a paired device's stored kind (the door keeps devices.json); M6: the caller's.
     kind_of: Mutex<Option<KindFn>>,
+    /// `sync.web.*` calls to tp-services as this PC (managed.rs).
+    svc_fn: Mutex<Option<SvcFn>>,
+    /// Events to this PC's own windows (managed.rs).
+    notify_fn: Mutex<Option<NotifyFn>>,
 }
 
 /// A paired device's stored kind (M7: the device store).
 pub(crate) type KindFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// A tp-services call made by the door itself (`sync.web.get`, `sync.web.proof`).
+pub(crate) type SvcFuture = Pin<Box<dyn Future<Output = Reply> + Send + 'static>>;
+pub(crate) type SvcFn = Arc<dyn Fn(&'static str, Value) -> SvcFuture + Send + Sync>;
+/// An event to this PC's own windows (`syncnet.web`).
+pub(crate) type NotifyFn = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 /// The door's Upload/Get transport. Dropping it stops it: queued requests answer
 /// `engine shutting down`, requests in flight are cancelled, nothing is reported any more.
@@ -426,9 +735,12 @@ impl SyncNet {
             probe_gate: tokio::sync::Mutex::new(()),
             probe_runs: AtomicU64::new(0),
             kind_of: Mutex::new(None),
+            svc_fn: Mutex::new(None),
+            notify_fn: Mutex::new(None),
         });
         inner.load();
         inner.report(true);
+        inner.spawn(Box::pin(remove_later_loop(Arc::downgrade(&inner))));
         SyncNet { inner }
     }
 
@@ -493,6 +805,29 @@ impl SyncNet {
     #[allow(dead_code)] // set by the Serve orchestration (managed.rs)
     pub(crate) fn set_kind_source(&self, f: Option<KindFn>) {
         *lock(&self.inner.kind_of) = f;
+    }
+
+    /// How the door calls tp-services itself (`sync.web.get`, `sync.web.proof`).
+    pub(crate) fn set_services(&self, f: Option<SvcFn>) {
+        *lock(&self.inner.svc_fn) = f;
+    }
+
+    /// How `syncnet.web` events reach this PC's own windows.
+    pub(crate) fn set_notify(&self, f: Option<NotifyFn>) {
+        *lock(&self.inner.notify_fn) = f;
+    }
+
+    /// devices.rs: paired device `paired` was revoked. The browser sync device made for it is
+    /// deleted too, or waits in `removeLater` (tried hourly) while the relay cannot be reached.
+    pub(crate) fn device_revoked(&self, paired: &str) {
+        if !lock(&self.inner.st).web.revoke(paired) {
+            return;
+        }
+        self.inner.save();
+        let me = Arc::clone(&self.inner);
+        self.inner.spawn(Box::pin(async move {
+            me.remove_later_run().await;
+        }));
     }
 
     /// `--test-sync-retry-ms N`: the first background re-check while unreachable.
@@ -577,6 +912,15 @@ async fn dispatch(inner: &Arc<Inner>, m: &str, p: &Value, c: &Caller) -> Reply {
             require_local()?;
             inner.remove(p.get("id")).await?;
             Ok(json!({"removed": true}))
+        }
+        "syncnet.enrollWeb" => inner.enroll_web(p, c).await,
+        "syncnet.webList" => {
+            require_local()?;
+            inner.web_list().await
+        }
+        "syncnet.webRemove" => {
+            require_local()?;
+            inner.web_remove(p.get("id")).await
         }
         _ => Err(DoorError {
             code: None,
@@ -673,6 +1017,7 @@ impl Inner {
                 st.cred = Some(l.cred);
                 st.enrolled = l.enrolled;
                 st.created = l.created;
+                st.web = l.web;
                 st.state = "unreachable";
                 st.detail = Some("not checked yet".to_string());
             }
@@ -696,7 +1041,7 @@ impl Inner {
             let st = lock(&self.st);
             st.cred
                 .as_ref()
-                .map(|c| file_doc(c, &st.enrolled, &st.created))
+                .map(|c| file_doc(c, &st.enrolled, &st.created, &st.web))
         };
         let Some(doc) = doc else {
             return;
@@ -1345,8 +1690,8 @@ impl Inner {
         self.set_state("none", None);
     }
 
-    /// The relay's sync devices, each marked `you` and `removable` (syncNet.js:825-847).
-    async fn devices(self: &Arc<Self>) -> Result<Value, DoorError> {
+    /// GET `/sync/v1/devices` with this PC's credential, else the relay key.
+    async fn relay_devices(self: &Arc<Self>) -> Result<Vec<Value>, DoorError> {
         let (auth, url, own) = self.acting_auth().await?;
         let r = self
             .http(HttpReq {
@@ -1369,9 +1714,15 @@ impl Inner {
             .and_then(|j| j.get("devices"))
             .and_then(Value::as_array)
             .filter(|_| r.status == 200);
-        let Some(list) = list else {
-            return Err(req::relay_error(&r));
-        };
+        match list {
+            Some(list) => Ok(list.clone()),
+            None => Err(req::relay_error(&r)),
+        }
+    }
+
+    /// The relay's sync devices, each marked `you` and `removable` (syncNet.js:825-847).
+    async fn devices(self: &Arc<Self>) -> Result<Value, DoorError> {
+        let list = self.relay_devices().await?;
         let (key, cred, created) = {
             let st = lock(&self.st);
             (
@@ -1381,7 +1732,7 @@ impl Inner {
             )
         };
         let mut out: Vec<Value> = Vec::new();
-        for d in list {
+        for d in &list {
             let Some(id) = d
                 .get("id")
                 .and_then(Value::as_str)
@@ -1466,6 +1817,277 @@ impl Inner {
             return Err(coded("E_NOTFOUND", "unknown sync device: refresh the list"));
         }
         Err(req::relay_error(&r))
+    }
+
+    // ---- the server copy's browsers (PROTOCOL.md §10.15.2) ------------------------------------
+
+    /// A `sync.web.*` call to tp-services as this PC.
+    async fn call_services(&self, m: &'static str, p: Value) -> Reply {
+        let f = lock(&self.svc_fn).clone();
+        let Some(f) = f else {
+            let msg = "file services are starting; try again in a moment";
+            return Err(coded("E_NOSVC", msg));
+        };
+        f(m, p).await
+    }
+
+    fn notify(&self, ev: &str, p: Value) {
+        let f = lock(&self.notify_fn).clone();
+        if let Some(f) = f {
+            f(ev, p);
+        }
+    }
+
+    /// This PC's own credential (a browser device is made with it): else `E_SYNC_NOSERVER`.
+    async fn own_cred(self: &Arc<Self>) -> Result<Cred, DoorError> {
+        if self.cred().is_none() {
+            self.ensure_run(false).await;
+        }
+        let cred = self.cred();
+        cred.ok_or_else(|| coded("E_SYNC_NOSERVER", NO_SERVER))
+    }
+
+    /// One request with this PC's own credential.
+    async fn own_http(
+        self: &Arc<Self>,
+        cred: &Cred,
+        method: &'static str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Answer {
+        let auth = cred.auth();
+        let content_type = body.is_some().then_some("application/json");
+        let ask = HttpReq {
+            method,
+            origin: &cred.url,
+            path,
+            search: "",
+            body: body.map(|b| b.to_string().into_bytes()),
+            content_type,
+            auth: &auth,
+            timeout: self.timeout(),
+        };
+        self.http(ask).await
+    }
+
+    /// `GET /sync/v1/vault` says `web:1` (relay 1.4), else `E_RELAY_OLD`.
+    async fn check_web_relay(self: &Arc<Self>, cred: &Cred) -> Result<(), DoorError> {
+        let r = self.own_http(cred, "GET", "/sync/v1/vault", None).await;
+        let web = r.json.as_ref().and_then(|j| j.get("web"));
+        if r.status == 200 && web.and_then(Value::as_u64) == Some(1) {
+            return Ok(());
+        }
+        if r.status == 200 || r.is_old_relay() {
+            return Err(coded("E_RELAY_OLD", RELAY_OLD));
+        }
+        Err(req::relay_error(&r))
+    }
+
+    /// `syncnet.enrollWeb`: `{machineId, name?}` → a nonce; then `{machineId, name?, nonce,
+    /// proof}` → the browser's own sync device `{url, id, secret, epoch, kid}`.
+    async fn enroll_web(self: &Arc<Self>, p: &Value, c: &Caller) -> Reply {
+        if !web_caller_ok(c, &device_kind(self, c)) {
+            let msg = "only a paired phone or browser can do that";
+            return Err(coded("E_FORBIDDEN", msg));
+        }
+        let paired = c.device_id.as_str();
+        let machine = p.get("machineId").and_then(Value::as_str);
+        let Some(machine) = machine.filter(|m| web_id_ok(m)) else {
+            return Err(bad_param("machineId"));
+        };
+        if lock(&self.st).too_many_wrong(paired, Instant::now()) {
+            return Err(coded("E_RATE", TOO_MANY));
+        }
+        if p.get("nonce").is_none() && p.get("proof").is_none() {
+            return self.web_nonce(paired, machine).await;
+        }
+        let nonce = p.get("nonce").and_then(Value::as_str);
+        let Some(nonce) = nonce.filter(|n| hex_of_len(n, 32)) else {
+            return Err(bad_param("nonce"));
+        };
+        let proof = p.get("proof").and_then(Value::as_str);
+        let Some(proof) = proof.filter(|x| hex_of_len(x, 32)) else {
+            return Err(bad_param("proof"));
+        };
+        let name = web_name(p.get("name"), &c.device);
+        self.web_finish(paired, machine, &name, nonce, proof).await
+    }
+
+    /// Step 1: Server copy is on here, this PC has its own credential and the relay is 1.4;
+    /// then a nonce (2 minutes, single use) for this paired device and browser id.
+    async fn web_nonce(self: &Arc<Self>, paired: &str, machine: &str) -> Reply {
+        let web = self.call_services("sync.web.get", json!({})).await?;
+        if web["on"].as_bool() != Some(true) {
+            return Err(coded("E_WEB_OFF", WEB_OFF));
+        }
+        let cred = self.own_cred().await?;
+        self.check_web_relay(&cred).await?;
+        let Ok(bytes) = random_bytes(16) else {
+            return Err(coded("E_INTERNAL", "no random numbers on this PC"));
+        };
+        let nonce = req::hex(&bytes);
+        let now = Instant::now();
+        let entry = Nonce {
+            nonce: nonce.clone(),
+            paired: paired.to_string(),
+            machine: machine.to_string(),
+            until: now + NONCE_TTL,
+        };
+        lock(&self.st).add_nonce(entry, now);
+        Ok(json!({ "nonce": nonce }))
+    }
+
+    /// Step 2: the nonce, the proof (tp-services checks it with K), then `POST /sync/v1/devices`
+    /// with `kind:"browser"`; the browser device made before for this paired device goes.
+    async fn web_finish(
+        self: &Arc<Self>,
+        paired: &str,
+        machine: &str,
+        name: &str,
+        nonce: &str,
+        proof: &str,
+    ) -> Reply {
+        let now = Instant::now();
+        if !lock(&self.st).take_nonce(nonce, paired, machine, now) {
+            return Err(coded("E_NONCE", NONCE_OLD));
+        }
+        let p = json!({"machineId": machine, "nonce": nonce, "proof": proof});
+        let checked = self.call_services("sync.web.proof", p).await?;
+        let kid = checked["kid"].as_str().unwrap_or_default().to_string();
+        if checked["ok"].as_bool() != Some(true) {
+            lock(&self.st).wrong.push((paired.to_string(), now));
+            return Err(DoorError {
+                code: Some("E_SYNC_KEY"),
+                message: WRONG_CODE.to_string(),
+                data: Some(json!({ "kid": kid })),
+            });
+        }
+        let cred = self.own_cred().await?;
+        let body = browser_body(machine, name, &kid);
+        let r = self
+            .own_http(&cred, "POST", "/sync/v1/devices", Some(body))
+            .await;
+        self.note_answer(&r, "/sync/v1/devices");
+        let j = r.json.clone().unwrap_or(Value::Null);
+        let not_refused = j.get("ok") != Some(&Value::Bool(false));
+        let id = req::str_field(&j, "id").filter(|s| req::sync_id_ok(s));
+        let secret = req::str_field(&j, "secret").filter(|s| req::sync_secret_ok(s));
+        let ok = (r.status == 201 || r.status == 200) && j.is_object() && not_refused;
+        let (true, Some(id), Some(secret)) = (ok, id, secret) else {
+            return Err(req::relay_error(&r));
+        };
+        self.log.add_secret(secret);
+        let dev = WebDev {
+            machine_id: machine.to_string(),
+            id: id.to_string(),
+            name: name.to_string(),
+            at: now_ms(),
+        };
+        let (replaced, epoch) = {
+            let mut st = lock(&self.st);
+            let replaced = st.web.put(paired, dev);
+            let epoch = match req::str_field(&j, "epoch").filter(|e| req::epoch_ok(e)) {
+                Some(e) => Value::from(e),
+                None if !st.epoch.is_empty() => Value::from(st.epoch.clone()),
+                None => Value::Null,
+            };
+            (replaced, epoch)
+        };
+        self.save();
+        let msg = format!("sync: browser device …{} made for {name}", last6(id));
+        self.log.info(&msg);
+        if replaced {
+            let me = Arc::clone(self);
+            self.spawn(Box::pin(async move {
+                me.remove_later_run().await;
+            }));
+        }
+        let ev = json!({"kind": "enrolled", "name": name, "id": id});
+        self.notify("syncnet.web", ev);
+        Ok(json!({"url": cred.url, "id": id, "secret": secret, "epoch": epoch, "kid": kid}))
+    }
+
+    /// `syncnet.webList`: the relay's browser devices.
+    async fn web_list(self: &Arc<Self>) -> Reply {
+        let list = self.relay_devices().await?;
+        let (own, web) = {
+            let st = lock(&self.st);
+            (st.cred.as_ref().map(|c| c.id.clone()), st.web.clone())
+        };
+        let browsers = browsers_of(&list, own.as_deref(), &web);
+        Ok(json!({ "browsers": browsers }))
+    }
+
+    /// DELETE `/sync/v1/devices/<id>` with this PC's credential, else the relay key.
+    async fn delete_device(self: &Arc<Self>, id: &str) -> Result<Answer, DoorError> {
+        let (auth, url, own) = self.acting_auth().await?;
+        let path = format!("/sync/v1/devices/{id}");
+        let r = self
+            .http(HttpReq {
+                method: "DELETE",
+                origin: &url,
+                path: &path,
+                search: "",
+                body: None,
+                content_type: None,
+                auth: &auth,
+                timeout: self.timeout(),
+            })
+            .await;
+        if own {
+            self.note_answer(&r, "/sync/v1/devices");
+        }
+        Ok(r)
+    }
+
+    /// `syncnet.webRemove {id}`: a computer may delete any browser device on relay 1.4.
+    async fn web_remove(self: &Arc<Self>, id: Option<&Value>) -> Reply {
+        let Some(id) = id.and_then(Value::as_str).filter(|s| req::sync_id_ok(s)) else {
+            return Err(bad_param("id"));
+        };
+        let r = self.delete_device(id).await?;
+        if !device_gone(&r) {
+            if r.status == 403 {
+                let msg = "only the PC that made it can remove it";
+                return Err(coded("E_FORBIDDEN", msg));
+            }
+            return Err(req::relay_error(&r));
+        }
+        lock(&self.st).web.drop_id(id);
+        self.save();
+        let msg = format!("sync: removed the browser device …{}", last6(id));
+        self.log.info(&msg);
+        self.notify("syncnet.web", json!({"kind": "removed", "id": id}));
+        Ok(json!({"removed": true}))
+    }
+
+    /// Deletes the browser devices waiting in `removeLater`.
+    async fn remove_later_run(self: &Arc<Self>) {
+        let ids = lock(&self.st).web.remove_later.clone();
+        let mut gone: Vec<String> = Vec::new();
+        for id in ids {
+            if self.stopped() {
+                break;
+            }
+            let done = self.delete_device(&id).await;
+            if done.is_ok_and(|r| device_gone(&r)) {
+                gone.push(id);
+            }
+        }
+        if gone.is_empty() {
+            return;
+        }
+        {
+            let mut st = lock(&self.st);
+            for id in &gone {
+                st.web.drop_id(id);
+            }
+        }
+        self.save();
+        let n = gone.len();
+        let msg = format!("sync: removed {n} browser device(s) of revoked devices");
+        self.log.info(&msg);
+        self.notify("syncnet.web", json!({"kind": "removed"}));
     }
 
     /// "Test upload size": PUT one object of `limits.obj` random bytes under a random id.
@@ -1563,7 +2185,7 @@ mod tests {
         assert_eq!(l.enrolled.len(), 1);
         assert_eq!(l.created, vec![ID.to_string()]);
         // Written back in the engine's key order.
-        let text = jsonfile::to_text(&file_doc(&l.cred, &l.enrolled, &l.created));
+        let text = jsonfile::to_text(&file_doc(&l.cred, &l.enrolled, &l.created, &l.web));
         let order = [
             "\"v\"",
             "\"url\"",
@@ -1641,5 +2263,244 @@ mod tests {
             ..Answer::default()
         };
         assert!(!usage_ok(&ok));
+    }
+
+    // ---- the server copy's browsers ----------------------------------------------------------
+
+    const KID: &str = "bdf301efdecf499b";
+    const WEB: &str = "web_0123456789abcdef0123";
+    const PAIRED: &str = "d_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+    fn sid(c: char) -> String {
+        format!("s_{}", c.to_string().repeat(24))
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("tp-door-syncweb-{name}-{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn paired(kind: &str) -> Caller {
+        Caller {
+            client: "c1".to_string(),
+            device: "Ann's phone".to_string(),
+            device_id: PAIRED.to_string(),
+            kind: kind.to_string(),
+            ..Caller::default()
+        }
+    }
+
+    /// A transport whose tp-services answers `sync.web.get {on}` and proofs with `ok`.
+    fn web_net(dir: &Path, on: bool, ok: bool) -> SyncNet {
+        let tls = crate::tls::client_config(None).unwrap();
+        let log = Log::new(Arc::new(|_: &str| {}));
+        let sync = SyncNet::start(dir, log, tls, Arc::new(|_: &str| {}));
+        let svc: SvcFn = Arc::new(move |m: &'static str, _p: Value| -> SvcFuture {
+            let answer: Reply = if m == "sync.web.get" {
+                Ok(json!({ "on": on }))
+            } else {
+                Ok(json!({"ok": ok, "kid": KID}))
+            };
+            Box::pin(async move { answer })
+        });
+        sync.set_services(Some(svc));
+        sync
+    }
+
+    async fn refused(sync: &SyncNet, p: Value, c: &Caller) -> DoorError {
+        let reply = sync.call("syncnet.enrollWeb", p, c).await;
+        reply.unwrap().unwrap_err()
+    }
+
+    fn add_nonce(sync: &SyncNet, nonce: &str) {
+        let now = Instant::now();
+        let n = Nonce {
+            nonce: nonce.to_string(),
+            paired: PAIRED.to_string(),
+            machine: WEB.to_string(),
+            until: now + NONCE_TTL,
+        };
+        lock(&sync.inner.st).add_nonce(n, now);
+    }
+
+    #[test]
+    fn enroll_web_callers_and_checks() {
+        let dir = temp("callers");
+        rt().block_on(async {
+            let p = json!({ "machineId": WEB });
+            let off = web_net(&dir, false, false);
+            let me = Caller {
+                local: true,
+                ..Caller::default()
+            };
+            for c in [me, paired("computer")] {
+                assert_eq!(refused(&off, p.clone(), &c).await.code, Some("E_FORBIDDEN"));
+            }
+            let bad = json!({"machineId": "web_0123"});
+            let e = refused(&off, bad, &paired("phone")).await;
+            assert_eq!(e.code, Some("E_BADPARAM"));
+            // Server copy is off on this computer.
+            let e = refused(&off, p.clone(), &paired("phone")).await;
+            assert_eq!((e.code, e.message.as_str()), (Some("E_WEB_OFF"), WEB_OFF));
+            // On, but this computer has no sync device of its own.
+            let on = web_net(&dir, true, true);
+            let e = refused(&on, p, &paired("browser")).await;
+            assert_eq!(e.code, Some("E_SYNC_NOSERVER"));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonces_proofs_and_the_rate_limit() {
+        let dir = temp("proofs");
+        rt().block_on(async {
+            let sync = web_net(&dir, true, false);
+            let c = paired("phone");
+            let nonce = "0123456789abcdef0123456789abcdef";
+            let proof = "ab".repeat(16);
+            let p = json!({"machineId": WEB, "nonce": nonce, "proof": proof});
+            assert_eq!(refused(&sync, p.clone(), &c).await.code, Some("E_NONCE"));
+            for i in 0..WRONG_MAX {
+                add_nonce(&sync, nonce);
+                let e = refused(&sync, p.clone(), &c).await;
+                assert_eq!(e.code, Some("E_SYNC_KEY"));
+                assert_eq!(e.data, Some(json!({ "kid": KID })));
+                if i == 0 {
+                    // A nonce is used once, right or wrong.
+                    assert_eq!(refused(&sync, p.clone(), &c).await.code, Some("E_NONCE"));
+                }
+            }
+            add_nonce(&sync, nonce);
+            assert_eq!(refused(&sync, p.clone(), &c).await.code, Some("E_RATE"));
+            let late = Instant::now() + WRONG_WINDOW;
+            assert!(!lock(&sync.inner.st).too_many_wrong(PAIRED, late));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonces_expire_and_are_capped() {
+        let mut st = St::new();
+        let t0 = Instant::now();
+        let nonce = |n: &str, paired: &str| Nonce {
+            nonce: n.to_string(),
+            paired: paired.to_string(),
+            machine: WEB.to_string(),
+            until: t0 + NONCE_TTL,
+        };
+        for n in ["n1", "n2", "n3", "n4", "n5"] {
+            st.add_nonce(nonce(n, "d_a"), t0);
+        }
+        st.add_nonce(nonce("m1", "d_b"), t0);
+        // At most 4 open per paired device: the oldest went.
+        assert!(!st.take_nonce("n1", "d_a", WEB, t0));
+        // Another device's nonce, or another browser id: refused, and used up.
+        assert!(!st.take_nonce("m1", "d_a", WEB, t0));
+        assert!(!st.take_nonce("m1", "d_b", WEB, t0));
+        assert!(!st.take_nonce("n2", "d_a", "web_ffffffffffffffffffff", t0));
+        assert!(st.take_nonce("n3", "d_a", WEB, t0));
+        assert!(!st.take_nonce("n3", "d_a", WEB, t0), "single use");
+        // Two minutes later: too old.
+        assert!(!st.take_nonce("n4", "d_a", WEB, t0 + NONCE_TTL));
+    }
+
+    #[test]
+    fn browser_devices_in_sync_json() {
+        let dev = |id: &str| WebDev {
+            machine_id: WEB.to_string(),
+            id: id.to_string(),
+            name: "Firefox".to_string(),
+            at: 5,
+        };
+        let (a, b, c) = (sid('a'), sid('b'), sid('c'));
+        let other = "d_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+        let mut web = WebDevs::default();
+        assert!(!web.put(PAIRED, dev(&a)));
+        // One browser device per paired device: the one before waits for deletion.
+        assert!(web.put(PAIRED, dev(&b)));
+        assert!(!web.put(other, dev(&c)));
+        assert_eq!(web.remove_later, vec![a.clone()]);
+        assert_eq!(web.paired_of(&b), Some(PAIRED));
+        // A revoked paired device: its browser device waits too.
+        assert!(web.revoke(other));
+        assert!(!web.revoke(other));
+        assert_eq!(web.remove_later, vec![a.clone(), c.clone()]);
+        web.drop_id(&a);
+        assert_eq!(web.remove_later, vec![c.clone()]);
+        // Written and read back, after the other fields.
+        let cred = Cred {
+            url: "https://pc.example.com".to_string(),
+            id: ID.to_string(),
+            secret: secret(),
+            how: "enrolled",
+        };
+        let doc = file_doc(&cred, &[], &[], &web);
+        let l = parse_file(Some(&doc)).unwrap_or_else(|_| panic!("valid file"));
+        assert_eq!(l.web, web);
+        let text = jsonfile::to_text(&doc);
+        let (w, r) = (text.find("\"web\""), text.find("\"removeLater\""));
+        assert!(text.find("\"how\"") < w && w < r, "{text}");
+    }
+
+    #[test]
+    fn the_browser_list() {
+        let (a, b) = (sid('a'), sid('b'));
+        let mut web = WebDevs::default();
+        let dev = WebDev {
+            machine_id: WEB.to_string(),
+            id: a.clone(),
+            name: "Firefox".to_string(),
+            at: 5,
+        };
+        web.put(PAIRED, dev);
+        let list = [
+            json!({"id": ID, "kind": "computer", "machineId": "01CONFORMANCE000000000000B"}),
+            json!({"id": a, "kind": "browser", "machineId": WEB, "name": "Firefox",
+                "lastSeen": 9, "kid": KID, "createdBy": ID}),
+            json!({"id": b, "kind": "browser", "machineId": "web_x", "createdBy": "s_x"}),
+        ];
+        let rows = browsers_of(&list, Some(ID), &web);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["mine"], true);
+        assert_eq!(rows[0]["paired"], PAIRED);
+        assert_eq!(rows[0]["kid"], KID);
+        assert_eq!(rows[0]["lastSeen"], 9);
+        assert_eq!(rows[1]["mine"], false);
+        assert_eq!(rows[1]["machineId"], Value::Null);
+        assert_eq!(rows[1]["createdBy"], Value::Null);
+    }
+
+    #[test]
+    fn web_ids_names_and_callers() {
+        assert!(web_id_ok(WEB));
+        assert!(!web_id_ok("web_0123456789ABCDEF0123"));
+        assert!(!web_id_ok("web_0123"));
+        assert!(!web_id_ok("01CONFORMANCE000000000000B"));
+        let given = json!(" Work\u{7} laptop ");
+        assert_eq!(web_name(Some(&given), "Ann"), "Work laptop");
+        assert_eq!(web_name(None, "Ann's phone"), "Ann's phone");
+        assert_eq!(web_name(None, ""), "Browser");
+        let body = browser_body(WEB, "Firefox", KID);
+        assert_eq!(body["kind"], "browser");
+        assert_eq!(body["kid"], KID);
+        assert!(web_caller_ok(&paired("phone"), "phone"));
+        assert!(web_caller_ok(&paired("browser"), "browser"));
+        assert!(!web_caller_ok(&paired("computer"), "computer"));
+        let me = Caller {
+            local: true,
+            ..paired("phone")
+        };
+        assert!(!web_caller_ok(&me, "phone"));
+        assert!(door_caller().local && door_caller().client.is_empty());
     }
 }

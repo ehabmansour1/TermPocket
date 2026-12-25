@@ -409,14 +409,18 @@ pub(crate) fn catalog_dirty(core: &Core) {
 /// catalogue.
 pub(crate) fn note_head(core: &Core, top: &str, branch: Option<&str>, head: Option<&str>) {
     let seen = (branch.map(str::to_string), head.map(str::to_string));
-    let mut st = lock(&core.sync.mirror);
-    if st.heads.get(top) == Some(&seen) {
-        return;
+    {
+        let mut st = lock(&core.sync.mirror);
+        if st.heads.get(top) == Some(&seen) {
+            return;
+        }
+        st.heads.insert(top.to_string(), seen);
+        if st.dirty.is_none() {
+            st.dirty = Some(Instant::now());
+        }
     }
-    st.heads.insert(top.to_string(), seen);
-    if st.dirty.is_none() {
-        st.dirty = Some(Instant::now());
-    }
+    // The server copy of that checkout is put again soon (PROTOCOL.md §10.15.2).
+    crate::syncweb::note_head(core, top);
 }
 
 /// `{"op":"sync.vault","tag","ver","dev"}` from the engine (the relay's `{t:"vault"}`): a new
@@ -653,7 +657,7 @@ fn build_catalog(core: &Core) -> Result<Catalog, SvcError> {
 /// A remote URL as the catalogue carries it: never a password, and no user name except in an
 /// `ssh://` address (there it is the account to sign in as, such as `git@`); `user@host:path`
 /// and local paths stay as they are.
-fn catalog_remote(url: &str) -> String {
+pub(crate) fn catalog_remote(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
@@ -826,6 +830,12 @@ fn read_catalog(core: &Core, key: &SyncKey, machine: &str) -> Result<Option<Cata
     let Some(found) = syncnet::vault_get(core, &tag)? else {
         return Ok(None);
     };
+    // Relay 1.4 names the sync device of each computer: a catalogue that another device wrote
+    // (a browser, say) is not used.
+    let listing = syncnet::vault_listing(core)?;
+    if listing.web && listing.dev_of(machine) != Some(found.dev.as_str()) {
+        return Ok(None);
+    }
     let plain = syncfmt::open_vault(key, &tag, &found.body)?;
     let damaged = || SvcError::new("E_SYNC_DAMAGED", DAMAGED);
     let value: Value = serde_json::from_slice(&plain).map_err(|_| damaged())?;

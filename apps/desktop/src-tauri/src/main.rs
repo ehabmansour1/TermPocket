@@ -49,6 +49,8 @@ pub const BEFORE_QUIT_EVENT: &str = "tp-before-quit";
 const BACKUP_GRACE: Duration = Duration::from_millis(1500);
 /// At quit, how long the terminals' last copies may take to reach the relay (PROTOCOL §10.15.1).
 const SHELF_FLUSH: Duration = Duration::from_secs(3);
+/// Then how long the server copy's dirty trees may take (PROTOCOL §10.15.2).
+const WEB_FLUSH: Duration = Duration::from_secs(5);
 
 pub const NO_SERVICES: &str = "File services are not running. Restart TermPocket from the tray.";
 const NOT_MOVED: &str = "Move TermPocket into the app first (Welcome page) to open folders.";
@@ -324,6 +326,7 @@ pub fn prepare_exit(app: &AppHandle, end_terminals: bool) {
     // the relay.
     if let Some(services) = &host.services {
         services.flush_shelf(SHELF_FLUSH);
+        services.flush_web(WEB_FLUSH);
     }
     // The front door first (its sockets close with 1001, the relay client and the helper stop;
     // at most 5 s), then the services.

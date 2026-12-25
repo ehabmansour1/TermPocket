@@ -877,8 +877,8 @@ fn valid_base(base: &BaseRef, chunk: Option<u64>, hash: &str) -> bool {
     base.size <= FILE_MAX && valid_ids(objs, base.size, chunk)
 }
 
-/// One file entry passes the path and number checks (§3.5, RV28).
-fn valid_entry(f: &FileEntry, hash: &str) -> bool {
+/// One file entry passes the path and number checks (§3.5, RV28; also the website's edits).
+pub(crate) fn valid_entry(f: &FileEntry, hash: &str) -> bool {
     if !valid_path(&f.path) {
         return false;
     }
