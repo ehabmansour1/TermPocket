@@ -142,6 +142,7 @@ test('webcopy: the website\'s waiting changes', () => {
     { path: 'docs/x.md', why: 'orphan' },
   ]);
   assert.equal(pendingText(edits), '3 changes from the website are waiting: my-repo/src/a.js (outside the sparse checkout) and 2 more');
+  assert.equal(pendingText(edits, 5), '5 changes from the website are waiting: my-repo/src/a.js (outside the sparse checkout) and 4 more', 'the count of sync.web.get when the lists are cut');
   assert.equal(pendingText([edits[1]]), '1 change from the website is waiting: docs/x.md (no matching project on this computer)');
   assert.equal(pendingText([{ state: 'waiting', files: [{ path: 'n.txt', how: 'waiting' }] }]), '1 change from the website is waiting: n.txt');
   assert.equal(pendingText([]), '');
@@ -225,6 +226,8 @@ test('webcopy: switchNote and retryNote', () => {
   assert.equal(mixed.text, 'Server copy is on here and on MACBOOK. MACBOOK has no sync key yet: set up Upload/Get there. OLD-PC runs an older TermPocket: update it to use this there. FAR could not be reached. It is tried again later. Not changed on NO: refused.');
   assert.deepEqual(retryNote({ name: 'MACBOOK', on: true, how: 'ok' }), { tone: 'ok', text: 'Server copy is on for MACBOOK too.' });
   assert.deepEqual(retryNote({ name: 'OLD-PC', on: false, how: 'old' }), { tone: 'warn', text: 'OLD-PC runs an older TermPocket: update it to use this there.' });
+  assert.equal(switchNote(true, [{ name: 'FAR', how: 'err', why: 'FAR refused this computer\'s pairing: pair again (Welcome › PCs).' }]).text,
+    'Server copy is on for this computer. Not changed on FAR: FAR refused this computer\'s pairing: pair again (Welcome › PCs).');
 });
 
 test('webcopy: applySwitch on — here, then on every saved computer that has it', async () => {
@@ -256,9 +259,10 @@ test('webcopy: applySwitch on — here, then on every saved computer that has it
   assert.deepEqual(res.peers.map((p) => [p.id, p.how]), [['m1', 'ok'], ['m2', 'old'], ['m3', 'later']]);
   assert.deepEqual([...pending.map.entries()], [['m3', { on: true, at: 1234 }]], 'only the computer not reached waits');
   assert.deepEqual(known, { m1: [WEB_FEATURE], m2: [] });
-  // the next switch leaves the older TermPocket alone
+  // the next switch (a user action) tries the older TermPocket again: it may have been updated since
+  bridge.calls.length = 0;
   const again = await applySwitch({ on: true, conn, bridge, known, pending, dialog: async () => 0, rejected: () => false });
-  assert.deepEqual(again.peers.map((p) => p.id), ['m1', 'm3', 'm4']);
+  assert.deepEqual(again.peers.map((p) => p.id), ['m1', 'm2', 'm3', 'm4']);
 });
 
 test('webcopy: applySwitch off — asks first while the website\'s changes wait', async () => {
@@ -291,6 +295,13 @@ test('webcopy: applySwitch off — asks first while the website\'s changes wait'
   const b4 = fakeBridge([{ id: 'm1', name: 'MACBOOK' }], { m1: {} });
   await assert.rejects(applySwitch({ on: false, conn: c4, bridge: b4, pending: memPending(), rejected: () => false, dialog: async () => 0 }), /No sync key/);
   assert.equal(b4.calls.length, 0);
+  // sync.web.get does not answer now: the card's last count still asks first.
+  const c5 = fakeConn({ 'sync.web.get': new Error('Timed out'), 'sync.web.set': { on: false } });
+  let asked5 = null;
+  const r5 = await applySwitch({ on: false, conn: c5, bridge: fakeBridge([]), pending: memPending(), rejected: () => false, pendingNow: 2, dialog: async (o) => { asked5 = o; return 1; } });
+  assert.equal(r5.cancelled, true);
+  assert.equal(asked5.message, 'The website has 2 changes waiting for this computer. Turn this off anyway?');
+  assert.deepEqual(c5.calls.map((c) => c.m), ['sync.web.get']);
 });
 
 test('webcopy: retryPeers — a computer not reached is tried again, at most every 10 minutes', async () => {
@@ -300,30 +311,50 @@ test('webcopy: retryPeers — a computer not reached is tried again, at most eve
   const pending = memPending();
   pending.set('m1', true, t - 1000);
   pending.set('m3', true, 1);          // over 7 days old: dropped, not tried
-  pending.set('m4', false, t - 1000);  // its pairing was refused: not tried
+  pending.set('m4', true, t - 1000);   // its pairing was refused: not tried
+  pending.set('m2', false, t - 1000);  // an "off" while this computer is on now: dropped, not tried
   const tried = new Map();
   const done = [];
   const rejected = (id) => id === 'm4';
+  // This computer's switch is not known (no status): nothing is tried.
+  const blind = fakeBridge(machines, {});
+  await retryPeers({ bridge: blind, pending, tried, now: () => t, rejected });
+  assert.equal(blind.calls.length, 0);
+  assert.ok(pending.get('m2'));
   // Not reached: it stays waiting.
   const far = fakeBridge(machines, { m1: coded('Could not reach MACBOOK.', 'E_NOROUTE') });
-  await retryPeers({ bridge: far, pending, tried, now: () => t, rejected, onDone: (r) => done.push(r) });
+  await retryPeers({ bridge: far, localOn: true, pending, tried, now: () => t, rejected, onDone: (r) => done.push(r) });
   assert.deepEqual(far.calls.map((c) => [c.id, c.p]), [['m1', { on: true }]]);
   assert.equal(pending.get('m3'), null);
+  assert.equal(pending.get('m2'), null, 'an old "off" never reaches a computer while this one is on');
   assert.ok(pending.get('m1') && pending.get('m4'));
   assert.deepEqual(done, []);
   // 5 minutes later: not again.
   t += 5 * 60000;
   const near = fakeBridge(machines, { m1: { on: true } });
-  await retryPeers({ bridge: near, pending, tried, now: () => t, rejected, onDone: (r) => done.push(r) });
+  await retryPeers({ bridge: near, localOn: true, pending, tried, now: () => t, rejected, onDone: (r) => done.push(r) });
   assert.equal(near.calls.length, 0);
   // 11 minutes after the first try: reached, done.
   t += 6 * 60000;
-  await retryPeers({ bridge: near, pending, tried, now: () => t, rejected, onDone: (r) => done.push(r) });
+  await retryPeers({ bridge: near, localOn: true, pending, tried, now: () => t, rejected, onDone: (r) => done.push(r) });
   assert.deepEqual(near.calls.map((c) => c.id), ['m1']);
   assert.equal(pending.get('m1'), null);
   assert.deepEqual(done, [{ id: 'm1', name: 'MACBOOK', on: true, how: 'ok', state: null }]);
+  // The switch was turned off since (here or from another computer): an old "on" is dropped.
+  pending.set('m1', true, t);
+  await retryPeers({ bridge: near, localOn: false, pending, tried: new Map(), now: () => t, rejected });
+  assert.equal(near.calls.length, 1, 'not turned on again');
+  assert.equal(pending.get('m1'), null);
+  // A switch made while the retry ran keeps its own record.
+  pending.set('m1', true, t);
+  const racing = {
+    machinesList: async () => machines,
+    async pcCall(id, fn) { pending.set(id, false, t + 1); return fn(async () => ({ on: true })); },
+  };
+  await retryPeers({ bridge: racing, localOn: true, pending, tried: new Map(), now: () => t, rejected });
+  assert.deepEqual(pending.get('m1'), { on: false, at: t + 1 });
   // Without pcCall nothing happens.
-  await retryPeers({ bridge: { machinesList: async () => machines }, pending, tried, now: () => t, rejected });
+  await retryPeers({ bridge: { machinesList: async () => machines }, localOn: true, pending, tried, now: () => t, rejected });
 });
 
 test('webcopy: loadWeb, webPending and removeWebBrowser against fake answers', async () => {
@@ -335,15 +366,29 @@ test('webcopy: loadWeb, webPending and removeWebBrowser against fake answers', a
   assert.equal(r.error, '');
   assert.deepEqual(r.browsers, [browsers[0]]);
   assert.equal(r.browsersError, '');
-  // The list can fail alone (E_RELAY_OLD); the status can fail alone.
+  // The list can fail alone (E_RELAY_OLD).
   const old = await loadWeb(fakeConn({ 'sync.web.get': get, 'syncnet.webList': coded('Your server needs relay 1.4 for the server copy.', 'E_RELAY_OLD') }));
   assert.equal(old.get, get);
   assert.equal(old.browsers, null);
   assert.equal(old.browsersError, 'Your server needs relay 1.4 for the server copy.');
-  const down = await loadWeb(fakeConn({ 'sync.web.get': new Error('Timed out'), 'syncnet.webList': [browsers[0]] }));
+  // No status: the relay is not asked, the card keeps its list.
+  const downConn = fakeConn({ 'sync.web.get': new Error('Timed out'), 'syncnet.webList': [browsers[0]] });
+  const down = await loadWeb(downConn);
   assert.equal(down.get, null);
   assert.equal(down.error, 'Timed out');
-  assert.deepEqual(down.browsers, [browsers[0]]);
+  assert.equal('browsers' in down, false);
+  assert.deepEqual(downConn.calls.map((c) => c.m), ['sync.web.get']);
+  // Off (never turned on): the relay is not asked.
+  const offConn = fakeConn({ 'sync.web.get': { on: false, state: 'off', projects: [], edits: [], pending: 0 }, 'syncnet.webList': { browsers } });
+  const off = await loadWeb(offConn);
+  assert.equal(off.browsers, null);
+  assert.deepEqual(offConn.calls.map((c) => c.m), ['sync.web.get']);
+  // A status event: sync.web.get only.
+  const evConn = fakeConn({ 'sync.web.get': get, 'syncnet.webList': { browsers } });
+  const ev = await loadWeb(evConn, { browsers: false });
+  assert.equal(ev.get, get);
+  assert.equal('browsers' in ev, false);
+  assert.deepEqual(evConn.calls.map((c) => c.m), ['sync.web.get']);
   // webPending: sync.web.get pending, 0 without the feature (no request) or on errors.
   assert.equal(await webPending(conn), 2);
   const none = fakeConn({ 'sync.web.get': get }, ['sync']);

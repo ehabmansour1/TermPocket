@@ -177,7 +177,9 @@ export function waitingFiles(edits) {
  */
 export function pendingText(edits, pending = 0) {
   const files = waitingFiles(edits);
-  const n = files.length || count(pending);
+  // sync.web.get `pending` counts every file not applied yet (the edits' lists may be cut): the
+  // same number as the question before turning off.
+  const n = Math.max(files.length, count(pending));
   if (!n) return '';
   const head = `${plural(n, 'change')} from the website ${n === 1 ? 'is' : 'are'} waiting`;
   if (!files.length) return `${head} for this computer.`;
@@ -325,7 +327,7 @@ function peerText(p, on) {
   if (p.how === 'ok') return on && p.state === 'nokey' ? `${name} has no sync key yet: set up Upload/Get there.` : '';
   if (p.how === 'old') return `${name} runs an older TermPocket: update it to use this there.`;
   if (p.how === 'later') return `${name} could not be reached. It is tried again later.`;
-  if (p.how === 'err') return `Not changed on ${name}: ${cleanText(p.why, 200) || 'it refused'}.`;
+  if (p.how === 'err') return `Not changed on ${name}: ${cleanText(p.why, 200).replace(/[.\s]+$/, '') || 'it refused'}.`;
   return '';
 }
 
@@ -337,20 +339,22 @@ const pendingStore = {
 };
 
 /**
- * The switch: off while the website's changes wait asks first (`dialog` as wb.dialog → index);
- * then sync.web.set {on} here (its answer is sync.web.get's) and on each saved computer
- * (peersToSet; a refused pairing is skipped). → {cancelled, answer, peers: [{id, name, how, …}]}.
- * A computer not reached is remembered in `pending` and tried again later (retryPeers).
+ * The switch: off while the website's changes wait asks first (`dialog` as wb.dialog → index;
+ * `pendingNow`: the card's last count, used when sync.web.get does not answer now); then
+ * sync.web.set {on} here (its answer is sync.web.get's) and on each saved computer (peersToSet; a
+ * refused pairing is skipped; one that answered "unknown method" before is tried again: it may have
+ * been updated since). → {cancelled, answer, peers: [{id, name, how, …}]}. A computer not reached
+ * is remembered in `pending` and tried again later (retryPeers).
  */
 export async function applySwitch({
   on, conn, bridge, dialog, known = {}, rejected = (id) => !!(cacheGet(id) || {}).rejected,
-  pending = pendingStore, now = () => Date.now(),
+  pending = pendingStore, now = () => Date.now(), pendingNow = 0,
 } = {}) {
   const want = on === true;
   if (!want) {
     let cur = null;
     try { cur = await conn.request('sync.web.get', {}, { timeout: GET_MS }); } catch { cur = null; }
-    const n = cur && typeof cur === 'object' ? count(cur.pending) : 0;
+    const n = cur && typeof cur === 'object' ? count(cur.pending) : count(pendingNow);
     if (n > 0) {
       const i = await dialog({ message: offPendingText(n), detail: OFF_PENDING_DETAIL, buttons: ['Turn Off', 'Cancel'], type: 'warning', cancelId: 1 });
       if (i !== 0) return { cancelled: true, answer: null, peers: [] };
@@ -360,7 +364,7 @@ export async function applySwitch({
   let list = [];
   try { list = await bridge.machinesList(); } catch { list = []; }
   const peers = [];
-  for (const m of peersToSet((Array.isArray(list) ? list : []).filter((x) => x && !rejected(x.id)), known)) {
+  for (const m of peersToSet((Array.isArray(list) ? list : []).filter((x) => x && !rejected(x.id)))) {
     const r = await setPeer(bridge, m, want, known);
     if (r.how === 'later') pending.set(m.id, want, now());
     else pending.del(m.id);
@@ -369,11 +373,17 @@ export async function applySwitch({
   return { cancelled: false, answer: answer && typeof answer === 'object' ? answer : null, peers };
 }
 
-/** The other computers not reached at the last switch, once more (each at most every 10 minutes). */
+/**
+ * The other computers not reached at the last switch, once more (each at most every 10 minutes).
+ * `localOn`: the switch on this computer now (sync.web.get on); nothing is tried while it is not
+ * known, and a record that no longer matches it is dropped (the switch was changed since, maybe
+ * from another computer, which set the others itself): an old "on" never turns a computer on again.
+ */
 export async function retryPeers({
-  bridge, known = {}, tried = new Map(), rejected = (id) => !!(cacheGet(id) || {}).rejected,
+  bridge, localOn, known = {}, tried = new Map(), rejected = (id) => !!(cacheGet(id) || {}).rejected,
   pending = pendingStore, now = () => Date.now(), onDone = () => {},
 } = {}) {
+  if (typeof localOn !== 'boolean') return;
   if (!bridge || typeof bridge.pcCall !== 'function' || typeof bridge.machinesList !== 'function') return;
   let list = [];
   try { list = await bridge.machinesList(); } catch { return; }
@@ -381,11 +391,14 @@ export async function retryPeers({
     const p = pending.get(m.id);
     if (!p || typeof p !== 'object') continue;
     const t = now();
-    if (!(Number(p.at) > 0) || t - Number(p.at) > PEER_PENDING_MAX_MS) { pending.del(m.id); continue; }
+    if (!(Number(p.at) > 0) || t - Number(p.at) > PEER_PENDING_MAX_MS || (p.on === true) !== localOn) { pending.del(m.id); continue; }
     if (rejected(m.id) || t - (tried.get(m.id) || 0) < PEER_RETRY_MS) continue;
     tried.set(m.id, t);
     const r = await setPeer(bridge, m, p.on === true, known);
     if (r.how === 'later') continue;
+    // A switch made while this call ran wrote its own record: keep that one.
+    const cur = pending.get(m.id);
+    if (cur && typeof cur === 'object' && (cur.at !== p.at || cur.on !== p.on)) continue;
     pending.del(m.id);
     onDone({ id: m.id, name: m.name, on: p.on === true, ...r });
   }
@@ -401,20 +414,32 @@ export function retryNote(r) {
 
 /* ------------------------------------------------------------------ the calls */
 
-/** sync.web.get and syncnet.webList → {get, error, browsers, browsersError}. */
-export async function loadWeb(conn) {
-  const out = { get: null, error: '', browsers: null, browsersError: '' };
-  const [g, b] = await Promise.allSettled([
-    conn.request('sync.web.get', {}, { timeout: GET_MS }),
-    conn.request('syncnet.webList', {}, { timeout: LIST_MS }),
-  ]);
-  if (g.status === 'fulfilled' && g.value && typeof g.value === 'object') out.get = g.value;
-  else out.error = g.status === 'rejected' ? errText(g.reason) : 'TermPocket sent no status.';
-  if (b.status === 'fulfilled') {
-    const v = b.value;
+/**
+ * sync.web.get, then syncnet.webList (it asks the relay) only while the server copy is on here and
+ * `browsers` is true → {get, error, browsers?, browsersError?}. Off: browsers null without asking
+ * the relay; no status, or `browsers` false: the browsers keys are left out (the card keeps its list).
+ */
+export async function loadWeb(conn, { browsers = true } = {}) {
+  const out = { get: null, error: '' };
+  try {
+    const g = await conn.request('sync.web.get', {}, { timeout: GET_MS });
+    if (g && typeof g === 'object') out.get = g;
+    else out.error = 'TermPocket sent no status.';
+  } catch (err) {
+    out.error = errText(err);
+  }
+  if (!out.get) return out;
+  if (out.get.on !== true) return { ...out, browsers: null, browsersError: '' };
+  if (!browsers) return out;
+  try {
+    const v = await conn.request('syncnet.webList', {}, { timeout: LIST_MS });
     const list = Array.isArray(v) ? v : v && Array.isArray(v.browsers) ? v.browsers : [];
     out.browsers = list.filter((x) => x && typeof x === 'object' && typeof x.id === 'string' && x.id);
-  } else out.browsersError = errText(b.reason);
+    out.browsersError = '';
+  } catch (err) {
+    out.browsers = null;
+    out.browsersError = errText(err);
+  }
   return out;
 }
 
@@ -460,6 +485,7 @@ export function createWebCopy({ wb, conn, bridge, onRotate = null, isShown = () 
   const removing = new Set();
   let seq = 0;
   let timer = 0;
+  let soonAll = false;         // a pending event refresh also reads the browsers
   let retrying = false;
   let disposed = false;
 
@@ -467,31 +493,36 @@ export function createWebCopy({ wb, conn, bridge, onRotate = null, isShown = () 
     Promise.resolve(p).catch((err) => wb.notify(errText(err), { severity: 'error' }));
   }
 
-  async function refresh() {
+  /** browsers: also syncnet.webList (the relay); status events read only sync.web.get (local). */
+  async function refresh({ browsers = true } = {}) {
     if (disposed) return;
     clearTimeout(timer);
+    soonAll = false;
     const my = ++seq;
     st.loading = true;
     render();
-    const r = await loadWeb(conn);
+    const r = await loadWeb(conn, { browsers: browsers || (st.browsers == null && !st.browsersError) });
     if (disposed || my !== seq) return;
     Object.assign(st, r, { loading: false });
     render();
-    if (!retrying) {
+    // Not while the switch runs: it sets the other computers itself.
+    const localOn = st.get && typeof st.get.on === 'boolean' ? st.get.on : null;
+    if (!retrying && !st.busy && localOn !== null) {
       retrying = true;
-      retryPeers({ bridge, known, tried, onDone: (x) => { st.note = retryNote(x); render(); } })
+      retryPeers({ bridge, localOn, known, tried, onDone: (x) => { st.note = retryNote(x); render(); } })
         .catch((err) => console.warn('[termpocket] server copy on the other computers', errText(err)))
         .finally(() => { retrying = false; });
     }
   }
   /** Events: refresh soon while the page is shown (welcome.js refreshes the card on each show). */
-  function soon() {
+  function soon(all) {
     if (disposed) return;
     let shown = true;
     try { shown = isShown(); } catch { shown = true; }
     if (!shown) return;
     clearTimeout(timer);
-    timer = setTimeout(() => { refresh().catch(() => {}); }, REFRESH_DEBOUNCE_MS);
+    soonAll = soonAll || all === true;
+    timer = setTimeout(() => { refresh({ browsers: soonAll }).catch(() => {}); }, REFRESH_DEBOUNCE_MS);
   }
 
   async function toggle(want) {
@@ -500,7 +531,9 @@ export function createWebCopy({ wb, conn, bridge, onRotate = null, isShown = () 
     st.note = null;
     render();
     try {
-      const res = await applySwitch({ on: want, conn, bridge, dialog: (o) => wb.dialog(o), known });
+      const res = await applySwitch({
+        on: want, conn, bridge, dialog: (o) => wb.dialog(o), known, pendingNow: st.get ? st.get.pending : 0,
+      });
       if (res.cancelled) return;
       for (const p of res.peers) tried.set(p.id, Date.now());
       if (res.answer) st.get = res.answer;
@@ -587,9 +620,9 @@ export function createWebCopy({ wb, conn, bridge, onRotate = null, isShown = () 
 
   const offs = [];
   try {
-    offs.push(conn.on('sync.web.changed', soon));
-    offs.push(conn.on('syncnet.web', soon));
-    offs.push(conn.on('ready', soon));
+    offs.push(conn.on('sync.web.changed', () => soon(false)));
+    offs.push(conn.on('syncnet.web', () => soon(true)));
+    offs.push(conn.on('ready', () => soon(true)));
   } catch { /* a connection without events */ }
   render();
 
