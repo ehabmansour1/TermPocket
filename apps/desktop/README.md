@@ -199,11 +199,11 @@ any install folder. Running it again after a successful move does nothing.
 
 ### 3. Revert (14 days)
 
-For 14 days after a move, **Revert to previous agent** in the tray (or
-`TermPocket migrate --revert` while the app is not running) goes back. The app stops its front
-door and turns off its own start at login. It then re-enables the old tasks, starts them, and puts the
-Startup shortcuts back. After a revert, or after **Not now** on the move card, the old agent stays
-in charge and the app works as its client. You can still move later.
+For 14 days after a move, **Revert to previous agent** in the tray (or, while the app is not
+running, `& "$env:LOCALAPPDATA\TermPocket\TermPocket.exe" migrate --revert` in PowerShell) goes
+back. The app stops its front door and turns off its own start at login. It then re-enables the old
+tasks, starts them, and puts the Startup shortcuts back. After a revert, or after **Not now** on the
+move card, the old agent stays in charge and the app works as its client. You can still move later.
 
 ### 4. Cleanup after the revert window
 
@@ -423,13 +423,15 @@ Mac ones renamed `TermPocket_<version>_aarch64.app.tar.gz` / `_x64.app.tar.gz`) 
 
 ## Trying a new build on a PC with the 1.x agent
 
-1. Run `TermPocket migrate --dry-run` and read the report (`%LOCALAPPDATA%\TermPocketData\logs\migrate-report.txt`).
-2. Install.
-3. Check that your phone connects over the relay.
-4. Check that your old terminals are listed in the terminal panel.
-5. Quit and reopen: the terminals are still there.
-6. Reboot: the app starts in the tray.
-7. Revert, then move again.
+1. Install.
+2. In PowerShell, run `& "$env:LOCALAPPDATA\TermPocket\TermPocket.exe" migrate --dry-run` and read the
+   report (`%LOCALAPPDATA%\TermPocketData\logs\migrate-report.txt`).
+3. Choose **Move** on the Welcome page.
+4. Check that your phone connects over the relay.
+5. Check that your old terminals are listed in the terminal panel.
+6. Quit and reopen: the terminals are still there.
+7. Reboot: the app starts in the tray.
+8. Revert, then move again.
 
 ## Local development
 

@@ -210,7 +210,7 @@ Already work in VS Code? Install the **TermPocket** extension (`ehabmansour1.ter
 the [1.0.0 release](https://github.com/ehabmansour1/TermPocket/releases/tag/v1.0.0) and works with the 2.0
 app: `code --install-extension termpocket-1.0.0.vsix`) and every open VS Code window shows up on your phone
 and in a laptop browser: files and
-unsaved editors, Problems, Source Control, the Command Palette, and VS Code's own terminals — a **Live**
+unsaved editors, Problems (phone only), Source Control, the Command Palette, and VS Code's own terminals — a **Live**
 view exactly as VS Code draws them, and **mirrored** terminals that are one shell in VS Code and on the
 phone. On a Mac, set `termpocket.configPath` to `~/Library/Application Support/TermPocket` in VS Code's
 User settings. More: [vscode-extension/README.md](vscode-extension/README.md).

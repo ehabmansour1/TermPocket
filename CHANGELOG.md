@@ -45,7 +45,8 @@ For users coming from TermPocket 1.0.0:
   host is never stopped, and the app's terminal host takes over its terminals. Try a dry run first: it only
   writes a report (in PowerShell: `& "$env:LOCALAPPDATA\TermPocket\TermPocket.exe" migrate --dry-run`;
   `TermPocket` is not on PATH). If a step of the move fails, the app puts everything back by itself. For 14
-  days, **Revert to previous agent** (tray) or `TermPocket migrate --revert` goes back. After the 14 days,
+  days, **Revert to previous agent** (tray) or, while the app is not running,
+  `& "$env:LOCALAPPDATA\TermPocket\TermPocket.exe" migrate --revert` goes back. After the 14 days,
   once the old terminals host has ended (for example after a reboot), the app deletes the old scheduled tasks
   and the old release folder (`%LOCALAPPDATA%\Programs\TermPocket`, never a git checkout). It never touches
   the settings folder, the registry or the Apps entry. Details:

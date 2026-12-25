@@ -4,7 +4,8 @@ name: Release
 # publish a GitHub Release with:
 #   TermPocket-<ver>-win-x64.zip   portable bundle: node.exe + agent + web + scripts + relay + extension
 #   termpocket-<ver>.vsix          the VS Code extension
-#   install.ps1                    the one-liner installer (irm .../releases/latest/download/install.ps1 | iex)
+#   install.ps1                    the one-liner installer (.../releases/download/v<ver>/install.ps1 with -Version <ver>:
+#                                  the repository's Latest is the 2.x desktop app, which has no zip)
 #   SHA256SUMS.txt                 SHA-256 of the three files above (install.ps1 checks the zip against it)
 # "Run workflow" (workflow_dispatch) only builds and tests; the files are kept as a workflow artifact.
 

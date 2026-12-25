@@ -1055,7 +1055,9 @@ export function installWelcome(wb, bridge) {
         h('div', { class: 'tpw-actions' },
           button('Move', { primary: true, disabled: busy, onClick: () => doMigrate('run') }),
           button('Not now', { disabled: busy, onClick: () => doMigrate('decline') })),
-        h('p', { class: 'tpw-note' }, 'To preview what changes first, run “& "$env:LOCALAPPDATA\\TermPocket\\TermPocket.exe" migrate --dry-run” in PowerShell; it writes a report and changes nothing.'));
+        h('p', { class: 'tpw-note' }, 'To preview what changes first, run this in PowerShell (it changes nothing): ',
+          h('code', null, '& "$env:LOCALAPPDATA\\TermPocket\\TermPocket.exe" migrate --dry-run'),
+          ' The report is saved to ', h('code', null, '%LOCALAPPDATA%\\TermPocketData\\logs\\migrate-report.txt'), '.'));
     } else if (m.state === 'declined') {
       card.append(h('h2', null, 'Using your previous TermPocket install'),
         h('p', null, 'This app connects to the previous agent as an editor. That works only once the previous agent accepts the app (update it); until then the terminal list stays empty. Moving it into the app fixes this.'),

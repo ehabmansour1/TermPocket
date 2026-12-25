@@ -17,14 +17,16 @@
   your pairing token (%APPDATA%\TermPocket\config.json) is kept, and terminals in the durable terminals
   host keep running.
 
-  One-liner (PowerShell):
-    irm https://github.com/ehabmansour1/TermPocket/releases/latest/download/install.ps1 | iex
+  This is the installer of the old 1.x agent. The repository's latest release is now the 2.x desktop
+  app, which has no 1.x zip, so always give -Version (PowerShell):
+    & ([scriptblock]::Create((irm https://github.com/ehabmansour1/TermPocket/releases/download/v1.0.0/install.ps1))) -Version 1.0.0
 
   With options:
-    & ([scriptblock]::Create((irm https://github.com/ehabmansour1/TermPocket/releases/latest/download/install.ps1))) -NoExtension
+    & ([scriptblock]::Create((irm https://github.com/ehabmansour1/TermPocket/releases/download/v1.0.0/install.ps1))) -Version 1.0.0 -NoExtension
 
 .PARAMETER Version
-  Install this release (e.g. 1.0.0) instead of the latest one.
+  Install this release (e.g. 1.0.0). Without it the script uses the repository's latest release, which
+  is now the 2.x desktop app and has no 1.x zip.
 
 .PARAMETER InstallDir
   Install folder (default: %LOCALAPPDATA%\Programs\TermPocket).

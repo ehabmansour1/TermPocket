@@ -374,7 +374,7 @@ Create `relay.json` in the TermPocket settings folder (`%APPDATA%\TermPocket` on
   `https://pc.example.com/healthz` says `"pcOnline": true`.
 - The pairing link and QR code (`http://127.0.0.1:8765/pair`) now use `https://pc.example.com`, unless you
   set `publicUrl` yourself. Pair your phone with that link and install the app from it.
-- The agent accepts `pc.example.com` as a host name automatically (no `allowedHosts` entry needed).
+- TermPocket accepts `pc.example.com` as a host name automatically (no `allowedHosts` entry needed).
 - If `relay.json` is invalid, the dashboard (`http://127.0.0.1:8765/monitor`) and the tray show why.
 - **Run self-test** on the dashboard (`http://127.0.0.1:8765/monitor`): steps 3 and 4 go through the relay,
   the same path a phone takes.

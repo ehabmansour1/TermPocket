@@ -76,7 +76,6 @@ import { installWindowFrame } from './winframe.js';
 import { installSwitcher } from './switcher.js';
 import { installUpdates } from './updates.js';
 
-const APP_VERSION = '0.2.0';
 const SOURCE_KEY = 'termpocket.desktop.source'; // sessionStorage (per window): 'workspace' | 'vscode'
 /**
  * sessionStorage: a switch is reloading the page ({label, reason}: label "my-repo on WINDOWS-PC" for
@@ -808,7 +807,6 @@ async function boot() {
   const app = {
     conn,
     vs,
-    version: APP_VERSION,
     desktop: true,
     /* H2: what this window shows */
     /** The window shows this computer. */
