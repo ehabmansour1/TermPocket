@@ -565,7 +565,7 @@ test('5 GET /vault: ETag and 304, machines; {t:"vault"} pushed to the other PCs 
   pcA.ws.close();
   const offline = await waitFor(async () => (await vlist(relay, b)).json.machines.find((m) => m.machineId === ID_A && !m.online), 5000, 'A offline');
   assert.ok(offline.lastSeen > Date.now() - 60_000 && offline.lastSeen <= Date.now());
-  const web = await register(relay, 'web_0000000000000001', 'Browser', devAuth(b), { kind: 'browser' });
+  const web = await register(relay, 'web_00000000000000000001', 'Browser', devAuth(b), { kind: 'browser' });
   const devs = (await request(relay, 'GET', '/sync/v1/devices', { auth: devAuth(b) })).json.devices;
   assert.equal(devs.find((d) => d.id === web.id).kind, 'browser');
   assert.equal(devs.find((d) => d.id === b.id).kind, 'computer');
@@ -573,7 +573,7 @@ test('5 GET /vault: ETag and 304, machines; {t:"vault"} pushed to the other PCs 
   const badKind = await request(relay, 'POST', '/sync/v1/devices', { auth: KEY_AUTH, json: { machineId: ID_X, name: 'X', kind: 'phone' } });
   assert.equal(badKind.status, 400);
   // Registered again without a kind: it stays a browser.
-  await register(relay, 'web_0000000000000001', 'Browser', devAuth(b));
+  await register(relay, 'web_00000000000000000001', 'Browser', devAuth(b));
   assert.equal((await request(relay, 'GET', '/sync/v1/devices', { auth: devAuth(b) })).json.devices.find((d) => d.id === web.id).kind, 'browser');
 });
 
@@ -592,7 +592,7 @@ test('6 reset empties the vault; a restarted relay keeps refs and histories; Upl
   assert.equal(log.json.records.length, 1);
   assert.equal((await request(r1, 'POST', '/sync/v1/ack', { auth: devAuth(a), json: { acks: [{ tag, seq: posted.json.seqs[0] }] } })).status, 200);
   const health = JSON.parse((await request(r1, 'GET', '/healthz')).buf.toString());
-  assert.deepEqual([health.relay, health.sync], ['1.3.0', 1]);
+  assert.deepEqual([health.relay, health.sync], ['1.4.0', 1]);
 
   const t = randTag();
   const b1 = randBody();

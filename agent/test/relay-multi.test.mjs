@@ -210,7 +210,7 @@ test('1 /healthz?m= per machine, with CORS; hello tells each PC its id and wheth
   const b = await agent(relay, 'B', { m: ID_B });
   assert.deepEqual(noSync(a.hello), { t: 'hello', relay: RELAY_VERSION, multi: true, machine: ID_A, isDefault: true });
   assert.deepEqual(noSync(b.hello), { t: 'hello', relay: RELAY_VERSION, multi: true, machine: ID_B, isDefault: false });
-  assert.equal(RELAY_VERSION, '1.3.0');
+  assert.equal(RELAY_VERSION, '1.4.0');
 
   const ha = await health(relay, ID_A);
   assert.equal(ha.status, 200);
