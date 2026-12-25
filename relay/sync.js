@@ -1,4 +1,4 @@
-// TermPocket relay 1.4: /sync/v1, the encrypted storage behind Upload / Get and the vault (PROTOCOL.md §10.16).
+// TermPocket relay 1.5: /sync/v1, the encrypted storage behind Upload / Get and the vault (PROTOCOL.md §10.16).
 //
 // Computers upload ciphertext objects (≤ SYNC_MAX_OBJ bytes each) and small records whose readable header
 // holds only repository tags, the device id, a per-device counter (dseq) and object ids. Everything is
@@ -28,6 +28,22 @@
 // Upload/Get log, acks or reset, or delete another device. A computer may delete any browser device, and a
 // computer's PUT of a ref a browser owns makes the computer its owner. GET /vault adds `web:1` and each
 // machine's computer device id (`dev`); hello.sync adds `web:1`.
+//
+// Relay 1.5 adds short refs (TermPocket 2.4 marks its conversation, hand-over and terminal refs; a client marks
+// only refs whose objects no log record lists). A computer's PUT may say `short: true`, stored in the version's
+// line. When a version marked short leaves the kept ones (VAULT_HIST), or a short ref is removed, the object and
+// pin set ids it listed that no kept version of the ref lists go on the short list:
+//
+//   vault/short.ids              one id + "\n" each, at most MAX_SHORT_IDS (more follow the normal rule); tmp +
+//                                rename, written lazily (60 s), after each sweep, and at once when a log record
+//                                lists one of its objects
+//
+// The sweep removes a short-listed object or pin set that no kept version lists once nothing has refreshed it for
+// SHORT_GRACE_MS (1 day) instead of TTL + 1 day; when it removes such a pin set, the objects that only the set kept
+// go on the list. An id leaves the list when a ref version or a log record lists it again (under the log mutex,
+// as the sweep checks it), when a sweep finds a kept version listing it, or when it is no longer stored. GET
+// /vault and hello.sync add `short:1`; GET /vault/:tag answers `short:true` for a version marked short. Clients
+// of 1.4 send no `short` and see no change; a 1.4 relay ignores the flag.
 //
 // No index is held in memory (the vault keeps one small header per ref), no child process, no dependency.
 // server.js calls createSync() (which touches no file), routes /sync/v1/* to handle(), and calls start() once
@@ -96,6 +112,10 @@ const RECOUNT_MS = 600_000;                                   // a full vault is
 const MAX_WEB_REFS = 64;                                      // vault refs one browser device may own
 const GONE_BROWSERS = 256;                                    // removed browser devices whose id is kept
 const WEB_VAULT_SHARE = 0.85;                                 // browsers write nothing above this part of the vault
+// Short refs (relay 1.5).
+const MAX_SHORT_IDS = 262_144;                                // ids on the short list (17 MB of vault/short.ids)
+const SHORT_GRACE_MS = DAY_MS;                                // a short-listed id nothing refreshed for this long goes
+const SHORT_WARN_AGAIN = 0.9;                                 // "the short list is full" is logged again below this part
 const BODY_CAP = { devices: 4096, self: 4096, have: 80 * 1024, log: MiB, ack: 16 * 1024, reset: 4096, vault: 128 * 1024, vdel: 4096 };
 
 /** An answer other than 2xx: {ok:false, code, e, ...data}. */
@@ -285,6 +305,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     vault: path.join(root, 'vault'),
     refs: path.join(root, 'vault', 'refs'),
     pins: path.join(root, 'vault', 'pins'),
+    short: path.join(root, 'vault', 'short.ids'),
     meta: path.join(root, 'meta.json'),
     devices: path.join(root, 'devices.json'),
   };
@@ -323,7 +344,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   // (GET /vault's ETag); a new version takes its number from `verClock` (above every earlier one, ≥ now in ms).
   let gen = 0;
   let verClock = 0;
-  /** tag → {ver, prev, at, dev, own, bytes, size, histSize, histLines (null = not counted yet)} */
+  /** tag → {ver, prev, at, dev, own, bytes, size, histSize, histLines (null = not counted yet), short} */
   const refs = new Map();
   /** Bytes of the vault's own files (refs, their histories, pin sets); in `used` too. */
   let vaultFiles = 0;
@@ -348,6 +369,12 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   /** Browser device id → {day, bytes, pending}: bytes stored that UTC day, and PUTs in progress (relay 1.4; in
    *  memory only, so it starts again after a restart). */
   const webUploads = new Map();
+  /** Relay 1.5: the short list (vault/short.ids), the ids put on it while a sweep runs (null otherwise), whether
+   *  it changed since it was written, and whether "the short list is full" was logged. */
+  const shortIds = new Set();
+  let shortAdded = null;
+  let shortDirty = false;
+  let shortFull = false;
 
   const logLock = makeMutex();     // POST /log, idx compaction, reset; the vault's proofs that objects exist
   const maintLock = makeMutex();   // sweep and reset (never both)
@@ -527,6 +554,11 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   /** lastSeen, last and acks are written lazily (60 s), and by flush(). */
   function markDirty() {
     dirty = true;
+    scheduleFlush();
+  }
+
+  /** flushState() within FLUSH_MS (devices.json when dirty, the short list when it changed, meta.json). */
+  function scheduleFlush() {
     if (flushTimer || !started) return;
     flushTimer = setTimeout(() => {
       flushTimer = null;
@@ -547,7 +579,105 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
         throw e;
       }
     }
+    let shortError = null;
+    if (shortDirty) {
+      try {
+        await saveShort();
+      } catch (e) {
+        shortError = e; // written by the next flush (saveShort keeps it dirty)
+      }
+    }
     await saveMeta();
+    if (shortError) throw shortError;
+  }
+
+  // ------------------------------------------------------------------------------------------- the short list
+
+  /** Relay 1.5: vault/short.ids (one id + "\n" each), written whole: tmp + fsync + rename, 0600. */
+  async function saveShort() {
+    shortDirty = false;
+    try {
+      await writeLock(() => atomicWrite(D.short, [...shortIds].map((id) => `${id}\n`).join('')));
+    } catch (e) {
+      shortDirty = true;
+      throw e;
+    }
+  }
+
+  function markShort() {
+    shortDirty = true;
+    scheduleFlush();
+  }
+
+  /** Writes the short list now (a log record listed one of its objects: a crash must not put it back on the
+   *  list, the record needs it for TTL + 1 day); a failure is logged, the next flush tries again. */
+  function saveShortSoon() {
+    return saveShort().catch((e) => log('WARN', `sync: cannot save vault/short.ids (${e.code || e.message}); trying again later`));
+  }
+
+  /**
+   * Puts an object or pin set id on the short list (the sweep removes it once nothing kept and nothing refreshed
+   * it for SHORT_GRACE_MS). False when the list is full: the id follows the normal rule (TTL + 1 day).
+   */
+  function addShort(id) {
+    if (shortIds.has(id)) return true;
+    if (shortIds.size >= MAX_SHORT_IDS) {
+      if (!shortFull) {
+        shortFull = true;
+        log('WARN', `sync: the short list is full (${MAX_SHORT_IDS} ids): more pieces of short refs are kept for SYNC_TTL_DAYS + 1 day, as other pieces`);
+      }
+      return false;
+    }
+    shortIds.add(id);
+    if (shortAdded) shortAdded.add(id);
+    markShort();
+    return true;
+  }
+
+  /** Takes an id off the short list (it follows the normal rule again) → whether it was on it. */
+  function takeShort(id) {
+    if (!shortIds.delete(id)) return false;
+    if (shortFull && shortIds.size < MAX_SHORT_IDS * SHORT_WARN_AGAIN) shortFull = false;
+    markShort();
+    return true;
+  }
+
+  /**
+   * The ids that the versions of `gone` marked short list and no version of `keep` lists go on the short list.
+   * (Other refs may list them too: the sweep never removes what a kept version of any ref lists.)
+   */
+  function toShort(gone, keep) {
+    const kept = new Set();
+    for (const r of keep) {
+      for (const id of r.objs) kept.add(id);
+      for (const id of r.pins) kept.add(id);
+    }
+    for (const r of gone) {
+      if (!r.short) continue;
+      for (const id of [...r.objs, ...r.pins]) if (!kept.has(id)) addShort(id);
+    }
+  }
+
+  /** Reads vault/short.ids at the start; a damaged line is skipped, an unreadable file leaves the list empty. */
+  async function loadShort() {
+    let text;
+    try {
+      text = await fsp.readFile(D.short, 'latin1');
+    } catch (e) {
+      if (e.code !== 'ENOENT') log('WARN', `sync: cannot read vault/short.ids (${e.code || e.message}); its pieces are kept for SYNC_TTL_DAYS + 1 day`);
+      return;
+    }
+    let over = 0;
+    for (const raw of text.split('\n')) {
+      const id = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+      if (!OBJ_RE.test(id) || shortIds.has(id)) continue;
+      if (shortIds.size >= MAX_SHORT_IDS) over++;
+      else shortIds.add(id);
+    }
+    if (over) {
+      markShort(); // written again without them
+      log('WARN', `sync: vault/short.ids lists more than ${MAX_SHORT_IDS} ids; the other ${over} are kept for SYNC_TTL_DAYS + 1 day, as other pieces`);
+    }
   }
 
   function readJsonFile(file) {
@@ -665,12 +795,13 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       objs,
       pins,
       body: r.body,
+      short: r.short === true, // relay 1.5: a version marked short (absent: not)
     };
   }
 
   /** The header of a ref kept in memory. */
   const headOf = (rec, size, histSize, histLines) => ({
-    ver: rec.ver, prev: rec.prev, at: rec.at, dev: rec.dev, own: rec.own, bytes: rec.bytes, size, histSize, histLines,
+    ver: rec.ver, prev: rec.prev, at: rec.at, dev: rec.dev, own: rec.own, bytes: rec.bytes, size, histSize, histLines, short: rec.short,
   });
 
   /** Reads the refs' headers, drops histories without a ref and counts the vault's files. */
@@ -777,6 +908,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       const fresh = loadMeta();
       loadDevices();
       await loadVault();
+      await loadShort();
       used = meta.used;
       for (const n of await readdirOrEmpty(D.idx)) if (IDX_FILE_RE.test(n)) await repairTail(path.join(D.idx, n));
       head = Math.max(meta.head, await recoverHead());
@@ -830,7 +962,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
   }
 
   function hello() {
-    return enabled && started ? { api: 1, epoch: meta.epoch, head: committed, vault: gen, web: 1 } : null;
+    return enabled && started ? { api: 1, epoch: meta.epoch, head: committed, vault: gen, web: 1, short: 1 } : null;
   }
 
   // ------------------------------------------------------------------------------------------- routing
@@ -1353,6 +1485,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     const b = await readJson(req, BODY_CAP.log);
     const recs = validRecords(b);
     const dev = auth.dev;
+    let shortTaken = false;
     const result = await logLock(async () => {
       // A retry of exactly the last batch (the answer was lost): the stored seqs again.
       const last = dev.last;
@@ -1377,6 +1510,9 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
           else throw e;
         }
       });
+      // Relay 1.5: an object a record lists is kept for TTL + 1 day like every upload, even when only dropped
+      // versions of short refs listed it before (under this mutex, which the sweep holds to remove one).
+      for (const id of ids) if (takeShort(id)) shortTaken = true;
       if (missing.length) throw new HttpError(409, 'E_MISSING', `${missing.length} object(s) are not on the relay`, { missing });
 
       const at = now.getTime();
@@ -1424,7 +1560,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       dev.last = { dseq: recs[recs.length - 1].dseq, seqs: lines.map((l, i) => [recs[i].dseq, l.seq]).slice(-MAX_LAST_SEQS) };
       markDirty();
       return { dup: false, seqs: lines.map((l) => l.seq), tags: [...byTag.keys()] };
-    });
+    }).finally(() => (shortTaken ? saveShortSoon() : undefined));
     if (!result.dup) schedulePush(dev, result.tags);
     reply(req, res, 200, { ok: true, seqs: result.seqs, head: committed, ...(result.dup ? { dup: true } : {}) });
   }
@@ -1630,6 +1766,9 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       refs.clear();
       pinSizes.clear();
       vpushes.clear();
+      shortIds.clear(); // vault/short.ids went with the vault
+      shortDirty = false;
+      shortFull = false;
       vaultFiles = 0;
       vaultPinned = 0;
       bumpGen();
@@ -1717,6 +1856,29 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     return out;
   }
 
+  /**
+   * Relay 1.5, right after a version went to the history: `gone` = the version that is no longer kept now (the
+   * VAULT_HIST-th line from the end, when it is a whole version), `keep` = the kept ones (as readHist reads them).
+   */
+  async function histSplit(tag) {
+    let text = '';
+    try {
+      text = await fsp.readFile(histPath(tag), 'utf8');
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+    const parse = (line) => {
+      try {
+        return cleanRef(JSON.parse(line), tag);
+      } catch {
+        return null; // a torn line
+      }
+    };
+    const lines = text.split('\n').filter(Boolean);
+    const gone = lines.length >= VAULT_HIST ? parse(lines[lines.length - VAULT_HIST]) : null;
+    return { gone: gone ? [gone] : [], keep: lines.slice(-(VAULT_HIST - 1)).map(parse).filter(Boolean) };
+  }
+
   /** The number of lines of a file (0 when it is not there). */
   async function countLines(file) {
     let buf;
@@ -1777,6 +1939,9 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
    * Under the log mutex (the sweep deletes under it too): every object of `objs` is on the relay (its TTL clock
    * refreshed as by POST /log, its size read); every pin set of `pins` is there and either kept by the ref
    * already (`inherited`) or proven within the TTL (its objects' clocks were refreshed then). → {sizes, missing}
+   * Relay 1.5: every id listed is taken off the short list here, under the mutex the sweep holds to remove a
+   * short-listed piece (a pin set's clock is not refreshed here, so this is what keeps it from the sweep); an id
+   * of a PUT that fails afterwards follows the normal rule (it costs space only).
    */
   function provePresent(objs, pins, inherited) {
     return logLock(async () => {
@@ -1799,6 +1964,8 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
         const st = await statOrNull(pinPath(id));
         if (!st || (!keep.has(id) && st.mtimeMs < fresh)) missing.push(id);
       }
+      for (const id of objs) takeShort(id);
+      for (const id of pins) takeShort(id);
       return { sizes, missing };
     });
   }
@@ -1827,7 +1994,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       const last = lastSeenOf(d.machineId);
       machines.push({ machineId: d.machineId, online, lastSeen: Number.isFinite(last) ? last : null, dev: d.id });
     }
-    reply(req, res, 200, { ok: true, epoch: meta.epoch, gen, web: 1, refs: list, machines }, { ETag: etag });
+    reply(req, res, 200, { ok: true, epoch: meta.epoch, gen, web: 1, short: 1, refs: list, machines }, { ETag: etag });
   }
 
   async function getRef(req, res, tag) {
@@ -1841,7 +2008,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       return (await readHist(tag)).find((r) => r.ver === want) ?? null;
     }));
     if (!rec) throw new HttpError(404, 'E_NOREF', want === null ? 'no such ref' : 'no such ref, or that version is not kept');
-    reply(req, res, 200, { ok: true, tag, ver: rec.ver, prev: rec.prev, at: rec.at, dev: rec.dev, body: rec.body, objs: rec.objs, pins: rec.pins });
+    reply(req, res, 200, { ok: true, tag, ver: rec.ver, prev: rec.prev, at: rec.at, dev: rec.dev, body: rec.body, objs: rec.objs, pins: rec.pins, ...(rec.short ? { short: true } : {}) });
   }
 
   async function putRef(req, res, auth, tag) {
@@ -1853,6 +2020,11 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     const dev = auth.dev;
     const web = isBrowser(dev);
     if (web && pins.length) throw badRequest('pins (a browser lists no pin sets)');
+    // Relay 1.5: a version marked short (absent or null: not). A browser's never is: what its dropped versions
+    // listed (pieces it can read, of any computer) would then expire after a day.
+    if (b.short !== undefined && b.short !== null && typeof b.short !== 'boolean') throw badRequest('short (true or false)');
+    const isShort = b.short === true;
+    if (web && isShort) throw badRequest('short (a browser marks no ref short)');
     // Relay 1.4: the browsers' ref writes run one at a time, so that parallel requests cannot pass the limits
     // below together (64 refs, WEB_DEVICE_MB, 85% of the vault): each check sees the writes before it.
     const write = () => vaultOp(() => withRefLock(tag, async () => {
@@ -1880,7 +2052,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       // Relay 1.4: a computer that writes a ref a browser owns becomes its owner (the browser can no longer
       // change it), also when that browser was removed: set up again, it gets its id back (goneBrowsers).
       const own = !head ? dev.id : !web && head.own !== dev.id && browserId(head.own) ? dev.id : head.own;
-      const line = (v, at) => `${JSON.stringify({ v: 1, tag, ver: v, prev: current, at, dev: dev.id, own, bytes, objs, pins, body: body.text })}\n`;
+      const line = (v, at) => `${JSON.stringify({ v: 1, tag, ver: v, prev: current, at, dev: dev.id, own, bytes, objs, pins, ...(isShort ? { short: true } : {}), body: body.text })}\n`;
       const lineBytes = Buffer.byteLength(line(Number.MAX_SAFE_INTEGER, Date.now()), 'utf8');
       if (web) {
         // What this browser keeps once the write is done (the version replaced goes to the history) ≤ WEB_DEVICE_MB.
@@ -1915,6 +2087,18 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
         if (appended) await truncateTo(hist, appended.size);
         throw e;
       }
+      // Relay 1.5: the version that left the kept ones now (the VAULT_HIST-th superseded), when it was marked
+      // short, puts what it listed and no kept version lists on the short list. Only read when this version or
+      // the one it replaces is short (a ref that stopped being marked short gives its older short versions'
+      // pieces the normal rule).
+      if (old && (isShort || head.short) && histLines >= VAULT_HIST) {
+        try {
+          const { gone, keep } = await histSplit(tag);
+          toShort(gone, [{ objs, pins }, ...keep]);
+        } catch (e) {
+          log('WARN', `sync: cannot read the history of vault ref ${short(tag)} (${e.code || e.message}); what its oldest version listed is kept for SYNC_TTL_DAYS + 1 day`);
+        }
+      }
       if (histLines > 2 * (VAULT_HIST - 1)) {
         try {
           ({ size: histSize, lines: histLines } = await compactHist(tag));
@@ -1928,7 +2112,7 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       used += delta;
       vaultPinned += pinned;
       if (sweepPinned !== null) sweepPinned += pinned;
-      refs.set(tag, { ver, prev: current, at, dev: dev.id, own, bytes, size, histSize, histLines });
+      refs.set(tag, { ver, prev: current, at, dev: dev.id, own, bytes, size, histSize, histLines, short: isShort });
       changedAt = at;
       bumpGen(ver);
       scheduleVaultPush(tag, ver, dev);
@@ -1954,8 +2138,19 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       const current = head ? head.ver : 0;
       if (expect !== current) throw staleRef(current);
       if (!head) return; // not there, as the caller expected
+      // Relay 1.5: a short ref's kept versions, read before they go (unreadable: their pieces get the normal rule).
+      let versions = [];
+      if (head.short) {
+        try {
+          versions = [(await readRef(tag)).rec, ...(await readHist(tag))];
+        } catch (e) {
+          log('WARN', `sync: cannot read vault ref ${short(tag)} before removing it (${e.code || e.message}); what it listed is kept for SYNC_TTL_DAYS + 1 day`);
+        }
+      }
       await fsp.rm(refPath(tag), { force: true, maxRetries: 3, retryDelay: 100 });
       refs.delete(tag);
+      // What its versions marked short listed goes on the short list, unless a version not marked short lists it.
+      toShort(versions, versions.filter((r) => !r.short));
       const freed = head.size + head.histSize;
       vaultFiles = Math.max(0, vaultFiles - freed);
       used = Math.max(0, used - freed);
@@ -2260,6 +2455,19 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     });
   }
 
+  /** The object ids a stored pin set lists; null when it cannot be read (its objects then get the normal rule). */
+  async function pinIdsOf(file) {
+    let text;
+    try {
+      text = await fsp.readFile(file, 'latin1');
+    } catch {
+      return null;
+    }
+    const ids = [];
+    for (let off = 0; off + 64 <= text.length; off += PIN_LINE) ids.push(text.slice(off, off + 64));
+    return ids;
+  }
+
   /** Unlinks a file; false when Windows refuses because it is in use (the next sweep tries again). */
   async function removeSoft(file) {
     try {
@@ -2294,13 +2502,21 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     // 3. objects nobody referred to for TTL + 1 day, unless the vault keeps them; count the rest. What the vault
     // keeps is read first: a ref version written meanwhile lists only objects whose TTL clocks it refreshed
     // and pin sets that are kept already or were proven within the TTL (see provePresent).
+    // Relay 1.5: a short-listed object or pin set goes once nothing refreshed it for SHORT_GRACE_MS (a ref
+    // version or a log record that lists it takes it off the list first, under the log mutex); one that a kept
+    // version lists leaves the list (unless it came on the list after `live` was read).
     const objCutoff = now - TTL_MS - DAY_MS;
+    const shortCutoff = now - SHORT_GRACE_MS;
+    const cutOf = (id) => (shortIds.has(id) ? shortCutoff : objCutoff);
     let objBytes = 0;
     let pinnedBytes = 0;
     let removedObjs = 0;
     let removedPins = 0;
+    let removedShort = 0;
     sweepStored = new Map();
     sweepPinned = 0; // from here on (an object a ref began to keep meanwhile may be counted twice until next time)
+    shortAdded = new Set();
+    const unseen = new Set(shortIds); // short-listed ids found neither among the objects nor the pin sets leave it
     const liveAt = Date.now();
     try {
       const live = await vaultLive();
@@ -2314,25 +2530,33 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
           throw e;
         }
         for await (const ent of dir) {
-          if (!OBJ_RE.test(ent.name) || sweepStored.has(ent.name)) continue;
+          if (!OBJ_RE.test(ent.name)) continue;
+          unseen.delete(ent.name);
+          if (sweepStored.has(ent.name)) continue;
           const file = path.join(D.obj, shard, ent.name);
           const st = await statOrNull(file);
           if (!st) continue;
           if (live.objs.has(ent.name)) {
+            if (!shortAdded.has(ent.name)) takeShort(ent.name);
             pinnedBytes += st.size;
             objBytes += st.size;
             continue;
           }
-          if (st.mtimeMs < objCutoff) {
+          if (st.mtimeMs < cutOf(ent.name)) {
             // Checked again and removed under the log mutex: POST /log refreshes (utimes + stat) the objects a
             // record refers to under that mutex, so an object proven present for a record that is being
             // stored can never be deleted under it.
             const kept = await logLock(async () => {
               const again = await statOrNull(file);
               if (!again) return 0;
-              if (again.mtimeMs >= objCutoff) return again.size;
+              const wasShort = shortIds.has(ent.name);
+              if (again.mtimeMs >= cutOf(ent.name)) return again.size;
               if (!(await removeSoft(file))) return again.size; // Windows: still open; the next sweep
               removedObjs++;
+              if (wasShort) {
+                removedShort++;
+                takeShort(ent.name);
+              }
               return 0;
             });
             objBytes += kept;
@@ -2347,22 +2571,39 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
       let pinFiles = 0;
       for (const name of await readdirOrEmpty(D.pins)) {
         if (!OBJ_RE.test(name)) continue;
+        unseen.delete(name);
         const file = path.join(D.pins, name);
         const st = await statOrNull(file);
         if (!st) continue;
-        if (live.pins.has(name) || st.mtimeMs >= objCutoff) {
+        if (live.pins.has(name)) {
+          if (!shortAdded.has(name)) takeShort(name);
           pinFiles += st.size;
           continue;
         }
+        if (st.mtimeMs >= cutOf(name)) {
+          pinFiles += st.size;
+          continue;
+        }
+        // A short-listed pin set: the objects that only it kept go on the list once it is removed (read before
+        // the mutex is taken; a pin set never changes).
+        const inner = shortIds.has(name) ? await pinIdsOf(file) : null;
         pinFiles += await logLock(async () => {
           const again = await statOrNull(file);
           if (!again) return 0;
-          if (again.mtimeMs >= objCutoff || !(await removeSoft(file))) return again.size;
+          const wasShort = shortIds.has(name);
+          if (again.mtimeMs >= cutOf(name) || !(await removeSoft(file))) return again.size;
           removedPins++;
           pinSizes.delete(name);
+          if (wasShort) {
+            removedShort++;
+            takeShort(name);
+            for (const id of inner ?? []) if (!live.objs.has(id)) addShort(id);
+          }
           return 0;
         });
       }
+      // What is no longer stored leaves the short list.
+      for (const id of unseen) takeShort(id);
       let refFiles = 0;
       for (const name of await readdirOrEmpty(D.refs)) {
         const st = await statOrNull(path.join(D.refs, name));
@@ -2395,9 +2636,11 @@ export function createSync({ dataDir, env = process.env, keyMatches, clientIp, m
     } finally {
       sweepStored = null;
       sweepPinned = null;
+      shortAdded = null;
     }
     if (removedDays || removedObjs || removedPins) {
-      log('INFO', `sync: sweep removed ${removedDays} day(s) of records, ${removedObjs} object(s) and ${removedPins} pin set(s) older than ${TTL_DAYS} days`);
+      const shortly = removedShort ? `, ${removedShort} of them short-lived (no kept version listed them and nothing used them for a day)` : '';
+      log('INFO', `sync: sweep removed ${removedDays} day(s) of records, ${removedObjs} object(s) and ${removedPins} pin set(s) older than ${TTL_DAYS} days${shortly}`);
     }
     await flushState();
   }

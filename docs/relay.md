@@ -7,8 +7,10 @@ TermPocket service: you run the relay yourself, on your own server and your own 
 
 **You do need it for Upload/Get, auto-sync and for working when the PC is off** (copies of your projects,
 the terminals' last output, and the website's server copy): those keep their encrypted data on the relay. Use
-relay **1.4** with TermPocket 2.3 (the [server copy](#browsers-and-the-server-copy-relay-14) needs it; relay 1.3
-still serves everything else).
+relay **1.5** with TermPocket 2.4: it keeps much more of your
+[terminals and Claude conversations](#keeping-work-when-a-computer-is-off-relay-15) on a small server. Relay 1.4
+works with smaller daily budgets (the [server copy](#browsers-and-the-server-copy-relay-14) needs 1.4), and relay
+1.3 still serves everything else.
 
 - [How it works](#how-it-works)
 - [What you need](#what-you-need)
@@ -18,8 +20,8 @@ still serves everything else).
 - [4. HTTPS reverse proxy](#4-https-reverse-proxy) — [Caddy](#caddy) · [nginx](#nginx)
 - [5. Connect the PC](#5-connect-the-pc)
 - [Several PCs on one relay](#several-pcs-on-one-relay)
-- [Upload/Get storage](#uploadget-storage-relay-12) · [the vault](#the-vault-relay-13) · [browsers and the server copy](#browsers-and-the-server-copy-relay-14)
-- [Updating](#updating) — [to relay 1.1](#updating-to-relay-11-several-pcs) · [to relay 1.2](#updating-to-relay-12-uploadget) · [to relay 1.3](#updating-to-relay-13-the-vault) · [to relay 1.4](#updating-to-relay-14-browsers)
+- [Upload/Get storage](#uploadget-storage-relay-12) · [the vault](#the-vault-relay-13) · [browsers and the server copy](#browsers-and-the-server-copy-relay-14) · [keeping work when a computer is off](#keeping-work-when-a-computer-is-off-relay-15)
+- [Updating](#updating) — [to relay 1.1](#updating-to-relay-11-several-pcs) · [to relay 1.2](#updating-to-relay-12-uploadget) · [to relay 1.3](#updating-to-relay-13-the-vault) · [to relay 1.4](#updating-to-relay-14-browsers) · [to relay 1.5](#updating-to-relay-15-short-lived-records)
 - [Security notes](#security-notes)
 - [Troubleshooting the relay](#troubleshooting-the-relay)
 
@@ -51,6 +53,10 @@ still serves everything else).
 - Since relay **1.4** a browser can open the **server copy** of your projects while your computers are off
   and edit it: it reads and writes the same encrypted storage with a credential of its own. See
   [Browsers and the server copy](#browsers-and-the-server-copy-relay-14).
+- Since relay **1.5** the vault also has **short-lived records**: what only their replaced versions listed expires
+  a day after its last use instead of after `SYNC_TTL_DAYS`, so a small server can keep your terminals' history
+  and Claude conversations while a computer is off. See
+  [Keeping work when a computer is off](#keeping-work-when-a-computer-is-off-relay-15).
 - **Who on the PC talks to the relay.** In the desktop app the app itself runs the relay client and the
   Upload/Get transport (Rust, in the app's own process: since 0.8, and as part of its front door since 0.9,
   with no Node at all); the old 1.x agent (the scripts install) does it itself. Both open the same sockets with
@@ -74,7 +80,8 @@ still serves everything else).
   must also accept request bodies of a little over **1 MB**, and up to **5 MB** for the vault of relay 1.3
   (see [4. HTTPS reverse proxy](#4-https-reverse-proxy)).
 - For Upload/Get: disk space for the uploads, **512 MB** by default (`SYNC_QUOTA_MB`), plus the 500 MB the
-  relay always leaves free.
+  relay always leaves free. To keep your work while a computer is off (TermPocket 2.4), see the
+  [settings for a small host](#settings-for-a-small-host).
 
 ## 1. Get the relay and the app files
 
@@ -128,7 +135,7 @@ The relay reads its settings from the environment or from a `.env` file next to 
 | `RELAY_ALLOW_INDEXING` | no | – | By default the relay serves `robots.txt` with `Disallow: /` and an `X-Robots-Tag: noindex` header on every response, so search engines never list your relay's address. Set to `1` to turn that off. |
 | `SYNC` | no | `1` | Upload/Get storage (relay 1.2, in `RELAY_DATA/sync`). `0` turns it off: `/sync/v1` answers `503` and `/healthz` shows `"sync":0`. It is also off, with a `WARN` line, when `RELAY_DATA` is not writable or lies inside `WEB_ROOT`. |
 | `SYNC_QUOTA_MB` | no | `512` | Most space the uploads may take: encrypted files plus the upload log (1–65536). When it is full, new uploads are refused (`507`) until older ones expire. |
-| `SYNC_TTL_DAYS` | no | `30` | Days an upload is kept (1–365). An encrypted file that a newer upload still uses is kept as long as that one. |
+| `SYNC_TTL_DAYS` | no | `30` | Days an upload is kept (1–365). An encrypted file that a newer upload still uses is kept as long as that one. Since 1.5, what only replaced versions of a [short-lived record](#keeping-work-when-a-computer-is-off-relay-15) listed is kept for 1 day after its last use instead. |
 | `SYNC_MIN_FREE_MB` | no | `500` | Free disk space the relay always leaves; below it, uploads are refused (`507`). |
 | `SYNC_MAX_OBJ` | no | `1048576` | Largest encrypted piece per request, in bytes (65536–1048576). Set `524288` if your proxy refuses 1 MB request bodies (see [Updating to relay 1.2](#updating-to-relay-12-uploadget), step 6). |
 | `SYNC_SWEEP_MS` | no | `21600000` | How often expired uploads are deleted (every 6 hours; the first time 30 s after the start). |
@@ -165,6 +172,10 @@ PORT=8080
 # WEB_DEVICE_MB=32
 # WEB_UPLOAD_MB=128
 # SYNC_MAX_BROWSERS=8
+# a small host keeping your work while a computer is off (relay 1.5, see "Settings for a small host"):
+# SYNC_QUOTA_MB=1800
+# VAULT_QUOTA_MB=1200
+# SYNC_TTL_DAYS=14
 ```
 
 Create the state folder once (the relay creates it too, if it may):
@@ -182,13 +193,13 @@ cd relay
 npm start            # = node server.js
 ```
 
-It logs `TermPocket relay 1.4.0 on 127.0.0.1:8080, web …/relay/web, data …/relay/data`, then
+It logs `TermPocket relay 1.5.0 on 127.0.0.1:8080, web …/relay/web, data …/relay/data`, then
 `sync: ready (epoch …, 0 device(s), quota 512 MB, uploads kept 30 days, objects ≤ 1048576 bytes, vault 0 ref(s), ≤ 256 MB)`.
 Check it locally:
 
 ```sh
 curl http://127.0.0.1:8080/healthz
-# {"ok":true,"relay":"1.4.0","multi":true,"pcOnline":false,"sync":1}
+# {"ok":true,"relay":"1.5.0","multi":true,"pcOnline":false,"sync":1}
 ```
 
 Keep it running with one of the options below.
@@ -292,7 +303,8 @@ and put their own HTTPS proxy in front of it:
    (see the Docker note above): the limits then apply to all clients together.
 5. Check the account's **disk quota**: it must hold `SYNC_QUOTA_MB` (512 MB by default) on top of what you
    already use. When the disk or the quota is full, uploads are refused (`507`); everything else keeps
-   working.
+   working. `SYNC_MIN_FREE_MB` looks at the whole disk, not at the account's quota, so on a shared host only
+   `SYNC_QUOTA_MB` keeps the account from filling up (see [Settings for a small host](#settings-for-a-small-host)).
 6. Many panels cap request bodies at 1 MB: test it once ([Updating to relay 1.2](#updating-to-relay-12-uploadget),
    step 6) and set `SYNC_MAX_OBJ=524288` if the test fails.
 
@@ -363,7 +375,7 @@ Check from anywhere:
 
 ```sh
 curl https://pc.example.com/healthz
-# {"ok":true,"relay":"1.4.0","multi":true,"pcOnline":false,"sync":1}
+# {"ok":true,"relay":"1.5.0","multi":true,"pcOnline":false,"sync":1}
 ```
 
 The relay answers `/healthz` with `Access-Control-Allow-Origin: *` (the desktop app reads it to show
@@ -423,7 +435,7 @@ Relay 1.1 serves several PCs with the same `RELAY_KEY`, for example your desktop
   10 minutes).
 - "Old phone links open this PC" in the app (Welcome › This PC) makes the PC it runs on the default.
 - Check a PC: `curl "https://pc.example.com/healthz?m=<machineId>"` →
-  `{"ok":true,"relay":"1.4.0","multi":true,"online":true,"pcOnline":true,"lastSeen":…,"default":true,"sync":1}`.
+  `{"ok":true,"relay":"1.5.0","multi":true,"online":true,"pcOnline":true,"lastSeen":…,"default":true,"sync":1}`.
 
 A relay **1.0** ignores all of this and keeps a single PC: two PCs with the same relay would push each
 other out (each retries only every 30 s after being replaced). Update the relay first.
@@ -466,13 +478,15 @@ encryption on the computer (the relay never sees what a record says) and `SYNC=0
   and the 9 before it.
 - What a kept version lists (encrypted pieces, and lists of pieces) **does not expire**, unlike uploads. Once
   no kept version lists it, it expires like an upload: at the first sweep after nothing has referred to it for
-  `SYNC_TTL_DAYS` (so often at the next sweep). The vault may keep at most `VAULT_QUOTA_MB`
-  (256 MB, part of `SYNC_QUOTA_MB`); a full vault refuses changes that keep more (`507`), uploads still work.
+  `SYNC_TTL_DAYS` (so often at the next sweep); since relay 1.5, a day after its last use when only a
+  [short-lived record](#keeping-work-when-a-computer-is-off-relay-15) listed it. The vault may keep at most
+  `VAULT_QUOTA_MB` (256 MB, part of `SYNC_QUOTA_MB`); a full vault refuses changes that keep more (`507`), uploads still work.
   Each computer may have at most 256 records.
 - What the relay **can** see in addition: how many records there are, their size, when and from which
   computer they change, and which of your computers are online.
 - Layout: `sync/vault/refs/<name>.json` (the current version) and `<name>.hist.jsonl` (the ones before),
-  `sync/vault/pins/` (lists of pieces). A **reset** of the storage (in the app) empties the vault too.
+  `sync/vault/pins/` (lists of pieces), and since relay 1.5 `sync/vault/short.ids` (the short list). A **reset**
+  of the storage (in the app) empties the vault too.
 - **Back it up** with the rest of `RELAY_DATA/sync/` if your devices should see an offline computer's
   projects after the server is lost; without a backup, each computer has to write its records again. Since
   relay 1.4 it may also hold the only copy of edits made in the website (see below).
@@ -507,6 +521,98 @@ there (no terminals, Git or Claude); the edits reach your computers when they ar
 - **Back up `RELAY_DATA/sync/vault`** (best with the rest of `RELAY_DATA/sync/`): until a computer is on
   again, it may hold the only copy of the edits made in the website. A reset of the storage or a lost server
   drops them on the relay; the browser that made them still has them and sends them again.
+
+## Keeping work when a computer is off (relay 1.5)
+
+With TermPocket 2.4 each computer keeps uploading its work to your server, so your other computer can continue it
+while this one is off: its projects and worktrees, its terminals with their output, and the Claude conversations of
+its terminals (see the [user guide](user-guide.md)). Everything is encrypted on the computer with your sync key, as
+for Upload/Get. Terminals and Claude need relay 1.3 or newer; relay 1.5 lets a small server keep much more of them.
+
+### What it stores
+
+- **Files:** the changed files of every project and worktree, as Upload/Get uploads (they expire after
+  `SYNC_TTL_DAYS`), and one record per computer with the list of its projects and worktrees.
+- **Terminals:** up to 33 records per computer, with each terminal's last 200 lines, its full history (up to 3000
+  lines) as encrypted pieces, and one index record per computer.
+- **Claude conversations** of the terminals, at most 32 per computer, one record each: the transcript in pieces of
+  256 KiB, its growing end in pieces of 32 KiB plus less than 32 KiB inside the record, and the session's folder (at
+  most 16 MiB and 128 files). A transcript larger than 64 MiB is not kept, and a computer keeps at most 384 MiB of
+  conversations on the server. A conversation's record is removed 24 hours after no terminal carries it.
+- **Hand-over requests** between your computers: a small record each, removed within 10 minutes.
+
+The relay sees the records' random-looking names, their sizes, the times and which computer writes them, never
+what they say.
+
+### The storage model
+
+- What a kept version of a record lists stays. Everything else stays until nothing has used it for
+  `SYNC_TTL_DAYS` + 1 day. So the disk holds about **the pieces kept versions list + what was uploaded in the last
+  `SYNC_TTL_DAYS` + 1 days**.
+- A record that changes often (a growing conversation, a terminal's history) would therefore keep the pieces of
+  each replaced version for weeks. Relay 1.5 adds **short-lived records**: TermPocket 2.4 marks the records of
+  conversations, terminals and hand-over requests short (never the server copy's records, whose pieces are also
+  uploads). When a version of a short-lived record leaves the 10 kept ones, or the record is removed, the pieces
+  and lists of pieces that only it listed go on the **short list** (`sync/vault/short.ids`). The sweep removes them
+  **1 day** after their last use.
+- Nothing that a kept version of any record lists is removed. A piece that a record or an upload lists again leaves
+  the short list and follows the normal rule.
+- The short list keeps at most 262,144 ids; more follow the normal rule (the relay logs a `WARN`). It is kept across
+  restarts, and a reset of the storage empties it.
+- Relay 1.4 and older ignore the mark. TermPocket then keeps smaller daily budgets (below) and Welcome says
+  "Update your server to relay 1.5 to keep more conversations."
+
+### Budgets
+
+TermPocket 2.4 shares `SYNC_QUOTA_MB` between kinds of data. Each day it stores new pieces of a kind only while
+that kind's budget lasts; then it says "Your server is nearly full for conversations: some changes were not kept
+today." (or terminal history) and tries again the next day. The last lines of each terminal and the growing end of
+each conversation (inside their records) are always kept.
+
+| Kind | Share (of 1,800 MB) | New pieces a day, relay 1.5 | Relay 1.4 |
+|---|---|---|---|
+| Files (Upload/Get) | 40% (720 MB) | never skipped; Welcome warns when 7 days' average × (`SYNC_TTL_DAYS` + 1) is more than 720 MB | the same |
+| Claude conversations | 35% (630 MB) | at most 384 MiB kept; new pieces ≤ (630 MB − kept) / 2 | ≤ 630 MB / (`SYNC_TTL_DAYS` + 1), 42 MB with 14 days |
+| Terminal history | 5% (90 MB) | ≤ (90 MB − kept) / 2 | ≤ 90 MB / (`SYNC_TTL_DAYS` + 1), 6 MB with 14 days |
+| Server copy | 10% (180 MB) | as in TermPocket 2.3 | the same |
+| Headroom | 10% (180 MB) | – | – |
+
+For example, a busy day with relay 1.5 and `SYNC_TTL_DAYS=14`: 3 Claude conversations that each grow by 20 MB make at
+most 120 MB of new pieces (each byte is stored at most twice, and the replaced ones go within 2 days); 10 terminals
+that store 60 KB of history every 30 minutes for 10 hours make 12 MB; files are about 20 MB a day × 15 days =
+300 MB. In all about 384 + 240 + 24 + 300 + 25 MB of records ≈ **1 GB**, well within 1,800 MB.
+
+### Settings for a small host
+
+For a shared host with a quota of about 3 GB, in `relay/.env`:
+
+```ini
+SYNC_QUOTA_MB=1800
+VAULT_QUOTA_MB=1200
+SYNC_TTL_DAYS=14
+```
+
+- `VAULT_QUOTA_MB` is a share of `SYNC_QUOTA_MB` (a larger value is cut to it).
+- `SYNC_MIN_FREE_MB` looks at the free space of the whole disk, not at your account's quota: on a shared host only
+  `SYNC_QUOTA_MB` keeps the account from filling up. Check the quota in the hosting panel, and what you use already,
+  before you raise it. When the quota is full, uploads are refused (`507`) and files stop syncing too.
+- **A computer that stays off longer than `SYNC_TTL_DAYS`** (14 days here) loses its uncommitted changes on the
+  relay: they expire like every upload. Your other computer keeps what it got already (its copy shows the time of
+  the last change) but can get nothing newer. The off computer's records (its list of projects, terminals and
+  conversations) stay, and commits pushed to your Git remote are not affected. Turn each computer on at least once
+  within `SYNC_TTL_DAYS`, or raise it (that needs more disk).
+
+### 256 records per computer
+
+Each computer may create at most 256 records in the vault (relay 1.3). TermPocket 2.4 uses at most:
+
+- the list of projects 1, the terminal index 1, terminals 33, the server copy's index 1;
+- conversations 32, hand-over requests 4 (each removed within 10 minutes);
+- the server copy's file trees: 0 with the server copy off, 128 with it on.
+
+That is at most **72** with the server copy off, or **200** with it on. A computer creates no new conversation
+record once it has 208 records, so at least 48 are always free; it then says "Too many conversations are kept on
+your server. Close old Claude terminals."
 
 ## Updating
 
@@ -641,6 +747,24 @@ computers:
    computers and the website then say the server needs relay 1.4 for the server copy; everything else works
    as before. Edits that only the relay had stay in the browsers that made them.
 
+### Updating to relay 1.5 (short-lived records)
+
+Relay 1.5 adds [short-lived records](#keeping-work-when-a-computer-is-off-relay-15); Upload/Get, the vault, the
+server copy and every older app work as before, so update the relay **before** the app on your computers:
+
+1. Back up `relay/.env`, `relay/server.js`, `relay/sync.js`, `relay/package.json` and
+   `relay/package-lock.json` (rolling back = copying them back and restarting).
+2. Upload `relay/server.js`, `relay/sync.js`, `relay/package.json` and `relay/package-lock.json`, and the new
+   `web/` into `WEB_ROOT` (from a desktop release: all in `termpocket-relay-<version>.tar.gz`, see
+   [Updating](#updating)). There is no new file and no new dependency.
+3. Optional, in `.env`: the [settings for a small host](#settings-for-a-small-host) (`SYNC_QUOTA_MB`,
+   `VAULT_QUOTA_MB`, `SYNC_TTL_DAYS`).
+4. Restart the relay. Check `curl https://pc.example.com/healthz` → `"relay":"1.5.0"`, `"sync":1`.
+5. Then update the app on your computers.
+6. Rollback: restore the backed-up files, delete `data/sync/vault/short.ids` (relay 1.4 does not keep it up to
+   date) and restart. The pieces on the short list then expire after `SYNC_TTL_DAYS` + 1 day like the others, and
+   TermPocket goes back to its smaller daily budgets.
+
 ## Security notes
 
 - **`RELAY_KEY` lets a PC register with the relay; it gives no access to the PC.** Keep it secret anyway:
@@ -680,6 +804,9 @@ computers:
   computer (Welcome › Server copy › Remove), then rotate the sync key there if someone could have copied it.
   The relay serves the website's code, so a changed server could read what a browser opens: run the relay
   only on a server you trust (more in [security.md](security.md)).
+- **Short-lived records (relay 1.5)** change nothing in what the relay can read: it also sees which records are
+  marked short-lived (so, most likely, which hold terminals and conversations), how often they change and their
+  sizes, never what they say.
 - Keep the relay process unprivileged (the systemd unit above), keep Node.js updated, and don't run other
   untrusted sites on the same domain.
 - The tray monitor and the dashboard show whether the relay is connected and notify you when a **new
@@ -708,6 +835,10 @@ More: [security.md](security.md).
 | Upload: "your server's proxy refuses 1 MB uploads" / `413` | The proxy caps request bodies: nginx `client_max_body_size 5m;`, or set `SYNC_MAX_OBJ=524288` and restart the relay. |
 | Upload: the server is full (`507`) | `SYNC_QUOTA_MB` is used up, or the disk has less than `SYNC_MIN_FREE_MB` free. Raise the quota, free disk space, or wait: uploads expire after `SYNC_TTL_DAYS`. |
 | The vault is full (`507` with `"vault":true`) | `VAULT_QUOTA_MB` is used up (relay 1.3). Raise it (within `SYNC_QUOTA_MB`) and restart the relay. What only removed records or versions older than the 10 kept listed is freed by the sweep once nothing has referred to it for `SYNC_TTL_DAYS`. |
+| "Update your server to relay 1.5 to keep more conversations." | The relay is 1.4: TermPocket keeps smaller daily budgets for conversations and terminal history. [Update it](#updating-to-relay-15-short-lived-records). |
+| "Your server is nearly full for conversations: some changes were not kept today." (or terminal history) | That kind used its [budget](#budgets) for today: its new pieces wait until tomorrow; the last lines of each terminal and the end of each conversation still go. Update the relay to 1.5, or raise `SYNC_QUOTA_MB` (within the disk or the account's quota) and restart the relay. |
+| "Too many conversations are kept on your server. Close old Claude terminals." | This computer has 208 records on the relay ([256 records per computer](#256-records-per-computer)). Close Claude terminals you no longer need: their conversation records are removed 24 hours later. |
+| Relay log: `sync: the short list is full (262144 ids)` | More than 262,144 pieces wait to expire after a day; the others are kept for `SYNC_TTL_DAYS` + 1 day. The list empties as they expire. If the server gets full, lower `SYNC_TTL_DAYS`. |
 | "Your server needs relay 1.4 for the server copy." | The relay is older than 1.4: [update it](#updating-to-relay-14-browsers). `/healthz` shows the version. |
 | A computer cannot set up a browser (`409` `E_TOOMANY` with `"web":true`) | `SYNC_MAX_BROWSERS` browsers are set up already: remove an old one on a computer (Welcome › Server copy), or raise the setting and restart the relay. |
 | The website keeps its edits in the browser (`507` or `429` with `"web":true`) | The browser's share is full (`WEB_DEVICE_MB`), the vault is more than 85% full (`VAULT_QUOTA_MB`), or the browser stored `WEB_UPLOAD_MB` today. Turn on a computer: it applies the edits and frees the browser's records. Or raise the setting and restart the relay. |
