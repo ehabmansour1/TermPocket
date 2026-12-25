@@ -814,7 +814,7 @@ mod tests {
             bus.handle_line(&line.to_string());
             let want = json!({"t": "evt", "ev": "workspace.focus", "p": p});
             for end in [&mut e1, &mut e2] {
-                assert_eq!(frames_of(end), [want.clone()]);
+                assert_eq!(frames_of(end), std::slice::from_ref(&want));
             }
         });
     }
