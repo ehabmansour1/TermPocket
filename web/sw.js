@@ -102,6 +102,21 @@ const OPTIONAL = [
   'vendor/addon-fit.js',
 ];
 
+// The server copy's modules (TermPocket 2.3): only import() loads them, once a browser uses the server copy,
+// and WB_PATH caches them then. Never fetched at install, so nothing changes for everyone else. Listed for
+// web/tools/check-refs.mjs, which checks that nothing loaded at start needs them.
+const LAZY = [
+  'js/wb/syncfmt-web.js',
+  'js/wb/vaultdb.js',
+  'js/wb/vaultkey.js',
+  'js/wb/vaultnet.js',
+  'js/wb/vaultkey-ui.js',
+  'js/wb/vaultkey.css',
+  'js/wb/srvcopy.js',
+  'js/wb/source-server.js',
+  'js/wb/srvterm.js',
+];
+
 const SCOPE = new URL(self.registration.scope);
 const toUrl = (p) => new URL(p, SCOPE).href;
 const SHELL = new Set([...CORE, ...OPTIONAL].map(toUrl));

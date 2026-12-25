@@ -6,10 +6,11 @@
 //
 // Verifies that
 //   1. every local file referenced from index.html (src/href) exists,
-//   2. every file in sw.js CORE/OPTIONAL lists exists,
+//   2. every file in sw.js CORE/OPTIONAL/LAZY lists exists (LAZY: js/wb files cached on first use),
 //   3. every icon in manifest.webmanifest exists and PNG sizes match "sizes",
 //   4. the ES-module import graph starting at app.js resolves, and every module
-//      in it is pre-cached by sw.js (so the app works offline),
+//      in it is pre-cached by sw.js (so the app works offline), or is in sw.js LAZY and
+//      reached only through import() (never needed at start),
 //   5. every .js under web/ (except tools/ and vendor/) passes `node --check`
 //      (as an ES module; sw.js as a classic script),
 //   6. the desktop app's editor window (apps/desktop/ui/workbench.html + workbench.js, staged next to
@@ -58,7 +59,13 @@ function swList(name) {
 }
 const swCore = swList('CORE');
 const swOptional = swList('OPTIONAL');
-for (const r of [...swCore, ...swOptional]) checkExists(r, 'sw.js');
+const swLazy = swList('LAZY');
+for (const r of [...swCore, ...swOptional, ...swLazy]) checkExists(r, 'sw.js');
+const lazySet = new Set(swLazy.map((p) => p.replace(/^\.\//, '')));
+for (const r of lazySet) {
+  if (!/^js\/wb\/[^/]+\.(?:js|css)$/.test(r)) errors.push(`sw.js LAZY: ${r} is not a js/wb file (only those are cached on first use)`);
+}
+if (lazySet.size && !/const WB_PATH = /.test(sw)) errors.push('sw.js: LAZY entries but no WB_PATH first-use cache');
 const swSet = new Set([...swCore, ...swOptional].map((p) => p.replace(/^\.\//, '')));
 for (const r of htmlRefs) {
   const clean = r.split(/[?#]/)[0].replace(/^\.\//, '');
@@ -68,7 +75,7 @@ for (const v of ['vendor/xterm.js', 'vendor/xterm.css', 'vendor/addon-fit.js']) 
   if (!swSet.has(v)) errors.push(`sw.js does not list ${v}`);
 }
 if (!/\/\(\?:ws\|vscode\|healthz\|pair\)/.test(sw) && !/healthz/.test(sw)) errors.push('sw.js: no bypass for /ws and /healthz found');
-ok.push(`sw.js: ${swCore.length} core + ${swOptional.length} optional entries checked`);
+ok.push(`sw.js: ${swCore.length} core + ${swOptional.length} optional + ${swLazy.length} lazy entries checked`);
 
 /* 3. manifest ---------------------------------------------------------------- */
 let manifest = null;
@@ -106,29 +113,51 @@ if (manifest) {
 
 /* 4. module graph ------------------------------------------------------------- */
 const seen = new Set();
+const statics = new Map(); // file → the modules it needs at load (static imports, C_MODULES)
 function walk(file) {
   if (seen.has(file)) return;
   seen.add(file);
+  const need = [];
+  statics.set(file, need);
   if (!existsSync(file)) { errors.push(`module ${rel(file)} does not exist`); return; }
   const src = readFileSync(file, 'utf8');
-  const specs = [
+  const staticSpecs = [
     ...src.matchAll(/^\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/gm),
     ...src.matchAll(/^\s*export\s+[^;]*?\s+from\s+['"]([^'"]+)['"]/gm),
-    ...src.matchAll(/\bimport\(\s*['"]([^'"]+)['"]\s*\)/g),
   ].map((m) => m[1]);
-  for (const s of specs) {
+  const dynamicSpecs = [...src.matchAll(/\bimport\(\s*['"]([^'"]+)['"]\s*\)/g)].map((m) => m[1]);
+  for (const s of [...staticSpecs, ...dynamicSpecs]) {
     if (!s.startsWith('.')) { errors.push(`${rel(file)}: bare import "${s}" (no bundler — use relative paths)`); continue; }
-    walk(resolve(dirname(file), s));
+    const target = resolve(dirname(file), s);
+    if (staticSpecs.includes(s)) need.push(target);
+    walk(target);
   }
   // The workbench shell loads its optional modules by name (`export const C_MODULES = [...]`,
   // imported as `./<name>.js` next to it): follow them like static imports.
   const hook = /export\s+const\s+C_MODULES\s*=\s*\[([^\]]*)\]/.exec(src);
-  if (hook) for (const m of hook[1].matchAll(/['"]([\w-]+)['"]/g)) walk(resolve(dirname(file), `${m[1]}.js`));
+  if (hook) {
+    for (const m of hook[1].matchAll(/['"]([\w-]+)['"]/g)) {
+      const target = resolve(dirname(file), `${m[1]}.js`);
+      need.push(target);
+      walk(target);
+    }
+  }
 }
 walk(join(WEB, 'app.js'));
+// What app.js needs at start: its static imports, theirs, and so on (import() not followed).
+const atStart = new Set();
+const todo = [join(WEB, 'app.js')];
+while (todo.length) {
+  const f = todo.pop();
+  if (atStart.has(f)) continue;
+  atStart.add(f);
+  todo.push(...(statics.get(f) || []));
+}
 for (const f of seen) {
   const r = rel(f);
-  if (!swSet.has(r)) errors.push(`module ${r} is imported but not cached by sw.js`);
+  if (swSet.has(r)) continue;
+  if (!lazySet.has(r)) errors.push(`module ${r} is imported but not cached by sw.js`);
+  else if (atStart.has(f)) errors.push(`module ${r} is in sw.js LAZY but app.js needs it at start: list it in CORE`);
 }
 ok.push(`module graph: ${seen.size} modules resolved from app.js`);
 
