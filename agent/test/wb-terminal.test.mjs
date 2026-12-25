@@ -1,0 +1,447 @@
+// The TERMINAL panel with a folder open (web/js/wb/wbterminal.js): only the folder's terminals are listed
+// by default, as in VS Code; "Show Other Terminals on This PC" (a check item in the panel's menus, stored
+// in termpocket.wbTermShowOthers) adds the "Other terminals on this PC" group. Covers: off by default and
+// terminals.others never asked, `others` of terminals.changed ignored, the item once in each menu, On
+// lists the group at once, Off drops it at once (the view of another folder's terminal shown here is
+// closed without killing it, the folder's first terminal or the empty state is shown), a late answer
+// after Off is dropped, and a window without a folder (every terminal, no item).
+// Run in Node: the real panel on a tiny fake DOM, a fake workbench and connection. The terminal views
+// (termview.js, vsterm.js: xterm) are replaced by stubs with module hooks; nothing else is.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+
+/* ------------------------------------------------------------------ the terminal views (stubs) */
+
+globalThis.__termViews = [];
+const STUBS = new Map([
+  ['/web/js/termview.js', `
+export function hasFeature(conn, feature) {
+  if (conn && typeof conn.has === 'function') return conn.has(feature);
+  const f = conn && conn.info && Array.isArray(conn.info.features) ? conn.info.features : null;
+  return !!f && f.includes(feature);
+}
+export function openTermView(ctx, o) {
+  const api = { id: o.id, host: o.embed && o.embed.host, closed: 0, close() { api.closed++; }, focus() {}, onActivate() {}, onDeactivate() {} };
+  globalThis.__termViews.push(api);
+  return api;
+}
+`],
+  ['/web/js/vsterm.js', `
+export const MIRROR_PROFILE = 'TermPocket (mirrored)';
+export async function getMirrorDefault() { return null; }
+export async function setMirrorDefault() {}
+export function openVsTermView() { throw new Error('the Live view is not used without VS Code'); }
+`],
+]);
+registerHooks({
+  load(url, context, nextLoad) {
+    for (const [tail, source] of STUBS) if (url.endsWith(tail)) return { format: 'module', source, shortCircuit: true };
+    return nextLoad(url, context);
+  },
+});
+
+/* ------------------------------------------------------------------ a tiny DOM */
+
+let docRoot = null;
+class FakeNode {
+  constructor() { this.parentNode = null; this.childNodes = []; this.listeners = new Map(); }
+  get parentElement() { return this.parentNode instanceof FakeElement ? this.parentNode : null; }
+  get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === docRoot; }
+  get textContent() { return this.childNodes.map((c) => c.textContent).join(''); }
+  set textContent(v) { for (const c of this.childNodes) c.parentNode = null; this.childNodes = []; if (String(v)) this.insert(new FakeText(v)); }
+  insert(n) {
+    if (n.isFragment) { for (const k of [...n.childNodes]) this.insert(k); return; }
+    if (n.parentNode) n.remove();
+    n.parentNode = this;
+    this.childNodes.push(n);
+  }
+  append(...nodes) { for (const n of nodes) this.insert(n instanceof FakeNode ? n : new FakeText(n)); }
+  appendChild(n) { this.insert(n); return n; }
+  remove() { const p = this.parentNode; if (p) { p.childNodes = p.childNodes.filter((k) => k !== this); this.parentNode = null; } }
+  replaceChildren(...nodes) { for (const k of [...this.childNodes]) k.remove(); this.append(...nodes); }
+  contains(n) { for (let x = n; x; x = x.parentNode) if (x === this) return true; return false; }
+  addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(fn); }
+  removeEventListener(type, fn) { const s = this.listeners.get(type); if (s) s.delete(fn); }
+}
+class FakeText extends FakeNode {
+  constructor(s) { super(); this.data = String(s); }
+  get textContent() { return this.data; }
+  set textContent(v) { this.data = String(v); }
+}
+class FakeElement extends FakeNode {
+  constructor(tag) {
+    super();
+    this.tagName = String(tag).toUpperCase();
+    this.attributes = new Map();
+    this.style = {};
+    this.dataset = {};
+    this.className = '';
+    this.hidden = false;
+    this.scrollTop = 0;
+    this.clientHeight = 0;
+    const self = this;
+    const list = () => self.className.split(/\s+/).filter(Boolean);
+    this.classList = {
+      contains: (c) => list().includes(c),
+      add: (...cs) => { self.className = [...new Set([...list(), ...cs])].join(' '); },
+      remove: (...cs) => { self.className = list().filter((k) => !cs.includes(k)).join(' '); },
+      toggle: (c, force) => {
+        const on = force === undefined ? !list().includes(c) : !!force;
+        if (on) self.classList.add(c); else self.classList.remove(c);
+        return on;
+      },
+    };
+  }
+  get children() { return this.childNodes.filter((c) => c instanceof FakeElement); }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  removeAttribute(k) { this.attributes.delete(k); }
+  hasAttribute(k) { return this.attributes.has(k); }
+  getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+  scrollIntoView() {}
+  focus() {}
+  /** Only compound class selectors ('.a.b'): enough for the panel's closest() calls. */
+  matches(sel) { return /^(\.[\w-]+)+$/.test(sel) && sel.slice(1).split('.').every((c) => this.classList.contains(c)); }
+  closest(sel) { for (let x = this; x instanceof FakeElement; x = x.parentNode) if (x.matches(sel)) return x; return null; }
+  querySelectorAll(sel) { return findAll(this, (e) => e.matches(sel)); }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+function findAll(root, pred) {
+  const out = [];
+  const walk = (n) => { for (const c of n.children) { if (pred(c)) out.push(c); walk(c); } };
+  walk(root);
+  return out;
+}
+/** A DOM event that bubbles from `target`. */
+function fire(target, type, extra = {}) {
+  let stopped = false;
+  const ev = { type, target, button: 0, clientX: 0, clientY: 0, preventDefault() {}, stopPropagation() { stopped = true; }, ...extra };
+  for (let n = target; n && !stopped; n = n.parentNode) {
+    const fns = n.listeners.get(type);
+    if (!fns) continue;
+    ev.currentTarget = n;
+    for (const fn of [...fns]) fn(ev);
+  }
+  return ev;
+}
+
+docRoot = new FakeElement('html');
+const head = docRoot.appendChild(new FakeElement('head'));
+const body = docRoot.appendChild(new FakeElement('body'));
+globalThis.Node = FakeNode;
+globalThis.Element = FakeElement;
+globalThis.document = {
+  documentElement: docRoot,
+  head,
+  body,
+  activeElement: null,
+  visibilityState: 'visible',
+  createElement: (t) => new FakeElement(t),
+  createElementNS: (ns, t) => new FakeElement(t),
+  createTextNode: (s) => new FakeText(s),
+  createDocumentFragment: () => { const f = new FakeElement('#fragment'); f.isFragment = true; return f; },
+  querySelectorAll: (sel) => docRoot.querySelectorAll(sel),
+  querySelector: (sel) => docRoot.querySelector(sel),
+  addEventListener() {},
+  removeEventListener() {},
+};
+globalThis.window = {
+  innerHeight: 800,
+  addEventListener() {},
+  removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+};
+globalThis.requestAnimationFrame = (fn) => setTimeout(() => fn(0), 0);
+globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+const storage = new Map();
+const fakeStorage = {
+  getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+  setItem: (k, v) => { storage.set(k, String(v)); },
+  removeItem: (k) => { storage.delete(k); },
+  clear: () => { storage.clear(); },
+};
+Object.defineProperty(globalThis, 'localStorage', { value: fakeStorage, configurable: true, writable: true });
+
+const { register } = await import('../../web/js/wb/wbterminal.js');
+const { terminalOfSession } = await import('../../web/js/wb/backend.js');
+
+/* ------------------------------------------------------------------ the workbench */
+
+const WS = '3f9a0c1d2e4b5a69';
+const OTHER = '0123456789abcdef';
+const SHOW = 'Show Other Terminals on This PC';
+const SHOW_KEY = 'termpocket.wbTermShowOthers';
+const tick = () => new Promise((resolve) => { setImmediate(resolve); });
+const settle = async () => { for (let i = 0; i < 6; i++) await tick(); };
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+const session = (id, title, ws, extra = {}) => ({ id, title, titleSet: true, shell: 'pwsh', cwd: 'C:\\proj', createdAt: 1, ...(ws ? { ws } : {}), ...extra });
+const A = session('a', 'build', WS);
+const B = session('b', 'server', WS);
+const X = session('x', 'Claude Code', OTHER, { dormant: { endedAt: Date.UTC(2026, 11, 25, 9, 12), reason: 'restart', restorable: true } });
+const Y = session('y', 'notes', null);
+const other = (s) => ({ ...terminalOfSession(s), ws: s.ws || null, wsName: s.ws === OTHER ? 'other-app' : null });
+
+/**
+ * Mounts the panel for a folder (windowId) or without one (null). answers: wb.call results by method
+ * (a value or a function of the params). Returns the handles the tests drive and read.
+ */
+async function mountPanel({ windowId = WS, mine = [A, B], others = [X], all = null, stored = {}, show = false, answers = {} } = {}) {
+  storage.clear();
+  for (const [k, v] of Object.entries(stored)) storage.set(`termpocket.${k}`, JSON.stringify(v)); // ui.js store
+  globalThis.__termViews = [];
+  const calls = [];
+  const requests = [];
+  const menus = [];
+  const notes = [];
+  const vscHandlers = new Map();
+  const conn = {
+    online: true,
+    info: { features: [] },
+    on: () => () => {},
+    request(m, p) {
+      requests.push({ m, p });
+      if (m === 'pty.list') return Promise.resolve(all || mine);
+      return Promise.reject(Object.assign(new Error(`no ${m} here`), { code: 'E_NOMETHOD' }));
+    },
+  };
+  const base = {
+    'terminals.list': () => (all || mine).map(terminalOfSession),
+    'terminals.others': () => others.map(other),
+  };
+  let spec = null;
+  const wb = {
+    windowId,
+    can: (c) => c !== 'vscode',
+    app: { conn, vs: null, local: true },
+    call(m, p) {
+      calls.push({ m, p });
+      const a = m in answers ? answers[m] : base[m];
+      if (a === undefined) return Promise.reject(Object.assign(new Error(`unexpected ${m}`), { code: 'E_UNSUPPORTED' }));
+      try { return Promise.resolve(typeof a === 'function' ? a(p) : a); } catch (err) { return Promise.reject(err); }
+    },
+    onVsc(ev, fn) {
+      if (!vscHandlers.has(ev)) vscHandlers.set(ev, new Set());
+      vscHandlers.get(ev).add(fn);
+      return () => vscHandlers.get(ev).delete(fn);
+    },
+    onWindowChange: () => () => {},
+    panel: { register(s) { spec = s; }, show() {}, isVisible: () => true, toggle() {} },
+    commands: { has: () => false, register() {}, run() {} },
+    contextMenu(at, items) { menus.push(items); return { close() {} }; },
+    notify(message, o) { notes.push({ message, severity: o && o.severity }); },
+    dialog: async () => 1,
+    quickInput: async () => null,
+  };
+  register(wb);
+  const container = document.createElement('div');
+  body.append(container);
+  const view = spec.mount(container, {});
+  if (show) view.show();
+  await settle();
+
+  const byTitle = (title) => findAll(container, (e) => e.title === title)[0];
+  const othersBox = findAll(container, (e) => e.classList.contains('wbc-term-others') && !e.classList.contains('wbc-term-shelf-box'))[0];
+  const folderTree = findAll(container, (e) => e.classList.contains('wbc-term-list') && !e.classList.contains('wbc-term-others-list'))[0];
+  const othersTree = othersBox.querySelector('.wbc-term-others-list');
+  const rows = (tree) => tree.querySelectorAll('.wbc-row');
+  const label = (row) => row.querySelector('.wbc-label').textContent;
+  const P = {
+    wb, view, container, calls, requests, menus, notes, othersBox,
+    views: () => globalThis.__termViews,
+    called: (m) => calls.filter((c) => c.m === m).length,
+    folderRows: () => rows(folderTree),
+    otherRows: () => rows(othersTree),
+    folderLabels: () => rows(folderTree).map(label),
+    otherLabels: () => rows(othersTree).map(label),
+    /** The label of the active terminal's row (folder list or other list), or null. */
+    active: () => { const r = [...rows(folderTree), ...rows(othersTree)].find((x) => x.classList.contains('active-term')); return r ? label(r) : null; },
+    empty: () => container.querySelector('.wbc-term-empty'),
+    emitChanged(p) { for (const fn of [...(vscHandlers.get('terminals.changed') || [])]) fn(p, windowId); },
+    /** Opens a menu and returns its items (as the shell's context menu got them). */
+    async menu(open) {
+      const n = menus.length;
+      open();
+      await settle();
+      assert.equal(menus.length, n + 1, 'a menu opened');
+      return menus[n];
+    },
+    more() { return P.menu(() => fire(byTitle('Views and More Actions...'), 'click')); },
+    chevron() { return P.menu(() => fire(byTitle('More Terminal Actions...'), 'click')); },
+    rightClick(row) { return P.menu(() => fire(row, 'contextmenu', { clientX: 10, clientY: 10 })); },
+    async click(row) { fire(row, 'click'); await settle(); },
+  };
+  return P;
+}
+
+const itemsOf = (menu, label) => menu.filter((it) => it !== 'sep' && it.label === label);
+const showItem = (menu) => { const found = itemsOf(menu, SHOW); assert.equal(found.length, 1, `"${SHOW}" once in the menu`); return found[0]; };
+const labels = (menu) => menu.filter((it) => it !== 'sep').map((it) => it.label);
+
+/** Fails the test on console.error (a view that could not be shown, a handler that threw). */
+function noConsoleErrors(t) {
+  const errors = [];
+  const orig = console.error;
+  console.error = (...a) => { errors.push(a.map(String).join(' ')); };
+  t.after(() => { console.error = orig; });
+  return () => assert.deepEqual(errors, [], 'no console.error');
+}
+
+/* ------------------------------------------------------------------ tests */
+
+test('folder open: only its terminals by default, terminals.others never asked, `others` of terminals.changed ignored', async (t) => {
+  const clean = noConsoleErrors(t);
+  const P = await mountPanel();
+  t.after(() => P.view.dispose());
+  assert.deepEqual(P.folderLabels(), ['build', 'server']);
+  assert.equal(P.called('terminals.list'), 1);
+  assert.equal(P.called('terminals.others'), 0, 'no terminals.others round trip');
+  assert.deepEqual(P.requests.filter((r) => r.m === 'pty.list').map((r) => r.p), [{ ws: WS }], 'pty.list of this folder only');
+  assert.equal(P.othersBox.hidden, true, 'no "Other terminals on this PC" group');
+  assert.equal(P.active(), 'build');
+
+  P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [X, Y].map(other) });
+  await settle();
+  assert.equal(P.othersBox.hidden, true, 'the others of terminals.changed are ignored');
+  assert.deepEqual(P.otherRows(), []);
+  P.emitChanged({ terminals: [A, B].map(terminalOfSession) }); // without others: not asked for either
+  await sleep(320);
+  assert.equal(P.called('terminals.others'), 0);
+
+  // The item, unchecked, once in each menu: "…" (the active terminal's), "∨" (next to Refresh), a tab's.
+  assert.equal(showItem(await P.more()).checked, false);
+  const chevron = await P.chevron();
+  assert.equal(showItem(chevron).checked, false);
+  const names = labels(chevron);
+  assert.equal(names[names.indexOf(SHOW) + 1], 'Refresh', 'just above Refresh');
+  assert.equal(itemsOf(chevron, 'Restart All Terminals (1)').length, 0, 'another folder\'s dormant terminal is not restarted from here');
+  assert.equal(showItem(await P.rightClick(P.folderRows()[1])).checked, false);
+  assert.equal(storage.has(SHOW_KEY), false);
+  clean();
+});
+
+test('Show Other Terminals on This PC: On lists the group at once, keeps the choice, follows terminals.changed', async (t) => {
+  const clean = noConsoleErrors(t);
+  const P = await mountPanel();
+  t.after(() => P.view.dispose());
+  showItem(await P.more()).onSelect();
+  await settle();
+  assert.equal(P.called('terminals.others'), 1, 'asked at once');
+  assert.equal(P.othersBox.hidden, false);
+  assert.deepEqual(P.otherLabels(), ['Claude Code']);
+  assert.match(P.otherRows()[0].textContent, /— other-app/);
+  assert.equal(P.othersBox.querySelector('.wbc-term-others-count').textContent, '1');
+  assert.equal(storage.get(SHOW_KEY), 'true');
+  assert.equal(showItem(await P.chevron()).checked, true);
+  assert.equal(itemsOf(P.menus.at(-1), 'Restart All Terminals (1)').length, 1, 'Restart All covers the others while shown');
+
+  P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [X, Y].map(other) });
+  await settle();
+  assert.deepEqual(P.otherLabels(), ['Claude Code', 'notes']);
+  assert.equal(P.othersBox.querySelector('.wbc-term-others-count').textContent, '2');
+  // The other list's own menu offers it too (to hide the group again).
+  const om = await P.rightClick(P.otherRows()[0]);
+  assert.ok(labels(om).includes('Move to this Folder'));
+  assert.equal(showItem(om).checked, true);
+
+  // Kept: the next panel lists the group from the start; the group's collapse key still applies.
+  const Q = await mountPanel({ stored: { wbTermShowOthers: true, wbTermOthersCollapsed: true } });
+  t.after(() => Q.view.dispose());
+  assert.equal(Q.called('terminals.others'), 1);
+  assert.equal(Q.othersBox.hidden, false, 'the header is there');
+  assert.deepEqual(Q.otherRows(), [], 'collapsed');
+  clean();
+});
+
+test('Show Other Terminals on This PC: Off drops the group at once; an other terminal shown here is detached, not killed', async (t) => {
+  const clean = noConsoleErrors(t);
+  const P = await mountPanel({ stored: { wbTermShowOthers: true }, show: true });
+  t.after(() => P.view.dispose());
+  await P.click(P.folderRows()[1]);
+  assert.equal(P.active(), 'server');
+  await P.click(P.otherRows()[0]);
+  assert.equal(P.active(), 'Claude Code', 'attached here without moving it');
+  const [va, vb, vx] = P.views();
+  assert.deepEqual([va.id, vb.id, vx.id], ['a', 'b', 'x']);
+  assert.equal(vx.host.hidden, false);
+
+  const menu = await P.more(); // the active terminal is another folder's: its menu
+  assert.ok(labels(menu).includes('Move to this Folder'));
+  const item = showItem(menu);
+  assert.equal(item.checked, true);
+  item.onSelect();
+  await settle();
+  assert.equal(P.othersBox.hidden, true, 'gone at once');
+  assert.deepEqual(P.otherRows(), []);
+  assert.equal(vx.closed, 1, 'its view is closed');
+  assert.equal(vx.host.parentNode, null, 'no pane left behind');
+  assert.equal(P.called('terminals.dispose'), 0, 'not killed');
+  assert.equal(P.requests.filter((r) => r.m === 'pty.kill').length, 0);
+  assert.equal(P.active(), 'build', 'the folder\'s first terminal');
+  assert.equal(va.closed, 0);
+  assert.equal(va.host.hidden, false, 'shown');
+  assert.equal(vb.host.hidden, true);
+  assert.equal(P.empty().hidden, true);
+  assert.equal(storage.get(SHOW_KEY), 'false');
+  assert.deepEqual(P.notes.filter((n) => n.severity === 'error'), []);
+
+  const before = P.called('terminals.others');
+  P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [X].map(other) });
+  await sleep(320);
+  assert.equal(P.othersBox.hidden, true);
+  assert.equal(P.called('terminals.others'), before, 'not asked once off');
+  assert.equal(showItem(await P.more()).checked, false);
+  clean();
+});
+
+test('Show Other Terminals on This PC: Off with no terminal in the folder shows the empty state', async (t) => {
+  const clean = noConsoleErrors(t);
+  const P = await mountPanel({ mine: [], stored: { wbTermShowOthers: true }, show: true });
+  t.after(() => P.view.dispose());
+  assert.equal(P.empty().hidden, false);
+  await P.click(P.otherRows()[0]);
+  assert.equal(P.active(), 'Claude Code');
+  assert.equal(P.empty().hidden, true);
+  const [vx] = P.views();
+  showItem(await P.more()).onSelect();
+  await settle();
+  assert.equal(vx.closed, 1);
+  assert.equal(P.active(), null);
+  assert.equal(P.empty().hidden, false);
+  assert.match(P.empty().textContent, /No terminals in this folder yet\./);
+  assert.equal(P.called('terminals.dispose'), 0);
+  // "…" without an active terminal: the panel's own menu, with the item.
+  const menu = await P.more();
+  assert.ok(labels(menu).includes('Refresh'));
+  assert.equal(showItem(menu).checked, false);
+  clean();
+});
+
+test('Show Other Terminals on This PC: an answer that arrives after Off is dropped', async (t) => {
+  let answer = null;
+  const P = await mountPanel({ answers: { 'terminals.others': () => new Promise((resolve) => { answer = resolve; }) } });
+  t.after(() => P.view.dispose());
+  showItem(await P.more()).onSelect();
+  await settle();
+  assert.equal(typeof answer, 'function', 'asked');
+  showItem(await P.more()).onSelect(); // Off before the answer
+  answer([X].map(other));
+  await settle();
+  assert.equal(P.othersBox.hidden, true);
+  assert.deepEqual(P.otherRows(), []);
+});
+
+test('no folder: every terminal of the PC, no Show Other Terminals item, never terminals.others', async (t) => {
+  const P = await mountPanel({ windowId: null, all: [A, X, Y], stored: { wbTermShowOthers: true } });
+  t.after(() => P.view.dispose());
+  assert.deepEqual(P.folderLabels(), ['build', 'Claude Code', 'notes']);
+  assert.deepEqual(P.requests.filter((r) => r.m === 'pty.list').map((r) => r.p), [undefined]);
+  assert.equal(P.othersBox.hidden, true);
+  assert.equal(itemsOf(await P.more(), SHOW).length, 0);
+  assert.equal(itemsOf(await P.chevron(), SHOW).length, 0);
+  P.emitChanged({ terminals: [A, X].map(terminalOfSession) });
+  await sleep(320);
+  assert.deepEqual(P.folderLabels(), ['build', 'Claude Code']);
+  assert.equal(P.called('terminals.others'), 0);
+});

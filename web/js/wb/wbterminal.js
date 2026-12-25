@@ -12,11 +12,13 @@
 // workspace source, backend.js) the panel lists the machine's durable terminals instead (pty.*
 // through the backend's terminals.* shim): create / attach / kill / rename, all in the agent PTY
 // view. Closing the panel or the window only detaches; the terminals keep running.
-// With a folder open (wb.windowId = the workspace id) the list is that folder's terminals; the
-// machine's other terminals are a collapsible "Other terminals on this PC" group under it (click:
-// attach here without moving it; context menu: Move to this Folder = terminals.assign). The order
-// and the active terminal live in the folder's state document (wb.state key `terminals`), adopted
-// live when another device changes them.
+// With a folder open (wb.windowId = the workspace id) the list is that folder's terminals only, as in
+// VS Code. "Show Other Terminals on This PC" (a check item in the "…" menu, the "∨" menu and a tab's
+// context menu; off by default, store wbTermShowOthers) adds the machine's other terminals as a
+// collapsible "Other terminals on this PC" group under them (click: attach here without moving it;
+// context menu: Move to this Folder = terminals.assign). While it is off, terminals.others is never
+// asked and the `others` of terminals.changed are ignored. The order and the active terminal live in
+// the folder's state document (wb.state key `terminals`), adopted live when another device changes them.
 // Terminals v2 (feature `pty2`): a terminal ended by a reboot is dormant ("(ended by restart 09:12)",
 // Restart Terminal / Restart All Terminals / Remove Terminal), killing asks only when something runs
 // (terminals.procs), "New Claude Terminal", the "After a Restart" setting (terminals.policy), and new
@@ -73,6 +75,8 @@ const createdHere = (uid) => typeof uid === 'string' && !!uid && store.get(`ptyC
 /** The Zoom to Fit key a viewer handles in the terminal (termview.js desktopKeys). */
 const zoomFitKey = () => (OS === 'mac' ? '⌘0' : 'Ctrl+0');
 const OTHERS_KEY = 'wbTermOthersCollapsed';
+const SHOW_OTHERS_KEY = 'wbTermShowOthers'; // the "Other terminals on this PC" group is listed (off by default)
+const SHOW_OTHERS_LABEL = 'Show Other Terminals on This PC';
 const NARROW_W = 80;
 const SHELLS_TIMEOUT_MS = 5000;
 const SHELLS_TTL_MS = 60000; // the PC's shells are asked again after this long (or after Set Default Shell)
@@ -116,8 +120,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   let loading = false;
   let listError = null;
   let sessions = [];       // pty.list (for mirrored terminals)
-  let others = [];         // terminals.others: the machine's terminals outside this folder
+  let others = [];         // terminals.others: the machine's terminals outside this folder (only while shown)
   let othersCollapsed = !!store.get(OTHERS_KEY, false);
+  let othersShown = store.get(SHOW_OTHERS_KEY, false) === true;
   // Always-on: the offline PC's shelf terminals of this folder (see the header).
   const ao = !vsc && app && app.alwaysOn && typeof app.alwaysOn.offlinePc === 'function' && app.thisComputer ? app.alwaysOn : null;
   let shelf = [];          // [{tid: 'shelf:<id>', shelf: true, id, ws, name, cwd, cols, rows, at}], newest output first
@@ -243,7 +248,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   tree.el.classList.add('wbc-term-list');
   tabsScroll.append(tree.el);
 
-  // "Other terminals on this PC" (a folder is open): a header that collapses, and its own list.
+  // "Other terminals on this PC" (a folder is open, Show Other Terminals on This PC is on): a header that
+  // collapses, and its own list.
   const othersChevron = h('span', { class: 'wbc-term-others-chevron', 'aria-hidden': 'true' }, cicon('chevronRight', { size: 16 }));
   const othersCount = h('span', { class: 'wbc-term-others-count' });
   const othersHead = h('div', {
@@ -307,9 +313,14 @@ function mountTerminal(wb, container, hooks, panelCtx) {
 
   /** A folder is open (the PC's file services): this panel shows that folder's terminals only. */
   const folderMode = () => !vsc && !!wb.windowId;
+  /** The machine's other terminals are listed: a folder is open and Show Other Terminals on This PC is on. */
+  const othersOn = () => folderMode() && othersShown;
   const folderLabel = (t) => t.wsName || (t.ws ? 'another folder' : 'no folder');
   const isShelf = (tid) => typeof tid === 'string' && tid.startsWith('shelf:');
-  /** Every terminal this panel can show: the folder's own, then the others, then the offline PC's shelf. */
+  /**
+   * Every terminal this panel can show: the folder's own, then the others (empty unless shown), then the
+   * offline PC's shelf.
+   */
   const findTerm = (tid) => terms.find((t) => t.tid === tid) || others.find((t) => t.tid === tid) || shelf.find((t) => t.tid === tid) || null;
   /** termview.js metadata of another folder's terminal (until pty.changed brings its session). */
   function sessionOfOther(id) {
@@ -326,6 +337,25 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     othersCollapsed = !!on;
     store.set(OTHERS_KEY, othersCollapsed);
     renderOthers();
+  }
+  /**
+   * Show Other Terminals on This PC. On: the group is asked for at once. Off: it goes at once; the view of
+   * another folder's terminal shown here is closed (detached: the terminal keeps running) and the folder's
+   * first terminal is shown instead.
+   */
+  function setOthersShown(on) {
+    othersShown = !!on;
+    store.set(SHOW_OTHERS_KEY, othersShown);
+    if (othersShown) { loadOthers(); return; }
+    othersSeq++; // a terminals.others still on its way is dropped
+    loadOthersSoon.cancel();
+    setOthers([]);
+    render();
+  }
+  /** The "Show Other Terminals on This PC" check item for a menu (a folder is open), or nothing. */
+  function othersItems() {
+    if (!folderMode()) return [];
+    return ['sep', { label: SHOW_OTHERS_LABEL, checked: othersShown, onSelect: () => setOthersShown(!othersShown) }];
   }
 
   const narrow = () => tabs.getBoundingClientRect().width < NARROW_W && tabs.getBoundingClientRect().width > 0;
@@ -407,17 +437,21 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     for (const [tid, v] of [...views]) if (!findTerm(tid)) closeView(tid, v);
   }
 
+  /** The other terminals (none unless shown); an active one that went: the folder's first, or none. */
   function setOthers(list) {
-    const next = folderMode() && Array.isArray(list) ? list.filter((t) => t && t.tid && !terms.some((x) => x.tid === t.tid)) : [];
+    const next = othersOn() && Array.isArray(list) ? list.filter((t) => t && t.tid && !terms.some((x) => x.tid === t.tid)) : [];
     others = next;
     closeStaleViews();
     if (activeTid && !findTerm(activeTid)) activeTid = (terms[0] || {}).tid || null;
   }
 
-  /** terminals.others (a folder is open). Never fails loudly: the group just stays as it was. */
+  /**
+   * terminals.others (a folder is open and the group is shown; otherwise never asked). Never fails
+   * loudly: the group just stays as it was.
+   */
   let othersSeq = 0;
   async function loadOthers() {
-    if (!folderMode()) { if (others.length) { setOthers([]); render(); } return; }
+    if (!othersOn()) { if (others.length) { setOthers([]); render(); } return; }
     const my = ++othersSeq;
     try {
       const list = await callT(wb, 'terminals.others', {});
@@ -694,9 +728,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   }
 
   function renderOthers() {
-    const show = folderMode() && others.length > 0;
+    const show = othersOn() && others.length > 0;
     othersBox.hidden = !show;
-    if (!show) return;
+    if (!show) { if (othersTree.size) othersTree.render(); return; } // no rows left behind once it goes
     othersHead.setAttribute('aria-expanded', String(!othersCollapsed));
     othersChevron.classList.toggle('open', !othersCollapsed);
     othersCount.textContent = String(others.length);
@@ -871,7 +905,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     }
   }
 
-  /** Every dormant terminal Restart can bring back, this folder's first. */
+  /** Every dormant terminal Restart can bring back: this folder's, then the other ones (only while shown). */
   const restorableTerms = () => [...terms, ...others].filter((t) => t.pty && isRestorable(t));
 
   /** terminals.restore: a terminal ended by a reboot starts again (its shell, folder and Claude). */
@@ -1033,6 +1067,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       items.push('sep', { label: 'Show Extra Keys', checked: !!v.api.keysShown, onSelect: () => { v.api.toggleKeys(); } });
     }
     items.push(...policyItems(policy));
+    items.push(...othersItems());
     items.push('sep', { label: t.pty && t.dormant ? 'Remove Terminal' : 'Kill Terminal', kbd: 'Delete', onSelect: () => killTerminal(t.tid) });
     contextMenu(x, y, items);
   }
@@ -1061,6 +1096,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     // ⋯ on another folder's open terminal: the same shared Arabic/RTL setting as tabMenu.
     if (v && v.api) items.push('sep', { label: RTL_MENU_LABEL.replace('display', 'Display'), checked: getRtlSetting() !== 'off', onSelect: () => { toggleRtlSetting(); } });
     items.push(...policyItems(policy));
+    items.push(...othersItems());
     items.push('sep', { label: t.dormant ? 'Remove Terminal' : 'Kill Terminal', kbd: 'Delete', onSelect: () => killTerminal(t.tid) });
     contextMenu(x, y, items);
   }
@@ -1110,6 +1146,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
         n ? 'sep' : null,
         n ? { label: `Restart All Terminals (${n})`, disabled: restoringAll, onSelect: () => restartAll() } : null,
         ...policyItems(policy),
+        ...othersItems(),
         'sep',
         { label: 'Refresh', onSelect: () => refresh() },
       ]);
@@ -1134,8 +1171,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   }
 
   /**
-   * "…" in the panel title: the active terminal's actions, plus the extra-keys row toggle and (pty2)
-   * the "After a Restart" setting.
+   * "…" in the panel title: the active terminal's actions, plus the extra-keys row toggle, (pty2) the
+   * "After a Restart" setting and (a folder is open) Show Other Terminals on This PC.
    */
   async function moreMenu(anchor) {
     const policy = await readPolicy();
@@ -1179,8 +1216,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     setTerms(p.terminals);
     loaded = true;
     listError = null;
-    if (Array.isArray(p.others)) setOthers(p.others);
-    else if (folderMode()) loadOthersSoon();
+    // Other folders' terminals only while they are shown (p.others is ignored otherwise).
+    if (othersOn()) { if (Array.isArray(p.others)) setOthers(p.others); else loadOthersSoon(); }
     render();
   }));
   offs.push(conn.on('ready', () => refresh({ quiet: true })));
