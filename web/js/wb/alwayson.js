@@ -56,7 +56,14 @@ export function mapPath(path, fromTop, toTop) {
   if (!p || !f || !t || p.win !== f.win || p.lead !== f.lead || p.segs.length < f.segs.length) return null;
   const same = f.win ? (a, b) => a.toLowerCase() === b.toLowerCase() : (a, b) => a === b;
   for (let i = 0; i < f.segs.length; i++) if (!same(p.segs[i], f.segs[i])) return null;
-  return joinPath(t, p.segs.slice(f.segs.length));
+  const rest = p.segs.slice(f.segs.length);
+  const out = joinPath(t, rest);
+  // A name that is one segment on one side but more (or "..") on the other — a Mac file name with
+  // "\" or ":" going to Windows — would land elsewhere in the copy: no place for it.
+  const back = splitPath(out);
+  if (!back || back.segs.length !== t.segs.length + rest.length) return null;
+  if (t.win && rest.some((s) => s.includes(':'))) return null;
+  return out;
 }
 
 /**

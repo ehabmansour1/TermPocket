@@ -710,7 +710,11 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
     return null;
   }
 
-  /** sync.mirror.set on the PC, with this computer as its peer → {ok, why?, old?}. */
+  /**
+   * sync.mirror.set on the PC, with this computer as its peer → {ok, why?, old?}. old: it will not
+   * work by trying again (an older TermPocket, or the PC answered with an error such as a refusal);
+   * otherwise (not reached, timed out) it is tried again when the PC is next seen online.
+   */
   async function setPeerMirror(m, on) {
     const me = { machineId: wb.app && typeof wb.app.thisEngineId === 'function' ? wb.app.thisEngineId() : null, name: thisName() };
     if (!me.machineId) return { ok: false, why: 'TermPocket on this computer is still starting' };
@@ -720,7 +724,11 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
       return { ok: true };
     } catch (err) {
       const msg = errText(err);
-      if ((err && err.code === 'E_NOMETHOD') || /unknown method/i.test(msg)) return { ok: false, why: `${nameOf(m)} runs an older TermPocket: update it`, old: true };
+      const code = err && typeof err.code === 'string' ? err.code : '';
+      if (code === 'E_NOMETHOD' || /unknown method/i.test(msg)) return { ok: false, why: `${nameOf(m)} runs an older TermPocket: update it`, old: true };
+      // The PC answered with an error code (refused, bad parameter, pairing refused): asking again
+      // every minute would only add sockets through the relay.
+      if (code && code !== 'E_NOROUTE') return { ok: false, why: msg, old: true };
       return { ok: false, why: msg };
     }
   }
@@ -771,6 +779,7 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
     store.del(pendingKey(m.id));
     const name = nameOf(m);
     if (peer.ok) mirrorNotes.set(m.id, { tone: 'ok', text: pending.on === true ? `${name} now keeps a copy of this computer's projects too.` : `${name} no longer keeps its copies of this computer's projects up to date.` });
+    else mirrorNotes.set(m.id, { tone: 'warn', text: `Not done on ${name}: ${peer.why}. Then turn this off and on again.` });
     renderList();
   }
 

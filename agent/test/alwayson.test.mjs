@@ -52,6 +52,11 @@ test('alwayson: a PC path is mapped from the PC top to the local top', () => {
   assert.equal(mapPath('/a/b', '/a', 'C:\\'), 'C:\\b');
   assert.equal(mapPath('/a', '/a', 'C:\\'), 'C:\\', 'a drive root keeps its backslash');
   assert.equal(mapPath('relative/x', '/a', '/b'), null);
+  // a Mac file name that Windows would read as more than one name (or a drive) has no place there
+  assert.equal(mapPath('/Users/me/app/a\\b.txt', '/Users/me/app', 'C:\\copy\\app'), null, 'a backslash in a Mac name');
+  assert.equal(mapPath('/Users/me/app/..\\..\\x', '/Users/me/app', 'C:\\copy\\app'), null, 'never above the copy');
+  assert.equal(mapPath('/Users/me/app/a:b', '/Users/me/app', 'C:\\copy\\app'), null, 'a colon in a Mac name');
+  assert.equal(mapPath('/Users/me/app/a\\b.txt', '/Users/me/app', '/x/app'), '/x/app/a\\b.txt', 'Mac to Mac keeps it');
 });
 
 test('alwayson: the 30 s rule (offline only, never a short drop)', () => {

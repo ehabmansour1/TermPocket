@@ -859,6 +859,7 @@ async function boot() {
    * shows (or whose copy it is) while that PC is offline, else null; onChange(fn) → off when that changes.
    */
   const aoListeners = new Set();
+  const aoBootAt = Math.floor(Number(globalThis.performance && performance.timeOrigin)) || Date.now(); // this page loaded
   let aoOfflineAt = 0;       // when this window saw its PC turn offline (0: it is not offline)
   let aoWasOffline = false;  // what app.alwaysOn last told
   let aoMoveTimer = 0;
@@ -1585,6 +1586,16 @@ async function boot() {
     aoOnState(mstate);
   }
 
+  /**
+   * The machine state as the 30 s rule reads it: a last-seen time from before this page loaded only
+   * says when this computer last looked (app start, a switch), not that the PC has been gone since —
+   * a first route race that fails while the network comes up must not move the window at once — so
+   * the wait then counts from when this page saw the PC offline.
+   */
+  function aoMoveState(st) {
+    return Number(st && st.since) >= aoBootAt ? st : { ...st, since: null };
+  }
+
   /** The machine state changed: tell the TERMINAL panel, and plan the move (30 s rule). */
   function aoOnState(st) {
     if (st.state === 'offline') { if (!aoOfflineAt) aoOfflineAt = Date.now(); }
@@ -1594,7 +1605,7 @@ async function boot() {
     clearTimeout(aoMoveTimer);
     aoMoveTimer = 0;
     if (st.state !== 'offline' || !bootWs || aoMoveDone || leaving || sourceKind !== 'workspace') return;
-    const due = offlineMoveIn(st, { offlineAt: aoOfflineAt });
+    const due = offlineMoveIn(aoMoveState(st), { offlineAt: aoOfflineAt });
     if (due === null) return;
     aoMoveTimer = setTimeout(() => { aoMoveTimer = 0; aoTryMove(); }, due + 50);
   }
@@ -1602,7 +1613,7 @@ async function boot() {
   /** The PC has been offline for 30 s: move to the copy here (see above). now: the user asked (switcher). */
   async function aoTryMove({ now = false } = {}) {
     if (aoMoving || (aoMoveDone && !now) || leaving || switching || mstate.state !== 'offline' || !bootWs || sourceKind !== 'workspace') return;
-    if (!now && offlineMoveIn(mstate, { offlineAt: aoOfflineAt }) !== 0) { aoOnState(mstate); return; }
+    if (!now && offlineMoveIn(aoMoveState(mstate), { offlineAt: aoOfflineAt }) !== 0) { aoOnState(mstate); return; }
     const engineId = aoPcEngine();
     if ((!now && store.get(moveKey(machineId), true) === false) || !engineId) return; // turned off (or not known): stay
     aoMoving = true;
@@ -1637,9 +1648,28 @@ async function boot() {
         return;
       }
       const failed = unknown ? [...plan.left, ''] : [...plan.left];
+      const sent = new Map(); // path → the text put into the copy
+      const putOne = async (put) => {
+        const content = aoDirtyText(put.path);
+        if (!(await aoPutBuffer(put, content))) return false;
+        sent.set(put.path, content);
+        return true;
+      };
       for (const put of plan.puts) {
-        if (!(await aoPutBuffer(put))) failed.push(put.path);
+        if (!(await putOne(put))) failed.push(put.path);
         if (mstate.state !== 'offline' || leaving) return; // back meanwhile: stay (the copy keeps what was put)
+      }
+      // Typed while the copies were written: put again (no keystroke is left behind by the switch); a
+      // file that became unsaved meanwhile has no place yet, so the window stays.
+      if (!failed.length) {
+        for (const put of plan.puts) {
+          const text = aoDirtyText(put.path);
+          if (typeof text === 'string' && text !== sent.get(put.path) && !(await putOne(put))) failed.push(put.path);
+        }
+        try {
+          if (eds && typeof eds.dirtyPaths === 'function') for (const p of eds.dirtyPaths()) if (typeof p === 'string' && p && !sent.has(p)) failed.push(p);
+        } catch { /* as listed before */ }
+        if (mstate.state !== 'offline' || leaving) return;
       }
       const target = plan.target;
       const copyOf = { id: machineId, name: pcName, engineId, ws: bootWs };
@@ -1680,9 +1710,8 @@ async function boot() {
     return null;
   }
 
-  /** One unsaved file into the copy here: buffer.put on this computer, based on the copy's file. */
-  async function aoPutBuffer(put) {
-    const content = aoDirtyText(put.path);
+  /** One unsaved file (`content`) into the copy here: buffer.put on this computer, based on the copy's file. */
+  async function aoPutBuffer(put, content) {
     if (typeof content !== 'string' || content.length > BUFFER_MAX_BYTES) return false;
     let baseHash = null; // a file the copy does not have yet: created when saved
     try {

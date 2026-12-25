@@ -49,10 +49,7 @@ js/wb/c-common.js     helpers of the modules below: codicons, fuzzy scoring with
 js/wb/palette.js      quick input: Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P / F1, commands.list {withTitles}),
                       Go to Line (:), help (?), generic pickers / input boxes for the other parts
 js/wb/wbterminal.js   TERMINAL panel view: the window's terminals as tabs (right), mirrored → termview.js, ordinary →
-                      vsterm.js Live view (both embedded, Dark Modern colours / Consolas), "+" = terminals.create, trash = dispose;
-                      while the folder's PC is offline, its last terminals (sync.shelf.*) read only
-js/wb/alwayson.js     work continues when the PC is off: path mapping into a copy, the 30 s offline rule, the move
-                      plan (which unsaved files go into which copy), and the texts (pure, no DOM)
+                      vsterm.js Live view (both embedded, Dark Modern colours / Consolas), "+" = terminals.create, trash = dispose
 js/wb/devices.js      Devices card of the desktop app's Welcome page (rename / disconnect / revoke, legacy
                       pairing switch, pairing requests) + the "wants to connect" / "connected" notifications
 js/wb/scm.js          SOURCE CONTROL view (git.status / show / stage / unstage / discard / commit) + shared git model
