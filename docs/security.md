@@ -11,6 +11,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 - [Several PCs on one relay](#several-pcs-on-one-relay)
 - [Upload/Get](#uploadget)
 - [Copies and the vault (relay 1.3)](#copies-and-the-vault-relay-13)
+- [The server copy in a browser (TermPocket 2.3, relay 1.4)](#the-server-copy-in-a-browser-termpocket-23-relay-14)
 - [What an attacker with the token can do](#what-an-attacker-with-the-token-can-do)
 - [What is out of scope](#what-is-out-of-scope)
 - [Do and don't](#do-and-dont)
@@ -28,8 +29,9 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 | **Terminal host secret** (32 random bytes, base64url; new on every start of the host) | termpocket-ptyd: `%LOCALAPPDATA%\TermPocketData\ptyd\ptyd-<version>.json`; the Node fallback host (and ptyd's pipe for old installs): `%APPDATA%\TermPocket\ptyhost.json`. Both readable only by your account (Windows: a protected ACL for you and SYSTEM; macOS: mode 0600) | Talking to the terminal host on its pipe: every terminal, its input and its output |
 | **Terminal history** (not a secret you choose, but it holds whatever your terminals printed: tokens, `.env` contents) | `%LOCALAPPDATA%\TermPocketData\sessions\` (macOS: `~/Library/Application Support/TermPocket/data/sessions/`), readable only by your account; excluded from Time Machine. Off with `"terminalHistoryOnDisk": false` in `config.json` | Reading the output of your terminals, also of ended ones |
 | **Services secret** (only the 0.8 app; 32 random bytes, base64url) | The desktop app from M7 has none: its front door calls the file services inside the same process. In the 0.8 app (M6), which had a services pipe: in memory only, handed to the engine on its stdin, new on every start, never on disk or in the environment | Talking to the file services (folders, files, git, unsaved buffers) on their pipe |
-| **Sync key** (Upload/Get; 128 random bits, shown as a 28-character **sync code**) | The OS keychain of each of your computers (Windows Credential Manager, macOS login keychain) and the memory of the app's file services; you type it on your other computers. Never sent over the network, never given to a phone or the relay, never in a log or a plain file | Reading your uploads — together with a copy of the relay's Upload/Get data |
+| **Sync key** (Upload/Get; 128 random bits, shown as a 28-character **sync code**) | The OS keychain of each of your computers (Windows Credential Manager, macOS login keychain) and the memory of the app's file services; you type it on your other computers, and in a browser only if you set up its [server copy](#the-server-copy-in-a-browser-termpocket-23-relay-14) (there it stays in that browser's IndexedDB as two non-extractable WebCrypto keys). Never sent over the network, never given to the relay, never in a log or a plain file | Reading your uploads and the server copy — together with a copy of the relay's Upload/Get data |
 | **Relay sync credential** (`s_…` id and secret, one per computer) | `%APPDATA%\TermPocket\sync.json` (mode 0600) on that computer, used only by the app's Upload/Get transport (part of its front door); on the relay only a hash | Storing and fetching **encrypted** objects and records on your relay as that computer, until it is removed — not reading them (that needs the sync key) |
+| **Browser sync credential** (`s_…` id and secret of a *browser device*, relay 1.4; one per browser with the server copy) | That browser's IndexedDB (`termpocket-vault`); on the relay only a hash. Made by a computer that is on, after the browser proved it has the sync key; it crosses `/ws` once, at that moment | Reading the relay's encrypted data and writing that browser's own encrypted edits, within the browser-device limits, until it is removed — not reading them (that needs the sync key) |
 | **GitHub token** (optional; only when GitHub CLI is not signed in) | The OS keychain of the PC (Windows Credential Manager, macOS login keychain; user `github:token`) and the memory of the app's file services. Never returned by any method, never in a log, an error text, a command line, a file or `.git/config` | Creating repositories on your GitHub account and pushing to them (and whatever else that token's scopes allow on GitHub) |
 
 ## The pieces and who can talk to them
@@ -322,11 +324,18 @@ ciphertext.
   same `0600` / user-only permissions, the same list of allowed requests), the file services still hold only
   the sync key and the files, and the two keep apart inside the process: neither part hands its secret to the
   other. (In the 0.8 app the same split was between the Node engine and the services process.)
+  **Rule change for browsers (relay 1.4):** a browser with the [server copy](#the-server-copy-in-a-browser-termpocket-23-relay-14)
+  gets its own credential, a *browser device* with fewer rights. A computer that is on asks the relay for it and
+  sends its id and secret to that browser over `/ws`, once, at enrolment. This is the only sync credential that
+  ever crosses `/ws`; the relay issued that secret and holds all the ciphertext anyway, so it exposes nothing new.
+  The sync key never crosses `/ws`.
 - **Removing a computer** (Welcome › Upload/Get › Sync devices) revokes its relay credential at once. If it
   could have kept the sync code, also **Rotate sync key…**: it makes a new key, wipes the relay's Upload/Get
   data, and every other computer asks for the new sync code.
-- **Phones never get the sync key** and show no Upload/Get. A phone can still ask a PC to upload (with that
-  PC's key) or receive an encrypted export, but cannot read it.
+- **Phones and browsers get the sync key only when you type it there** (the website's Server copy panel, see
+  [The server copy in a browser](#the-server-copy-in-a-browser-termpocket-23-relay-14)). A phone shows no
+  Upload/Get. It can still ask a PC to upload (with that PC's key) or receive an encrypted export, but cannot
+  read it.
 - **Get never overwrites a local change** without you choosing; every Get is backed up and logged in the
   repository's `.git/termpocket/` and can be undone. Incoming paths are checked like any write from a client
   (no `..`, no `.git`, no symbolic links on the way), and objects are verified (authenticated decryption,
@@ -345,13 +354,52 @@ output of its terminals (the vault), and, through auto-sync, your changes and un
 - All of it is encrypted on your computer with the sync key, like Upload/Get. Vault records are replaced
   in place; the relay keeps the current version and the 9 before it, and cannot read them. It sees how
   many records there are, their size, when and from which computer they change, and which computers are online.
-- **Terminal output can hold secrets** (tokens, `.env` contents). Only computers with your sync code can
-  read it. `"terminalHistoryOnDisk": false` in `config.json` keeps it off the relay and off the disk.
+- **Terminal output can hold secrets** (tokens, `.env` contents). Only computers (and browsers you set up)
+  with your sync code can read it. `"terminalHistoryOnDisk": false` in `config.json` keeps it off the relay and off the disk.
 - **A computer that keeps copies holds all your projects.** If one is lost: revoke it (Welcome › Devices),
   remove it under Welcome › Upload/Get › Sync devices, choose **Rotate sync key…**, and revoke the GitHub
   token it used.
-- Phones never get the sync key. When the PC is off, the website reads the copies through another
-  computer of yours that is online.
+- Phones and browsers get the sync key only when you type it there. When the PC is off, the website reads
+  the copies through another computer of yours that is online, or, in a browser you set up, opens the server
+  copy itself (below).
+
+## The server copy in a browser (TermPocket 2.3, relay 1.4)
+
+With **Server copy** turned on (Welcome › Server copy on a computer; off by default) and relay 1.4, your
+computers keep an encrypted copy of their projects on the relay. A browser that you set up can open that copy
+and edit it while all your computers are off; the edits reach your computers when they are on again.
+
+- **Setting up a browser needs a computer that is on.** You type the sync code in the website's Server copy
+  panel (a password field with a Show button; nothing is sent while you type). The computer sends a one-time
+  nonce; the browser answers with a proof made from the sync key (an HMAC of the nonce and the browser's id).
+  Only the computer checks it, and only then does it create the browser's device on the relay. **The sync code
+  and the key never leave the browser:** it sends only HMAC tags, ciphertext and the key id, by `fetch` to the
+  same server's `/sync/v1`.
+- **What the browser keeps**, in one IndexedDB database `termpocket-vault` (and the local storage flag
+  `termpocket.vault`): the sync key as two non-extractable WebCrypto keys (the page can use them but cannot
+  read their bytes), the browser's sync credential, the encrypted refs and objects it fetched, and **in plain
+  text** the files it opened, your edits and unsaved editors. Anyone who can use that browser profile can read
+  them and use the key.
+- **What it protects: the stored copy.** The copy is kept encrypted on your server with the sync key, in the
+  same AES-256-GCM format as Upload/Get (each body is bound to its tag, each object to its id); the browser
+  checks every piece before it uses it. A browser device has fewer rights than a computer: it cannot list or
+  remove other devices, change the computers' data, or write pin sets, and its storage and daily uploads are
+  limited.
+- **What it cannot protect: the website's own code.** The relay serves the website. A relay that was changed
+  (or the server it runs on, or whoever controls its address) can send code that reads the sync code as you
+  type it, or everything this browser opens. There is no extra check of the website's code in 2.3. Set up the
+  server copy only on a relay you run and keep up to date.
+- **What the relay sees**, beyond what it sees for Upload/Get: which objects and records a browser reads or
+  writes while your computers are off, their sizes and times, and how many browsers are set up.
+- **A lost or stolen browser (or the computer it ran on):** on a computer that is on, Welcome › Server copy ›
+  **Remove** that browser (its credential stops working at once), then Welcome › Upload/Get › **Rotate sync
+  key…**, because the browser held the key. Edits it had not sent yet are lost.
+- **Shared or borrowed computers:** don't set up the server copy in a browser other people use. **Forget the
+  server copy on this browser** (in the panel) deletes the key, the credential and every file from that
+  browser and removes its device from the relay; it warns first when edits made there have not reached a
+  computer yet.
+- **iPhone and iPad:** Safari deletes a website's data after 7 days without a visit, unless TermPocket is added
+  to the Home Screen; the panel says so. Edits not sent yet would be lost with it.
 
 ## New repositories and GitHub
 
@@ -455,6 +503,8 @@ To rotate the relay key, see [relay.md](relay.md#security-notes).
 2. Remove the device from your tailnet in the [Tailscale admin console](https://login.tailscale.com/admin/machines).
 3. If you use the relay and the phone could have seen `relay.json`'s key (it can't, normally — phones never
    get it), rotate the relay key too.
-4. Look at the dashboard's security card and the log (the desktop app: `engine.log` in
+4. If a browser on it had the [server copy](#the-server-copy-in-a-browser-termpocket-23-relay-14) set up:
+   Welcome › Server copy › **Remove** that browser, then Welcome › Upload/Get › **Rotate sync key…**.
+5. Look at the dashboard's security card and the log (the desktop app: `engine.log` in
    `%LOCALAPPDATA%\TermPocketData\logs\`; the standalone agent: `%APPDATA%\TermPocket\agent.log`) for
    connections you don't recognise.
