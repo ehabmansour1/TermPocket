@@ -18,7 +18,7 @@
  * Monaco files in the old Monaco cache are moved into the new one first (no second 4.6 MB download).
  */
 
-const VERSION = 'v20'; // Mirror: live editor tabs; + js/wb/tabsync.js
+const VERSION = 'v21'; // Always-on: the offline PC's terminals, read only; + js/wb/alwayson.js
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
@@ -73,6 +73,7 @@ const CORE = [
   'js/wb/statusbar.js',
   'js/wb/panel.js',
   'js/wb/wbterminal.js',
+  'js/wb/alwayson.js',
   'js/wb/scm.js',
   'js/wb/scm.css',
   'js/wb/gitgraph.js',

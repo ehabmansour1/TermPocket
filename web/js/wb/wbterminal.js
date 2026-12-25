@@ -30,6 +30,11 @@
 // "New Terminal: PowerShell", …, the default one marked) and "Set Default Shell…", a quick pick that stores
 // the choice in config.json (pty.setDefaultShell); "+" itself starts the default shell. An older PC without
 // pty.shells keeps the plain menu.
+// Always-on (desktop app: workbench.js app.alwaysOn): while the PC of this window's folder is offline —
+// also in a copy on this computer linked to an offline PC — its terminals of that folder are listed
+// under "Terminals on <PC>" from the shelf (sync.shelf.list on this computer: the last output each one
+// left on the relay, "WINDOWS-PC (offline) · last output 14:02"); one opens read-only (termview.js
+// readOnly, sync.shelf.get). The list goes when the PC is back.
 
 import { h, store, clamp, resizer, debounce, VSCODE_TERM_THEME, VSCODE_TERM_LOOK, OS, termFont, termFontSize, termFontKey } from '../ui.js';
 import { openTermView, hasFeature } from '../termview.js';
@@ -43,6 +48,7 @@ import {
   notify, reportError, confirm,
   once,
 } from './c-common.js';
+import { shelfRowText, shelfBannerText } from './alwayson.js';
 
 const TABS_W_KEY = 'wbTermTabsW';
 const MIRROR_TIP_KEY = 'wbTermMirrorTip'; // the one-time "make new terminals phone-visible" tip was shown
@@ -112,6 +118,12 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   let sessions = [];       // pty.list (for mirrored terminals)
   let others = [];         // terminals.others: the machine's terminals outside this folder
   let othersCollapsed = !!store.get(OTHERS_KEY, false);
+  // Always-on: the offline PC's shelf terminals of this folder (see the header).
+  const ao = !vsc && app && app.alwaysOn && typeof app.alwaysOn.offlinePc === 'function' && app.thisComputer ? app.alwaysOn : null;
+  let shelf = [];          // [{tid: 'shelf:<id>', shelf: true, id, ws, name, cwd, cols, rows, at}], newest output first
+  let shelfPc = null;      // {engineId, name, ws}: the offline PC they are of
+  let shelfSeq = 0;
+  let shelfWatch = null;   // {id, off}: sync.shelf.changed of that PC (this computer's engine)
   let termState = null;    // wb.state 'terminals' {order, active} last read or written
   let stateReady = false;
   let lastSavedState = '';
@@ -180,7 +192,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   const sash = h('div', { class: 'wbc-term-sash', role: 'separator', 'aria-orientation': 'vertical', 'aria-label': 'Resize terminal tabs' });
   const newBtn = actionBtn('add', 'New Terminal (Ctrl+Shift+`)', () => createTerminal({ mirror: true }));
   const moreBtn = actionBtn('chevronDown', vsc ? 'Launch Profile...' : 'More Terminal Actions...', (e) => profileMenu(e.currentTarget));
-  const killBtn = actionBtn('trash', 'Kill the Active Terminal Instance', () => { if (activeTid) killTerminal(activeTid); });
+  const killBtn = actionBtn('trash', 'Kill the Active Terminal Instance', () => { if (activeTid && !isShelf(activeTid)) killTerminal(activeTid); });
   // VS Code shows these in the panel's title bar (next to maximize / close).
   const tabsBar = h('div', { class: 'wbc-panel-actions wbc-term-actions' }, newBtn, moreBtn, killBtn,
     actionBtn('ellipsis', 'Views and More Actions...', (e) => moreMenu(e.currentTarget)));
@@ -268,11 +280,37 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   const othersBox = h('div', { class: 'wbc-term-others', hidden: true }, othersHead, othersTree.el);
   tabsScroll.append(othersBox);
 
+  // "Terminals on <PC>" (always-on): the offline PC's shelf terminals of this folder, read only.
+  const shelfLabel = h('span', { class: 'wbc-label' });
+  const shelfCount = h('span', { class: 'wbc-term-others-count' });
+  const shelfHead = h('div', { class: 'wbc-term-others-head wbc-term-shelf-head' },
+    h('span', { class: 'wbc-term-others-chevron', 'aria-hidden': 'true' }, cicon('debug-disconnect', { size: 16 })), shelfLabel, shelfCount);
+  const shelfTree = createTree({
+    label: 'Terminals of the offline PC',
+    roots: () => shelf.map((t) => ({ id: t.tid, t })),
+    twistieless: true,
+    rowClass: (n) => ['wbc-term-tab', 'wbc-term-other', 'wbc-term-shelf', n.t.tid === activeTid && 'active-term', narrow() && 'narrow'],
+    renderRow: (n, row) => {
+      const t = n.t;
+      const pcName = shelfPc ? shelfPc.name : 'The PC';
+      row.title = [t.name, `${pcName} is offline: open it to read its last output (read only).`, t.cwd ? `Started in: ${t.cwd}` : ''].filter(Boolean).join('\n');
+      row.append(
+        h('span', { class: 'wbc-term-ico' }, cicon('terminal', { size: 16 })),
+        h('span', { class: 'wbc-label', dir: 'auto' }, t.name),
+        h('span', { class: 'wbc-term-desc' }, ` — ${shelfRowText(pcName, t.at)}`));
+    },
+    onOpen: (n) => select(n.t.tid, { focus: true }),
+  });
+  shelfTree.el.classList.add('wbc-term-list', 'wbc-term-others-list');
+  const shelfBox = h('div', { class: 'wbc-term-others wbc-term-shelf-box', hidden: true }, shelfHead, shelfTree.el);
+  tabsScroll.append(shelfBox);
+
   /** A folder is open (the PC's file services): this panel shows that folder's terminals only. */
   const folderMode = () => !vsc && !!wb.windowId;
   const folderLabel = (t) => t.wsName || (t.ws ? 'another folder' : 'no folder');
-  /** Every terminal this panel can show: the folder's own, then the others. */
-  const findTerm = (tid) => terms.find((t) => t.tid === tid) || others.find((t) => t.tid === tid) || null;
+  const isShelf = (tid) => typeof tid === 'string' && tid.startsWith('shelf:');
+  /** Every terminal this panel can show: the folder's own, then the others, then the offline PC's shelf. */
+  const findTerm = (tid) => terms.find((t) => t.tid === tid) || others.find((t) => t.tid === tid) || shelf.find((t) => t.tid === tid) || null;
   /** termview.js metadata of another folder's terminal (until pty.changed brings its session). */
   function sessionOfOther(id) {
     const t = others.find((x) => x.ptyId === id || x.tid === id);
@@ -392,6 +430,53 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   }
   const loadOthersSoon = debounce(() => { loadOthers(); }, 250);
 
+  /** Always-on: the offline PC's shelf terminals of this folder (none while no PC is offline). */
+  async function loadShelf() {
+    if (!ao || disposed) return;
+    const my = ++shelfSeq;
+    let pc = null;
+    try { pc = ao.offlinePc(); } catch { pc = null; }
+    if (!pc || typeof pc.engineId !== 'string' || !pc.engineId || typeof pc.ws !== 'string' || !pc.ws) { setShelf(null, []); return; }
+    try {
+      const r = await app.thisComputer.call('sync.shelf.list', { machineId: pc.engineId }, { timeout: CALL_TIMEOUT_MS });
+      if (my !== shelfSeq || disposed) return;
+      const list = (r && Array.isArray(r.terms) ? r.terms : [])
+        .filter((t) => t && typeof t.id === 'string' && t.id && t.ws === pc.ws)
+        .map((t) => ({
+          tid: `shelf:${t.id}`, shelf: true, id: t.id, ws: t.ws, name: (typeof t.title === 'string' && t.title.trim()) || 'Terminal',
+          cwd: typeof t.cwd === 'string' ? t.cwd : '', cols: t.cols, rows: t.rows, at: Number(t.at) || 0,
+        }))
+        .sort((a, b) => b.at - a.at);
+      setShelf(pc, list);
+    } catch (err) {
+      if (my !== shelfSeq || disposed) return;
+      // This computer's engine has no shelf (an older one), or none for that PC yet: nothing to list.
+      console.warn('[wb] sync.shelf.list failed', err && err.message);
+      setShelf(pc, []);
+    }
+  }
+  const loadShelfSoon = debounce(() => { loadShelf(); }, 500);
+  function setShelf(pc, list) {
+    shelfPc = pc;
+    shelf = list;
+    const want = pc ? pc.engineId : null;
+    if (shelfWatch && shelfWatch.id !== want) { try { shelfWatch.off(); } catch { /* ignore */ } shelfWatch = null; }
+    if (want && !shelfWatch) {
+      let off = null;
+      try { off = app.thisComputer.on('sync.shelf.changed', (p) => { if (!p || !p.machineId || p.machineId === want) loadShelfSoon(); }); } catch { off = null; }
+      if (typeof off === 'function') shelfWatch = { id: want, off };
+    }
+    // A newer snapshot of an open terminal: its view is made again with it.
+    for (const [tid, v] of [...views]) {
+      if (v.kind !== 'shelf') continue;
+      const t = shelf.find((x) => x.tid === tid);
+      if (!t || t.at !== v.at) closeView(tid, v);
+    }
+    closeStaleViews();
+    if (activeTid && !findTerm(activeTid)) activeTid = (terms[0] || {}).tid || null;
+    render();
+  }
+
   /* ---------------------------------------------------------------- order (wb.state) */
 
   function stateStore() {
@@ -418,9 +503,11 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   function saveTermState() {
     const st = stateStore();
     if (!st || !stateReady || !loaded || listError) return;
+    // A shelf terminal shown (always-on) leaves the folder's active terminal as it was.
+    const keep = isShelf(activeTid) && termState ? termState.active : null;
     const doc = {
       order: terms.map((t) => String(t.tid)),
-      active: activeTid && terms.some((t) => t.tid === activeTid) ? String(activeTid) : null,
+      active: activeTid && terms.some((t) => t.tid === activeTid) ? String(activeTid) : keep,
     };
     const j = JSON.stringify(doc);
     if (j === lastSavedState) return;
@@ -457,6 +544,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   /* ---------------------------------------------------------------- views */
 
   function ensureView(t) {
+    if (t.shelf) return ensureShelfView(t);
     let v = views.get(t.tid);
     // Mirrored (or a durable terminal of the machine) → agent PTY view; a mirrored terminal whose PTY
     // is still starting (no ptyId yet) waits; ordinary → Live view. A view of the wrong kind (or of
@@ -502,6 +590,41 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     return v;
   }
 
+  /** A shelf terminal (always-on): its last output from this computer's engine, opened read-only. */
+  function ensureShelfView(t) {
+    let v = views.get(t.tid);
+    if (v && v.at === t.at) return v;
+    if (v) closeView(t.tid, v);
+    const pane = h('div', { class: 'wbc-term-pane', hidden: true });
+    main.append(pane);
+    v = { pane, api: null, kind: 'shelf', ptyId: null, state: null, at: t.at };
+    views.set(t.tid, v);
+    const msg = h('div', { class: 'wbc-message dim' }, 'Reading its last output…');
+    pane.append(msg);
+    const pc = shelfPc || { engineId: '', name: 'The PC' };
+    const view = v;
+    app.thisComputer.call('sync.shelf.get', { machineId: pc.engineId, id: t.id }, { timeout: CALL_TIMEOUT_MS }).then((snap) => {
+      if (views.get(t.tid) !== view || disposed) return;
+      const s = snap && typeof snap === 'object' ? snap : {};
+      const at = Number(s.at) || t.at;
+      msg.remove();
+      try {
+        view.api = openTermView(ctx, {
+          id: t.tid, title: t.name,
+          embed: { host: pane, onClosed: () => { if (views.get(t.tid) === view) { views.delete(t.tid); pane.remove(); } } },
+          readOnly: { cols: Number(s.cols) || t.cols, rows: Number(s.rows) || t.rows, vt: typeof s.vt === 'string' ? s.vt : '', at, note: shelfBannerText(pc.name, at) },
+        });
+      } catch (err) {
+        console.error('[wb] read-only terminal view failed', err);
+        pane.append(h('div', { class: 'wbc-message' }, `This terminal could not be shown: ${errText(err)}`));
+      }
+    }, (err) => {
+      if (views.get(t.tid) !== view) return;
+      msg.textContent = `The last output of this terminal could not be read: ${errText(err)}`;
+    });
+    return v;
+  }
+
   function closeView(tid, v = views.get(tid)) {
     if (!v) return;
     views.delete(tid);
@@ -532,7 +655,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     const showEmpty = !t;
     empty.hidden = !showEmpty;
     if (showEmpty) renderEmpty();
-    killBtn.disabled = !t;
+    killBtn.disabled = !t || !!t.shelf;
     for (const [tid, v] of views) {
       const on = !!t && tid === t.tid && visible;
       if (v.pane.hidden === !on) continue;
@@ -556,6 +679,18 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     tree.render();
     if (activeTid && terms.some((t) => t.tid === activeTid) && tree.selectedId !== activeTid) tree.setFocus(activeTid, { reveal: true });
     renderOthers();
+    renderShelf();
+  }
+
+  function renderShelf() {
+    const show = !!shelfPc && shelf.length > 0;
+    shelfBox.hidden = !show;
+    if (!show) return;
+    shelfLabel.textContent = `Terminals on ${shelfPc.name || 'the PC'}`;
+    shelfHead.title = `${shelfPc.name || 'The PC'} is offline: the last output of its terminals of this folder (read only)`;
+    shelfCount.textContent = String(shelf.length);
+    shelfTree.render();
+    if (isShelf(activeTid) && shelfTree.selectedId !== activeTid) shelfTree.setFocus(activeTid, { reveal: true });
   }
 
   function renderOthers() {
@@ -582,6 +717,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
         kids.push(h('div', folderMode() ? 'No terminals in this folder yet.'
           : 'There are no terminals on this PC yet. They keep running when you close this window.'));
         kids.push(h('button', { type: 'button', class: 'wbc-button', onClick: () => createTerminal() }, cicon('add', { size: 16 }), 'New Terminal'));
+      }
+      if (shelfPc && shelf.length) {
+        kids.push(h('div', { class: 'wbc-term-shelf-note' }, `${shelfPc.name || 'The PC'} is offline. Its terminals of this folder are listed on the right: open one to read its last output.`));
       }
       empty.replaceChildren(...kids);
       return;
@@ -717,7 +855,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
 
   async function killTerminal(tid) {
     const t = findTerm(tid);
-    if (!t) return;
+    if (!t || t.shelf) return;
     if (!(await confirmKill(t))) return;
     try {
       await callT(wb, 'terminals.dispose', { tid });
@@ -807,6 +945,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   }
 
   async function renameTerminal(t) {
+    if (!t || t.shelf) return;
     const ms = mirrorSession(t);
     // Starts from the user's name, else from what the tab shows (the program's title, the shell).
     const prefill = t.pty ? (t.titleSet === true && t.userTitle ? t.userTitle : (t.name || '')) : (ms && (ms.titleSet === true || ms.programTitle) ? renamePrefill(ms) : (t.name || ''));
@@ -1004,7 +1143,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     const t = findTerm(activeTid);
     const r = anchor.getBoundingClientRect();
     if (t && others.includes(t)) otherMenu(t, r.left, r.bottom + 2, { policy });
-    else if (t) tabMenu(t, r.left, r.bottom + 2, { keys: true, policy });
+    else if (t && !t.shelf) tabMenu(t, r.left, r.bottom + 2, { keys: true, policy });
     else profileMenu(anchor, { policy });
   }
 
@@ -1045,6 +1184,11 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     render();
   }));
   offs.push(conn.on('ready', () => refresh({ quiet: true })));
+  // Always-on: the window's PC (or the PC of this copy) went offline or came back.
+  if (ao) {
+    try { const off = ao.onChange(() => loadShelf()); if (typeof off === 'function') offs.push(off); } catch { /* ignore */ }
+    offs.push(() => { if (shelfWatch) { try { shelfWatch.off(); } catch { /* ignore */ } shelfWatch = null; } });
+  }
   // The PC (or its app) may have changed: its shells are asked again, ahead of the "+" dropdown.
   if (!vsc) offs.push(conn.on('ready', () => { shellsAt = 0; loadShells(); }));
   try {
@@ -1067,6 +1211,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
 
   refresh();
   if (!vsc) loadShells();
+  loadShelf();
   initTermState().catch((err) => console.warn('[wb] terminals state', err && err.message));
 
   const api = {
@@ -1075,6 +1220,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       hooks.onShown(true);
       render();
       if (!loaded && !loading) refresh();
+      if (shelfPc) loadShelfSoon();
       if (o && o.focus) requestAnimationFrame(() => requestAnimationFrame(() => api.focus()));
     },
     hide() {
@@ -1109,6 +1255,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       for (const off of offs) { try { off(); } catch { /* ignore */ } }
       window.removeEventListener('resize', onResize);
       loadOthersSoon.cancel && loadOthersSoon.cancel();
+      loadShelfSoon.cancel && loadShelfSoon.cancel();
       closeAll();
       tabsBar.remove();
       root.remove();
