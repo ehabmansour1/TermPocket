@@ -831,10 +831,12 @@ fn read_catalog(core: &Core, key: &SyncKey, machine: &str) -> Result<Option<Cata
         return Ok(None);
     };
     // Relay 1.4 names the sync device of each computer: a catalogue that another device wrote
-    // (a browser, say) is not used.
-    let listing = syncnet::vault_listing(core)?;
-    if listing.web && listing.dev_of(machine) != Some(found.dev.as_str()) {
-        return Ok(None);
+    // (a browser, say) is not used. Without a listing (a passing error) it is read as before.
+    if let Ok(listing) = syncnet::vault_listing(core) {
+        let writer = listing.dev_of(machine);
+        if listing.web && writer != Some(found.dev.as_str()) {
+            return Ok(None);
+        }
     }
     let plain = syncfmt::open_vault(key, &tag, &found.body)?;
     let damaged = || SvcError::new("E_SYNC_DAMAGED", DAMAGED);
