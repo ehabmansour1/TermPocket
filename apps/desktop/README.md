@@ -17,7 +17,7 @@ terminals are still there, still running.
 
 ## What the app does
 
-- **Tray / menu bar**: Open TermPocket, Restart to Update (x.y.z) (once an update is downloaded),
+- **Tray / menu bar**: Open TermPocket, Update to x.y.z… (once an update is downloaded),
   Pair a device…, phone access status (relay / Tailscale), Start at login, Check for Updates…,
   Revert to previous agent (for 14 days after a move), Quit (terminals keep running) and Quit and
   end all terminals.
@@ -82,25 +82,60 @@ available on Windows" (`sys.info` works).
 
 TermPocket updates itself; an update never ends a terminal.
 
-- **Checking.** 30 seconds after it starts, and then every 6 hours, TermPocket reads
-  `latest.json` from the `desktop-updates` release of this repository
-  (`https://github.com/ehabmansour1/TermPocket/releases/download/desktop-updates/latest.json`). Turn
-  that off with **Check for updates automatically** (Welcome › This PC). **Check for Updates…** in
-  the tray menu, or *TermPocket: Check for Updates...* in the command palette, checks at once (and
-  says when you already have the latest version).
-- **Downloading.** A newer version downloads in the background (to `<data>/updates/`). Its
-  signature is checked against the public key built into the app (minisign; a package that is not
-  signed with the project's key is refused).
-- **Installing.** Nothing restarts on its own. When the download is done the tray menu shows
-  **Restart to Update (x.y.z)**, and the editor window a **Restart to Update** item in the status bar
-  and a notice (once per version). Click one of them (or *TermPocket: Restart to Update*) when it
-  suits you. TermPocket then quits like **Quit (terminals keep running)**: open editors back up their
-  unsaved changes, the front door stops, and the terminal host (`termpocket-ptyd`) keeps running. The
-  new version starts, adopts the same terminals and reopens the editor window if it was open.
-  - Windows: the installer runs in passive mode (a progress bar, no questions, `/P /UPDATE`) over
-    the installed version; nothing is uninstalled first.
+- **Checking.** 30 seconds after it starts, and then every 6 hours, TermPocket asks two places:
+  - **Your relay**, when this computer has a `relay.json` with a `wss://` url: `GET <its https
+    origin>/updates/v1/{{target}}/{{arch}}/{{current_version}}` with `Authorization: Bearer <relay
+    key>` (relay 1.5 keeps a copy of the newest version: [docs/relay.md › Updates through your
+    server](../../docs/relay.md#updates-through-your-server-relay-15-termpocket-24); an older relay
+    answers 404, which counts as "no update there").
+  - **GitHub**: `latest.json` from the `desktop-updates` release of this repository
+    (`https://github.com/ehabmansour1/TermPocket/releases/download/desktop-updates/latest.json`,
+    `plugins > updater > endpoints` in `tauri.conf.json`), with no key.
+
+  It takes the newer version (the relay on a tie). These are two separate updaters, so the relay key
+  never goes to GitHub, and the relay's download address is moved onto `relay.json`'s origin
+  (PROTOCOL.md §10.20). Turn the checks off with **Check for updates automatically** (Welcome › This
+  PC). **Check for Updates…** in the tray menu, or *TermPocket: Check for Updates...* in the command
+  palette, checks at once (and says when you already have the latest version).
+- **The push.** When the relay has a new version complete, it sends `{t:"update",version}` on the
+  control socket (also right after every connect); the front door turns it into the managed line
+  `{"t":"update","version"}` and the updater checks 5–30 s later, when automatic checks are on and that
+  version is newer, not downloaded yet, and did not start a check in the last 30 minutes.
+- **Downloading.** A newer version downloads in the background (to `<data>/updates/`), from the relay
+  when it has that version (else, or when that download fails, from GitHub). Its signature is checked
+  against the public key built into the app (minisign; a package that is not signed with the project's
+  key, or whose signed version is not the announced one, is refused).
+- **The update window.** When the download is done, the window `update` (`ui/update.html`, 440×320,
+  not resizable) shows "TermPocket x.y.z is ready.", the version you have, **What's new** (the release
+  notes of `latest.json`, shown as text) and **Update now** / **Later**. It opens by itself once per
+  version, without the focus, and only when no editor window is open; with an editor window open, the
+  editor shows a notice (once per version) instead. The tray item **Update to x.y.z…**, the status bar
+  item **Update to x.y.z** and *TermPocket: Update TermPocket...* in the command palette open it.
+- **Installing.** **Update now** (or "Update by itself", below) quits TermPocket like **Quit
+  (terminals keep running)**: open editors back up their unsaved changes, the front door stops, and the
+  terminal host (`termpocket-ptyd`) keeps running. The new version starts, adopts the same terminals and
+  reopens the editor window if it was open.
+  - Windows: the installer runs quietly over the installed version (`installMode` `quiet`:
+    `/S /UPDATE /R /ARGS <the old arguments>`): no window, no questions, nothing is uninstalled first
+    (`/UPDATE`), and the installer starts the new TermPocket with the same arguments (`/R`). The install
+    is per user, so there is no UAC prompt. If the install fails, `.onInstFailed` in
+    [`src-tauri/nsis/hooks.nsh`](src-tauri/nsis/hooks.nsh) starts the installed TermPocket again (the
+    updater had already quit it).
   - macOS: the new TermPocket.app replaces the old one in place, then the app restarts. As after any
     update of an ad-hoc signed app, macOS may ask again for keychain and folder access.
+- **Update by itself from now on** (the box in the update window, off by default): a downloaded version
+  installs on its own when no key or pointer was pressed in any TermPocket window for 2 minutes (the
+  pages report presses at most every 15 s), never while a move from the 1.x agent runs. At a login
+  start there is no input, so it installs once it is downloaded and 2 minutes have passed since the
+  start. The window is then not shown.
+- **Files** in the data folder: `updates.json` `{"auto": true, "install": false, "shown": "x.y.z",
+  "failed": "x.y.z"}` (all optional; unknown keys are kept): `auto` = **Check for updates
+  automatically**, `install` = **Update by itself from now on**, `shown` = the version whose window
+  opened by itself, `failed` = a version that did not install (it is not installed by itself again; the
+  user can still click **Update now**). `update-attempt.json` `{version, from, at, auto}` is written
+  right before an install and read at the next start: still on `from` means the install failed
+  (TermPocket then says "TermPocket x.y.z did not install. You still have …"); `updates/` (the downloaded
+  package) is removed at every start.
 - **Installing a newer installer by hand** is an update too. On Windows, running a newer
   `TermPocket_<version>_x64-setup.exe` over an installed older version skips the "Already installed /
   Uninstall before installing" page and installs over it (settings, data and terminals stay; the
@@ -244,7 +279,7 @@ On Windows `TermPocket` is not on PATH: in PowerShell, run
 | | Windows | macOS |
 |---|---|---|
 | Settings (`config.json` with the pairing token, `relay.json`, `devices.json`, saved PCs) | `%APPDATA%\TermPocket` (or the folder in `TERMPOCKET_HOME`) | `~/Library/Application Support/TermPocket` |
-| Data: the terminal host's runtime copies, logs (`host.log` of the app, `services.log` of the file services, `engine.log` of the front door with its `[relay]` / `[sync]` / `[winhelper]` lines), workspaces, move state, updates (`updates.json`, the downloaded update in `updates/`) | `%LOCALAPPDATA%\TermPocketData` (`runtime\`, `logs\`, `workspaces\`, `migration.json`) | `~/Library/Application Support/TermPocket/data` |
+| Data: the terminal host's runtime copies, logs (`host.log` of the app, `services.log` of the file services, `engine.log` of the front door with its `[relay]` / `[sync]` / `[winhelper]` lines), workspaces, move state, updates (`updates.json`, `update-attempt.json`, the downloaded update in `updates/`) | `%LOCALAPPDATA%\TermPocketData` (`runtime\`, `logs\`, `workspaces\`, `migration.json`) | `~/Library/Application Support/TermPocket/data` |
 | The app | `%LOCALAPPDATA%\TermPocket` (installer default) | `/Applications/TermPocket.app` |
 
 The settings folder is the one the old install used, so pairings carry over. The data folder is
@@ -358,14 +393,17 @@ bar, `overlay` on macOS, where the traffic lights sit in that title bar, else `n
 | `autostart_get` / `autostart_set` | none / `{enabled}` | `boolean` / `null` |
 | `migration_run` / `migration_decline` / `migration_revert` | none | `{ok, detail}` / `null` / `{ok, detail}` |
 | `app_quit` | `{endTerminals}` | `null` |
-| `update_status` | none | `{state, current, version?, notes?, error?, checkedAt?, manual, auto}`; `state`: `idle`, `checking`, `downloading`, `ready`, `installing` or `error` |
+| `update_status` | none | `{state, current, version?, notes?, error?, checkedAt?, manual, auto, install, source?, failedBefore}`; `state`: `idle`, `checking`, `downloading`, `ready`, `installing` or `error`; `install`: "Update by itself from now on"; `source`: `server` (your relay) or `github` (while downloading and when ready); `failedBefore`: the ready version did not install last time |
 | `update_check` | none | the `update_status` payload right after the check started (it goes on in the background) |
-| `update_install` | none | `null` (Restart to Update: an error when no update is downloaded) |
+| `update_install` | none | `null` (Update now: an error when no update is downloaded) |
 | `update_auto_set` | `{enabled}` | the `update_status` payload |
+| `update_self_set` | `{enabled}` | the `update_status` payload ("Update by itself from now on", saved in `updates.json` as `install`) |
+| `update_window_open` | none | `null` (opens the update window, or shows and focuses it) |
+| `update_activity` | none | `null` (a key or pointer press in a window; pages send it at most every 15 s, for "Update by itself") |
 
 Windows also receive a `host-status` event (the `host_status` payload) whenever it changes,
 `tp-update` (the `update_status` payload) whenever the updater's state changes, and
-`tp-before-quit` right before Quit, or Restart to Update, stops the front door (folder windows back up
+`tp-before-quit` right before Quit, or an update, stops the front door (folder windows back up
 their unsaved files).
 
 ## Builds (CI)
@@ -420,7 +458,18 @@ are unsigned the same way; to sign one, set the two variables and pass the same 
 pre-release / Latest for an existing tag). It uploads the installers and the update packages (the
 Mac ones renamed `TermPocket_<version>_aarch64.app.tar.gz` / `_x64.app.tar.gz`) and the relay bundle
 `termpocket-relay-<version>.tar.gz` (for self-hosted relays: [docs/relay.md](../../docs/relay.md)), then writes
-`latest.json` and uploads it to the rolling pre-release `desktop-updates` (see [Updates](#updates)).
+`latest.json` and uploads it to the rolling pre-release `desktop-updates` (see [Updates](#updates)). Its
+`notes` are the version's CHANGELOG.md intro and Highlights as plain text
+([`scripts/release/update-notes.mjs`](../../scripts/release/update-notes.mjs)): the update window's
+"What's new".
+
+**A new version publishes itself.** The same workflow also runs when a Desktop run on `main` finishes:
+when that run succeeded, was started by a push to this repository, and no tag `desktop-v<version>` (the
+version in `tauri.conf.json` at that commit) or release exists yet, it creates the tag on that commit and
+publishes the release from that run. So the release steps are: raise the version, add its section to
+`CHANGELOG.md`, push to `main`. Self-hosted relays (1.5) pick the new version up from `latest.json` within
+10 minutes and tell their desktops. A run by hand with `from_run` (a Desktop run id) does the same for one
+run; `dry_run` only prints what would be done. Pushing a tag yourself still works.
 
 ## Trying a new build on a PC with the 1.x agent
 

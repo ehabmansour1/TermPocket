@@ -294,9 +294,13 @@ TermPocket updates itself, and **an update never ends your terminals**.
   automatically** on Welcome › This PC). **Check for Updates…** in the tray or the Command Palette checks
   now.
 - A new version downloads in the background. Only packages signed with the project's key are installed.
-- When it is ready, click **Restart to Update (x.y.z)** in the tray or the status bar. TermPocket backs up
-  unsaved editors, restarts with the new version and reopens the same terminals. It never restarts on its
-  own.
+- When it is ready, the **TermPocket update** window shows what is new: click **Update now** (or later
+  **Update to x.y.z…** in the tray or the status bar). TermPocket backs up unsaved editors, installs the
+  update (on Windows quietly, with no installer window and no uninstall), starts again and reopens the same
+  terminals. It restarts on its own only when you tick **Update by itself from now on**, and then only
+  after 2 minutes without a key press, or at the next start.
+- With your own relay, desktops get updates from it, and at once
+  ([Updates through your server](docs/relay.md#updates-through-your-server-relay-15-termpocket-24)).
 - Installing a newer `.exe` by hand over an older one also updates in place. On a Mac, drag the new app to
   Applications and choose **Replace**.
 
@@ -413,11 +417,11 @@ Tailscale. ستجد الطرفيات والملفات وشاشة الكمبيو�
 
 TermPocket has no servers, no accounts, no analytics and no telemetry. The app on your PC serves the phone
 app itself and only talks to your own devices: through Tailscale or through a relay you run yourself.
-Nothing is loaded from a CDN. The update check reads one file from this repository's GitHub releases; turn
-it off on the Welcome page. Device tokens are kept in the system keychain on computers and in the browser's
-storage on phones; the PC keeps only their hashes. Logs never contain tokens or the relay key. What the
-app keeps on your relay (Upload / Get changes, the list of your projects, the terminals' last output) is
-encrypted on your computers first; the relay cannot read it.
+Nothing is loaded from a CDN. The update check reads one file from this repository's GitHub releases (and
+asks your own relay, when you use one); turn it off on the Welcome page. Device tokens are kept in the system
+keychain on computers and in the browser's storage on phones; the PC keeps only their hashes. Logs never
+contain tokens or the relay key. What the app keeps on your relay (Upload / Get changes, the list of your
+projects, the terminals' last output) is encrypted on your computers first; the relay cannot read it.
 
 ## Security
 

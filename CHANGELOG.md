@@ -48,6 +48,8 @@ and the other computer continues them while it is off.
   uncommitted changes on the relay.
 - **The terminal host is termpocket-ptyd 2.2.0.** As with every new terminal host, it takes over your terminals once
   after the update; they keep running.
+- **Relay 1.5.0 has a new file, `relay/updates.js`** (it is in `termpocket-relay-2.4.0.tar.gz`). If you copy the relay
+  files by hand, copy it too: `server.js` does not start without it.
 
 ### Added
 
@@ -96,8 +98,16 @@ and the other computer continues them while it is off.
 - **termpocket-ptyd 2.2.0:** a new terminal can start with another computer's output above its prompt (cleaned of
   terminal queries and control strings first), Claude resumes through the launch command of its settings folder,
   and restored Claude terminals can wait for the services before their resume line is typed.
+- **Updates through your own server.** Relay 1.5 keeps a copy of each new version of the desktop app (it reads this
+  project's update feed every 10 minutes) and tells every connected computer at once, so a computer that uses your
+  relay downloads the update from your server, without waiting 6 hours. GitHub stays the fallback. A new
+  **TermPocket update** window shows the new version and what is new, with **Update now** and **Later**, and the box
+  **Update by itself from now on** (off by default; then TermPocket updates when you have not used it for 2 minutes,
+  or at the next start). The tray, the status bar and the command palette open it. See [docs/relay.md › Updates
+  through your server](docs/relay.md#updates-through-your-server-relay-15-termpocket-24).
 - `PROTOCOL.md`: `sync.handoff.*` (§10.15.3, §10.15.4), `git.worktrees` (§10.9), the catalogue's worktrees (§10.15),
-  the shelf additions (§10.15.1), relay 1.5 (§10.16) and ptyd 2.2.0 (§10.18).
+  the shelf additions (§10.15.1), relay 1.5 (§10.16), ptyd 2.2.0 (§10.18), and updates through the relay
+  (`/updates/v1` and the `update` message, §10.20, §10.14, §10.3).
 
 ### Changed
 
@@ -120,6 +130,11 @@ and the other computer continues them while it is off.
 - Uploads of different worktrees of one repository run at the same time.
 - The copies of the other computer's projects no longer fill Recent: a copy appears there once you open it
   (Continue on Welcome lists them all).
+- **On Windows, updates install quietly** (no progress window, and nothing is uninstalled first) and TermPocket starts
+  again by itself. If an update does not install, the version you had starts again, and TermPocket does not try that
+  update again by itself. The tray item is now **Update to x.y.z…** (it was **Restart to Update**).
+- **New versions publish themselves.** When a build of main with a new app version succeeds, the Desktop release
+  workflow tags it and publishes the release and the update feed; the relays and the installed apps follow.
 
 ### Fixed
 
@@ -139,6 +154,9 @@ and the other computer continues them while it is off.
   newer a copy or conversation counts only when the computer it names wrote it. Your relay sees which conversations
   and terminals are active, their sizes and times. Run it on a host only you use, and on a shared host keep **Server
   copy for the website** off. Details: [docs/security.md](docs/security.md#terminals-and-claude-conversations-on-your-server-termpocket-24).
+- Updates through your server: the app sends the relay key only to your relay (the address in `relay.json`), never to
+  GitHub, and it installs a package only when TermPocket's signature and the signed version match, so a relay can hold
+  an update back but cannot change it ([docs/security.md](docs/security.md#the-relay-key)).
 
 ### Not yet
 

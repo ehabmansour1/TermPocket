@@ -950,7 +950,8 @@ Added for the TermPocket desktop app (one program: up to M6 the agent ran inside
 Everything here is **additive**: protocol-1 clients (phone PWA, VS Code extension) keep working unchanged.
 M2 ("Edit local folders") adds the file services of §10.5–10.12 (`features` `fs git workspace state
 buffer`, only while they are connected); M3 adds `devices` (§10.13, relay 1.1 in §10.14); M4 adds `sync`
-(§10.15, relay 1.2 in §10.16); a later milestone adds `pty2` (M5).
+(§10.15, relay 1.2 in §10.16); a later milestone adds `pty2` (M5). TermPocket 2.4 adds desktop updates through
+the relay (relay 1.5, §10.20).
 
 **From desktop app M7 the app runs no Node:** its own front door (`crates/tp-door`, §7) serves everything in
 this section in the app's process, with the same lines, methods, texts and files. Where a rule below says "the
@@ -1059,6 +1060,7 @@ The rules for every form:
   | `{"t":"relay","state":"off"\|"connecting"\|"connected"\|"error","detail":"…"?}` | after `ready`, then on every change. `off` = no `relay.json`; `error` + `detail` = unusable `relay.json`, refused or dropped connection, or no reply for 45 s; while retrying after an error the state stays `error` until connected again. Never contains the relay key |
   | `{"t":"tailscale","state":"off"\|"on","url":"https://…"?}` | once, after `ready` (detection takes up to a few seconds): `on` when `tailscale serve` proxies to this port. Checked even when a relay or `publicUrl` is set; it only becomes the pairing URL when neither is |
   | `{"t":"relay",…,"url":"https://pc.example.com","version":"1.1.0","multi":true,"isDefault":true,"app":true?}` | M3: the `relay` line names the relay (`url`: its https origin, never the key) and, once the relay said so, its `version`, `multi` (relay 1.1+) and `isDefault` (old phone links open this PC); `app: true` when `relay.json` was written by `relay.set` |
+  | `{"t":"update","version":"2.4.1"}` | TermPocket 2.4: the relay mirrors this desktop version (its `{t:"update"}` message, §10.14, §10.20): the host checks for updates (when **Check for updates automatically** is on). `version` is a version like `2.4.1` (5–64 characters; an invalid message from the relay is dropped). Once per message, so also after every connect to a relay that has a version |
   | `{"t":"pair.request","req":"r_…","name":"LAPTOP-B","kind":"computer","via":"relay","ip":"203.0.113.5","expires":1766400120000}` | a device sent a matching pairing code; the app asks its user and answers with `pair.decide` (below) |
   | `{"t":"pair.done","req":"r_…","result":"allowed"\|"denied"\|"expired"\|"cancelled","deviceId":"d_…"?}` | the request ended (any answer, also one given in a window) |
   | `{"t":"device.connected","id":"d_…","name":"LAPTOP-B","kind":"computer"?,"via":"relay","at":1766400000000}` | a paired device (or an old master-token phone, `id` `legacy`) connected; at most once per device per 10 min, never this PC or the self-test |
@@ -1411,6 +1413,10 @@ multi:true, online, pcOnline, lastSeen, default}`; both with `Access-Control-All
 PC → relay: `{t:"ping",at}`, `{t:"pair",tags:[…]}` (≤3, replaces the PC's set), `{t:"make-default"}`; relay → PC:
 `{t:"hello",relay,multi:true,machine,isDefault}`, `{t:"state",isDefault}`, `{t:"open",id,ip,origin,ua}`,
 `{t:"cancel",id}`, `{t:"pong",at}`. A second connection with the same `m` replaces the first (close 4000 `replaced`).
+Relay 1.5 with its update mirror on (§10.20) also sends relay → PC `{t:"update",version}` (`version` = the mirrored
+desktop version): to every open control socket when a version becomes complete, and on every control connect right
+after `hello` while it has a complete version. Never to a PC registered without `m`, never on `/agent/data`, never
+with the mirror off. PCs before TermPocket 2.4 (and the 1.x agent) ignore it, like every unknown `t`.
 
 ### 10.15 Upload / Get (feature `sync`)
 
@@ -2558,3 +2564,108 @@ relay in flight, at most 64 waiting (`{status:0,e:"too many requests"}` beyond),
 only ever sent to `relay.json`'s own origin, `sync.json` in the same format and key order (a file the 1.x engine
 wrote loads, and the other way round). Its HTTPS and WSS use rustls with the webpki roots; proxy environment
 variables are not read.
+
+### 10.20 Relay 1.5: desktop updates (`/updates/v1`, TermPocket 2.4)
+
+Relay 1.5 keeps a copy (the **mirror**) of the newest version of the desktop app, so the desktops that use the
+relay download their updates from it, and it tells them at once (§10.14). The settings are in
+[docs/relay.md](docs/relay.md#updates-through-your-server-relay-15-termpocket-24). The mirror is **on** unless
+`UPDATES=0`; it is also off when `RELAY_DATA` is memory-only (not writable, or inside `WEB_ROOT`) or when
+`UPDATES_FEED` is not an https URL. With the mirror off, none of this section exists: `/updates/v1` falls through
+to the static files as on relay 1.4 (404), there is no push and no `/healthz` field.
+
+**Versions** (relay and desktop): semver `MAJOR.MINOR.PATCH` (digits, no leading zeros except `0`), an optional
+`-<pre>` and `+<build>` (`[0-9A-Za-z.-]+` each), at most 64 characters:
+`/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/`. Order: semver precedence
+(a pre-release before its release; build metadata ignored).
+
+**The mirror.** 20 s after the start and then every `UPDATES_POLL_MIN` minutes (10) the relay reads `UPDATES_FEED`
+(default `https://github.com/ehabmansour1/TermPocket/releases/download/desktop-updates/latest.json`, the app's own
+feed: `{version, notes, pub_date, platforms}`; only the platforms `windows-x86_64`, `darwin-aarch64` and
+`darwin-x86_64` are read, each `{url, signature}`). Polls never overlap; a failed poll logs
+`WARN updates: <reason>; trying again in <n> min` and keeps the mirror it has.
+
+- A feed version equal to the mirrored one changes nothing. An older one is not followed: the relay keeps its
+  newer mirror and logs once per feed version `WARN updates: the feed has <f>, older than the mirrored <m>:
+  keeping <m> (remove <RELAY_DATA>/updates to follow the feed back)`.
+- A newer one: every listed package is downloaded, one after the other, into `<RELAY_DATA>/updates/<version>/`
+  (https only; at most 5 redirects, each https; `Content-Length` required and at most `UPDATES_MAX_MB` MiB; the
+  free disk must stay at `SYNC_MIN_FREE_MB` or more; written to `<file>.part`, then renamed). Only when every
+  package is complete does the relay write `<RELAY_DATA>/updates/manifest.json` (a `.tmp` file, then renamed),
+  serve the new version, log `INFO updates: <version> is ready (<n> files, <MB> MB)`, push it (§10.14), and remove
+  the other version folders. A failed download leaves the old mirror in service and is tried again at the next
+  poll. At most two version folders exist: the complete one and one being downloaded.
+- The relay copies each package's `signature` as the feed has it. It never has the signing key and cannot sign a
+  package: the desktop checks the signature (below).
+- `manifest.json`: `{"v":1, "version", "notes", "pub_date"?, "feed", "at", "platforms": {"<platform>": {"file",
+  "size", "sha256", "signature"}}}` (`notes` cut to 8000 characters; `file` is the last path segment of the
+  package's url, `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`). At start the relay checks it and that every listed file
+  exists with its size (else the mirror is dropped and downloaded again), and removes `*.part`, `*.tmp` and every
+  other version folder.
+
+**Authorization** (both routes): `Authorization: Bearer <RELAY_KEY>`, as on `/agent` (compared in constant time),
+with a failure limiter of its own (10 failures per address in 10 minutes, the address as for `/agent`). In this
+order: the address is blocked → `429 {ok:false, code:"E_RATE", e:"too many failed attempts from this address: wait
+10 minutes"}`; any other `Authorization` → the failure counts, the relay logs `WARN updates: bad relay key from
+<ip>`, and answers `401 {ok:false, code:"E_AUTH", e:"not authorized"}` with `WWW-Authenticate: Bearer`. Methods
+`GET` and `HEAD`; any other → `405 {ok:false, code:"E_METHOD", e:"<M> is not allowed here"}` with
+`Allow: GET, HEAD`. Every other path under `/updates/v1`, and `/updates/v1` itself, → `404 {ok:false,
+code:"E_NOTFOUND", e:"not found"}` (after the authorization). Query strings are ignored.
+
+**`GET /updates/v1/<target>/<arch>/<current_version>`** (Tauri's dynamic update server format):
+
+- `target` and `arch` must match `^[a-z0-9_]{1,16}$`, else `400 {ok:false, code:"E_BADREQ", e:"bad request:
+  platform"}`. `current_version` is percent-decoded (a bad encoding → `400 … "bad request: current_version"`), one
+  leading `v` is removed, and it must be a version (above), else the same 400.
+- `204 No Content` (no body, `Cache-Control: no-store`) when there is no complete mirror, when the platform
+  `<target>-<arch>` is not in it, or when the mirrored version is not newer than `current_version`.
+- Else `200`, `Content-Type: application/json; charset=utf-8`, `Cache-Control: no-store`, `Content-Length`, with
+  the keys in this order (`pub_date` left out when the mirror has none; `notes` is `""` when there are none;
+  `signature` is the feed's, unchanged):
+
+  ```json
+  {"version":"2.4.1","notes":"…plain text…","pub_date":"2026-12-27T10:00:00Z",
+   "url":"https://pc.example.com/updates/v1/files/2.4.1/TermPocket_2.4.1_x64-setup.exe",
+   "signature":"dW50cnVzdGVkIGNvbW1lbnQ6…"}
+  ```
+- `url` = `https://<host>/updates/v1/files/<encodeURIComponent(version)>/<encodeURIComponent(file)>`. `<host>` is
+  the first comma-separated value of `X-Forwarded-Host`, trimmed, only when the socket peer is loopback (the rule
+  of `X-Forwarded-For`), else `Host`. It must match `^(?:[A-Za-z0-9-]{1,63}\.)*[A-Za-z0-9-]{1,63}(?::\d{1,5})?$` or
+  `^\[[0-9A-Fa-f:.]{2,45}\](?::\d{1,5})?$`, else `400 {ok:false, code:"E_HOST", e:"bad request: host"}`. Always
+  `https://` (the relay always runs behind an HTTPS proxy). The desktop does not use this host (below).
+
+**`GET /updates/v1/files/<version>/<file>`** (the packages):
+
+- `version` and `file` are percent-decoded (a bad encoding → 404). A file is served **only** when `version` is the
+  version of the complete mirror and `file` is one of its packages; anything else (another version, the version
+  still downloading, a `.part`, any other name) → `404 {ok:false, code:"E_NOTFOUND", e:"not found"}`. The path on
+  disk is built from the manifest only, never from the request.
+- `200`, `Content-Type: application/octet-stream`, `Content-Length: <size>`, `Cache-Control: private,
+  no-transform`, `Content-Disposition: attachment; filename="<file>"`, the whole file (`Range` is ignored). `HEAD`:
+  the headers only.
+- A file that is missing or whose size changed: the relay logs `WARN updates: <file> is missing or changed; it is
+  downloaded again`, drops the mirror (as if it had none), answers 404, and the next poll downloads it again.
+
+**`/healthz`** gains `updates`, last: the mirrored version (`"2.4.1"`) or `null` (none complete yet), in both
+answers (with and without `m`). Only while the mirror is on; a relay before 1.5, or with `UPDATES=0`, has no field.
+
+**The push**: `{t:"update",version}` on the PCs' control sockets (§10.14); the front door turns it into the managed
+line `{"t":"update","version"}` (§10.3).
+
+**The desktop app (TermPocket 2.4).** The update server is `relay.json` when its `url` is `wss://`: its https
+origin and its key (no `relay.json`, or a `ws://` url: GitHub only, as before). Every check asks both:
+
+- the relay: `GET <origin>/updates/v1/{{target}}/{{arch}}/{{current_version}}` with `Authorization: Bearer
+  <key>` (20 s, no proxy). An error, a 404 (an older relay, or the mirror off) or a 204 counts as "no update
+  from the relay". The download address the relay announces must have the path
+  `/updates/v1/files/<version>/<file>` (no query, no fragment); the app moves that path onto `relay.json`'s
+  origin, so the key goes only there;
+- GitHub: the feed of `tauri.conf.json` (`plugins > updater > endpoints`), with **no** `Authorization` header.
+
+It takes the newer of the two (the relay on a tie). When the relay's download fails and GitHub has the same or a
+newer version, it downloads GitHub's. Before installing, the updater checks the package's minisign signature
+against the public key built into the app, and that the signed version (the signature's trusted comment
+`version:`) is the announced one: a relay can withhold an update, not change one. On an `update` line, when
+**Check for updates automatically** is on, the version is newer than the running one and not the one already
+downloaded, and the same version did not start a check in the last 30 minutes, the app checks 5–30 s later
+(spread by the clock, so many desktops do not ask at the same second).
