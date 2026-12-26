@@ -1244,7 +1244,10 @@ fn take_back_by(env: &dyn Env, st: &Mutex<St>, p: &Value, start: u64) -> SvcResu
     }
     let mut notes = Vec::new();
     let until = catch_up_until(start, CLAUDE_MS);
-    if t.ws.as_deref().is_some_and(|ws| !catch_up(env, ws, id, until)) {
+    if t.ws
+        .as_deref()
+        .is_some_and(|ws| !catch_up(env, ws, id, until))
+    {
         notes.push(Note::new("MAYBE_STALE", MAYBE_STALE));
     }
     let home = env.home();
@@ -2713,11 +2716,17 @@ mod tests {
         assert_eq!((f.count("fetch"), f.count("spawn")), (1, 1));
         // Another choice: a new Continue.
         let fork = json!({"machineId": PEER, "id": "s1", "fork": true});
-        assert_eq!(continue_once(&f, &st, &fork).unwrap()["claude"], json!("fork"));
+        assert_eq!(
+            continue_once(&f, &st, &fork).unwrap()["claude"],
+            json!("fork")
+        );
         assert_eq!(f.count("spawn"), 2);
         // The terminal ended: a new Continue.
         f.terms.borrow_mut()[0]["exited"] = json!(true);
-        assert_eq!(continue_once(&f, &st, &fork).unwrap()["claude"], json!("fork"));
+        assert_eq!(
+            continue_once(&f, &st, &fork).unwrap()["claude"],
+            json!("fork")
+        );
         assert_eq!(f.count("spawn"), 3);
         // The first one still runs: the second waits for it, at most 140 s.
         assert!(lock(&st).running.insert(format!("{PEER}/s1")));
@@ -2984,7 +2993,10 @@ mod tests {
         let moved = Err(SvcError::new("E_STALE", "moved on"));
         f.takes.borrow_mut().push(moved);
         let st = Mutex::new(St::default());
-        assert_eq!(code(take_back_with(&f, &st, &json!({"id": TERM}))), "E_STALE");
+        assert_eq!(
+            code(take_back_with(&f, &st, &json!({"id": TERM}))),
+            "E_STALE"
+        );
         assert_eq!(f.count("install"), 0);
         assert_eq!(f.count("discard"), 1);
         assert_eq!(f.count("release"), 0);
@@ -2992,7 +3004,10 @@ mod tests {
         let mut f = fake("back-install");
         f.terms.borrow_mut().push(term(TERM, false, false));
         f.installed = Err(SvcError::new("E_TX_BUSY", "busy"));
-        assert_eq!(code(take_back_with(&f, &st, &json!({"id": TERM}))), "E_TX_BUSY");
+        assert_eq!(
+            code(take_back_with(&f, &st, &json!({"id": TERM}))),
+            "E_TX_BUSY"
+        );
         assert_eq!(f.count("release"), 1);
         assert_eq!(f.count("discard"), 1);
         assert_eq!(f.count("resume"), 0);
@@ -3135,7 +3150,10 @@ mod tests {
         let st = Mutex::new(St::default());
         look(&f, &st);
         assert!(f.at("take t1") < f.at("resume t1 false"));
-        assert!(f.at("take t1") < f.at("unhold"), "nothing to install: it uploads at once");
+        assert!(
+            f.at("take t1") < f.at("unhold"),
+            "nothing to install: it uploads at once"
+        );
         assert_eq!(lease_of(&st).state, "mine");
     }
 

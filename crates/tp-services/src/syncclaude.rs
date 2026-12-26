@@ -4798,7 +4798,10 @@ mod tests {
         assert!(!body.live);
         assert_eq!(body.closed.map(|c| c.why).as_deref(), Some("quit"));
         assert_eq!(body.holder.machine, TEST_MACHINE);
-        assert_eq!((body.tx.size, body.tx.sha256), (first.tx.size, first.tx.sha256));
+        assert_eq!(
+            (body.tx.size, body.tx.sha256),
+            (first.tx.size, first.tx.sha256)
+        );
         assert_eq!(vault.objs.borrow().len(), objs);
         let status = status_value(&lock(&me.cl.st), T0 + 40_000);
         assert_eq!(status["state"], "budget");
