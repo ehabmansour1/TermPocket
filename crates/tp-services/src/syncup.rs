@@ -440,8 +440,8 @@ fn prepare_with(
 
 /// The normalised content git does not have yet, hashed in a scratch object directory that is
 /// removed after (2.4, C5.2): an upload without `store_blobs` adds no loose objects (Risk 8).
-/// New files a delete may pair with are stored as before (finding renames reads them), and so
-/// is content past [`SCRATCH_CAP`]. Adds every size. Keyed by oid.
+/// New files a delete may pair with, and renamed files (finding renames reads them both), are
+/// stored as before, and so is content past [`SCRATCH_CAP`]. Adds every size. Keyed by oid.
 fn loose_blobs(
     repo: &RepoRef,
     list: &[Cand],
@@ -459,7 +459,7 @@ fn loose_blobs(
             continue;
         }
         let size = disk_size(repo, &c.rel);
-        let pairable = pairs && c.op == Op::Put && c.base.is_none();
+        let pairable = pairs && (c.op == Op::Rename || (c.op == Op::Put && c.base.is_none()));
         if pairable || total + size > SCRATCH_CAP {
             stored.push(c.rel.clone());
         } else {
@@ -2312,6 +2312,32 @@ mod tests {
             let oid = r.oid.as_deref().unwrap();
             assert_eq!(git_code(&dir, &["cat-file", "-e", oid]), 0);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A4: without `store_blobs`, a staged rename edited after staging (next to a delete and a
+    /// new file, so renames are looked for) is stored: finding renames reads it (it was hashed
+    /// only into the scratch directory and the upload failed with E_GIT).
+    #[test]
+    fn a_renamed_and_edited_file_is_stored_for_rename_pairing() {
+        let Some(dir) = test_repo("up-loose-ren", &["a.txt", "d.txt"]) else {
+            return;
+        };
+        tgit(&dir, &["mv", "a.txt", "b.txt"]);
+        twrite(&dir, "b.txt", b"a.txt\nedited after the move\n");
+        std::fs::remove_file(dir.join("d.txt")).unwrap();
+        twrite(&dir, "n.txt", b"something new\n");
+        let repo = test_ref(&dir);
+        let c = cands(&dir, &[]);
+        let (p, _) = match prepare_with(&repo, c, false) {
+            Ok(found) => found,
+            Err(e) => panic!("{}: {}", e.code, e.message),
+        };
+        let moved = p.ready.iter().find(|r| r.rel == "b.txt").unwrap();
+        assert_eq!(moved.op, Op::Rename, "{:?}", p.ready);
+        assert_eq!(moved.orig.as_deref(), Some("a.txt"));
+        let oid = moved.oid.as_deref().unwrap();
+        assert_eq!(git_code(&dir, &["cat-file", "-e", oid]), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

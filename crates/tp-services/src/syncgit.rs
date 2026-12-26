@@ -50,6 +50,13 @@ const TAG_TTL: Duration = Duration::from_secs(60);
 const TMP_AGE: Duration = Duration::from_secs(3600);
 /// The working-file oid cache is cleared above this many entries.
 const OID_CACHE_CAP: usize = 50_000;
+/// A checkout (`switch`, `merge --ff-only`, `reset --keep`) may take this long: a large tree on
+/// a slow disk. One that is cut off can leave `index.lock` and a half-written tree behind.
+const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Tests: the checkouts in this folder fail as git that ran past its time does (E_TIMEOUT).
+#[cfg(test)]
+pub(crate) static CUT_CHECKOUTS: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Tags, root commit and remote of a repository (60 s; the root also across HEAD changes).
 struct TagEntry {
@@ -168,6 +175,35 @@ pub(crate) fn sgit_ok(
         return Err(git_fail(name, &out));
     }
     Ok(out.stdout)
+}
+
+/// git that writes the work tree from commits (`switch`, `merge --ff-only`, `reset --keep`), in
+/// `top`: no fsmonitor hook, but the repository's own filters run (git-lfs writes its files, not
+/// their pointers). Never [`sgit`]: its flags are for hashing.
+pub(crate) fn checkout_git(top: &Path, args: &[&str]) -> Result<GitOut, SvcError> {
+    cut_off(top, args)?;
+    let mut all: Vec<&str> = vec!["-c", "core.fsmonitor=false"];
+    all.extend_from_slice(args);
+    git::run_git_env(top, &all, None, CHECKOUT_TIMEOUT, OnTimeout::Kill, &[])
+}
+
+/// Tests: a checkout in the folder of [`CUT_CHECKOUTS`] ran past its time (E_TIMEOUT).
+#[cfg(test)]
+fn cut_off(top: &Path, args: &[&str]) -> Result<(), SvcError> {
+    let cut = lock(&CUT_CHECKOUTS).clone();
+    if cut.is_some_and(|p| same_path(&p, top)) {
+        let sub = args.first().copied().unwrap_or("git");
+        let secs = CHECKOUT_TIMEOUT.as_secs();
+        return Err(SvcError::timeout(format!(
+            "git {sub} took longer than {secs} s"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn cut_off(_top: &Path, _args: &[&str]) -> Result<(), SvcError> {
+    Ok(())
 }
 
 fn text(bytes: &[u8]) -> String {

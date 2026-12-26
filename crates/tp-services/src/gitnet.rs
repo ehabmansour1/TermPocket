@@ -187,6 +187,9 @@ struct Net<'a> {
     deadline: Instant,
     auth: AuthFn<'a>,
     tokens: RefCell<Vec<(String, Option<TokenAuth>)>>,
+    /// The port of the download proxy (Upload/Get's quiet fetch, C4.1): an https remote is
+    /// fetched through it.
+    proxy: Option<u16>,
 }
 
 impl<'a> Net<'a> {
@@ -196,7 +199,19 @@ impl<'a> Net<'a> {
             deadline: Instant::now() + BUDGET,
             auth,
             tokens: RefCell::new(Vec::new()),
+            proxy: None,
         }
+    }
+
+    /// `http.proxy=…` for `remote` when the runs are capped and it is an https remote.
+    fn proxy_flag(&self, remote: &str) -> Result<Option<String>, SvcError> {
+        if self.proxy.is_none() || remote == "." {
+            return Ok(None);
+        }
+        let Some(url) = config_get(self.top, &format!("remote.{remote}.url"))? else {
+            return Ok(None);
+        };
+        Ok(crate::gitclone::proxy_flag(&url, self.proxy))
     }
 
     /// The time the next git run may take.
@@ -227,6 +242,13 @@ impl<'a> Net<'a> {
     /// git `args` against `remote`: with the GitHub token when there is one (and once more
     /// without it when the sign-in is refused), else as the user's setup has it.
     fn run(&self, remote: &str, sub: &str, args: &[&str]) -> Result<GitOut, SvcError> {
+        let flag = self.proxy_flag(remote)?;
+        let mut all: Vec<&str> = Vec::new();
+        if let Some(flag) = flag.as_deref() {
+            all.extend(["-c", flag]);
+        }
+        all.extend_from_slice(args);
+        let args = all.as_slice();
         if let Some(token) = self.token_for(remote)? {
             let env: Vec<(&str, &OsStr)> = token
                 .env
@@ -265,12 +287,23 @@ fn auth_refused(stderr: &str) -> bool {
 // ---- the operations ------------------------------------------------------------------------
 
 pub(crate) fn fetch_in(w: &Workspace, p: &Value, auth: AuthFn<'_>) -> SvcResult {
+    fetch_capped(w, p, auth, None)
+}
+
+/// [`fetch_in`] through the download proxy at port `proxy` for an https remote (C4.1).
+pub(crate) fn fetch_capped(
+    w: &Workspace,
+    p: &Value,
+    auth: AuthFn<'_>,
+    proxy: Option<u16>,
+) -> SvcResult {
     git::require_git()?;
     let loc = repo_of(w, p)?;
     let top = loc.top.as_path();
     let t = tracking(top).ok();
     let remote = pick_remote(top, p, t.as_ref())?;
-    let net = Net::new(top, auth);
+    let mut net = Net::new(top, auth);
+    net.proxy = proxy;
     let out = net.run(&remote, "fetch", &["fetch", "--prune", remote.as_str()])?;
     if out.code != 0 {
         return Err(git_fail("fetch", &out));
@@ -279,11 +312,22 @@ pub(crate) fn fetch_in(w: &Workspace, p: &Value, auth: AuthFn<'_>) -> SvcResult 
 }
 
 pub(crate) fn pull_in(w: &Workspace, p: &Value, auth: AuthFn<'_>) -> SvcResult {
+    pull_capped(w, p, auth, None)
+}
+
+/// [`pull_in`] through the download proxy at port `proxy` for an https remote (C4.1).
+pub(crate) fn pull_capped(
+    w: &Workspace,
+    p: &Value,
+    auth: AuthFn<'_>,
+    proxy: Option<u16>,
+) -> SvcResult {
     git::require_git()?;
     let loc = repo_of(w, p)?;
     let top = loc.top.as_path();
     let t = tracking(top)?;
-    let net = Net::new(top, auth);
+    let mut net = Net::new(top, auth);
+    net.proxy = proxy;
     pull_with(&net, &t)
 }
 
@@ -608,6 +652,33 @@ mod tests {
         assert!(!out.stderr.contains(secret), "{}", out.stderr);
         net.run("origin", "fetch", &["fetch", "origin"]).unwrap();
         assert_eq!(*calls.borrow(), 1, "one lookup per remote URL");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// B8: Upload/Get's quiet fetch goes through the download proxy for an https remote (C4.1):
+    /// here a port nothing listens on, which git then names. Other runs are not capped.
+    #[test]
+    fn capped_runs_go_through_the_download_proxy() {
+        let Some((base, a, _)) = remote_and_clones("gitnet-proxy") else {
+            return;
+        };
+        let auth: AuthFn<'_> = &no_token;
+        let mut net = Net::new(a.as_path(), auth);
+        assert_eq!(net.proxy_flag("origin").unwrap(), None, "not capped");
+        net.proxy = Some(9);
+        assert_eq!(net.proxy_flag("origin").unwrap(), None, "a local remote");
+        let url = "https://example.invalid/r.git";
+        git(&a, &["remote", "set-url", "origin", url]);
+        let flag = net.proxy_flag("origin").unwrap();
+        assert_eq!(flag.as_deref(), Some("http.proxy=http://127.0.0.1:9"));
+        let port = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let wa = test_workspace(vec![a.clone()]);
+        let res = fetch_capped(&wa, &json!({}), auth, Some(port));
+        let e = res.err().unwrap();
+        assert!(e.message.contains("127.0.0.1"), "{}", e.message);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

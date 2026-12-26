@@ -634,7 +634,15 @@ pub(crate) fn undo(
     // Edited since Get?
     let mut plan: Vec<(String, Value)> = Vec::new();
     let mut changed: Vec<String> = Vec::new();
-    for b in &chosen {
+    for (i, b) in chosen.iter().enumerate() {
+        // Paths a newer batch of the Get wrote again: their file entries are checked instead of
+        // an ff-prep's `stage` entry (the commit's version, then the uploader's newer edit).
+        let newer: HashSet<String> = chosen
+            .iter()
+            .take(i)
+            .flat_map(Logged::files)
+            .map(|f| str_of(&f, "path").to_string())
+            .collect();
         for f in b.files().iter().rev() {
             let rel = str_of(f, "path").to_string();
             let now = current_sha(&repo.abs(&rel))?;
@@ -648,7 +656,11 @@ pub(crate) fn undo(
             }
         }
         for s in &b.staged() {
-            let abs = repo.abs(str_of(s, "path"));
+            let rel = str_of(s, "path");
+            if newer.contains(rel) {
+                continue;
+            }
+            let abs = repo.abs(rel);
             let now = current_sha(&abs)?;
             let left = same_as(s.get("after"), now.as_deref());
             if !left && (b.done.is_some() || !same_as(s.get("before"), now.as_deref())) {
@@ -746,7 +758,7 @@ fn undo_ref(repo: &RepoRef, r: &Value) -> Result<Result<Value, String>, SvcError
                 Some(b) => args.push(b),
                 None => args.extend(["--detach", before]),
             }
-            let out = syncgit::sgit(&repo.top, &args, None, syncgit::LONG)?;
+            let out = syncgit::checkout_git(&repo.top, &args)?;
             if out.code != 0 {
                 let first = out.stderr.lines().next();
                 return Ok(Err(first.unwrap_or("git switch failed").to_string()));
@@ -761,8 +773,11 @@ fn undo_ref(repo: &RepoRef, r: &Value) -> Result<Result<Value, String>, SvcError
             if head.as_deref() != Some(after) {
                 return Ok(Err("the branch has moved since Get".to_string()));
             }
+            // `reset --keep` reads the index's file times only: a file Undo get just put back
+            // would look changed ("not uptodate") although it is the tip's version.
+            syncgit::checkout_git(&repo.top, &["update-index", "-q", "--refresh"])?;
             let args = ["reset", "-q", "--keep", before];
-            let out = syncgit::sgit(&repo.top, &args, None, syncgit::LONG)?;
+            let out = syncgit::checkout_git(&repo.top, &args)?;
             if out.code != 0 {
                 let first = out.stderr.lines().next();
                 let first = first.unwrap_or("git reset failed").to_string();
@@ -937,6 +952,24 @@ pub(crate) fn roll_back(repo: &RepoRef, id: &str) -> Result<(), SvcError> {
     let at = now_ms();
     let line = json!({"v": 1, "batch": b.id, "state": "undone", "at": at, "restored": restored});
     append(&log_path(&repo.common), &line)
+}
+
+/// Puts an ff-prep back when its fast-forward did not happen: HEAD is still at the commit it
+/// started from (the pull failed or did nothing, C5.6). True when it was put back.
+pub(crate) fn roll_back_unmoved(repo: &RepoRef, id: &str) -> Result<bool, SvcError> {
+    let (_, batches) = read_log(&repo.common);
+    let Some(b) = batches.iter().find(|b| is_live(b, id, &repo.wt)) else {
+        return Ok(false);
+    };
+    let Some((from, _)) = &b.span else {
+        return Ok(false);
+    };
+    let head = syncgit::rev_parse(&repo.top, "HEAD")?;
+    if head.as_deref() != Some(from.as_str()) {
+        return Ok(false);
+    }
+    roll_back(repo, id)?;
+    Ok(true)
 }
 
 /// The kinds of the batches of `wt`, in log order (tests).

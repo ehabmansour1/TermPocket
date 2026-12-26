@@ -425,7 +425,7 @@ fn safe_flags(allow_file: bool) -> [&'static str; 4] {
 
 /// `http.proxy=http://127.0.0.1:<port>` for an https remote on port 443: the download proxy
 /// tunnels only there (C4.1). Other remotes (ssh, another port) are not capped.
-fn proxy_flag(url: &str, port: Option<u16>) -> Option<String> {
+pub(crate) fn proxy_flag(url: &str, port: Option<u16>) -> Option<String> {
     let port = port?;
     let scheme = url.get(..8)?;
     if !scheme.eq_ignore_ascii_case("https://") {
