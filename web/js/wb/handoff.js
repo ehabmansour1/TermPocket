@@ -12,7 +12,7 @@
 // turns the copies on on both computers and handoff on on both. A window that shows another PC never
 // takes a code: it writes the flag handoff.setup and opens a window of this computer (window_open).
 
-import { normalizeAnyCode, syncCodeKid, kidText, agoText, SYNC_LEN, COMPUTER_LEN } from './sync.js';
+import { normalizeAnyCode, syncCodeKid, kidText, SYNC_LEN, COMPUTER_LEN } from './sync.js';
 
 export const HANDOFF_FEATURE = 'handoff';
 /** ui.js store keys (saved as termpocket.<key> in this app's storage). */
@@ -116,13 +116,19 @@ function atText(ms, now) {
   return /^\d/.test(t) ? `at ${t}` : t;
 }
 
-/** "12 s ago" under a minute, else as agoText ("5 min ago", "2 h ago", "yesterday"…). */
+/**
+ * The safe line's "ago" (the tray's power.rs ago_text): "12 s ago", "3 min ago", "2 h ago", "1 day ago",
+ * "4 days ago" ('' without a time).
+ */
 export function secondsAgo(ms, now = Date.now()) {
   const t = Number(ms);
   if (!Number.isFinite(t) || t <= 0) return '';
-  const d = Number(now) - t;
-  if (d < 60000) return `${Math.max(0, Math.floor(d / 1000))} s ago`;
-  return agoText(t, now);
+  const s = Math.floor(Math.max(0, Number(now) - t) / 1000);
+  if (s < 60) return `${s} s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  if (s < 2 * 86400) return '1 day ago';
+  return `${Math.floor(s / 86400)} days ago`;
 }
 
 /** Bytes → "1,800" (MB = MiB, as the relay counts SYNC_QUOTA_MB). */
@@ -131,12 +137,16 @@ export function mbNumber(bytes) {
   return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
-/** Seconds → "about 20 min" / "about 2 h" / "less than a minute". */
-export function etaText(sec) {
-  const s = num(sec);
-  if (s < 60) return 'less than a minute';
-  if (s < 90 * 60) return `about ${Math.ceil(s / 60)} min`;
-  return `about ${Math.round(s / 3600)} h`;
+/**
+ * The safe line's time left (the tray's power.rs eta_text): bytes left at kibps KB/s → ", about 20 min"
+ * (at least 1), ", about 3 h" from 120 minutes on; '' when nothing is left or the speed is 0.
+ */
+export function etaText(bytes, kibps = 150) {
+  const b = Math.floor(num(bytes));
+  const rate = Math.floor(Math.max(0, Number(kibps) || 0)) * 1024;
+  if (!b || !rate) return '';
+  const mins = Math.max(1, Math.ceil(Math.ceil(b / rate) / 60));
+  return mins < 120 ? `, about ${mins} min` : `, about ${Math.ceil(mins / 60)} h`;
 }
 
 /* ------------------------------------------------------------------ banners, snooze, the setup flag */
@@ -279,16 +289,18 @@ export function codeGroups(code) {
 }
 
 /**
- * The download plan (step 8) from the PC's entry of sync.mirror.get: {total, active, bytes}. Active =
- * an entry that has a terminal or window, or changed in the last 14 days (C6.6), as the engine says
- * (`active`), else from its time (`at`/`lastUp`); bytes = their sizes when the engine gives them.
- * pcGet (the PC's sync.handoff.get) gives the total when the catalogue is not read yet.
+ * The download plan (step 8): {total, active, bytes}. From the PC's own sync.handoff.get (pcGet):
+ * total = publish.checkouts, active = publish.active (the checkouts with a terminal or window, or used in
+ * the last 14 days, C6.6; null when the PC does not say: the generic sentence), bytes 0 (no sizes in
+ * 2.4). Only when the PC's entry of sync.mirror.get (peer) says which repositories are active (`active`,
+ * or their time `at`/`lastUp`) are they counted from it, with their sizes when given.
  */
 export function planFrom(peer, { now = Date.now(), pcGet = null } = {}) {
   const repos = peer && Array.isArray(peer.repos) ? peer.repos.filter((r) => r && typeof r === 'object') : [];
-  if (!repos.length) {
-    const total = pcGet && pcGet.publish ? num(pcGet.publish.checkouts) : 0;
-    return { total, active: null, bytes: 0 };
+  const known = repos.some((r) => typeof r.active === 'boolean' || num(r.at) || num(r.lastUp));
+  if (!known) {
+    const pub = pcGet && pcGet.publish && typeof pcGet.publish === 'object' ? pcGet.publish : {};
+    return { total: num(pub.checkouts), active: Number.isFinite(pub.active) ? pub.active : null, bytes: 0 };
   }
   const recent = (r) => {
     if (typeof r.active === 'boolean') return r.active;
@@ -368,21 +380,20 @@ export function seedingText(publish) {
 }
 
 /**
- * The safe line (card, the PC's setup Done, the tray tooltip): "Everything is on your server · last
- * upload 12 s ago", or "Still copying to your server: 3 of 14 projects, about 20 min. Keep this PC on
- * until it says done." (the time from the bytes left and the upload speed limit).
+ * The safe line (card, the PC's setup Done), the same rule as the tray's (power.rs safe_line):
+ * "Everything is on your server · last upload 12 s ago", or "Still copying to your server: 3 of 14
+ * projects, about 20 min. Keep this PC on until it says done." The checkouts left are publish.pending
+ * (it counts the unseeded ones too: max(pending, unseeded) when one is missing); the time from the bytes
+ * left and the upload speed limit (speed.kibps, 150 when not known).
  */
 export function safeText(publish, speed, now = Date.now()) {
   const p = publish && typeof publish === 'object' ? publish : {};
-  const seeding = p.seeding && typeof p.seeding === 'object' && num(p.seeding.total) ? p.seeding : null;
-  const total = seeding ? num(seeding.total) : Math.floor(num(p.checkouts));
-  const notDone = Math.floor(num(p.unseeded) + num(p.pending));
-  if (seeding || (notDone > 0 && total > 0)) {
-    const done = seeding ? Math.min(num(seeding.done), total) : Math.max(0, total - Math.min(notDone, total));
-    const kibps = speed && num(speed.kibps) ? num(speed.kibps) : 150;
-    const left = num(p.bytesLeft);
-    const eta = left ? `, ${etaText(left / (kibps * 1024))}` : '';
-    return `Still copying to your server: ${done} of ${plural(total, 'project')}${eta}. Keep this PC on until it says done.`;
+  const left = Math.floor(Math.max(num(p.pending), num(p.unseeded)));
+  if (left > 0) {
+    const total = Math.max(Math.floor(num(p.checkouts)), left);
+    const k = speed && typeof speed === 'object' ? speed.kibps : null;
+    const kibps = Number.isInteger(k) && k >= 0 ? k : 150;
+    return `Still copying to your server: ${total - left} of ${plural(total, 'project')}${etaText(p.bytesLeft, kibps)}. Keep this PC on until it says done.`;
   }
   const ago = secondsAgo(p.lastUp, now);
   return `Everything is on your server${ago ? ` · last upload ${ago}` : ''}`;
@@ -446,10 +457,21 @@ const PROBLEM_FALLBACK = {
 };
 
 /**
- * One problem (sync.handoff.get problems[]) → {text, actions: [{action, label}]}. The engine writes the
- * text (C14 rows); it is only made up here when missing. pcName: the other computer (Follow <PC>).
+ * The other computer a problem row is about: the name of the `peers` entry (sync.handoff.get peers)
+ * whose machineId is the row's, else pcName (the only peer), else "the other computer".
  */
-export function problemText(p, { pcName = '' } = {}) {
+export function problemPcName(p, { pcName = '', peers = [] } = {}) {
+  const mid = p && typeof p === 'object' ? str(p.machineId) : '';
+  const hit = mid && Array.isArray(peers) ? peers.find((x) => x && typeof x === 'object' && x.machineId === mid) : null;
+  return nameOr(hit && hit.name, nameOr(pcName, 'the other computer'));
+}
+
+/**
+ * One problem (sync.handoff.get problems[] {kind, project?, text, action?, machineId?, entry?, at}) →
+ * {text, actions: [{action, label}]}. The engine writes the text (C14 rows); it is only made up here when
+ * missing. [Follow <PC>]: problemPcName (opts {pcName, peers}); [Copy] on a worktree row is [Make it again].
+ */
+export function problemText(p, opts = {}) {
   const x = p && typeof p === 'object' ? p : {};
   const project = x.project && typeof x.project === 'object' ? nameOr(x.project.name, 'A project') : 'A project';
   const make = PROBLEM_FALLBACK[x.kind];
@@ -459,9 +481,9 @@ export function problemText(p, { pcName = '' } = {}) {
       case 'open': return TEXTS.open;
       case 'signin': return 'Sign in';
       case 'details': return 'Details';
-      case 'retry': return x.kind === 'worktree' ? 'Make it again' : 'Try again';
-      case 'follow': return `Follow ${nameOr(pcName, 'the other computer')}`;
-      case 'copy': return TEXTS.copy;
+      case 'retry': return 'Try again';
+      case 'follow': return `Follow ${problemPcName(x, opts)}`;
+      case 'copy': return x.kind === 'worktree' ? 'Make it again' : TEXTS.copy;
       case 'remove': return 'Remove here';
       default: return '';
     }
@@ -470,6 +492,23 @@ export function problemText(p, { pcName = '' } = {}) {
   if (str(x.action) && label(x.action)) acts.push(x.action);
   if (x.kind === 'paused' && x.action === 'follow' && x.project && str(x.project.ws)) acts.push('open');
   return { text, actions: acts.map((a) => ({ action: a, label: label(a) })) };
+}
+
+/**
+ * The question before [Remove here] (C14): "Remove the copy of worktree app-fix here?" · "Its files that
+ * are not on WINDOWS-PC are deleted. The branch stays." [Remove here] [Cancel]. <PC>: the peers entry
+ * of the row's machineId, else "the other computer". → wb.dialog options.
+ */
+export function removeHereDialog(p, { peers = [] } = {}) {
+  const x = p && typeof p === 'object' ? p : {};
+  const name = x.project && typeof x.project === 'object' ? nameOr(x.project.name, '') : '';
+  return {
+    message: name ? `Remove the copy of worktree ${name} here?` : 'Remove the copy of this worktree here?',
+    detail: `Its files that are not on ${problemPcName(x, { peers })} are deleted. The branch stays.`,
+    buttons: ['Remove here', TEXTS.cancel],
+    type: 'warning',
+    cancelId: 1,
+  };
 }
 
 /** The problems list: rows in the engine's order, the "not copied yet" ones last, [Copy all] when ≥ 2 of them. */
@@ -529,11 +568,11 @@ export function offSinceText(pcName, since, now = Date.now()) {
 }
 
 /**
- * The status bar of a window whose PC is off. pc: {name, lastSeen, lastChange?, lastUp?, catchingUp?};
+ * The status bar of a window whose PC is off. pc: {name, lastSeen, lastChange?, catchingUp?, allIn?};
  * link: this computer's copy of the folder (sync.links entry) or null (then no copy here).
  *   "WINDOWS-PC was last seen at 14:05. Last change received at 14:02." · "… All changes received."
- *   (the last record is newer than the PC's announced lastUp) · "… (catching up…)" ·
- *   "WINDOWS-PC is off. Its work was not copied to this Mac." (no copy)
+ *   (allIn: this computer's catch-up is complete, sync.handoff.get catchUp done ≥ total > 0) ·
+ *   "… (catching up…)" · "WINDOWS-PC is off. Its work was not copied to this Mac." (no copy)
  */
 export function offlineStatusText(pc, link, { now = Date.now(), here = 'This Mac' } = {}) {
   const p = pc && typeof pc === 'object' ? pc : {};
@@ -544,8 +583,16 @@ export function offlineStatusText(pc, link, { now = Date.now(), here = 'This Mac
   const parts = [seen ? `${name} was last seen ${atText(p.lastSeen, now)}.` : `${name} is off.`];
   if (change) parts.push(`Last change received ${atText(change, now)}.`);
   if (p.catchingUp === true) parts.push('(catching up…)');
-  else if (change && num(p.lastUp) && change >= num(p.lastUp)) parts.push('All changes received.');
+  else if (p.allIn === true) parts.push('All changes received.');
   return parts.join(' ');
+}
+
+/** sync.handoff.get catchUp → {catchingUp, allIn} for offlineStatusText (both false when not known). */
+export function catchUpState(get) {
+  const cu = get && typeof get === 'object' && get.catchUp && typeof get.catchUp === 'object' ? get.catchUp : null;
+  const total = cu ? num(cu.total) : 0;
+  const done = cu ? num(cu.done) : 0;
+  return { catchingUp: total > 0 && done < total, allIn: total > 0 && done >= total };
 }
 
 /** A folder of a PC that is off: "WINDOWS-PC is off, so this folder cannot open." / no copy here. */

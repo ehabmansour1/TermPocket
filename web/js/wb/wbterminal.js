@@ -69,7 +69,7 @@ import {
   hasHandoff, splitShelf, shelfPaths, claudeSid, mergeBySid, mapOk, otherWorktrees, worktreeTabSuffix,
   readContinued, addContinued, CONTINUED_KEY, SELECT_KEY,
   shelfTabTitle, shelfTabBanner, shelfSectionText, shelfOthersText, shelfRowDesc, carryPreview,
-  continueText, noteTexts, isDivergedNote, leaseText, takeBackText, askText, newVersionText,
+  continueText, noteTexts, notesOf, leaseText, takeBackText, askText, newVersionText,
   CONTINUE_TIMEOUT_MS, LEASE_POLL_MS, ASK_WAIT_MS, TERMINALS_OFF_TEXT,
   CONTINUE_HERE_TEXT, CONTINUE_ALL_TEXT, START_COPY_TEXT, CONTINUE_ANYWAY_TEXT, TAKE_BACK_TEXT, KEEP_BOTH_TEXT,
   HAND_OVER_TEXT, KEEP_HERE_TEXT, CANCEL_TEXT, KEEP_MINE_TEXT, SHOW_EARLIER_TEXT,
@@ -180,11 +180,14 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   let continuingAll = false;
   let progressTid = null;  // the shelf tab whose Continue shows sync.handoff.progress
   let progressTerm = null; // the terminal whose Take back shows it
-  const asked = new Map(); // shelf tid of a computer that is on → when "Ask … to hand it over" was sent
-  let leases = new Map();  // this computer's Claude terminals: pty id → sync.handoff.leases entry
+  // shelf tid of a computer that is on → {at, sid, name, stopped}: "Ask … to hand it over" was sent
+  const asked = new Map();
+  let leases = new Map();  // this computer's Claude terminals: pty id → sync.handoff.leases entry (+ ask)
+  let handRequests = [];   // sync.handoff.get claudeStatus.requests: the other computers asking for ours
   const leaseUi = new Map(); // pty id → the banner of its Take back on the way, or its answer
-  const keptBoth = new Set();
-  const waitingBack = new Map(); // pty id → {at, name}: Take back waits for the holder to hand it over
+  const keptBoth = new Set(); // Keep both pressed: the instant echo until the lease says kept
+  const waitingBack = new Map(); // pty id → {at, name, sid}: Take back waits for the holder to hand it over
+  let featWatch = null;    // features.changed of this computer's engine while `handoff` is not listed
   const tbBusy = new Set();
   let leaseTimer = 0;
   let termState = null;    // wb.state 'terminals' {order, active} last read or written
@@ -547,6 +550,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
         handoffKnown = true;
         if (on) startHandoff();
       }
+      if (!handoff) watchFeatures();
     }
     if (handoff) { await loadHandoffShelf(my); return; }
     let pc = null;
@@ -599,16 +603,41 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     if (!ao || vsc || app.desktop !== true || typeof app.thisComputer.features !== 'function') return false;
     try { return hasHandoff(await app.thisComputer.features()); } catch { return null; }
   }
+  /**
+   * The feature `handoff` appears when the services connect, after this panel asked: while it is not
+   * listed, features.changed of this computer's engine asks again (desktop app only; once on, the watch
+   * goes and startHandoff's events take over).
+   */
+  function watchFeatures() {
+    if (featWatch || handoff || disposed || !ao || vsc || app.desktop !== true || typeof app.thisComputer.on !== 'function') return;
+    let off = null;
+    try {
+      off = app.thisComputer.on('features.changed', () => {
+        if (handoff || disposed) return;
+        handoffKnown = false;
+        loadShelfSoon();
+      });
+    } catch { off = null; }
+    featWatch = typeof off === 'function' ? off : null;
+  }
+  function unwatchFeatures() {
+    if (!featWatch) return;
+    try { featWatch(); } catch { /* ignore */ }
+    featWatch = null;
+  }
   /** Handoff on: the events of this computer's engine, the leases and the shelf's status. */
   function startHandoff() {
     if (handoff) return;
     handoff = true;
+    unwatchFeatures();
     if (shelfWatch) { try { shelfWatch.off(); } catch { /* ignore */ } shelfWatch = null; }
     const on = (ev, fn) => {
       try { const off = app.thisComputer.on(ev, fn); if (typeof off === 'function') offs.push(off); } catch { /* ignore */ }
     };
     on('sync.shelf.changed', () => { loadShelfSoon(); });
-    on('sync.handoff.changed', () => { scopeCache = null; loadShelfSoon(); loadLeasesSoon(); retryWaiting(); });
+    // Every payload means "reload"; {sid, handOver: "stopped"} also lets a waiting Take back (or an asked
+    // row) go on, and the other answers are read from claudeStatus.asks (onHandOver).
+    on('sync.handoff.changed', (p) => { scopeCache = null; loadShelfSoon(); loadLeasesSoon(); onHandOver(p); });
     on('sync.handoff.progress', (p) => onProgress(p));
     loadLeases();
     loadStatus();
@@ -823,11 +852,13 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       for (const [id, hold] of mergeBySid([...g.mine, ...g.rest], holders)) shelfHeld.set(`shelf:${g.key}:${id}`, hold);
     }
     applyShelf();
-    // A computer that is on handed a conversation over ("Ask … to hand it over"): continue it now.
-    for (const [tid, at] of [...asked]) {
+    // A computer that is on handed a conversation over ("Ask … to hand it over"; sync.handoff.changed
+    // {sid, handOver: "stopped"}, or the row's conv.live false): continue it now.
+    for (const [tid, a] of [...asked]) {
       const t = findTerm(tid);
-      if (Date.now() - at > ASK_WAIT_MS) { asked.delete(tid); if (t) setShelfBanner(t, null); continue; }
-      if (t && t.conv && t.conv.live === false) { asked.delete(tid); continueShelf(t, { force: true }); }
+      if (Date.now() - a.at > ASK_WAIT_MS) { asked.delete(tid); if (t) setShelfBanner(t, null); continue; }
+      if (t && (a.stopped || (t.conv && t.conv.live === false))) { asked.delete(tid); continueShelf(t, { force: true }); }
+      else if (!t && a.stopped) asked.delete(tid);
     }
   }
 
@@ -1055,13 +1086,14 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     busy.set(t.tid, p);
     return p;
   }
-  async function runContinue(t, { anyway = false, fork = false, all = false } = {}) {
+  async function runContinue(t, { anyway = false, fork = false, keepLocal = false, all = false } = {}) {
     const p = { machineId: t.pc.engineId, id: t.id };
     const size = paneSize();
     if (size) { p.cols = size.cols; p.rows = size.rows; }
     if (app.local && folderMode() && sectionOf(t).some((x) => x.tid === t.tid)) p.ws = wb.windowId;
     if (anyway) p.anyway = true;
     if (fork) p.fork = true;
+    if (keepLocal) p.keepLocal = true;
     progressTid = t.tid;
     const v = views.get(t.tid);
     if (v) setShelfBanner(t, { ...shelfBannerOf(t, { ...v, banner: null }), actions: [] });
@@ -1090,7 +1122,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
           { label: CONTINUE_ANYWAY_TEXT, run: () => continueShelf(t, { anyway: true }) }] };
         break;
       case 'E_TX_LOCAL': {
-        const hold = localHolder(d.term);
+        // data {term: this computer's terminal of that conversation, title}
+        const hold = localHolder({ id: d.term, title: d.title });
         b = { note: continueText('sameHere', { title: hold.title }), tone: 'info', actions: hold.id ? [
           { label: TAKE_BACK_TEXT, primary: true, run: () => continueInLocal(hold, t) }] : [] };
         break;
@@ -1098,7 +1131,12 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       case 'E_TX_BUSY': b = { note: continueText('busy'), tone: 'warn', actions: [] }; break;
       case 'E_LEASE': b = { note: continueText('lease', { name: d.name || 'another computer', at: d.at }), tone: 'info', actions: [] }; break;
       case 'E_UNTRUSTED': b = { note: continueText('untrusted', { name: t.pc.name }), tone: 'warn', actions: [] }; break;
-      case 'E_TX_DIVERGED': b = { note: continueText('diverged'), tone: 'warn', actions: [] }; break;
+      // Both computers changed the conversation (data {saved, name, machineId}); nothing was started.
+      case 'E_TX_DIVERGED':
+        b = { note: continueText('diverged'), tone: 'warn', actions: [
+          { label: newVersionText(name), primary: true, run: () => continueShelf(t, { fork: true }) },
+          { label: KEEP_MINE_TEXT, run: () => continueShelf(t, { keepLocal: true }) }] };
+        break;
       default:
         b = { note: `Could not continue ${t.name}: ${errText(err)}`, tone: 'err', actions: [
           { label: CONTINUE_HERE_TEXT, primary: true, run: () => continueShelf(t) }] };
@@ -1115,28 +1153,27 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   }
   /**
    * After a Continue: remember it (the row goes), then show the new terminal — here, or (a window of
-   * another computer) in the copy on this computer the window switches to; the notes say what to know.
-   * → {id, ws, notes, diverged}.
+   * another computer) in the copy on this computer the window switches to; the notes (the answer's
+   * notes [{code, text}], told as the services wrote them) say what to know. → {id, ws, notes}.
    */
   async function afterContinue(t, ans, { all = false } = {}) {
     const a = ans && typeof ans === 'object' ? ans : {};
     const id = typeof a.id === 'string' && a.id ? a.id : null;
     const ws = typeof a.ws === 'string' && WS_ID_RE.test(a.ws) ? a.ws : null;
     if (id) rememberContinued({ from: t.pc.engineId, id: t.id, term: id, at: t.at });
-    const notes = noteTexts(a.note, { here: pcLabel(), name: t.pc.name, cfg: t.claude && typeof t.claude.cfgName === 'string' ? t.claude.cfgName : '' });
-    const diverged = id && isDivergedNote(a.note) ? { id, name: t.pc.name } : null;
-    const done = { id, ws, notes, diverged };
+    const notes = noteTexts(notesOf(a), { here: pcLabel(), name: t.pc.name, cfg: t.claude && typeof t.claude.cfgName === 'string' ? t.claude.cfgName : '' });
+    const done = { id, ws, notes };
     for (const g of shelfGroups) { g.mine = g.mine.filter((x) => x.tid !== t.tid); g.rest = g.rest.filter((x) => x.tid !== t.tid); }
     if (all) return done;
     if (!app.local && ws && await switchToCopy(done)) return done;
-    showContinueNotes(notes, diverged);
+    showContinueNotes(notes);
     await showContinued([done]);
     return done;
   }
   /** A window of another computer: switch to the copy on this computer that holds the continued terminal(s). */
   async function switchToCopy(done) {
     if (typeof app.switchTo !== 'function' || !done.ws) return false;
-    ssSet(SELECT_KEY, { id: done.id, notes: done.notes, diverged: done.diverged, at: Date.now() });
+    ssSet(SELECT_KEY, { id: done.id, notes: done.notes, at: Date.now() });
     let ok = false;
     try { ok = (await app.switchTo('local', done.ws, {})) !== false; } catch { ok = false; }
     if (!ok) ssDel(SELECT_KEY);
@@ -1154,18 +1191,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     else render();
     loadShelfSoon();
   }
-  function showContinueNotes(notes, diverged) {
-    const div = continueText('diverged');
-    for (const n of notes) if (!(diverged && n === div)) notify(n, 'info', { timeout: 20000 });
-    if (diverged) {
-      notify(div, 'warning', {
-        timeout: 120000,
-        actions: [
-          { label: newVersionText(diverged.name), run: () => takeBack(diverged.id, { fromSaved: true }, { name: diverged.name }) },
-          { label: KEEP_MINE_TEXT, run: () => takeBack(diverged.id, { keepLocal: true }, { name: diverged.name }) },
-        ],
-      });
-    }
+  /** The notes of a Continue (a diverged conversation is an error now: E_TX_DIVERGED, continueFailed). */
+  function showContinueNotes(notes) {
+    for (const n of notes) notify(n, 'info', { timeout: 20000 });
   }
   /** Continue all: this folder's section of that computer, in order, once each; failures are told after. */
   async function continueAll(from) {
@@ -1185,10 +1213,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     } finally { continuingAll = false; }
     if (disposed) return;
     const notes = [...new Set(done.flatMap((d) => d.notes))];
-    const diverged = done.find((d) => d.diverged);
     const first = done.find((d) => d.id && d.ws);
-    if (!app.local && first && await switchToCopy({ ...first, notes, diverged: diverged ? diverged.diverged : null })) return;
-    showContinueNotes(notes, diverged ? diverged.diverged : null);
+    if (!app.local && first && await switchToCopy({ ...first, notes })) return;
+    showContinueNotes(notes);
     for (const f of failed) {
       const n = f.b && (Array.isArray(f.b.note) ? f.b.note[0] : f.b.note);
       notify(`${f.t.name}: ${n || 'not continued'}`, 'warning', { timeout: 20000 });
@@ -1207,23 +1234,29 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     if (!sid || asked.has(t.tid)) return;
     try {
       await app.thisComputer.call('sync.handoff.ask', { machineId: t.pc.engineId, sid }, { timeout: CALL_TIMEOUT_MS });
-      asked.set(t.tid, Date.now());
+      asked.set(t.tid, { at: Date.now(), sid, name: t.pc.name, stopped: false });
       setShelfBanner(t, { note: takeBackText('waiting', { name: t.pc.name }), tone: 'info', actions: [
         { label: CANCEL_TEXT, run: () => { asked.delete(t.tid); setShelfBanner(t, null); } }] });
       renderTabs();
     } catch (err) { reportError(err, askText(t.pc.name)); }
   }
-  /** sync.handoff.progress: the Continue (or Take back) on its way shows it. */
+  /**
+   * sync.handoff.progress: the Continue (or Take back) on its way shows it. Catch-up {id, phase,
+   * done, total, waited}: `id` is the shelf terminal of the Continue, or this computer's terminal of the
+   * Take back; the conversation {sid, phase, done, total}: matched by its sid.
+   */
   function onProgress(p) {
     if (!p || typeof p !== 'object') return;
     const text = p.phase === 'catchup' ? continueText('catchup', p) : p.phase === 'conversation' ? continueText('conversation', p) : '';
     if (!text) return;
+    const pid = typeof p.id === 'string' && p.id ? p.id : '';
     const sid = typeof p.sid === 'string' ? p.sid.toLowerCase() : '';
     const t = progressTid ? findTerm(progressTid) : null;
-    if (t && (!sid || claudeSid(t) === sid)) setShelfBanner(t, { note: text, tone: 'info', actions: [] });
+    if (t && (pid ? t.id === pid : (!sid || claudeSid(t) === sid))) setShelfBanner(t, { note: text, tone: 'info', actions: [] });
     if (progressTerm) {
       const l = leases.get(progressTerm);
-      if (!sid || !l || typeof l.sid !== 'string' || l.sid.toLowerCase() === sid) setLeaseUi(progressTerm, { note: text, tone: 'info', actions: [] });
+      const hit = pid ? pid === progressTerm : (!sid || !l || typeof l.sid !== 'string' || l.sid.toLowerCase() === sid);
+      if (hit) setLeaseUi(progressTerm, { note: text, tone: 'info', actions: [] });
     }
   }
   /** sync.shelf.status of this computer ("Terminals off" in the empty panel). */
@@ -1242,26 +1275,49 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     if (typeof rec !== 'object' || !(Date.now() - Number(rec.at) < SELECT_MAX_AGE_MS)) return;
     if (typeof rec.id === 'string' && rec.id) pendingSelect = rec.id;
     const notes = Array.isArray(rec.notes) ? rec.notes.filter((n) => typeof n === 'string' && n).slice(0, 8).map((n) => n.slice(0, 300)) : [];
-    const d = rec.diverged && typeof rec.diverged === 'object' && typeof rec.diverged.id === 'string' ? { id: rec.diverged.id, name: String(rec.diverged.name || '').slice(0, 64) } : null;
-    setTimeout(() => { if (!disposed) showContinueNotes(notes, d); }, 0);
+    setTimeout(() => { if (!disposed) showContinueNotes(notes); }, 0);
   }
 
   /* ------------------------------------------------------------ handoff: leases and Take back */
 
   /** The lease banners are shown in windows of this computer (its own Claude terminals). */
   const leasesOn = () => handoff && app.local === true;
+  /** sync.handoff.get claudeStatus (the conversations' status; `claude` is the boolean setting), or {}. */
+  const claudeStatusOf = (get) => (get && typeof get === 'object' && get.claudeStatus && typeof get.claudeStatus === 'object' ? get.claudeStatus : {});
+  const sidOf = (v) => (typeof v === 'string' ? v.toLowerCase() : '');
+  /**
+   * The leases of this computer's Claude terminals (sync.handoff.leases terms), and on the holder the
+   * hand-over requests (sync.handoff.get claudeStatus.requests [{sid, machineId, name, at}]): a request
+   * becomes `ask` {machineId, name, at} of the lease of that sid that is ours ("WINDOWS-PC asks to
+   * continue this conversation." [Hand over] [Keep here]).
+   */
+  function setLeases(terms) {
+    leases = new Map((Array.isArray(terms) ? terms : [])
+      .filter((l) => l && typeof l === 'object' && typeof l.id === 'string' && l.id)
+      .map((l) => {
+        const req = l.state === 'mine' ? handRequests.find((q) => sidOf(q.sid) === sidOf(l.sid) && sidOf(l.sid)) : null;
+        return [l.id, req ? { ...l, ask: { machineId: req.machineId, name: req.name, at: req.at } } : l];
+      }));
+    for (const id of [...keptBoth]) { const l = leases.get(id); if (!l || l.state === 'mine' || l.kept === true) keptBoth.delete(id); }
+  }
   async function loadLeases() {
     clearTimeout(leaseTimer);
     leaseTimer = 0;
     if (!leasesOn() || disposed) return;
-    let r = null;
-    try { r = await app.thisComputer.call('sync.handoff.leases', {}, { timeout: CALL_TIMEOUT_MS }); } catch (err) {
-      console.warn('[wb] sync.handoff.leases failed', err && err.message);
-    }
+    const [r, get] = await Promise.all([
+      app.thisComputer.call('sync.handoff.leases', {}, { timeout: CALL_TIMEOUT_MS }).catch((err) => {
+        console.warn('[wb] sync.handoff.leases failed', err && err.message);
+        return null;
+      }),
+      app.thisComputer.call('sync.handoff.get', {}, { timeout: CALL_TIMEOUT_MS }).catch(() => null),
+    ]);
     if (disposed) return;
+    if (get) {
+      const reqs = claudeStatusOf(get).requests;
+      handRequests = (Array.isArray(reqs) ? reqs : []).filter((q) => q && typeof q === 'object' && typeof q.sid === 'string' && q.sid);
+    }
     if (r && Array.isArray(r.terms)) {
-      leases = new Map(r.terms.filter((l) => l && typeof l === 'object' && typeof l.id === 'string' && l.id).map((l) => [l.id, l]));
-      for (const id of [...keptBoth]) { const l = leases.get(id); if (!l || l.state === 'mine') keptBoth.delete(id); }
+      setLeases(r.terms);
       renderLeases();
     }
     if (visible && !leaseTimer) leaseTimer = laterUnref(() => { leaseTimer = 0; loadLeases(); }, LEASE_POLL_MS);
@@ -1333,7 +1389,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       const r = await app.thisComputer.call('sync.handoff.takeBack', { id, ...opts }, { timeout: CONTINUE_TIMEOUT_MS });
       waitingBack.delete(id);
       setLeaseUi(id, null);
-      for (const n of noteTexts(r && r.note, { here: pcLabel(), name: who })) notify(n, 'info', { timeout: 20000 });
+      for (const n of noteTexts(notesOf(r), { here: pcLabel(), name: who })) notify(n, 'info', { timeout: 20000 });
       loadLeasesSoon();
     } catch (err) {
       if (!disposed) takeBackFailed(id, err, who, opts);
@@ -1348,12 +1404,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     const cancel = { label: CANCEL_TEXT, run: () => { waitingBack.delete(id); setLeaseUi(id, null); } };
     const copy = { label: START_COPY_TEXT, run: () => { waitingBack.delete(id); takeBack(id, { fork: true }, { name }); } };
     switch (err && err.code) {
-      case 'E_HOLDER_LIVE':
+      case 'E_HOLDER_LIVE': // data {name, machineId}; the answer to a hand-over request is in claudeStatus.asks
         if (waitingBack.has(id)) {
-          if (d.answer === 'keep' || d.kept === true) {
-            waitingBack.delete(id);
-            setLeaseUi(id, { note: takeBackText('kept', { name }), tone: 'info', actions: [copy] });
-          } else setLeaseUi(id, { note: takeBackText('waiting', { name }), tone: 'info', actions: [cancel] });
+          setLeaseUi(id, { note: takeBackText('waiting', { name }), tone: 'info', actions: [cancel] });
           return;
         }
         setLeaseUi(id, { note: takeBackText('holderLive', { name }), tone: 'warn', actions: [
@@ -1384,7 +1437,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     if (typeof l.sid !== 'string' || !l.sid || typeof mid !== 'string' || !mid) { setLeaseUi(id, null); return; }
     try {
       await app.thisComputer.call('sync.handoff.ask', { machineId: mid, sid: l.sid }, { timeout: CALL_TIMEOUT_MS });
-      waitingBack.set(id, { at: Date.now(), name });
+      waitingBack.set(id, { at: Date.now(), name, sid: sidOf(l.sid) });
       setLeaseUi(id, { note: takeBackText('waiting', { name }), tone: 'info', actions: [
         { label: CANCEL_TEXT, run: () => { waitingBack.delete(id); setLeaseUi(id, null); } }] });
     } catch (err) {
@@ -1392,20 +1445,81 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       reportError(err, askText(name));
     }
   }
-  /** sync.handoff.changed while a Take back waits for the hand-over: try it again (≤ 10 min). */
-  function retryWaiting() {
-    for (const [id, w] of [...waitingBack]) {
-      if (Date.now() - w.at > ASK_WAIT_MS) { waitingBack.delete(id); setLeaseUi(id, null); continue; }
-      takeBack(id, {}, { name: w.name });
+  /**
+   * sync.handoff.changed on the asker (contract §11): {sid, handOver: "stopped"} — the conversation stopped
+   * on the holder — lets the Take back waiting for that sid go on (an asked shelf row is continued once
+   * the shelf is read again); any other payload: the answers in claudeStatus.asks (checkAsks, 300 ms).
+   */
+  function onHandOver(p) {
+    if (!waitingBack.size && !asked.size) return;
+    const sid = p && typeof p === 'object' ? sidOf(p.sid) : '';
+    if (sid && p.handOver === 'stopped') {
+      for (const [id, w] of [...waitingBack]) {
+        if (w.sid !== sid) continue;
+        waitingBack.delete(id);
+        takeBack(id, {}, { name: w.name });
+      }
+      for (const a of asked.values()) if (a.sid === sid) a.stopped = true;
+      return;
     }
+    checkAsksSoon();
   }
-  /** Keep both: the hold is released, this copy's conversation stays here only (assumed sync.handoff.keepBoth {id}). */
+  /**
+   * The answers to this computer's hand-over requests (sync.handoff.get claudeStatus.asks [{sid, machineId,
+   * at, answer: "give"|"keep"|null}]): "keep" → "MACBOOK keeps this conversation." [Start a copy]; "give"
+   * or none yet → still "Waiting for MACBOOK to hand it over…"; no entry any more (given up, or older
+   * than 10 minutes) → the waiting stops and its banner goes.
+   */
+  async function checkAsks() {
+    if (disposed || (!waitingBack.size && !asked.size)) return;
+    let get = null;
+    try { get = await app.thisComputer.call('sync.handoff.get', {}, { timeout: CALL_TIMEOUT_MS }); } catch { return; }
+    if (disposed) return;
+    const list = claudeStatusOf(get).asks;
+    const asks = new Map((Array.isArray(list) ? list : []).filter((a) => a && typeof a === 'object' && sidOf(a.sid)).map((a) => [sidOf(a.sid), a]));
+    for (const [id, w] of [...waitingBack]) {
+      const a = asks.get(w.sid);
+      if (!a || Date.now() - w.at > ASK_WAIT_MS) { waitingBack.delete(id); setLeaseUi(id, null); continue; }
+      if (a.answer !== 'keep') continue;
+      waitingBack.delete(id);
+      setLeaseUi(id, { note: takeBackText('kept', { name: w.name }), tone: 'info', actions: [
+        { label: START_COPY_TEXT, primary: true, run: () => takeBack(id, { fork: true }, { name: w.name }) }] });
+    }
+    let rows = false;
+    for (const [tid, x] of [...asked]) {
+      if (x.stopped) continue; // continued once the shelf is read again
+      const t = findTerm(tid);
+      const a = asks.get(x.sid);
+      if (a && a.answer !== 'keep' && Date.now() - x.at <= ASK_WAIT_MS) continue;
+      asked.delete(tid);
+      rows = true;
+      if (!t) continue;
+      if (a && a.answer === 'keep') {
+        setShelfBanner(t, { note: takeBackText('kept', { name: x.name }), tone: 'info', actions: [
+          { label: START_COPY_TEXT, primary: true, run: () => continueShelf(t, { fork: true, force: true }) }] });
+      } else setShelfBanner(t, null);
+    }
+    if (rows) renderTabs();
+  }
+  const checkAsksSoon = debounce(() => { checkAsks(); }, 300);
+  /**
+   * Keep both (sync.handoff.leases {keepBoth: id}): the hold is released, this copy's conversation stays
+   * here only. The answer's terms are the leases now; the lease's `kept` shows the banner (keptBoth: the
+   * instant echo until then).
+   */
   async function keepBoth(id) {
+    keptBoth.add(id);
+    renderLeases();
     try {
-      await app.thisComputer.call('sync.handoff.keepBoth', { id }, { timeout: CALL_TIMEOUT_MS });
-      keptBoth.add(id);
+      const r = await app.thisComputer.call('sync.handoff.leases', { keepBoth: id }, { timeout: CALL_TIMEOUT_MS });
+      if (disposed) return;
+      if (r && Array.isArray(r.terms)) setLeases(r.terms);
       renderLeases();
-    } catch (err) { reportError(err, KEEP_BOTH_TEXT); }
+    } catch (err) {
+      keptBoth.delete(id);
+      renderLeases();
+      reportError(err, KEEP_BOTH_TEXT);
+    }
   }
   /** On the holder: Hand over / Keep here (sync.handoff.handOver {sid, give}). */
   async function handOver(l, give) {
@@ -2233,6 +2347,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       loadOthersSoon.cancel && loadOthersSoon.cancel();
       loadShelfSoon.cancel && loadShelfSoon.cancel();
       loadLeasesSoon.cancel && loadLeasesSoon.cancel();
+      checkAsksSoon.cancel && checkAsksSoon.cancel();
+      unwatchFeatures();
       clearTimeout(leaseTimer);
       leaseTimer = 0;
       closeAll();

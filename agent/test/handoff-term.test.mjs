@@ -6,8 +6,10 @@
 // and the rest only with Show Other Terminals on This PC (the user's decision of 2026-12-26), a window
 // without a folder lists all of them, Continue all calls sync.handoff.continue once per terminal in order
 // with {timeout: 150000}, Enter on a shelf tab continues it, E_MAYBE_RUNNING offers Start a copy, rows are
-// merged by sessionId, the lease banner and Take back (with the hand-over request), the worktree tab
-// suffix, and the website mode shows no Continue (the 2.3 read-only rows).
+// merged by sessionId, the lease banner and Take back (with the hand-over request: claudeStatus.asks /
+// requests, sync.handoff.changed {handOver: "stopped"}), Keep both (sync.handoff.leases {keepBoth}),
+// E_TX_DIVERGED on Continue (keepLocal), the services' notes [{code, text}], the feature appearing later
+// (features.changed), the worktree tab suffix, and the website mode shows no Continue (the 2.3 read-only rows).
 // Run in Node: the real panel on a tiny fake DOM, a fake workbench, connection and this computer's
 // engine. The terminal views (termview.js, vsterm.js: xterm) are stubs (module.registerHooks: Node 22.15
 // and later; the panel tests are skipped on an older Node). All data is made up.
@@ -17,7 +19,7 @@ import * as nodeModule from 'node:module';
 
 import {
   shelfTabTitle, shelfTabBanner, continueText, leaseText, takeBackText, worktreeRowText, worktreeTabSuffix,
-  backOfferText, runningRowText, carriedText, carryPreview, splitShelf, mergeBySid, noteTexts, isDivergedNote,
+  backOfferText, runningRowText, carriedText, carryPreview, splitShelf, mergeBySid, noteTexts, notesOf, isDivergedNote,
   readContinued, addContinued, continuedLive, shelfRowDesc, shelfSectionText, shelfOthersText, launchLine,
   otherWorktrees, worktreeOf, hasHandoff, claudeSid, shelfPaths, CONTINUE_TIMEOUT_MS, TERMINALS_OFF_TEXT, whenText, shelfBannerText,
   askText, newVersionText, openInNewWindowText, worktreeMadeText, worktreeWaitText, WORKTREES_TITLE,
@@ -79,7 +81,9 @@ test('handoff texts: tab title, tab banner (shell, Claude, on, untrusted), rows 
 
 test('handoff texts: Continue (progress, notes, errors), Take back, leases', () => {
   assert.equal(continueText('catchup', { done: 2, total: 5 }), 'Catching up from your server (2 of 5 projects)…');
-  assert.equal(continueText('catchup', { done: 0, total: 1 }), 'Catching up from your server (0 of 1 project)…');
+  // the catch-up of one folder (the services: {id, phase: "catchup", done: 0, total: 1, waited}): no count
+  assert.equal(continueText('catchup', { done: 0, total: 1 }), 'Catching up from your server…');
+  assert.equal(continueText('catchup', { done: 1, total: 2 }), 'Catching up from your server (1 of 2 projects)…');
   assert.equal(continueText('catchup', {}), 'Catching up from your server…');
   assert.equal(continueText('conversation', { done: 3 * 1048576, total: 12 * 1048576 }), 'Getting the conversation (3 of 12 MB)…');
   assert.equal(continueText('conversation', { done: 524288, total: 2 * 1048576 }), 'Getting the conversation (0.5 of 2 MB)…');
@@ -105,6 +109,29 @@ test('handoff texts: Continue (progress, notes, errors), Take back, leases', () 
   assert.deepEqual(noteTexts('This copy may be missing the last changes.'), ['This copy may be missing the last changes.']);
   assert.deepEqual(noteTexts({ code: 'OFF_LIVE' }, { name: 'MACBOOK' }), ['MACBOOK went off while Claude was running there. Its last messages may be missing.']);
   assert.deepEqual(noteTexts(null), []);
+  // the services' notes [{code, text}]: the text as they wrote it; the contract's codes without a text
+  assert.deepEqual(noteTexts([
+    { code: 'NO_COPY', text: 'There is no copy of app on this Mac. The terminal starts in your home folder.' },
+    { code: 'TAIL_SAVED', text: 'The last 7 lines here never reached your server. They are saved as a copy.' },
+    { code: 'MAYBE_STALE' },
+    { code: 'WENT_OFF' },
+    { code: 'TAIL_SAVED', n: 2 },
+  ], { here: 'This Mac', name: 'MACBOOK' }), [
+    'There is no copy of app on this Mac. The terminal starts in your home folder.',
+    'The last 7 lines here never reached your server. They are saved as a copy.',
+    'This copy may be missing the last changes.',
+    'MACBOOK went off while Claude was running there. Its last messages may be missing.',
+    'The last 2 lines here never reached your server. They are saved as a copy.',
+  ]);
+  assert.deepEqual(noteTexts(['MAYBE_STALE', 'MAYBE_STALE']), ['This copy may be missing the last changes.']);
+  assert.deepEqual(noteTexts([{ code: 'SOMETHING_NEW', text: '  A note of a newer engine.  ' }]), ['A note of a newer engine.']);
+  assert.deepEqual(noteTexts([{ code: 'SOMETHING_NEW' }]), [], 'an unknown code without a text: nothing to tell');
+  // notesOf: the answer's notes, else its older `note`
+  const n1 = [{ code: 'NO_CFG', text: 'x' }];
+  assert.equal(notesOf({ notes: n1, note: 'NO_COPY' }), n1);
+  assert.equal(notesOf({ note: 'NO_COPY' }), 'NO_COPY');
+  assert.deepEqual(notesOf({}), []);
+  assert.deepEqual(notesOf(null), []);
   assert.equal(isDivergedNote('DIVERGED'), true);
   assert.equal(isDivergedNote(['STALE', { code: 'DIVERGED' }]), true);
   assert.equal(isDivergedNote('This conversation changed on both computers. Kept as a new one.'), true);
@@ -129,6 +156,11 @@ test('handoff texts: Continue (progress, notes, errors), Take back, leases', () 
     text: 'This conversation continued on MACBOOK at 14:05. Claude here was stopped mid-step.', actions: ['takeBack', 'keepBoth'], tone: 'warn',
   });
   assert.equal(leaseText({ ...lease, state: 'held' }, { now: NOW, kept: true }).text, "This copy's conversation stays on this computer only.");
+  assert.deepEqual(leaseText({ ...lease, state: 'held', kept: true }, { now: NOW }), { text: "This copy's conversation stays on this computer only.", actions: [], tone: 'info' }, 'Keep both: the lease says kept');
+  // the holder: a hand-over request merged from claudeStatus.requests
+  assert.deepEqual(leaseText({ id: 'a', sid: SID, state: 'mine', ask: { machineId: PC, name: 'WINDOWS-PC', at: at(16, 29) } }), {
+    text: 'WINDOWS-PC asks to continue this conversation.', actions: ['handOver', 'keepHere'], tone: 'info',
+  });
   assert.deepEqual(leaseText({ ...lease, state: 'unknown' }, { now: NOW }), {
     text: 'Could not check if this conversation continued on another computer.', actions: ['continueHere'], tone: 'warn',
   });
@@ -525,6 +557,7 @@ async function mountPanel(o = {}) {
     folderLabels: () => rows(folderTree).map(label),
     legacyShelf: () => findAll(container, (e) => e.classList.contains('wbc-term-shelf-box') && !e.getAttribute('data-pc'))[0],
     emit(ev, p) { for (const fn of [...(events.get(ev) || [])]) fn(p); },
+    listeners: (ev) => (events.get(ev) || new Set()).size,
     async menu(open) {
       const n = menus.length;
       open();
@@ -711,11 +744,14 @@ panelTest('handoff panel: rows merged by sessionId, the lease banner, Take back 
   const local = session('a', 'build', PC_WS, { cwd: 'C:\\src\\app', profile: 'claude', claude: { running: false, sessionId: SID } });
   let leaseState = 'elsewhere';
   let takeBacks = 0;
+  let asks = [];     // claudeStatus.asks: this computer's hand-over requests and their answers
+  let requests = []; // claudeStatus.requests: the other computers asking this one
   const P = await mountPanel({
     windowId: PC_WS, folders: ['C:\\src\\app'], thisEngine: PC, offlinePc: null, pcOfFolder: null,
     mine: [local],
     computer: {
-      'sync.handoff.get': { peers: [{ machineId: MAC, name: 'MACBOOK', online: true }], claudeLaunch: {} },
+      'sync.handoff.get': () => ({ peers: [{ machineId: MAC, name: 'MACBOOK', online: true }], claudeLaunch: {}, claude: true, claudeStatus: { state: 'on', asks, requests } }),
+      'sync.handoff.handOver': {},
       'sync.links': { links: [{ ws: PC_WS, root: 'C:\\src\\app', tags: ['t1'], peer: { machineId: MAC, ws: MAC_WS } }] },
       'sync.shelf.list': (p) => (p.machineId === MAC ? { terms: [
         shelfTerm('m1', 'fix login', { ws: MAC_WS, cwd: '/Users/me/app', at: at(16, 25), claude: { sessionId: SID, cwd: '/Users/me/app', running: true } }),
@@ -757,14 +793,36 @@ panelTest('handoff panel: rows merged by sessionId, the lease banner, Take back 
   const ask = P.called('sync.handoff.ask');
   assert.deepEqual(ask.map((c) => c.p), [{ machineId: MAC, sid: SID }]);
   assert.match(lease().textContent, /Waiting for MACBOOK to hand it over…/);
-  // MACBOOK handed it over (sync.handoff.changed): the Take back goes on by itself.
+  // Another change, no answer yet (claudeStatus.asks): still waiting, no new Take back.
+  asks = [{ sid: SID, machineId: MAC, at: NOW, answer: null }];
   P.emit('sync.handoff.changed', {});
+  await sleep(650);
+  await settle();
+  assert.equal(P.called('sync.handoff.takeBack').length, 1, 'not handed over yet');
+  assert.match(lease().textContent, /Waiting for MACBOOK to hand it over…/);
+  // MACBOOK handed it over (sync.handoff.changed {sid, handOver: "stopped"}): the Take back goes on by itself.
+  P.emit('sync.handoff.changed', { sid: SID.toUpperCase(), handOver: 'stopped', holder: MAC });
   await settle();
   tb = P.called('sync.handoff.takeBack');
   assert.equal(tb.length, 2);
+  assert.deepEqual(tb[1].p, { id: 'a' });
+  asks = [];
   await sleep(650);
   await settle();
   assert.equal(lease().textContent, '', 'the conversation is back here: no banner');
+  // Now the holder: MACBOOK asks for it (claudeStatus.requests → the lease's ask): Hand over / Keep here.
+  requests = [{ sid: SID, machineId: MAC, name: 'MACBOOK', at: NOW }];
+  P.emit('sync.handoff.changed', {});
+  await sleep(650);
+  await settle();
+  assert.match(lease().textContent, /^MACBOOK asks to continue this conversation\./);
+  assert.deepEqual(btns(), ['Hand over', 'Keep here']);
+  requests = [];
+  await press('Hand over');
+  assert.deepEqual(P.called('sync.handoff.handOver').map((c) => c.p), [{ sid: SID, give: true }]);
+  await sleep(650);
+  await settle();
+  assert.equal(lease().textContent, '', 'handed over: the request is gone');
   // The running row of the other conversation offers the hand-over request.
   await P.click(P.sections()[0].rows[1]);
   const v = P.shelfView('review · from MACBOOK');
@@ -775,7 +833,102 @@ panelTest('handoff panel: rows merged by sessionId, the lease banner, Take back 
   await settle();
   assert.deepEqual(P.called('sync.handoff.ask').at(-1).p, { machineId: MAC, sid: SID2 });
   assert.equal(bannerOf(v).note, 'Waiting for MACBOOK to hand it over…');
+  // MACBOOK keeps it (claudeStatus.asks answer "keep"): Start a copy.
+  asks = [{ sid: SID2, machineId: MAC, at: NOW, answer: 'keep' }];
+  P.emit('sync.handoff.changed', {});
+  await sleep(650);
+  await settle();
+  assert.equal(bannerOf(v).note, 'MACBOOK keeps this conversation.');
+  assert.deepEqual(bannerOf(v).actions.map((a) => a.label), ['Start a copy']);
   assert.equal(P.called('sync.handoff.continue').length, 0);
+  clean();
+});
+
+panelTest('handoff panel: Keep both (sync.handoff.leases {keepBoth}): the lease says kept', async (t) => {
+  const clean = noConsoleErrors(t);
+  const local = session('a', 'build', PC_WS, { cwd: 'C:\\src\\app', profile: 'claude', claude: { running: false, sessionId: SID } });
+  let kept = false;
+  const P = await mountPanel({
+    windowId: PC_WS, folders: ['C:\\src\\app'], thisEngine: PC, offlinePc: null, pcOfFolder: null,
+    mine: [local],
+    computer: {
+      'sync.handoff.get': { peers: [{ machineId: MAC, name: 'MACBOOK', online: true }], claudeLaunch: {} },
+      'sync.links': { links: [{ ws: PC_WS, root: 'C:\\src\\app', tags: ['t1'], peer: { machineId: MAC, ws: MAC_WS } }] },
+      'pty.list': [local],
+      'sync.handoff.leases': (p) => {
+        if (p && p.keepBoth === 'a') kept = true;
+        return { terms: [{ id: 'a', sid: SID, state: 'held', holder: MAC, name: 'MACBOOK', at: at(14, 5), ...(kept ? { kept: true } : {}) }] };
+      },
+    },
+  });
+  t.after(() => P.view.dispose());
+  const pane = P.views().find((v) => v.id === 'a').host;
+  const lease = () => pane.querySelector('.wbc-term-lease');
+  const btns = () => lease().querySelectorAll('.btn').map((b) => b.textContent);
+  assert.match(lease().textContent, /Claude here was stopped mid-step\./);
+  assert.deepEqual(btns(), ['Take back', 'Keep both']);
+  fire(lease().querySelectorAll('.btn').find((b) => b.textContent === 'Keep both'), 'click');
+  await settle();
+  assert.deepEqual(P.called('sync.handoff.leases').filter((c) => c.p && c.p.keepBoth).map((c) => c.p), [{ keepBoth: 'a' }]);
+  assert.match(lease().textContent, /^This copy's conversation stays on this computer only\./);
+  assert.deepEqual(btns(), []);
+  assert.equal(kept, true);
+  clean();
+});
+
+panelTest('handoff panel: Continue of a conversation changed on both computers (E_TX_DIVERGED); the services\' notes', async (t) => {
+  const clean = noConsoleErrors(t);
+  const P = await mountPanel({
+    mine: [session('a', 'build', WS)],
+    computer: {
+      'sync.shelf.list': { terms: [FOLDER_SHELF[1]] },
+      'sync.handoff.map': FOLDER_MAPS,
+      'sync.handoff.continue': (p) => {
+        if (!p.fork && !p.keepLocal) throw rpcError('E_TX_DIVERGED', { saved: at(16, 1), name: 'WINDOWS-PC', machineId: PC });
+        return { id: 'new-t2', ws: WS, cwd: '/Users/me/app', claude: 'resumed', notes: [{ code: 'TAIL_SAVED', text: 'The last 4 lines here never reached your server. They are saved as a copy.' }], note: 'NO_COPY' };
+      },
+    },
+    wbAnswers: { 'git.worktrees': WORKTREES },
+  });
+  t.after(() => P.view.dispose());
+  await P.click(P.sections()[0].rows[0]);
+  const v = P.shelfView('fix login · from WINDOWS-PC');
+  fire(v.host, 'keydown', { key: 'Enter' });
+  await settle();
+  const b = bannerOf(v);
+  assert.equal(b.note, 'This conversation changed on both computers.');
+  assert.deepEqual(b.actions.map((a) => a.label), ["Continue WINDOWS-PC's version as a new conversation", "Keep this computer's version"]);
+  actionOf(b, "Keep this computer's version").run();
+  await settle(60);
+  const c = P.called('sync.handoff.continue');
+  assert.equal(c.length, 2);
+  assert.equal(c[1].p.keepLocal, true);
+  assert.equal(c[1].p.fork, undefined);
+  assert.ok(P.notes.some((n) => n.message === 'The last 4 lines here never reached your server. They are saved as a copy.'), 'the services\' note is told');
+  assert.ok(!P.notes.some((n) => /no copy of this folder/.test(n.message)), 'notes win over the older note');
+  clean();
+});
+
+panelTest('handoff panel: the feature "handoff" appearing later (features.changed) turns the handoff panel on', async (t) => {
+  const clean = noConsoleErrors(t);
+  const features = ['pty2'];
+  const P = await mountPanel({
+    features,
+    mine: [session('a', 'build', WS)],
+    computer: { 'sync.shelf.list': { terms: FOLDER_SHELF }, 'sync.handoff.map': FOLDER_MAPS },
+    wbAnswers: { 'git.worktrees': WORKTREES },
+  });
+  t.after(() => P.view.dispose());
+  assert.equal(P.sections().length, 0, 'no handoff yet: the 2.3 rows');
+  assert.equal(P.listeners('features.changed'), 1);
+  assert.equal(P.called('sync.handoff.leases').length, 0);
+  features.push('handoff');
+  P.emit('features.changed', { features: [...features] });
+  await sleep(600);
+  await settle();
+  assert.ok(P.sections().length >= 1, 'the handoff sections');
+  assert.ok(P.called('sync.handoff.leases').length >= 1, 'the leases are read');
+  assert.equal(P.listeners('features.changed'), 0, 'the watch goes once handoff is on');
   clean();
 });
 

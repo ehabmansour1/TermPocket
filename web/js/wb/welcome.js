@@ -54,7 +54,7 @@ import {
 } from './webcopy.js';
 import {
   TEXTS as HANDOFF_TEXTS, HANDOFF_FEATURE, ASKED_KEY, createSetup, bannerState, isSnoozed, snooze, takeSetupFlag, safeText,
-  offSinceText, offlineStatusText, offlineFolderText, openCopyLabel, findCopy, inSentence,
+  offSinceText, offlineStatusText, offlineFolderText, openCopyLabel, findCopy, inSentence, catchUpState, removeHereDialog,
 } from './handoff.js';
 import {
   createStrip, bannerNode, handoffCard, problemsCard, awayCard, showMacSetup, runPcSetup, handoffAsk,
@@ -224,7 +224,7 @@ export function installMachineStatus(wb, bridge) {
   const conn = wb.app.conn;
   let rejected = false;
   // 2.4: while this window's PC is off, what this computer knows of it (its engine, app.thisComputer):
-  // {forSince, pc: {lastChange, lastUp, catchingUp}, link (the copy of this folder here) | null}.
+  // {forSince, pc: {lastChange, catchingUp, allIn}, link (the copy of this folder here) | null}.
   let off = null;
   let offLoading = false;
   let offAt = 0;
@@ -254,11 +254,10 @@ export function installMachineStatus(wb, bridge) {
       try {
         const g = await tc.call('sync.handoff.get', {}, { timeout: 15000 });
         const peer = g && Array.isArray(g.peers) ? g.peers.find((p) => p && p.machineId === engineId) : null;
-        const cu = g && g.catchUp && typeof g.catchUp === 'object' ? g.catchUp : null;
+        // "All changes received." once this computer's catch-up is complete (catchUp done ≥ total > 0).
         pc = {
           lastChange: peer && Number(peer.lastChange) > 0 ? Number(peer.lastChange) : null,
-          lastUp: peer && Number(peer.lastUp) > 0 ? Number(peer.lastUp) : null,
-          catchingUp: !!cu && Number(cu.total) > 0 && Number(cu.done) < Number(cu.total),
+          ...catchUpState(g),
         };
       } catch { pc = {}; } // an engine before 2.4: the link's times only
       off = { forSince: ms.since, pc, link };
@@ -540,9 +539,9 @@ export function installWelcome(wb, bridge) {
       onLaunch: (cfg, cmd) => run(hoSet({ claudeLaunch: { ...(g && g.claudeLaunch && typeof g.claudeLaunch === 'object' ? g.claudeLaunch : {}), [cfg]: cmd } }).then(() => asked(cfg))),
       onAsked: (cfg) => asked(cfg),
     }));
-    const peers = g && Array.isArray(g.peers) ? g.peers.filter((p) => p && typeof p === 'object') : [];
+    const peers = hoPeers();
     setChildren(problemsSlot, g ? problemsCard({
-      problems: g.problems, pcName: peers.length === 1 ? String(peers[0].name || '') : '', busy: ho.busy,
+      problems: g.problems, pcName: peers.length === 1 ? String(peers[0].name || '') : '', peers, busy: ho.busy,
       onAction: (p, a) => run(problemAction(p, a)),
       onCopyAll: () => run(hoSet({ copyAll: true })),
     }) : null);
@@ -568,8 +567,10 @@ export function installWelcome(wb, bridge) {
 
   /**
    * Take back (C11.3): sync.handoff.takeBack works on this computer's terminal of that conversation
-   * (pty.list's claude.sessionId = the away card's sid). A conversation without a terminal here is
-   * continued from the TERMINAL panel (its "Terminals on MACBOOK" rows).
+   * (pty.list's claude.sessionId = the away card's sid, compared lowercased). A conversation without a
+   * terminal here is continued from the TERMINAL panel (its "Terminals on MACBOOK" rows). Each one on its
+   * own: a refusal (the services' C14 sentence, "MACBOOK is still running this conversation." …) is told
+   * and the next one goes on.
    */
   async function takeBack(sids) {
     ho.busy = true;
@@ -578,11 +579,17 @@ export function installWelcome(wb, bridge) {
       let list = [];
       try { list = await hoCall('pty.list', {}); } catch { list = []; }
       const terms = Array.isArray(list) ? list.filter((t) => t && t.id != null && t.claude && typeof t.claude === 'object') : [];
+      const sidOf = (t) => (typeof t.claude.sessionId === 'string' ? t.claude.sessionId.toLowerCase() : '');
       let missing = 0;
       for (const sid of sids) {
-        const t = terms.find((x) => x.claude.sessionId === sid);
+        const want = String(sid || '').toLowerCase();
+        const t = want ? terms.find((x) => sidOf(x) === want) : null;
         if (!t) { missing++; continue; }
-        await hoCall('sync.handoff.takeBack', { id: t.id }, { timeout: 150000 });
+        try {
+          await hoCall('sync.handoff.takeBack', { id: t.id }, { timeout: 150000 });
+        } catch (err) {
+          wb.notify(errText(err), { severity: 'warning' });
+        }
       }
       if (missing) wb.notify(HANDOFF_TEXTS.noTerminalHere, { severity: 'info' });
     } finally {
@@ -591,16 +598,38 @@ export function installWelcome(wb, bridge) {
     }
   }
 
+  /** sync.handoff.get peers (this computer's view of the others), objects only. */
+  function hoPeers() {
+    const g = ho.get;
+    return g && Array.isArray(g.peers) ? g.peers.filter((p) => p && typeof p === 'object') : [];
+  }
+
+  /**
+   * A Sync problems button (contract §7): Open, Sign in and Details here; Follow <PC> = sync.auto
+   * {follow:true} on the project's link; Copy, Make it again (copy on a worktree row), Try again (retry)
+   * and Remove here (after the question) = sync.handoff.fix {action, machineId, entry} (rows without
+   * them: nothing). The list follows on sync.handoff.changed / sync.mirror.changed.
+   */
   async function problemAction(p, action) {
     const proj = p && p.project && typeof p.project === 'object' ? p.project : null;
     if (action === 'open') { if (proj && proj.ws && typeof bridge.openWorkspace === 'function') await bridge.openWorkspace(proj.ws); return; }
     if (action === 'signin') { await wb.commands.run('termpocket.github.addToken'); return; }
     if (action === 'details') { await wb.dialog({ message: HANDOFF_TEXTS.problemsTitle, detail: String((p && p.text) || ''), buttons: ['OK'], type: 'info' }); return; }
-    // follow · copy · retry (make it again) · remove (here): the engine does it.
+    let call = null;
+    if (action === 'follow') {
+      if (!proj || typeof proj.ws !== 'string' || !proj.ws) return;
+      call = () => conn.request('sync.auto', { ws: proj.ws, root: (typeof proj.top === 'string' && proj.top) || undefined, follow: true }, { timeout: 150000 });
+    } else if (action === 'copy' || action === 'retry' || action === 'remove') {
+      const machineId = p && typeof p.machineId === 'string' ? p.machineId : '';
+      const entry = p && typeof p.entry === 'string' ? p.entry : '';
+      if (!machineId || !entry) return;
+      if (action === 'remove' && await wb.dialog(removeHereDialog(p, { peers: hoPeers() })) !== 0) return;
+      call = () => hoCall('sync.handoff.fix', { action, machineId, entry }, { timeout: 30000 });
+    } else return;
     ho.busy = true;
     renderHandoff();
     try {
-      await hoCall('sync.handoff.fix', { kind: p.kind, action, project: proj, at: p.at || null }, { timeout: 60000 });
+      await call();
     } finally {
       ho.busy = false;
       loadHandoff();
@@ -1590,6 +1619,13 @@ export function installWelcome(wb, bridge) {
       // Keep working when a computer is off (2.4): this computer's state changed; the Mac asks this
       // PC to show its setup (sync.handoff.prompt, local windows only).
       conn.on('sync.handoff.changed', () => loadHandoff());
+      // The mirror's passes (a [Copy] / [Try again] / [Remove here] result among them) change the Sync
+      // problems too: read them again, at most once a second.
+      let mirrorTimer = 0;
+      conn.on('sync.mirror.changed', () => {
+        clearTimeout(mirrorTimer);
+        mirrorTimer = setTimeout(() => { mirrorTimer = 0; loadHandoff(); }, 1000);
+      });
       // Every window of this computer gets the event: one shows the setup (the focused one first; the
       // others see the stamp the first one wrote).
       conn.on('sync.handoff.prompt', () => {

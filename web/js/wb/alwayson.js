@@ -1004,9 +1004,10 @@ export function continueText(kind, o = {}) {
   const name = nameOr(x.name, 'the other computer');
   switch (kind) {
     case 'catchup': {
+      // "(2 of 5 projects)" only when there is more than one project (a Continue's own catch-up is 1).
       const total = Math.max(0, Math.floor(Number(x.total) || 0));
       const done = Math.min(total, Math.max(0, Math.floor(Number(x.done) || 0)));
-      return total ? `Catching up from your server (${done} of ${total} project${total === 1 ? '' : 's'})…` : 'Catching up from your server…';
+      return total > 1 ? `Catching up from your server (${done} of ${total} projects)…` : 'Catching up from your server…';
     }
     case 'conversation': {
       const total = Number(x.total) || 0;
@@ -1034,10 +1035,13 @@ export function continueText(kind, o = {}) {
   }
 }
 
-// The note codes of sync.handoff.continue / takeBack answers (a code, a text, {code, …}, or a list).
+// The note codes of sync.handoff.continue / takeBack answers (notes: [{code, text}]; a code alone, a
+// text, or a list of them from an older answer). The services' codes: NO_COPY, NO_CFG, MAYBE_STALE,
+// TAIL_SAVED, WENT_OFF, DIVERGED.
 const NOTE_KINDS = {
   NO_COPY: 'noCopy', NOCOPY: 'noCopy', NO_CFG: 'noCfg', NOCFG: 'noCfg', CFG: 'noCfg', STALE: 'stale', CATCHUP: 'stale',
-  TAIL: 'tail', SAVED: 'tail', OFF_LIVE: 'offLive', OFFLIVE: 'offLive', DIVERGED: 'diverged',
+  MAYBE_STALE: 'stale', TAIL: 'tail', SAVED: 'tail', TAIL_SAVED: 'tail', OFF_LIVE: 'offLive', OFFLIVE: 'offLive',
+  WENT_OFF: 'offLive', DIVERGED: 'diverged',
 };
 const noteParts = (note) => (Array.isArray(note) ? note : note == null ? [] : [note]).slice(0, 8);
 const noteKind = (n) => {
@@ -1045,20 +1049,29 @@ const noteKind = (n) => {
   return /^[A-Z][A-Z_]*$/.test(code) && Object.prototype.hasOwnProperty.call(NOTE_KINDS, code) ? NOTE_KINDS[code] : null;
 };
 
+/** An answer's notes: `notes` ([{code, text}]), else the older `note` (a text, a code or a list), else none. */
+export const notesOf = (ans) => {
+  const a = objOf(ans);
+  return Array.isArray(a.notes) ? a.notes : a.note != null ? a.note : [];
+};
+
 /**
- * The note of a continue / takeBack answer → its sentences (each once). A known code becomes the C14
- * text (o: {here, name} fill in this computer's label and the other computer's name; an object note's
- * own cfg / n / name win); any other text is kept as it is (≤ 300 characters).
+ * The notes of a continue / takeBack answer → their sentences (each once). A note with a text is shown
+ * as the services wrote it (the C14 text, with this computer's own word and the real settings folder);
+ * only a code without a text becomes the C14 text here (o: {here, name} fill in this computer's label
+ * and the other computer's name; an object note's own cfg / n / name win). A plain string that is not a
+ * code is kept as it is. At most 300 characters each.
  */
 export function noteTexts(note, o = {}) {
   const out = [];
   for (const n of noteParts(note)) {
     const kind = noteKind(n);
-    let text = '';
-    if (kind) {
+    let text = typeof n === 'string' ? (kind ? '' : n) : str(objOf(n).text);
+    text = text.trim().slice(0, 300);
+    if (!text && kind) {
       const x = objOf(n);
       text = continueText(kind, { ...objOf(o), ...x, cfg: x.cfg || x.cfgName || objOf(o).cfg, n: x.n || x.lines, name: x.name || objOf(o).name });
-    } else text = (typeof n === 'string' ? n : str(objOf(n).text)).trim().slice(0, 300);
+    }
     if (text && !out.includes(text)) out.push(text);
   }
   return out;
@@ -1090,10 +1103,11 @@ export function takeBackText(kind, o = {}) {
 
 /**
  * The banner of a terminal here whose conversation is held elsewhere (a sync.handoff.leases entry
- * {id, sid, state, holder?, name?, at?, live?, ask?}) → null (mine, waiting, or nothing to say) or
+ * {id, sid, state, holder?, name?, at?, live?, kept?}, with `ask` {machineId, name, at} added from
+ * sync.handoff.get claudeStatus.requests) → null (mine, waiting, or nothing to say) or
  * {text, actions: ['takeBack'|'continueHere'|'keepBoth'|'handOver'|'keepHere'], tone}. o.running: Claude
- * still runs here (the sleep case); o.kept: Keep both was chosen. A hand-over request (ask: {from:
- * {name}} or {name}) on the holder comes first.
+ * still runs here (the sleep case); kept: Keep both was chosen (the lease's `kept`, or o.kept as the
+ * instant echo). A hand-over request (ask: {name} or {from: {name}}) on the holder comes first.
  */
 export function leaseText(lease, { now = Date.now(), running = false, kept = false } = {}) {
   const l = objOf(lease);
@@ -1101,7 +1115,7 @@ export function leaseText(lease, { now = Date.now(), running = false, kept = fal
   if ((l.state === 'mine' || !l.state) && (str(ask.name) || str(objOf(ask.from).name) || str(ask.machineId))) {
     return { text: takeBackText('asks', { name: str(ask.name) || objOf(ask.from).name }), actions: ['handOver', 'keepHere'], tone: 'info' };
   }
-  if (kept) return { text: KEPT_BOTH_TEXT, actions: [], tone: 'info' };
+  if (kept || l.kept === true) return { text: KEPT_BOTH_TEXT, actions: [], tone: 'info' };
   const name = nameOr(l.name, 'the other computer');
   const w = sp(atWhen(l.at, now));
   switch (l.state) {

@@ -530,4 +530,11 @@ html.os-mac {
 .wbc-term-shelf-head:hover { background: none; }
 .wbc-term-shelf .wbc-term-ico { opacity: 0.7; }
 .wbc-term-empty .wbc-term-shelf-note { max-width: 520px; }
+/* handoff (2.4): "Other terminals on <PC> (off)" (Show Other Terminals on This PC) sits right under that
+   computer's section, as part of it; its head is a toggle (collapsed by default) */
+.wbc-term-shelf-box:not([hidden]) + .wbc-term-shelf-rest { margin-top: 0; border-top: none; }
+.wbc-term-shelf-rest .wbc-term-others-head { font-weight: 400; color: var(--wbc-fg-dim); }
+/* a banner of several lines (a shelf tab: "Claude conversation from …" · "Not carried: …"; lease banners) */
+.wbc-term-pane .banner-lines { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.wbc-term-pane .banner-lines > div { overflow-wrap: anywhere; }
 .wbc-term-pane .term-readonly .term-wrap { cursor: default; }
