@@ -8,7 +8,8 @@ TermPocket service: you run the relay yourself, on your own server and your own 
 **You do need it for Upload/Get, auto-sync and for working when the PC is off** (copies of your projects,
 the terminals' last output, and the website's server copy): those keep their encrypted data on the relay. Use
 relay **1.5** with TermPocket 2.4: it keeps much more of your
-[terminals and Claude conversations](#keeping-work-when-a-computer-is-off-relay-15) on a small server. Relay 1.4
+[terminals and Claude conversations](#keeping-work-when-a-computer-is-off-relay-15) on a small server, and your
+computers get [their app updates from it](#updates-through-your-server-relay-15-termpocket-24), at once. Relay 1.4
 works with smaller daily budgets (the [server copy](#browsers-and-the-server-copy-relay-14) needs 1.4), and relay
 1.3 still serves everything else.
 
@@ -21,6 +22,7 @@ works with smaller daily budgets (the [server copy](#browsers-and-the-server-cop
 - [5. Connect the PC](#5-connect-the-pc)
 - [Several PCs on one relay](#several-pcs-on-one-relay)
 - [Upload/Get storage](#uploadget-storage-relay-12) · [the vault](#the-vault-relay-13) · [browsers and the server copy](#browsers-and-the-server-copy-relay-14) · [keeping work when a computer is off](#keeping-work-when-a-computer-is-off-relay-15)
+- [Updates through your server](#updates-through-your-server-relay-15-termpocket-24)
 - [Updating](#updating) — [to relay 1.1](#updating-to-relay-11-several-pcs) · [to relay 1.2](#updating-to-relay-12-uploadget) · [to relay 1.3](#updating-to-relay-13-the-vault) · [to relay 1.4](#updating-to-relay-14-browsers) · [to relay 1.5](#updating-to-relay-15-short-lived-records)
 - [Security notes](#security-notes)
 - [Troubleshooting the relay](#troubleshooting-the-relay)
@@ -57,6 +59,9 @@ works with smaller daily budgets (the [server copy](#browsers-and-the-server-cop
   a day after its last use instead of after `SYNC_TTL_DAYS`, so a small server can keep your terminals' history
   and Claude conversations while a computer is off. See
   [Keeping work when a computer is off](#keeping-work-when-a-computer-is-off-relay-15).
+- Relay **1.5** also keeps a copy of the newest **TermPocket desktop app** and tells your computers about it at
+  once; they download the update from your server (GitHub stays the fallback). See
+  [Updates through your server](#updates-through-your-server-relay-15-termpocket-24).
 - **Who on the PC talks to the relay.** In the desktop app the app itself runs the relay client and the
   Upload/Get transport (Rust, in the app's own process: since 0.8, and as part of its front door since 0.9,
   with no Node at all); the old 1.x agent (the scripts install) does it itself. Both open the same sockets with
@@ -82,13 +87,16 @@ works with smaller daily budgets (the [server copy](#browsers-and-the-server-cop
 - For Upload/Get: disk space for the uploads, **512 MB** by default (`SYNC_QUOTA_MB`), plus the 500 MB the
   relay always leaves free. To keep your work while a computer is off (TermPocket 2.4), see the
   [settings for a small host](#settings-for-a-small-host).
+- For [updates through your server](#updates-through-your-server-relay-15-termpocket-24) (relay 1.5): about **60
+  MB** of disk for the copy of the app (120 MB for a while when a new version comes), and HTTPS access from the
+  server to GitHub.
 
 ## 1. Get the relay and the app files
 
 **From a desktop release (simplest).** Desktop releases carry
-`termpocket-relay-<version>.tar.gz`: the relay (`server.js`, `sync.js`, `package.json`, `package-lock.json`)
-and, in `relay/web/`, the matching app files with their vendored libraries. Download it **on the server
-itself**, not at home to upload it again; use the version of the TermPocket app on your PCs.
+`termpocket-relay-<version>.tar.gz`: the relay (`server.js`, `sync.js`, `updates.js`, `package.json`,
+`package-lock.json`) and, in `relay/web/`, the matching app files with their vendored libraries. Download it
+**on the server itself**, not at home to upload it again; use the version of the TermPocket app on your PCs.
 `termpocket-relay-2.4.0.tar.gz` contains relay 1.5.0.
 
 ```sh
@@ -144,8 +152,13 @@ The relay reads its settings from the environment or from a `.env` file next to 
 | `WEB_DEVICE_MB` | no | `32` | Relay 1.4: what one [browser](#browsers-and-the-server-copy-relay-14) may keep in the vault, its records, their older versions and the pieces they list (1–65536). More is refused (`507` with `"web":true`). |
 | `WEB_UPLOAD_MB` | no | `128` | Relay 1.4: new encrypted pieces one browser may store in one day (UTC; 1–65536). More is refused (`429` with `"web":true`) until the next day. The count starts again when the relay restarts. |
 | `SYNC_MAX_BROWSERS` | no | `8` | Relay 1.4: how many browsers may use the server copy (0–256; they count in `SYNC_MAX_DEVICES` too). With `0` no new browser can be set up; browsers set up already keep working until a computer removes them. |
+| `UPDATES` | no | on | Relay 1.5: [updates through your server](#updates-through-your-server-relay-15-termpocket-24), a copy of the newest desktop app in `RELAY_DATA/updates`. `0` turns it off. It is also off, with a log line, when `RELAY_DATA` is not writable or lies inside `WEB_ROOT`. |
+| `UPDATES_FEED` | no | GitHub's feed | The update feed the relay copies: `https://github.com/ehabmansour1/TermPocket/releases/download/desktop-updates/latest.json`. It must be an `https://` address; anything else turns the copy off (`WARN updates: off (UPDATES_FEED must be an https URL)`). |
+| `UPDATES_POLL_MIN` | no | `10` | Minutes between two checks of the feed (1–1440; the first check is 20 s after the start). |
+| `UPDATES_MAX_MB` | no | `150` | Largest update package the relay downloads, in MiB (1–2048). A larger package is not copied, and the log says so. |
 
-A `SYNC_*`, `VAULT_QUOTA_MB` or `WEB_*` value that is out of range is logged as a `WARN` and replaced by its default.
+A `SYNC_*`, `VAULT_QUOTA_MB`, `WEB_*` or `UPDATES_*` value that is out of range is logged as a `WARN` and replaced by
+its default.
 
 Make a key:
 
@@ -176,6 +189,11 @@ PORT=8080
 # SYNC_QUOTA_MB=1800
 # VAULT_QUOTA_MB=1200
 # SYNC_TTL_DAYS=14
+# updates through your server (relay 1.5, on by default; see "Updates through your server"):
+# UPDATES=0
+# UPDATES_FEED=https://github.com/ehabmansour1/TermPocket/releases/download/desktop-updates/latest.json
+# UPDATES_POLL_MIN=10
+# UPDATES_MAX_MB=150
 ```
 
 Create the state folder once (the relay creates it too, if it may):
@@ -194,13 +212,18 @@ npm start            # = node server.js
 ```
 
 It logs `TermPocket relay 1.5.0 on 127.0.0.1:8080, web …/relay/web, data …/relay/data`, then
-`sync: ready (epoch …, 0 device(s), quota 512 MB, uploads kept 30 days, objects ≤ 1048576 bytes, vault 0 ref(s), ≤ 256 MB)`.
+`sync: ready (epoch …, 0 device(s), quota 512 MB, uploads kept 30 days, objects ≤ 1048576 bytes, vault 0 ref(s), ≤ 256 MB)`
+and `updates: on (feed https://github.com/…/latest.json, every 10 min)`.
 Check it locally:
 
 ```sh
 curl http://127.0.0.1:8080/healthz
-# {"ok":true,"relay":"1.5.0","multi":true,"pcOnline":false,"sync":1}
+# {"ok":true,"relay":"1.5.0","multi":true,"pcOnline":false,"sync":1,"updates":null}
 ```
+
+`"updates"` shows the app version the relay keeps for your computers (for example `"2.4.0"`) once its copy is
+complete, a minute or two after the first start; `null` until then (see
+[Updates through your server](#updates-through-your-server-relay-15-termpocket-24)).
 
 Keep it running with one of the options below.
 
@@ -224,7 +247,8 @@ RestartSec=3
 # EnvironmentFile=/opt/TermPocket/relay/.env
 NoNewPrivileges=true
 ProtectSystem=strict
-# the only folder the relay writes (RELAY_DATA: machines.json and the Upload/Get storage sync/). Create it
+# the only folder the relay writes (RELAY_DATA: machines.json, the Upload/Get storage sync/ and the copy of
+# the app's updates updates/). Create it
 # first (owned by the User above); the leading "-" lets the unit start without it (the relay then keeps the
 # list in memory, turns Upload/Get off and logs a WARN)
 ReadWritePaths=-/opt/TermPocket/relay/data
@@ -259,9 +283,9 @@ FROM node:24-alpine
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-fund --no-audit
-COPY server.js sync.js ./
+COPY server.js sync.js updates.js ./
 COPY web ./web
-# RELAY_DATA (machines.json, sync/): owned by the node user, so a new volume mounted here is writable too
+# RELAY_DATA (machines.json, sync/, updates/): owned by the node user, so a new volume mounted here is writable too
 RUN mkdir -p /app/data && chown node:node /app/data && chmod 700 /app/data
 ENV HOST=127.0.0.1
 USER node
@@ -275,9 +299,9 @@ docker run -d --name termpocket-relay --restart unless-stopped \
   --network host --env-file .env -v termpocket-relay-data:/app/data termpocket-relay
 ```
 
-The volume keeps `machines.json` (the default PC) and the Upload/Get storage (`sync/`) across container
-rebuilds; it must be writable by the image's `node` user (a new named volume takes the folder's owner from
-the image, so it is).
+The volume keeps `machines.json` (the default PC), the Upload/Get storage (`sync/`) and the copy of the app's
+updates (`updates/`) across container rebuilds; it must be writable by the image's `node` user (a new named
+volume takes the folder's owner from the image, so it is).
 
 Use `--network host` with the reverse proxy on the same machine. The relay trusts the client address in
 `X-Forwarded-For` only when the proxy connects **from loopback**; behind Docker's bridge network (`-p
@@ -307,6 +331,11 @@ and put their own HTTPS proxy in front of it:
    `SYNC_QUOTA_MB` keeps the account from filling up (see [Settings for a small host](#settings-for-a-small-host)).
 6. Many panels cap request bodies at 1 MB: test it once ([Updating to relay 1.2](#updating-to-relay-12-uploadget),
    step 6) and set `SYNC_MAX_OBJ=524288` if the test fails.
+7. Relay 1.5 downloads the app's updates from GitHub for your computers
+   ([Updates through your server](#updates-through-your-server-relay-15-termpocket-24)): about 60 MB per new
+   version, 120 MB at most for a while. Count it in the account's quota. If the host blocks outgoing HTTPS, the
+   log says `updates: …; trying again in 10 min` every 10 minutes: set `UPDATES=0` (your computers then use GitHub
+   themselves).
 
 ## 4. HTTPS reverse proxy
 
@@ -375,7 +404,7 @@ Check from anywhere:
 
 ```sh
 curl https://pc.example.com/healthz
-# {"ok":true,"relay":"1.5.0","multi":true,"pcOnline":false,"sync":1}
+# {"ok":true,"relay":"1.5.0","multi":true,"pcOnline":false,"sync":1,"updates":"2.4.0"}
 ```
 
 The relay answers `/healthz` with `Access-Control-Allow-Origin: *` (the desktop app reads it to show
@@ -435,7 +464,7 @@ Relay 1.1 serves several PCs with the same `RELAY_KEY`, for example your desktop
   10 minutes).
 - "Old phone links open this PC" in the app (Welcome › This PC) makes the PC it runs on the default.
 - Check a PC: `curl "https://pc.example.com/healthz?m=<machineId>"` →
-  `{"ok":true,"relay":"1.5.0","multi":true,"online":true,"pcOnline":true,"lastSeen":…,"default":true,"sync":1}`.
+  `{"ok":true,"relay":"1.5.0","multi":true,"online":true,"pcOnline":true,"lastSeen":…,"default":true,"sync":1,"updates":"2.4.0"}`.
 
 A relay **1.0** ignores all of this and keeps a single PC: two PCs with the same relay would push each
 other out (each retries only every 30 s after being replaced). Update the relay first.
@@ -614,6 +643,72 @@ That is at most **72** with the server copy off, or **200** with it on. A comput
 record once it has 208 records, so at least 48 are always free; it then says "Too many conversations are kept on
 your server. Close old Claude terminals."
 
+## Updates through your server (relay 1.5, TermPocket 2.4)
+
+Relay 1.5 keeps a copy of the newest TermPocket desktop app, so your computers update from your own server, and at
+once. It is on by default; you only need to keep the relay running.
+
+- **The relay looks for a new version.** 20 seconds after it starts, and then every 10 minutes, it reads the app's
+  update feed on GitHub (`latest.json` of this project's `desktop-updates` release, the same file the app reads).
+  When the feed has a newer version, the relay downloads its update packages (Windows, Mac with Apple silicon, Mac
+  with Intel) into `RELAY_DATA/updates/<version>/`. It offers the new version only when every package is complete,
+  never a half-downloaded one. A download that fails is tried again 10 minutes later.
+- **It tells your computers at once.** Every computer connected to the relay hears about the new version as soon as
+  the copy is complete, and a computer that was off hears about it when it connects again. With **Check for updates
+  automatically** on (Welcome › This PC), the computer then checks for updates within half a minute, instead of
+  waiting up to 6 hours. So a new version usually reaches your computers within 15 minutes of its release.
+- **Your computers download from your server.** A computer that connects to the relay with the relay key (its
+  `relay.json`) asks your relay and GitHub. It takes the newer version, and downloads it from your relay when the
+  relay has it. When your relay is off, older than 1.5, has the copy turned off or has no copy yet, the computer
+  uses GitHub, as before. A computer without `relay.json` (for example one that only uses Upload/Get through a
+  paired PC) checks GitHub only.
+- **The update itself** works as always: the app shows the **TermPocket update** window, and your terminals keep
+  running (see the [user guide](user-guide.md#updating-the-desktop-app)).
+
+**Safety.** Every package is signed with TermPocket's key. The app checks the signature and the signed version before
+it installs anything, so a changed package is refused. The relay only copies the signatures; it never has the
+signing key, so it cannot make an update of its own. A relay can at most leave a new version out, and the app asks
+GitHub too, so the update still comes. The app sends the relay key only to your relay (the address in
+`relay.json`), never to GitHub. The relay needs no GitHub account or token: the feed and the packages are public.
+
+**Disk.** About **60 MB** per version (three packages of about 17–20 MB each). While a new version downloads, the
+old one stays until the new one is complete, so for a while about 120 MB. Older versions are removed. The relay
+also leaves `SYNC_MIN_FREE_MB` (500 MB) free on the disk, as for uploads. On a shared host, count it in the
+account's quota.
+
+**Network.** The server must reach GitHub over HTTPS (`github.com` and the address it sends downloads to,
+`release-assets.githubusercontent.com`). Each new version is downloaded once for all your computers.
+
+**Settings** (in `relay/.env`, see [2. Configure it](#2-configure-it)):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `UPDATES` | on | `0` turns the copy off. |
+| `UPDATES_FEED` | GitHub's feed | The update feed to copy (an `https://` address). |
+| `UPDATES_POLL_MIN` | `10` | Minutes between two checks of the feed (1–1440). |
+| `UPDATES_MAX_MB` | `150` | Largest package the relay downloads, in MiB (1–2048). |
+
+**When it is off** (`UPDATES=0`, or `RELAY_DATA` is not writable or lies inside `WEB_ROOT`): the relay answers
+`/updates/v1/…` with `404` as relay 1.4 does, it sends no update messages, and `/healthz` has no `updates` field.
+Your computers then get their updates from GitHub, exactly as before. You can delete `RELAY_DATA/updates/`.
+
+**Check it.** The relay log shows `updates: on (feed …, every 10 min)` at the start, and
+`updates: 2.4.1 is ready (3 files, 57 MB)` once a version is complete. `curl https://pc.example.com/healthz` shows
+`"updates":"2.4.1"` (`null` until the first copy is complete). On a computer, the app's log (`host.log`) says
+`update: 2.4.1 is ready (from server)` when it downloaded the update from your relay.
+
+**Newer only.** The relay never goes back to an older version. If the feed goes back (a release was taken back), the
+relay keeps its newer copy and logs `updates: the feed has 2.4.0, older than the mirrored 2.4.1: keeping 2.4.1
+(remove …/updates to follow the feed back)`. Installed apps never go back to an older version either. To follow the
+feed back: stop the relay, delete `RELAY_DATA/updates/`, start it again.
+
+**Behind a proxy.** Nothing to set: the relay works behind your host's HTTPS proxy as it is (Caddy and the nginx
+example above pass everything it needs). The download address in the relay's answer uses the host name of the
+request, and the app moves it onto its own `relay.json` address anyway. Packages are sent with
+`Cache-Control: no-transform`, so a proxy does not compress them. What the relay is asked for: `GET
+/updates/v1/<os>/<arch>/<installed version>` and `GET /updates/v1/files/<version>/<file>`, both with the relay key
+([PROTOCOL.md §10.20](../PROTOCOL.md#1020-relay-15-desktop-updates-updatesv1-termpocket-24)).
+
 ## Updating
 
 From a desktop release, on the server, in the folder that holds `relay/` (your `.env` and `data/` are not
@@ -749,21 +844,26 @@ computers:
 
 ### Updating to relay 1.5 (short-lived records)
 
-Relay 1.5 adds [short-lived records](#keeping-work-when-a-computer-is-off-relay-15); Upload/Get, the vault, the
+Relay 1.5 adds [short-lived records](#keeping-work-when-a-computer-is-off-relay-15) and
+[updates through your server](#updates-through-your-server-relay-15-termpocket-24); Upload/Get, the vault, the
 server copy and every older app work as before, so update the relay **before** the app on your computers:
 
 1. Back up `relay/.env`, `relay/server.js`, `relay/sync.js`, `relay/package.json` and
    `relay/package-lock.json` (rolling back = copying them back and restarting).
-2. Upload `relay/server.js`, `relay/sync.js`, `relay/package.json` and `relay/package-lock.json`, and the new
-   `web/` into `WEB_ROOT` (from a desktop release: all in `termpocket-relay-<version>.tar.gz`, see
-   [Updating](#updating)). There is no new file and no new dependency.
+2. Upload `relay/server.js`, `relay/sync.js`, **`relay/updates.js` (a new file: `server.js` does not start
+   without it)**, `relay/package.json` and `relay/package-lock.json`, and the new `web/` into `WEB_ROOT` (from a
+   desktop release: all in `termpocket-relay-<version>.tar.gz`, see [Updating](#updating)). There is no new
+   dependency. Docker: the Dockerfile above copies `updates.js` too (`COPY server.js sync.js updates.js ./`);
+   rebuild the image.
 3. Optional, in `.env`: the [settings for a small host](#settings-for-a-small-host) (`SYNC_QUOTA_MB`,
-   `VAULT_QUOTA_MB`, `SYNC_TTL_DAYS`).
-4. Restart the relay. Check `curl https://pc.example.com/healthz` → `"relay":"1.5.0"`, `"sync":1`.
-5. Then update the app on your computers.
-6. Rollback: restore the backed-up files, delete `data/sync/vault/short.ids` (relay 1.4 does not keep it up to
-   date) and restart. The pieces on the short list then expire after `SYNC_TTL_DAYS` + 1 day like the others, and
-   TermPocket goes back to its smaller daily budgets.
+   `VAULT_QUOTA_MB`, `SYNC_TTL_DAYS`), and `UPDATES=0` if the relay should not keep the app's updates.
+4. Restart the relay; its log shows `updates: on (…)`. Check `curl https://pc.example.com/healthz` →
+   `"relay":"1.5.0"`, `"sync":1`, and a minute or two later `"updates":"<the newest app version>"`.
+5. Then update the app on your computers. From TermPocket 2.4 on, they get their next updates from the relay.
+6. Rollback: restore the backed-up files, delete `relay/updates.js` and `data/updates/` (relay 1.4 does not use
+   them), delete `data/sync/vault/short.ids` (relay 1.4 does not keep it up to date) and restart. The pieces on the
+   short list then expire after `SYNC_TTL_DAYS` + 1 day like the others, TermPocket goes back to its smaller daily
+   budgets, and your computers get their updates from GitHub again.
 
 ## Security notes
 
@@ -807,6 +907,12 @@ server copy and every older app work as before, so update the relay **before** t
 - **Short-lived records (relay 1.5)** change nothing in what the relay can read: it also sees which records are
   marked short-lived (so, most likely, which hold terminals and conversations), how often they change and their
   sizes, never what they say.
+- **Updates through your server (relay 1.5).** `/updates/v1` needs the relay key, like `/agent` (10 bad keys per
+  address in 10 minutes block it for a while), and serves only the files of the complete copy, by their names in
+  its own list. The app installs a package only when TermPocket's signature and the signed version match, so a
+  changed server can hold an update back but cannot install anything of its own. The relay sees when each computer
+  checks for updates, which version it has, and when it downloads one. The relay key never goes to GitHub, and the
+  relay needs no GitHub token.
 - Keep the relay process unprivileged (the systemd unit above), keep Node.js updated, and don't run other
   untrusted sites on the same domain.
 - The tray monitor and the dashboard show whether the relay is connected and notify you when a **new
@@ -844,5 +950,10 @@ More: [security.md](security.md).
 | The website keeps its edits in the browser (`507` or `429` with `"web":true`) | The browser's share is full (`WEB_DEVICE_MB`), the vault is more than 85% full (`VAULT_QUOTA_MB`), or the browser stored `WEB_UPLOAD_MB` today. Turn on a computer: it applies the edits and frees the browser's records. Or raise the setting and restart the relay. |
 | Relay log: `sync: bad credential from …` | A removed computer, or an old credential. After 10 in 10 minutes that address waits (`429`). In the app: Welcome › Upload/Get › "this computer was removed: Set up again". |
 | Connections drop after about a minute | The proxy's idle timeout is too short; set `proxy_read_timeout 3600s` (nginx) or the panel's equivalent. |
+| Relay log: `updates: …; trying again in 10 min` | The relay could not get the update feed or a package: the server cannot reach GitHub over HTTPS (a firewall, or a host that blocks outgoing connections), the disk or quota is too full (`not enough free disk space`), or a package is larger than `UPDATES_MAX_MB`. It keeps the copy it has and tries again. Your computers still get updates from GitHub. If the server can never reach GitHub, set `UPDATES=0`. |
+| `/healthz` says `"updates":null` for a long time | The first copy is not complete yet: see the relay log (the row above). |
+| `/healthz` has no `"updates"` field | The copy is off (`UPDATES=0`, or `RELAY_DATA` is not writable or lies inside `WEB_ROOT`: the log line `updates: off (…)` says why), or the relay is older than 1.5. Your computers get their updates from GitHub. |
+| Relay log: `updates: the feed has …, older than the mirrored …` | A release was taken back. The relay keeps its newer copy; to follow the feed back, stop the relay, delete `RELAY_DATA/updates/` and start it again. |
+| Relay exits with `Cannot find module …/updates.js` | `relay/updates.js` (new in relay 1.5) is missing: copy it next to `server.js` ([Updating to relay 1.5](#updating-to-relay-15-short-lived-records)). |
 | Desktop app: `relay refused the connection` | Same causes as with the agent: the key (`401`), the address waiting after bad keys (`429`), or the proxy (`502`). The app's log (`engine.log`) has the `[relay]` lines. |
 | Desktop app: the relay works from a browser on the PC but the app cannot connect | The app checks certificates against the public web roots only and does not use a proxy from `HTTPS_PROXY`: a network that requires a proxy, or a relay with a self-signed or private-CA certificate, does not work with the app's relay client. Use a public certificate (Let's Encrypt) and a network that reaches the relay directly. |

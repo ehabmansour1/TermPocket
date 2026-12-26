@@ -6,6 +6,7 @@
 | `test-install.ps1` | Smoke test of `scripts\install.ps1` / `scripts\uninstall.ps1` against a built zip, in a temp folder with a temp `TERMPOCKET_HOME`, a free port and dry-run input. It covers a bad checksum, install, `install-autostart.ps1 -DryRun`, the running agent (`/healthz`, `/`, `/vendor/*`, `/pair`), an upgrade over the running install (the terminals host keeps running, and an in-use `node.exe` is replaced), uninstall refusing while a terminal runs, and `uninstall -Force -Purge`. It never registers tasks, never writes the registry or `%APPDATA%\TermPocket`, and never touches VS Code. |
 | `check-ps.ps1` | Parse-checks every `.ps1` (nothing is run) and validates `packaging\**\*.json`. |
 | `release-notes.mjs` | Prints the release notes: install instructions plus the `## <version>` section of `CHANGELOG.md` (else `vscode-extension/CHANGELOG.md`). |
+| `update-notes.mjs` | Prints the `notes` of the desktop update feed (`latest.json`) for one version: the intro and Highlights of its `## <version>` section of `CHANGELOG.md` as plain text, cut to 3000 characters, then the release link. Used by `.github/workflows/desktop-release.yml`; `--self-test` checks it. |
 | `scoop-manifest.mjs` | Fills `packaging/scoop/termpocket.json` with a release's version, URL and SHA-256 (a build artifact; nothing is pushed). |
 
 ## Local test (no network)

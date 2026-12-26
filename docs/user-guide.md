@@ -967,23 +967,46 @@ frame at half the height each — less data than one full-HD monitor, but smalle
 
 ## Updating the desktop app
 
-The TermPocket app for Windows and macOS updates itself, and an update never ends your terminals.
+The TermPocket app for Windows and macOS updates itself, and an update never ends your terminals. You never
+need to uninstall it or run an installer yourself.
 
 - **It checks by itself** 30 seconds after it starts and then every 6 hours. To check now, choose
   **Check for Updates…** in the tray (menu bar) menu, or *TermPocket: Check for Updates...* in the
   command palette (Ctrl+Shift+P / ⇧⌘P). To stop the automatic checks, clear **Check for updates
   automatically** on the Welcome page (This PC).
 - **A new version downloads in the background.** TermPocket only installs packages signed with the
-  project's key. The app needs no Node.js, so a download is small: about 9–12 MB on Windows and 15–20 MB
-  on a Mac.
-- **You choose when to restart.** When the download is done, the tray menu shows **Restart to Update
-  (x.y.z)** and the editor window shows **Restart to Update** in the status bar (and a notice once).
-  TermPocket never restarts while you work. When you click it, open editors back up their unsaved
-  changes, TermPocket quits as with **Quit (terminals keep running)**, installs the update and starts
-  again with the same terminals; the editor window opens again if it was open.
-  - On Windows the installer shows a progress bar and asks nothing.
-  - On macOS the app is replaced in place. macOS may ask again for keychain and folder access, as
-    after every update of this ad-hoc signed app.
+  project's key. The app needs no Node.js, so a download is small: about 17 MB on Windows and 20 MB on a
+  Mac.
+- **The update window.** When the download is done, a small **TermPocket update** window says
+  "TermPocket x.y.z is ready." and "You have …", with **What's new** (the main changes of that version)
+  and two buttons:
+  - **Update now**: open editors back up their unsaved changes, TermPocket quits as with **Quit
+    (terminals keep running)**, installs the update and starts again with the same terminals; the
+    editor window opens again if it was open. The window says "Updating TermPocket… It opens again by
+    itself. Your terminals keep running."
+  - **Later**: nothing happens now. The tray menu shows **Update to x.y.z…** and the editor window's
+    status bar shows **Update to x.y.z**: click one of them (or *TermPocket: Update TermPocket...* in the
+    command palette) to open the window again.
+
+  The window opens by itself once per version, and only when no editor window is open (it does not take
+  the focus). With an editor window open, a notice "TermPocket x.y.z is ready. Your terminals keep running
+  when you update." appears there instead, with **See Update**.
+- **Update by itself from now on.** Tick this box in the update window, and TermPocket installs the next
+  updates without asking: when you have not pressed a key or clicked in any TermPocket window for 2
+  minutes, or at the next start. It never restarts while you type, and never during a move from the 1.x
+  agent. Your terminals keep running; a phone that is connected at that moment reconnects after a few
+  seconds. The box is off at first; untick it to choose the time yourself again.
+- **If an update does not work**, the window shows what went wrong in plain words, with **Try again**.
+  An update that did not install is not tried again by itself; you still have the version you had.
+- **On Windows** the update installs quietly: no installer window, no questions, and nothing is
+  uninstalled first. TermPocket starts again by itself (if an update cannot be installed, the version you
+  had starts again).
+- **On macOS** the app is replaced in place. macOS may ask again for keychain and folder access, as after
+  every update of this ad-hoc signed app.
+- **With your own relay** (relay 1.5), your computers get their updates from your server: the relay keeps
+  a copy of each new version and tells every connected computer at once, so they do not wait up to 6
+  hours, and they download it from your server. GitHub stays the fallback. See
+  [Updates through your server](relay.md#updates-through-your-server-relay-15-termpocket-24).
 - **Installing by hand works too.** On Windows, running a newer `TermPocket_<version>_x64-setup.exe`
   installs over the old version: no "uninstall first" question, settings and terminals stay. (The
   question still comes for the same version and for an older one.) On macOS, drag the new

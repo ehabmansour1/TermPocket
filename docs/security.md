@@ -203,6 +203,19 @@ roots (webpki-roots, the Mozilla list Node also bundles); proxy environment vari
 relay key is sent only to `relay.json`'s own origin. The app removes the relay key, the sync credential and the
 tokens from every log line it writes or passes to the dashboard.
 
+**Updates through your relay (TermPocket 2.4, relay 1.5).** The app's updater asks two places for a new
+version: your relay (with the relay key, `Authorization: Bearer`) and this project's GitHub feed (with **no**
+key). They are two separate requests: the relay key goes only to `relay.json`'s https origin (a `ws://` relay is
+never asked), and the download address the relay answers with is moved onto that same origin before it is used,
+so a relay cannot send the key anywhere else. That request ignores proxy settings. GitHub gets no key and no
+other secret. Every package, from the relay or from GitHub, is checked before it is installed: its minisign
+signature against the project's public key built into the app (`tauri.conf.json`, `plugins > updater >
+pubkey`), and the signed version against the announced one. The relay only copies the packages and their
+signatures; it never has the signing key, so it cannot change a package or make one of its own. A relay (or
+someone who took it over) can only leave a new version out, and because the app asks GitHub as well, the update
+still comes. The relay sees when each computer checks, which version it has and when it downloads one.
+Details: [relay.md](relay.md#updates-through-your-server-relay-15-termpocket-24).
+
 ### The app's front door (desktop app, from M7)
 
 - **In the app's own process.** The server phones and VS Code talk to (`/ws`, `/vscode`, `/pair`, the

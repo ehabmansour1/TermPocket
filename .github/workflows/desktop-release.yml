@@ -1,47 +1,70 @@
 name: Desktop release
 
 # Publishes a release of the TermPocket desktop app from installers that the Desktop workflow already
-# built for the tagged commit, so nothing is uploaded from a developer's machine, and points the in-app
+# built for the release's commit, so nothing is uploaded from a developer's machine, and points the in-app
 # updater at it.
 #
-#   git tag desktop-v0.8.0-preview <commit> && git push origin desktop-v0.8.0-preview   (pre-release)
-#   git tag desktop-v0.8.0 <commit> && git push origin desktop-v0.8.0                   (full release)
+# Three ways to start it:
 #
-# or run it by hand (Actions > Desktop release > Run workflow) for an existing tag, choosing
-# pre-release and "Latest" there.
+# 1. By itself, after a build of main (TermPocket 2.4). When a Desktop run of a push to main succeeds and
+#    no tag desktop-v<app version> exists yet (the version in apps/desktop/src-tauri/tauri.conf.json at
+#    that commit), the `resolve` job creates the tag on that commit and `publish` makes the release from
+#    that run. So: raise the version, push to main, and the release, the update feed and (through the
+#    feed) every self-hosted relay's update mirror follow by themselves. When the tag or the release
+#    exists already, it does nothing (a notice says so). Only a Desktop run that succeeded, of a push (not
+#    a pull request, not a run by hand), of main, of this repository counts: a fork's pull request from a
+#    branch called main cannot start a release. GitHub runs this trigger only from main's copy of this
+#    file. The tag is made with the workflow's token, which starts no tag-push run of this workflow.
+# 2. A tag push, as before:
+#      git tag desktop-v0.8.0-preview <commit> && git push origin desktop-v0.8.0-preview   (pre-release)
+#      git tag desktop-v0.8.0 <commit> && git push origin desktop-v0.8.0                   (full release)
+# 3. By hand (Actions > Desktop release > Run workflow): `tag` publishes an existing tag again, choosing
+#    pre-release and "Latest" there; `from_run` (a Desktop run id) does what a finished build of main does
+#    (way 1), for a run that had no release (for example one before this workflow had way 1). Give one of
+#    them. `dry_run` only shows what would be done: no tag, no release, no feed (it may run from a branch).
 #
-# A tag that ends in -preview (or "prerelease" ticked) publishes a pre-release, which never becomes
-# the repository's "Latest". Any other desktop-v* tag publishes a full release that becomes "Latest"
-# (the input `latest`, on by default; a tag push uses that default). The file names come from the app
-# version in apps/desktop/src-tauri/tauri.conf.json at the tagged commit (the tag's "-preview" is not
-# part of them).
+# A tag that ends in -preview, an app version with a "-" (2.5.0-rc1), or "prerelease" ticked publishes a
+# pre-release, which never becomes the repository's "Latest". Any other release becomes "Latest" (the input
+# `latest`, on by default; ways 1 and 2 use that default). The file names come from the app version in
+# tauri.conf.json at the release's commit (the tag's "-preview" is not part of them).
 #
-# The job waits for the Desktop run of that commit (up to 150 minutes: the build job may take 120 since
-# the release-binary gate), downloads its installer
+# The `publish` job uses the Desktop run of that commit: the one that started way 1, else it waits for it
+# (up to 150 minutes: the build job may take 120 since the release-binary gate). It downloads its installer
 # artifacts (Windows x64 NSIS, macOS arm64 and x64 disk images: any that exist; the Desktop workflow
-# uploads the Windows installer only after its door smoke test and release-binary gate passed) and the relay
-# bundle termpocket-relay-<version>.tar.gz (relay/ with the vendored web app, for self-hosted relays;
-# docs/relay.md has the server download it from the release), and creates the release. When that run
-# had the update signing key, the artifacts also hold the signed updater
-# packages: the installer's .exe.sig, and TermPocket.app.tar.gz (+ .sig) per Mac architecture, which
-# are renamed TermPocket_<version>_<arch>.app.tar.gz here. They are uploaded to the release, and
-# latest.json (version, notes, pub_date, and per platform the package's URL on this release and the
-# contents of its .sig) is uploaded to the rolling pre-release `desktop-updates`, created when
-# missing. Installed apps read
+# uploads the Windows installer only after its door smoke test and release-binary gate passed) and the
+# relay bundle termpocket-relay-<version>.tar.gz (relay/ with the vendored web app, for self-hosted relays;
+# docs/relay.md has the server download it from the release), and creates the release. When that run had
+# the update signing key, the artifacts also hold the signed updater packages: the installer's .exe.sig,
+# and TermPocket.app.tar.gz (+ .sig) per Mac architecture, which are renamed
+# TermPocket_<version>_<arch>.app.tar.gz here. They are uploaded to the release, and latest.json (version,
+# notes, pub_date, and per platform the package's URL on this release and the contents of its .sig) is
+# uploaded to the rolling pre-release `desktop-updates`, created when missing. Its notes are plain text
+# from the version's CHANGELOG.md section (scripts/release/update-notes.mjs): the app's update window shows
+# them under "What's new". Installed apps read
 #   https://github.com/<owner>/<repo>/releases/download/desktop-updates/latest.json
-# (tauri.conf.json plugins > updater > endpoints). /releases/latest/ cannot be used: the repository's
-# Latest release may be another product (the VS Code extension). Every desktop release, preview or
-# not, moves the feed to itself.
+# (tauri.conf.json plugins > updater > endpoints), and self-hosted relays (1.5) mirror it for the desktops
+# that use them (docs/relay.md, "Updates through your server"). /releases/latest/ cannot be used: the
+# repository's Latest release may be another product (the VS Code extension). Every desktop release,
+# preview or not, moves the feed to itself.
+#
+# D28: the release is refused when crates/ptyd or crates/tp-ipc changed since the previous desktop-v* tag
+# but PTYD_VERSION did not grow (installed apps would keep the old terminal host). The Desktop run counts
+# as done even when its own check failed, so `resolve` repeats it, before any tag is made.
 
 on:
   push:
     tags: ['desktop-v*']
+  workflow_run:
+    workflows: [Desktop]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to publish (desktop-vX.Y.Z or desktop-vX.Y.Z-preview)'
-        required: true
+        description: 'Existing tag to publish (desktop-vX.Y.Z or desktop-vX.Y.Z-preview); empty with from_run'
+        required: false
         type: string
+        default: ''
       prerelease:
         description: 'Publish as a pre-release (always for a tag that ends in -preview)'
         required: false
@@ -52,6 +75,16 @@ on:
         required: false
         type: boolean
         default: true
+      from_run:
+        description: 'Instead of tag: a Desktop run id of a push to main; does what a finished main build does (tag and release when the version is new)'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Only show what would be done: no tag, no release, no feed'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -63,63 +96,247 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  # What to publish, and whether: the tag, its commit, the app version, the kind, the Desktop run. In
+  # ways 1 and 3 (from_run) it also creates the tag. `go` is false when there is nothing to do.
+  resolve:
     runs-on: ubuntu-latest
-    timeout-minutes: 165
+    timeout-minutes: 15
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      TAG: ${{ inputs.tag || github.ref_name }}
-      FEED_TAG: desktop-updates
+    outputs:
+      go: ${{ steps.kind.outputs.go == 'true' && 'true' || 'false' }}
+      tag: ${{ steps.kind.outputs.tag }}
+      sha: ${{ steps.kind.outputs.sha }}
+      appver: ${{ steps.kind.outputs.appver }}
+      prerelease: ${{ steps.kind.outputs.prerelease }}
+      latest: ${{ steps.kind.outputs.latest }}
+      run_id: ${{ steps.mode.outputs.run_id }}
+      dry: ${{ steps.mode.outputs.dry }}
     steps:
-      # D28: the release is refused when crates/ptyd or crates/tp-ipc changed since the previous
-      # desktop-v* tag but PTYD_VERSION did not grow (installed apps would keep the old terminal host).
-      # The Desktop run below counts as done even when its own check failed, so it is repeated here.
+      # Every value from the event goes through env (a branch name may hold shell characters).
+      - name: What started this run
+        id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_TAG: ${{ inputs.tag }}
+          IN_FROM_RUN: ${{ inputs.from_run }}
+          IN_DRY: ${{ inputs.dry_run }}
+          WR_ID: ${{ github.event.workflow_run.id }}
+          WR_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WR_EVENT: ${{ github.event.workflow_run.event }}
+          WR_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WR_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_NAME: ${{ github.event.workflow_run.name }}
+          WR_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          set -euo pipefail
+          dry=false
+          if [ "$EVENT" = workflow_dispatch ] && [ "$IN_DRY" = true ]; then dry=true; fi
+          mode=''; tag=''; ref=''; run_id=''; go=true
+          r_id=''; r_conclusion=''; r_event=''; r_branch=''; r_sha=''; r_name=''; r_repo=''
+          case "$EVENT" in
+            push)
+              mode=tag; tag="$GITHUB_REF_NAME" ;;
+            workflow_dispatch)
+              if [ -n "$IN_TAG" ] && [ -n "$IN_FROM_RUN" ]; then
+                echo "::error::give either tag or from_run, not both"; exit 1
+              elif [ -n "$IN_TAG" ]; then
+                mode=tag; tag="$IN_TAG"
+              elif [ -n "$IN_FROM_RUN" ]; then
+                mode=run
+                case "$IN_FROM_RUN" in
+                  *[!0-9]*) echo "::error::from_run must be the id of a Desktop run (digits only)"; exit 1 ;;
+                esac
+                run=$(gh api "repos/$REPO/actions/runs/$IN_FROM_RUN") \
+                  || { echo "::error::cannot read the run $IN_FROM_RUN of $REPO"; exit 1; }
+                field() { jq -r "$1 // \"\"" <<<"$run"; }
+                r_id=$(field .id); r_conclusion=$(field .conclusion); r_event=$(field .event)
+                r_branch=$(field .head_branch); r_sha=$(field .head_sha); r_name=$(field .name)
+                r_repo=$(field .head_repository.full_name)
+              else
+                echo "::error::give tag (an existing desktop-v* tag) or from_run (the id of a Desktop run)"; exit 1
+              fi ;;
+            workflow_run)
+              mode=run
+              r_id="$WR_ID"; r_conclusion="$WR_CONCLUSION"; r_event="$WR_EVENT"; r_branch="$WR_BRANCH"
+              r_sha="$WR_SHA"; r_name="$WR_NAME"; r_repo="$WR_REPO" ;;
+            *)
+              echo "::error::unexpected event $EVENT"; exit 1 ;;
+          esac
+          if [ "$mode" = tag ]; then
+            case "$tag" in
+              desktop-v*) ;;
+              *) echo "::error::$tag is not a desktop-v* tag"; exit 1 ;;
+            esac
+            [[ "$tag" =~ ^desktop-v[0-9A-Za-z._+-]+$ ]] || { echo "::error::$tag is not a valid tag name"; exit 1; }
+            ref="$tag"
+          else
+            # A release only from a build of main that succeeded, made by a push to this repository.
+            why=''
+            if [ "$r_conclusion" != success ]; then
+              why="the Desktop run $r_id did not succeed (${r_conclusion:-not finished})"
+            elif [ "$r_event" != push ]; then
+              why="the Desktop run $r_id was started by $r_event, not by a push"
+            elif [ "$r_branch" != main ]; then
+              why="the Desktop run $r_id built the branch $r_branch, not main"
+            elif [ "$r_repo" != "$REPO" ]; then
+              why="the Desktop run $r_id built a commit of ${r_repo:-another repository}, not of $REPO"
+            elif [ "$r_name" != Desktop ]; then
+              why="the run $r_id is of the workflow \"$r_name\", not of Desktop"
+            fi
+            if [ -n "$why" ]; then
+              echo "::notice::$why: nothing to do"
+              go=false
+            else
+              [[ "$r_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the run $r_id has no commit"; exit 1; }
+              [[ "$r_id" =~ ^[0-9]+$ ]] || { echo "::error::the run has no id"; exit 1; }
+              ref="$r_sha"; run_id="$r_id"
+            fi
+          fi
+          {
+            echo "mode=$mode"
+            echo "go=$go"
+            echo "tag=$tag"
+            echo "ref=$ref"
+            echo "sha=$r_sha"
+            echo "run_id=$run_id"
+            echo "dry=$dry"
+          } >> "$GITHUB_OUTPUT"
+          echo "event $EVENT: mode=$mode go=$go ref=${ref:-none} run=${run_id:-none} dry=$dry"
+
       - uses: actions/checkout@v4
+        if: steps.mode.outputs.go == 'true'
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ steps.mode.outputs.ref }}
           fetch-depth: 0
 
       - name: The release's kind and version
         id: kind
+        if: steps.mode.outputs.go == 'true'
         env:
+          MODE: ${{ steps.mode.outputs.mode }}
+          TAG: ${{ steps.mode.outputs.tag }}
+          RUN_SHA: ${{ steps.mode.outputs.sha }}
           IN_PRERELEASE: ${{ inputs.prerelease }}
           IN_LATEST: ${{ inputs.latest }}
         run: |
-          case "$TAG" in
-            desktop-v*) ;;
-            *) echo "::error::$TAG is not a desktop-v* tag"; exit 1 ;;
-          esac
-          sha=$(git rev-parse "$TAG^{commit}")
+          set -euo pipefail
+          go=true
           appver=$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)
           [ -n "$appver" ] && [ "$appver" != null ] || { echo "::error::no version in tauri.conf.json"; exit 1; }
+          [[ "$appver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+            || { echo "::error::the app version $appver (tauri.conf.json) is not a version like 2.4.0"; exit 1; }
+          if [ "$MODE" = run ]; then
+            tag="desktop-v$appver"
+            sha=$(git rev-parse 'HEAD^{commit}')
+            [ "$sha" = "$RUN_SHA" ] || { echo "::error::checked out $sha, not $RUN_SHA"; exit 1; }
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1 \
+              || gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
+              echo "::notice::$tag exists: nothing to do (to publish it again, run this workflow by hand with tag $tag)"
+              go=false
+            fi
+          else
+            tag="$TAG"
+            sha=$(git rev-parse "$TAG^{commit}")
+            tagver="${TAG#desktop-v}"
+            case "$tagver" in
+              "$appver"|"$appver"-*) ;;
+              *) echo "::warning::the tag $TAG does not match the app version $appver (tauri.conf.json)" ;;
+            esac
+          fi
           prerelease=false
-          case "$TAG" in *-preview) prerelease=true ;; esac
+          case "$tag" in *-preview) prerelease=true ;; esac
+          case "$appver" in *-*) prerelease=true ;; esac
           [ "$IN_PRERELEASE" = true ] && prerelease=true
-          # Full releases become Latest unless the run said otherwise (a tag push has no inputs: yes).
+          # Full releases become Latest unless the run said otherwise (ways 1 and 2 have no inputs: yes).
           latest=true
           [ "$IN_LATEST" = false ] && latest=false
           [ "$prerelease" = true ] && latest=false
-          tagver="${TAG#desktop-v}"
-          case "$tagver" in
-            "$appver"|"$appver"-*) ;;
-            *) echo "::warning::the tag $TAG does not match the app version $appver (tauri.conf.json)" ;;
-          esac
           {
+            echo "go=$go"
+            echo "tag=$tag"
             echo "sha=$sha"
             echo "appver=$appver"
             echo "prerelease=$prerelease"
             echo "latest=$latest"
           } >> "$GITHUB_OUTPUT"
-          echo "$TAG at $sha: app $appver, prerelease=$prerelease, latest=$latest"
+          echo "$tag at $sha: app $appver, prerelease=$prerelease, latest=$latest, go=$go"
 
       - name: PTYD_VERSION raised since the previous release (D28)
+        if: steps.kind.outputs.go == 'true'
         run: node tools/check-ptyd-version.mjs --ci
 
-      - name: Wait for the Desktop build of this commit
-        id: run
+      # A lightweight tag on the built commit. A tag made with the workflow's token starts no other run.
+      - name: Create the tag
+        if: steps.kind.outputs.go == 'true' && steps.mode.outputs.mode == 'run'
         env:
+          TAG: ${{ steps.kind.outputs.tag }}
           SHA: ${{ steps.kind.outputs.sha }}
+          DRY: ${{ steps.mode.outputs.dry }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY" != false ]; then
+            echo "::notice::would create $TAG at $SHA (dry run)"
+            exit 0
+          fi
+          gh api "repos/$REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
+          echo "::notice::created $TAG at $SHA"
+
+  publish:
+    needs: resolve
+    if: needs.resolve.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 165
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+      APPVER: ${{ needs.resolve.outputs.appver }}
+      PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+      LATEST: ${{ needs.resolve.outputs.latest }}
+      DRY: ${{ needs.resolve.outputs.dry }}
+      FEED_TAG: desktop-updates
+    steps:
+      # The commit, not the tag: in a dry run of ways 1 and 3 the tag does not exist.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+
+      # In a dry run the steps below print the commands that would change the release or the feed instead
+      # of running them (their `run` helper runs a command only when DRY is false).
+      - name: Dry run or not
+        run: |
+          if [ "$DRY" = false ]; then
+            echo "Publishing $TAG ($APPVER)"
+          else
+            echo "::notice::dry run: nothing is published; the commands that would change something are printed"
+          fi
+
+      # The tool that writes the notes of latest.json, checked before anything is published. A commit from
+      # before TermPocket 2.4 has no update-notes.mjs: then this workflow's own copy reads that commit's
+      # CHANGELOG.md.
+      - name: The update notes (self-test)
+        id: notes
+        run: |
+          set -euo pipefail
+          script=scripts/release/update-notes.mjs
+          if [ ! -f "$script" ]; then
+            dir="$RUNNER_TEMP/update-notes"
+            mkdir -p "$dir/scripts/release"
+            git show "$GITHUB_SHA:$script" > "$dir/$script"
+            if [ -f CHANGELOG.md ]; then cp CHANGELOG.md "$dir/"; fi
+            echo "$SHA has no $script: using the one of $GITHUB_SHA"
+            script="$dir/$script"
+          fi
+          node "$script" --self-test
+          echo "script=$script" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the Desktop build of this commit
+        id: wait
+        if: needs.resolve.outputs.run_id == ''
         run: |
           for i in $(seq 1 300); do
             id=$(gh run list -R "$REPO" --workflow desktop.yml --commit "$SHA" --limit 1 \
@@ -129,15 +346,26 @@ jobs:
           done
           echo "::error::no completed Desktop run for $SHA"; exit 1
 
+      - name: The Desktop run
+        id: run
+        env:
+          GIVEN: ${{ needs.resolve.outputs.run_id }}
+          WAITED: ${{ steps.wait.outputs.id }}
+        run: |
+          id="${GIVEN:-$WAITED}"
+          [ -n "$id" ] || { echo "::error::no Desktop run"; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "Desktop run $id"
+
       # out/: what the release gets. The installers as built; the Mac updater packages renamed per
       # architecture (both are called TermPocket.app.tar.gz); the relay bundle as built.
       - name: Download the installers, updater packages and the relay bundle
         env:
-          APPVER: ${{ steps.kind.outputs.appver }}
+          RUN_ID: ${{ steps.run.outputs.id }}
         run: |
           mkdir -p out
           for a in termpocket-windows-x64 termpocket-macos-arm64 termpocket-macos-x64 termpocket-relay; do
-            gh run download "${{ steps.run.outputs.id }}" -R "$REPO" -n "$a" -D "dl/$a" \
+            gh run download "$RUN_ID" -R "$REPO" -n "$a" -D "dl/$a" \
               || echo "::warning::$a was not built"
           done
           if [ -d dl/termpocket-windows-x64 ]; then
@@ -169,11 +397,9 @@ jobs:
       - name: Create the release
         env:
           RUN_ID: ${{ steps.run.outputs.id }}
-          SHA: ${{ steps.kind.outputs.sha }}
-          APPVER: ${{ steps.kind.outputs.appver }}
-          PRERELEASE: ${{ steps.kind.outputs.prerelease }}
-          LATEST: ${{ steps.kind.outputs.latest }}
         run: |
+          set -euo pipefail
+          run() { if [ "$DRY" = false ]; then "$@"; else printf 'dry run, would run:'; printf ' %q' "$@"; echo; fi; }
           ver="$APPVER"
           suffix=""
           [ "$PRERELEASE" = true ] && suffix=" (preview)"
@@ -191,9 +417,10 @@ jobs:
           Open Anyway** (macOS 14 and older: right-click the app → **Open** → **Open**). Or run
           \`xattr -cr /Applications/TermPocket.app\` once in Terminal (this also fixes "TermPocket is damaged").
 
-          Installed apps update themselves: TermPocket finds this version, downloads it in the background
-          and shows **Restart to Update** (tray menu and the editor window). Your terminals keep running.
-          The \`.sig\` and \`.app.tar.gz\` files are those update packages.
+          Installed apps update themselves: TermPocket finds this version (here, or on your own relay when
+          a computer uses one), downloads it in the background and offers to update (the tray menu and the
+          editor window). Your terminals keep running. The \`.sig\` and \`.app.tar.gz\` files are those
+          update packages.
 
           Coming from the old 1.x agent (the PowerShell install)? Install the app: its Welcome page offers
           **Move**, and your pairing, phones and running terminals stay.
@@ -212,6 +439,7 @@ jobs:
 
           Built by the Desktop workflow, run ${RUN_ID}.
           EOF
+          if [ "$DRY" != false ]; then echo "--- notes.md"; cat notes.md; echo "---"; fi
           flags=(--title "$title" --notes-file notes.md --verify-tag)
           if [ "$PRERELEASE" = true ]; then
             flags+=(--prerelease --latest=false)
@@ -220,20 +448,21 @@ jobs:
           fi
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             echo "The release $TAG exists: uploading the files again"
-            gh release upload "$TAG" out/* -R "$REPO" --clobber
+            run gh release upload "$TAG" out/* -R "$REPO" --clobber
             edit=(--title "$title" --notes-file notes.md --prerelease="$PRERELEASE")
             [ "$PRERELEASE" = true ] || edit+=(--latest="$LATEST")
-            gh release edit "$TAG" -R "$REPO" "${edit[@]}"
+            run gh release edit "$TAG" -R "$REPO" "${edit[@]}"
           else
-            gh release create "$TAG" out/* -R "$REPO" "${flags[@]}"
+            run gh release create "$TAG" out/* -R "$REPO" "${flags[@]}"
           fi
 
       # latest.json for the in-app updater, on the rolling pre-release desktop-updates.
       - name: Publish latest.json (the update feed)
         env:
-          APPVER: ${{ steps.kind.outputs.appver }}
-          SHA: ${{ steps.kind.outputs.sha }}
+          NOTES_SCRIPT: ${{ steps.notes.outputs.script }}
         run: |
+          set -euo pipefail
+          run() { if [ "$DRY" = false ]; then "$@"; else printf 'dry run, would run:'; printf ' %q' "$@"; echo; fi; }
           base="https://github.com/$REPO/releases/download/$TAG"
           platforms='{}'
           add() { # <platform> <file in out/>
@@ -252,16 +481,17 @@ jobs:
             echo "::warning::no signed update packages (was TAURI_SIGNING_PRIVATE_KEY set for the Desktop run?): the update feed is left as it is"
             exit 0
           fi
+          notes=$(node "$NOTES_SCRIPT" "$APPVER" --repo "$REPO" --tag "$TAG")
           jq -n --arg version "$APPVER" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg notes "TermPocket $APPVER: https://github.com/$REPO/releases/tag/$TAG" \
+            --arg notes "$notes" \
             --argjson platforms "$platforms" \
             '{version: $version, notes: $notes, pub_date: $date, platforms: $platforms}' > latest.json
           cat latest.json
           if ! gh release view "$FEED_TAG" -R "$REPO" >/dev/null 2>&1; then
-            gh release create "$FEED_TAG" -R "$REPO" --target "$SHA" --prerelease --latest=false \
+            run gh release create "$FEED_TAG" -R "$REPO" --target "$SHA" --prerelease --latest=false \
               --title "TermPocket Desktop update feed" \
               --notes "latest.json for the TermPocket desktop app's in-app updater. Not a release to download: get the installers from the newest desktop-v* release."
           fi
-          gh release upload "$FEED_TAG" latest.json -R "$REPO" --clobber
-          gh release edit "$FEED_TAG" -R "$REPO" \
+          run gh release upload "$FEED_TAG" latest.json -R "$REPO" --clobber
+          run gh release edit "$FEED_TAG" -R "$REPO" \
             --notes "latest.json for the TermPocket desktop app's in-app updater, now: $APPVER ($TAG). Not a release to download: get the installers from the newest desktop-v* release."
