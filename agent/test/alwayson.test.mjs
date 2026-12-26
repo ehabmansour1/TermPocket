@@ -146,6 +146,46 @@ test('alwayson: where the unsaved files go when the window moves', () => {
   assert.equal(r.target.ws, MAC_WS2);
 });
 
+test('alwayson (2.4): after a reload with the PC off (pcLinks empty) the move places files by sync.handoff.map', () => {
+  const base = { pcEngineId: PC, thisEngineId: MAC, pcWs: PC_WS, roots: ['C:\\src\\my-repo'] };
+  const top = '/Users/me/TermPocket Projects/WINDOWS-PC/my-repo';
+  const map = (over = {}) => ({ ws: MAC_WS, path: top, top, wt: null, how: 'exact', caughtUp: true, ...over });
+  const paths = ['C:\\src\\my-repo\\a.js', 'C:\\src\\my-repo\\lib\\b.js'];
+  // the link names the folder, the PC's top is not known: the map places the files
+  let r = planMove({ ...base, paths, pcLinks: [], localLinks: [macLink()], maps: { 'C:\\src\\my-repo': map() } });
+  assert.equal(r.target.ws, MAC_WS);
+  assert.equal(r.target.root, top, 'the link of that copy (its times)');
+  assert.deepEqual(r.puts, [
+    { path: paths[0], ws: MAC_WS, to: `${top}/a.js` },
+    { path: paths[1], ws: MAC_WS, to: `${top}/lib/b.js` },
+  ]);
+  assert.deepEqual(r.left, []);
+  // no link names this PC folder (a subfolder of a copied repository, or the services only): the map is the target
+  const sub = '/Users/me/TermPocket Projects/WINDOWS-PC/my-repo/packages/app';
+  r = planMove({ ...base, roots: ['C:\\src\\my-repo\\packages\\app'], paths: ['C:\\src\\my-repo\\packages\\app\\x.ts'], pcLinks: [], localLinks: [],
+    maps: new Map([['C:\\src\\my-repo\\packages\\app', map({ path: sub, how: 'repo' })]]) });
+  assert.equal(r.target.ws, MAC_WS);
+  assert.equal(r.target.root, top, 'the copy\'s top');
+  assert.deepEqual(r.puts, [{ path: 'C:\\src\\my-repo\\packages\\app\\x.ts', ws: MAC_WS, to: `${sub}/x.ts` }]);
+  // a worktree copy (another ws)
+  r = planMove({ ...base, paths: [paths[0]], pcLinks: null, localLinks: [], maps: { 'C:\\src\\my-repo': map({ ws: MAC_WS2, path: '/Users/me/TP/my-repo-fix', top: '/Users/me/TP/my-repo-fix', how: 'worktree' }) } });
+  assert.equal(r.target.ws, MAC_WS2);
+  assert.deepEqual(r.puts, [{ path: paths[0], ws: MAC_WS2, to: '/Users/me/TP/my-repo-fix/a.js' }]);
+  // how 'none' (no copy) or a bad answer: as before, nowhere to go
+  for (const bad of [map({ how: 'none' }), map({ ws: 'nope' }), map({ path: 'relative/x' }), null]) {
+    r = planMove({ ...base, paths: [paths[0]], pcLinks: [], localLinks: [], maps: { 'C:\\src\\my-repo': bad } });
+    assert.equal(r.target, null);
+    assert.deepEqual(r.left, [paths[0]]);
+  }
+  // a file outside every mapped root is left (the window then stays and offers the copy)
+  r = planMove({ ...base, paths: ['D:\\notes.txt'], pcLinks: [], localLinks: [macLink()], maps: { 'C:\\src\\my-repo': map() } });
+  assert.deepEqual(r.left, ['D:\\notes.txt']);
+  // the PC's links win when they are known
+  r = planMove({ ...base, paths: [paths[0]], pcLinks: [pcLink()], localLinks: [macLink()], maps: { 'C:\\src\\my-repo': map({ ws: MAC_WS2, path: '/x' }) } });
+  assert.deepEqual(r.puts, [{ path: paths[0], ws: MAC_WS, to: `${top}/a.js` }]);
+  assert.equal(r.target.ws, MAC_WS);
+});
+
 test('alwayson: texts of the move, the copies and the shelf', () => {
   const now = new Date(2026, 11, 24, 16, 30).getTime();
   const at = new Date(2026, 11, 24, 14, 2).getTime();
@@ -209,4 +249,10 @@ test('alwayson: the desktop UI uses the step-1 contracts by their names (C3 copi
   assert.match(desk, /buffer\.put/);
   assert.match(desk, /moved: true/);
   assert.ok(read('apps/desktop/ui/switcher.js').includes('openCopyText('));
+  // 2.4 (U2): the move maps the folder when the PC's links are not known, and waits for the catch-up
+  for (const s of ["'sync.handoff.map'", 'planMove({', 'maps })', 'aoWaitCaughtUp(', "'sync.handoff.get'", 'backOfferText(', "'window_open'"]) {
+    assert.ok(desk.includes(s), `workbench.js: ${s}`);
+  }
+  assert.ok(sw.includes("'js/wb/wbterminal.js'") && sw.includes("'js/termview.js'") && sw.includes("'js/wb/scm.js'"), 'U2 modules stay in CORE');
+  assert.match(sw, /VERSION = 'v23'/, 'no new module: the cache version stays');
 });

@@ -37,7 +37,7 @@ import {
 import { repoSupported } from './newrepo.js';
 import { quickPickMany } from './base.js';
 import { gitReadOnly } from './source.js';
-import { SRV_SCM_TEXT, SRV_EDITED_TEXT } from './alwayson.js';
+import { SRV_SCM_TEXT, SRV_EDITED_TEXT, WORKTREES_TITLE, otherWorktrees, worktreeRowText } from './alwayson.js';
 import {
   toViewModels, graphShapes, placeholderShapes, historyItemOf, graphColorMap, badgesOf, commitTooltip, laneColor,
   filterLabel as filterText, normalizeFilter, shortRefName, SWIMLANE_HEIGHT, LABEL_FOREGROUND,
@@ -872,10 +872,12 @@ function mountScm(wb, container, model, ctx, sx) {
   const tree = createTree({
     label: 'Source Control',
     roots: () => nodes,
-    rowClass: (n) => (n.kind === 'group' ? 'scm-group' : n.kind === 'repo' ? 'scm-repo' : n.kind === 'repo-error' ? 'scm-repo-error'
-      : n.kind === 'stream' ? 'scm-stream' : n.kind === 'stream-file' ? 'scm-file scm-stream-file' : n.kind === 'stream-commits' ? 'scm-stream-commits' : 'scm-file'),
+    rowClass: (n) => (n.kind === 'group' || n.kind === 'wt-group' ? 'scm-group' : n.kind === 'repo' ? 'scm-repo' : n.kind === 'repo-error' ? 'scm-repo-error'
+      : n.kind === 'stream' ? 'scm-stream' : n.kind === 'stream-file' ? 'scm-file scm-stream-file' : n.kind === 'stream-commits' ? 'scm-stream-commits'
+        : n.kind === 'worktree' ? 'scm-file scm-worktree' : 'scm-file'),
     renderRow: (n, row) => {
       if (n.kind === 'stream' || n.kind === 'stream-file' || n.kind === 'stream-commits') { renderStreamRow(n, row); return; }
+      if (n.kind === 'wt-group' || n.kind === 'worktree') { renderWorktreeRow(n, row); return; }
       if (n.kind === 'repo') {
         const err = repoError(n.repo);
         if (err) row.title = `${n.repo.name}: ${err}`;
@@ -913,6 +915,7 @@ function mountScm(wb, container, model, ctx, sx) {
           h('span', { class: ['wbc-deco', cls], title: STATUS_TITLE[st] || st }, st)));
     },
     onOpen: (n, { pinned }) => {
+      if (n.kind === 'worktree') { openWorktree(n.w); return; }
       if (n.kind === 'file') openChange(n, pinned);
       else if (n.kind === 'stream-file' && n.file.state !== 'expired' && n.file.state !== 'outside') ops.compare(n.stream, n.file, { pinned });
     },
@@ -924,7 +927,7 @@ function mountScm(wb, container, model, ctx, sx) {
         local.set('scmStreamsOpen', [...openStreams].slice(-20));
         return;
       }
-      if (n.kind !== 'group') return;
+      if (n.kind !== 'group' && n.kind !== 'wt-group') return;
       if (open) collapsedGroups.delete(n.key); else collapsedGroups.add(n.key);
       local.set('scmCollapsed', [...collapsedGroups].slice(-40));
     },
@@ -985,11 +988,83 @@ function mountScm(wb, container, model, ctx, sx) {
       if (multi) nodes.push({ id: `r:${r.root}`, kind: 'repo', repo: { ...r, name }, children: [...streams, ...groups], expanded: true });
       else nodes.push(...streams, ...groups);
     }
+    if (repos.length) nodes.push(...worktreeNodes());
     tree.render();
     renderTop();
     renderMessage();
     renderSync();
     loadGraph();
+  }
+
+  /* --------------------------------------------------------- other worktrees (2.4, D7) */
+  // The desktop app lists the repository's other worktrees (git.worktrees {ws}; not this folder, nor a
+  // bare or prunable one) as "Other worktrees of this repository": "app-fix · fix-login · 3 changes",
+  // each with [Open] (its folder in this window). Not in VS Code windows, the server copy or the website;
+  // a PC without git.worktrees shows nothing.
+  let wtList = [];
+  let wtSeq = 0;
+  let wtTimer = 0;
+  const wtOn = () => !isVsc(wb) && !RO && !!wb.windowId && !!wb.app && wb.app.desktop === true && typeof wb.app.switchTo === 'function';
+  async function loadWorktreeList() {
+    if (!wtOn()) { if (wtList.length) { wtList = []; if (visible) rebuild(); } return; }
+    const my = ++wtSeq;
+    let list = [];
+    try {
+      list = otherWorktrees(await callT(wb, 'git.worktrees', {}));
+    } catch (err) {
+      if (!unknownMethod(err)) console.warn('[wb] git.worktrees failed', errText(err));
+      list = [];
+    }
+    if (my !== wtSeq) return;
+    const key = (l) => JSON.stringify(l.map((w) => [w.path, w.name, w.branch, w.detached, w.changes, w.ahead, w.ws]));
+    if (key(list) === key(wtList)) return;
+    wtList = list;
+    if (visible) rebuild();
+  }
+  let wtAt = 0;
+  /** Asked when the view is shown, and after the model's changes at most every 30 s (each worktree's status). */
+  const loadWorktreesSoon = ({ force = false } = {}) => {
+    if (!force && Date.now() - wtAt < 30000) return;
+    clearTimeout(wtTimer);
+    wtTimer = setTimeout(() => { wtAt = Date.now(); loadWorktreeList(); }, 600);
+  };
+  function worktreeNodes() {
+    if (!wtOn() || !wtList.length) return [];
+    const key = 'worktrees';
+    return [{
+      id: 'wt:group', key, kind: 'wt-group', title: WORKTREES_TITLE, expanded: !collapsedGroups.has(key),
+      children: wtList.map((w) => ({ id: `wt:${w.path}`, kind: 'worktree', w })),
+    }];
+  }
+  function renderWorktreeRow(n, row) {
+    if (n.kind === 'wt-group') {
+      row.title = n.title;
+      row.append(h('span', { class: 'wbc-label' }, n.title), h('span', { class: 'wbc-row-end' }, countBadge(n.children.length)));
+      return;
+    }
+    const w = n.w;
+    row.title = w.path;
+    row.append(
+      cicon('git-branch'),
+      h('span', { class: 'wbc-label', dir: 'auto' }, worktreeRowText(w)),
+      h('span', { class: 'wbc-row-end' },
+        h('span', { class: 'wbc-actions' }, actionBtn('folder-opened', 'Open', () => openWorktree(w)))));
+  }
+  /** [Open]: the worktree's folder in this window (workspace.open on its PC when it has no folder id yet). */
+  async function openWorktree(w) {
+    const app = wb.app;
+    const name = (typeof w.name === 'string' && w.name) || splitDirBase(w.path).base || 'worktree';
+    try {
+      let ws = typeof w.ws === 'string' && /^[0-9a-f]{16}$/.test(w.ws) ? w.ws : null;
+      if (!ws) {
+        const opened = await app.conn.request('workspace.open', { path: String(w.path) }, { timeout: 30000 });
+        ws = opened && typeof opened.ws === 'string' ? opened.ws : null;
+      }
+      if (!ws) throw new Error('The PC did not open that folder.');
+      await app.switchTo(app.machineId, ws, { name });
+    } catch (err) {
+      reportError(err, `Could not open ${name}`);
+    }
   }
 
   /* --------------------------------------------------------- Upload / Get */
@@ -2243,7 +2318,7 @@ function mountScm(wb, container, model, ctx, sx) {
   commitBtn.addEventListener('click', () => commit());
   commitDrop.addEventListener('click', (e) => { e.stopPropagation(); commitMenu(commitSplit); });
 
-  const off = model.on(() => { if (visible) rebuild(); });
+  const off = model.on(() => { if (visible) rebuild(); if (visible && !model.loading) loadWorktreesSoon(); });
   // Upload/Get: rebuild on the sync model's changes and on pending long operations (desktop app only).
   let disposed = false;
   sx.ready.then(() => {
@@ -2258,6 +2333,7 @@ function mountScm(wb, container, model, ctx, sx) {
       visible = true;
       rebuild();
       if (!model.loading) model.refreshSoon();
+      loadWorktreesSoon({ force: true });
       if (o && o.focus) requestAnimationFrame(() => { if (!top.hidden) input.focus(); else tree.focus(); });
     },
     hide() { visible = false; },
@@ -2267,6 +2343,8 @@ function mountScm(wb, container, model, ctx, sx) {
     dispose() {
       disposed = true;
       off();
+      clearTimeout(wtTimer);
+      wtSeq++;
       for (const o of offs.splice(0)) { try { o(); } catch { /* ignore */ } }
       titleActions.remove();
       root.remove();

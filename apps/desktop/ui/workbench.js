@@ -78,6 +78,10 @@ import { installUpdates } from './updates.js';
 // handoff: U1 imports begin
 // handoff: U1 imports end
 // handoff: U2 imports begin
+import {
+  hasHandoff, mapOk, continueText, backOfferText, readContinued, continuedLive, CONTINUED_KEY, CATCHUP_WAIT_MS,
+  STAY_HERE_TEXT, openInNewWindowText,
+} from './js/wb/alwayson.js';
 // handoff: U2 imports end
 
 const SOURCE_KEY = 'termpocket.desktop.source'; // sessionStorage (per window): 'workspace' | 'vscode'
@@ -881,6 +885,11 @@ async function boot() {
     onChange(fn) { aoListeners.add(fn); return () => aoListeners.delete(fn); },
     /** The switcher's "Open the copy on This Mac" on this window's own folder: the move, now. */
     openCopy: () => aoTryMove({ now: true }),
+    /**
+     * 2.4 (handoff): the other computer this window's folder is of, on or off — {engineId, name, ws (its
+     * folder there), online, remote (this window shows it)} — or null (a folder of this computer only).
+     */
+    pcOfFolder: () => aoPcOfFolder(),
   };
   // handoff: U2 end
 
@@ -1567,6 +1576,79 @@ async function boot() {
     }
     return copyPc && copyPc.offline ? { engineId: copyPc.engineId, name: copyPc.name, ws: copyPc.ws } : null;
   }
+  function aoPcOfFolder() {
+    if (!machine.local) {
+      const engineId = aoPcEngine();
+      if (!bootWs || !engineId) return null;
+      return { engineId, name: machine.name || 'The PC', ws: bootWs, online: mstate.state !== 'offline', remote: true };
+    }
+    return copyPc ? { engineId: copyPc.engineId, name: copyPc.name, ws: copyPc.ws, online: !copyPc.offline, remote: false } : null;
+  }
+  /** The terminals this window continued that still run here (sessionStorage CONTINUED_KEY, pty.list {ws}). */
+  async function aoContinuedLive() {
+    let list = [];
+    try { list = readContinued(sessionStorage.getItem(CONTINUED_KEY)); } catch { list = []; }
+    if (!list.length || !bootWs) return 0;
+    try {
+      const sessions = await conn.request('pty.list', { ws: bootWs }, { timeout: 10000 });
+      return continuedLive(list, sessions);
+    } catch { return 0; }
+  }
+  /**
+   * The move's map (2.4, aoPcLinks empty: a reload with the PC off): this computer's sync.handoff.map of
+   * each root → {root: answer}; null without the feature `handoff` or when nothing maps.
+   */
+  async function aoMapRoots(engineId, roots) {
+    let feats = [];
+    try { feats = await app.thisComputer.features(); } catch { feats = []; }
+    if (!hasHandoff(feats)) return null;
+    const maps = {};
+    for (const root of roots.filter((r) => typeof r === 'string' && r).slice(0, 16)) {
+      try {
+        const ans = await app.thisComputer.call('sync.handoff.map', { machineId: engineId, path: root }, { timeout: 15000 });
+        if (mapOk(ans)) maps[root] = ans;
+      } catch (err) { console.warn('[termpocket] always-on: sync.handoff.map', errText(err)); }
+    }
+    return Object.keys(maps).length ? maps : null;
+  }
+  /**
+   * The copy is still catching up from the server (sync.handoff.map caughtUp false): wait ≤ 60 s, asking
+   * again every 3 s, with "Catching up from your server (2 of 5 projects)…" (sync.handoff.get catchUp).
+   * → the newest answers; the move goes on after the wait either way.
+   */
+  async function aoWaitCaughtUp(engineId, maps, { now = false } = {}) {
+    const end = Date.now() + CATCHUP_WAIT_MS;
+    let toast = null;
+    let shown = '';
+    const behind = () => Object.values(maps).some((a) => a && a.caughtUp === false);
+    try {
+      while (behind() && Date.now() < end && !leaving && mstate.state === 'offline') {
+        let cu = null;
+        try {
+          const g = await app.thisComputer.call('sync.handoff.get', {}, { timeout: 10000 });
+          cu = g && g.catchUp && typeof g.catchUp === 'object' ? g.catchUp : null;
+        } catch { cu = null; }
+        const text = continueText('catchup', cu || {});
+        if (text !== shown) {
+          if (toast) { try { toast.close(); } catch { /* ignore */ } }
+          toast = wb.notify(text, { severity: 'info', timeout: CATCHUP_WAIT_MS + 5000 });
+          shown = text;
+        }
+        await new Promise((resolve) => { setTimeout(resolve, 3000); });
+        for (const root of Object.keys(maps)) {
+          if (maps[root].caughtUp !== false) continue;
+          try {
+            const ans = await app.thisComputer.call('sync.handoff.map', { machineId: engineId, path: root }, { timeout: 15000 });
+            if (mapOk(ans) && ans.ws === maps[root].ws) maps[root] = ans;
+          } catch { /* asked again */ }
+        }
+      }
+    } finally {
+      if (toast) { try { toast.close(); } catch { /* ignore */ } }
+    }
+    if (behind() && now) wb.notify(continueText('stale'), { severity: 'info', timeout: 15000 });
+    return maps;
+  }
   // handoff: U2 end
   function aoChanged() {
     for (const fn of [...aoListeners]) {
@@ -1643,7 +1725,18 @@ async function boot() {
         return;
       }
       if (mstate.state !== 'offline' || leaving) return;
-      // The unsaved editors (an editor without dirtyPaths: unsaved, but not known where — never moved silently).
+      const roots = info && Array.isArray(info.roots) ? info.roots : [];
+      // 2.4: the PC's links are not known (a reload with the PC off): this computer maps the roots
+      // (sync.handoff.map, also a worktree or another clone of the repository), and the move waits ≤ 60 s
+      // while that copy is still catching up from the server.
+      let maps = null;
+      if (!Array.isArray(aoPcLinks) || !aoPcLinks.length) {
+        maps = await aoMapRoots(engineId, roots);
+        if (maps) maps = await aoWaitCaughtUp(engineId, maps, { now });
+        if (mstate.state !== 'offline' || leaving) return;
+      }
+      // The unsaved editors (an editor without dirtyPaths: unsaved, but not known where — never moved silently),
+      // read after the wait.
       const eds = wb && wb.editors;
       let paths = [];
       let unknown = false;
@@ -1651,8 +1744,7 @@ async function boot() {
         if (eds && typeof eds.dirtyPaths === 'function') paths = eds.dirtyPaths().filter((x) => typeof x === 'string' && x);
         else unknown = dirtyCount() > 0;
       } catch { unknown = dirtyCount() > 0; }
-      const roots = info && Array.isArray(info.roots) ? info.roots : [];
-      const plan = planMove({ paths, pcLinks: aoPcLinks, localLinks: links, pcEngineId: engineId, thisEngineId: app.thisEngineId(), pcWs: bootWs, roots });
+      const plan = planMove({ paths, pcLinks: aoPcLinks, localLinks: links, pcEngineId: engineId, thisEngineId: app.thisEngineId(), pcWs: bootWs, roots, maps });
       if (!plan.target) { // no copy of this folder here (yet): look again in a minute
         if (now) wb.notify(`There is no copy of this folder on ${inSentence(here)} yet.`, { severity: 'info' });
         else retry();
@@ -1795,10 +1887,25 @@ async function boot() {
       aoChanged();
       if (copyPc.seenOffline) {
         const pc = copyPc;
-        wb.notify(backText(pc.name), {
-          severity: 'info', timeout: 120000,
-          actions: [{ label: `Open on ${pc.name}`, run: () => switchTo(pc.savedId, pc.ws, { pcName: pc.name, name: currentPlace().name }) }],
-        });
+        // 2.4: terminals continued here (sync.handoff.continue) keep running on this computer: the offer
+        // never switches this window by itself, and says so ([Stay here] [Open WINDOWS-PC in a new window]).
+        let n = 0;
+        aoPolling = true; // no second poll while pty.list is asked
+        try { n = await aoContinuedLive(); } finally { aoPolling = false; }
+        if (n > 0) {
+          wb.notify(backOfferText(pc.name, n, app.thisComputerLabel()), {
+            severity: 'info', timeout: 120000,
+            actions: [
+              { label: STAY_HERE_TEXT, run: () => {} },
+              { label: openInNewWindowText(pc.name), run: () => { invoke('window_open', { machineId: pc.savedId, ws: pc.ws }).catch(report); } },
+            ],
+          });
+        } else {
+          wb.notify(backText(pc.name), {
+            severity: 'info', timeout: 120000,
+            actions: [{ label: `Open on ${pc.name}`, run: () => switchTo(pc.savedId, pc.ws, { pcName: pc.name, name: currentPlace().name }) }],
+          });
+        }
       }
       // handoff: U2 end
     }

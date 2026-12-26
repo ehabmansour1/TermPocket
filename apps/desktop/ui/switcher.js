@@ -10,7 +10,9 @@
 //                     within 10 s), "<PC> (no folder)"; an offline PC's rows are greyed ("offline
 //                     since 12:40") and choosing one says how to wake it — unless this computer
 //                     keeps a copy of that folder (always-on: its sync.links, peer = that PC and
-//                     folder): then the row says "Open the copy on This Mac" and opens it
+//                     folder; 2.4 with the feature `handoff`: else sync.handoff.map of the row's
+//                     path, a subfolder or a worktree of a copied repository): then the row says
+//                     "Open the copy on This Mac" and opens it
 //   actions           Add a PC…, Clone Repository…, New Repository…
 //
 // Every folder row of this computer and of a PC that answers has an X (quickPick row button, like VS
@@ -26,7 +28,7 @@ import { kbLabel } from './js/wb/base.js';
 import { folderName, endFolder } from './js/wb/folders.js';
 import { cacheGet, cachePut, offlineText, routeLabel, trimRecent } from './js/routes.js';
 import { probePc, placeLabel } from './js/wb/pcs.js';
-import { copyOf, openCopyText } from './js/wb/alwayson.js';
+import { copyOf, openCopyText, mapOk, hasHandoff } from './js/wb/alwayson.js';
 
 const PROBE_PARALLEL = 2;
 const PROBE_GAP_MS = 10000;  // a PC is not probed again within this time
@@ -157,8 +159,33 @@ export function installSwitcher({ wb, app, bridge }) {
       const m = (saved || []).find((x) => x.id === id);
       return m && typeof m.machineId === 'string' ? m.machineId : null;
     };
-    /** The copy here of an offline PC's folder (always-on), or null. */
-    const copyFor = (id, ws) => (ws && id !== LOCAL_ID && statusOf(id).state === 'offline' ? copyOf(localLinks, engineOf(id), ws) : null);
+    /**
+     * The copy here of an offline PC's folder (always-on), or null. 2.4: when no link names that folder,
+     * this computer maps its path (sync.handoff.map, asked once per row while the pick is open).
+     */
+    const copyFor = (id, ws, path) => {
+      if (!ws || id === LOCAL_ID || statusOf(id).state !== 'offline') return null;
+      const c = copyOf(localLinks, engineOf(id), ws);
+      if (c) return c;
+      const k = `${id}\n${ws}`;
+      if (handoffOn && typeof path === 'string' && path && !mapped.has(k)) askMap(id, ws, path, k);
+      return mapped.get(k) || null;
+    };
+    let handoffOn = false;     // this computer's engine lists `handoff` (sync.handoff.map)
+    const mapped = new Map();  // `${id}\n${ws}` → the copy sync.handoff.map found (null: asked, or none)
+    function askMap(id, ws, path, k) {
+      const engineId = engineOf(id);
+      if (!engineId) return;
+      mapped.set(k, null);
+      app.thisComputer.call('sync.handoff.map', { machineId: engineId, path }, { timeout: 15000 }).then((ans) => {
+        if (!mapOk(ans)) return;
+        mapped.set(k, { ws: ans.ws, root: ans.path, peer: { machineId: engineId, ws } });
+        update();
+      }).catch(() => {});
+    }
+    if (typeof app.thisComputer.features === 'function') {
+      Promise.resolve().then(() => app.thisComputer.features()).then((f) => { handoffOn = hasHandoff(f); if (handoffOn) update(); }).catch(() => {});
+    }
     const blockedText = (id) => {
       const s = statusOf(id);
       return s.state === 'rejected' ? 'pairing rejected' : offlineSince(savedName(id) || 'PC', s.since);
@@ -172,7 +199,7 @@ export function installSwitcher({ wb, app, bridge }) {
       const pcName = savedName(p.machineId) || p.pcName || 'PC';
       const off = blocked(p.machineId);
       const isCurrent = p.machineId === current.machineId && (p.ws || null) === (current.ws || null);
-      const copy = off ? copyFor(p.machineId, p.ws) : null;
+      const copy = off ? copyFor(p.machineId, p.ws, p.path) : null;
       const notes = Array.isArray(p.notes) ? p.notes : [];
       const label = p.ws ? (p.name || folderName(p.path) || 'Folder') : `${pcName} (no folder)`;
       const desc = [p.ws ? pcName : '', isCurrent ? 'current' : '', off ? blockedText(p.machineId) : '', copy ? openCopyText(app.thisComputerLabel()) : '', p.missing ? '(missing)' : ''].filter(Boolean).join(' · ');
