@@ -47,18 +47,83 @@ impl Drop for RepoLock {
 }
 
 // handoff: S1 begin
-/// Takes the lock of repository `repo_key` for `op` ("upload", "get", "undo", "export");
-/// `E_BUSY` when another operation holds it.
+/// A Get or Undo waits this long for an upload of its own worktree (2.4, C4.1).
+const UPLOAD_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(1)
+} else {
+    std::time::Duration::from_secs(10)
+};
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Takes the lock of repository `repo_key` for `op` ("upload", "get", "undo", "export") in the
+/// worktree at `root`. Uploads of different worktrees run at once (2.4, C4.1); a Get, Undo or
+/// export holds the repository against every other one. A Get or Undo waits at most 10 s for an
+/// upload of its own worktree; `E_BUSY` when another operation holds it.
 pub(crate) fn lock_repo(repo_key: &str, op: &str, root: &Path) -> Result<RepoLock, SvcError> {
-    let mut busy = lock(&BUSY);
-    let std::collections::btree_map::Entry::Vacant(slot) = busy.entry(repo_key.to_string()) else {
-        let msg = "another Upload or Get is running for this repository";
-        return Err(SvcError::new("E_BUSY", msg));
-    };
-    slot.insert((op.to_string(), display(root)));
-    Ok(RepoLock {
-        key: repo_key.to_string(),
-    })
+    let deadline = std::time::Instant::now() + UPLOAD_WAIT;
+    loop {
+        let slot = {
+            let mut busy = lock(&BUSY);
+            let slot = lock_slot(&busy, repo_key, op, root);
+            if let LockSlot::Free(key) = &slot {
+                busy.insert(key.clone(), (op.to_string(), display(root)));
+            }
+            slot
+        };
+        match slot {
+            LockSlot::Free(key) => return Ok(RepoLock { key }),
+            LockSlot::Wait if std::time::Instant::now() < deadline => {
+                std::thread::sleep(LOCK_POLL);
+            }
+            LockSlot::Wait | LockSlot::Busy => {
+                let msg = "another Upload or Get is running for this repository";
+                return Err(SvcError::new("E_BUSY", msg));
+            }
+        }
+    }
+}
+
+/// What [`lock_repo`] may do now.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LockSlot {
+    /// Take the lock under this key: the repository key (what `sync.status` shows as busy), or
+    /// `<repoKey>\n<root>` for a second worktree's upload.
+    Free(String),
+    /// An upload of the same worktree runs: a Get or Undo waits for it.
+    Wait,
+    Busy,
+}
+
+/// The rule of [`lock_repo`] over the locks held now (pure).
+pub(crate) fn lock_slot(
+    busy: &BTreeMap<String, (String, String)>,
+    repo_key: &str,
+    op: &str,
+    root: &Path,
+) -> LockSlot {
+    let sub = format!("{repo_key}\n");
+    let mut wait = false;
+    for (key, (held, at)) in busy {
+        if key != repo_key && !key.starts_with(&sub) {
+            continue;
+        }
+        let same = same_path(Path::new(at), root);
+        if !same && (op == "upload" || held == "upload") {
+            continue;
+        }
+        if same && held == "upload" && matches!(op, "get" | "undo") {
+            wait = true;
+            continue;
+        }
+        return LockSlot::Busy;
+    }
+    if wait {
+        return LockSlot::Wait;
+    }
+    if busy.contains_key(repo_key) {
+        return LockSlot::Free(format!("{sub}{}", display(root)));
+    }
+    LockSlot::Free(repo_key.to_string())
 }
 // handoff: S1 end
 
