@@ -1058,7 +1058,10 @@ pub(crate) fn received_of(
 ) -> HashMap<String, Option<String>> {
     let st = state(core);
     let key = link_key(ws, repo_key);
-    let peer = st.links.iter().any(|l| l.key() == key && l.peer_machine == machine);
+    let peer = st
+        .links
+        .iter()
+        .any(|l| l.key() == key && l.peer_machine == machine);
     let Some(rt) = st.runtime.get(&key).filter(|_| peer) else {
         return HashMap::new();
     };

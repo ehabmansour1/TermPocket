@@ -1357,7 +1357,10 @@ mod tests {
         mark_kept(&core, &linked.wt, 7);
         note_checkout(&core, linked.clone());
         reload(&core);
-        assert_eq!(checkout(&core, &linked.wt).and_then(|c| c.kept_from), Some(7));
+        assert_eq!(
+            checkout(&core, &linked.wt).and_then(|c| c.kept_from),
+            Some(7)
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

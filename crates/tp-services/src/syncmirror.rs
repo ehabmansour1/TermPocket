@@ -1837,7 +1837,7 @@ fn mirror_wt(
         // git forgets the stale entry right before the new worktree is made (a discovery in a
         // gap would take it for a removal), named as git keeps it: its parent folder may be
         // gone too.
-        if let Some(l) = listed.iter().find(|l| old(*l)) {
+        if let Some(l) = listed.iter().find(|l| old(l)) {
             if let Err(e) = gitclone::worktree_remove(main_top, &git_form(&l.path)) {
                 return out.failed(&e);
             }
@@ -1893,7 +1893,10 @@ fn wt_spec(core: &Arc<Core>, main_top: &Path, w: &CatWt) -> Result<WtSpec, SvcEr
         // from the start, so the copy's commits can go back as bundles.
         let fresh = w.base.is_none() && w.unpushed == 0;
         if let Some(head) = w.head.clone().filter(|o| fresh && commit(o.as_str())) {
-            return Ok(WtSpec::FromBase { branch: b, base: head });
+            return Ok(WtSpec::FromBase {
+                branch: b,
+                base: head,
+            });
         }
     }
     match w.head.clone().filter(|o| commit(o.as_str())) {
@@ -2111,7 +2114,8 @@ pub(crate) fn remove_here(core: &Core, machine: &str, wt: &str) -> Result<(), Sv
         let mut st = state(core);
         let s = &mut *st;
         if let Some(p) = s.peers.iter_mut().find(|p| p.machine_id == machine) {
-            p.wts.retain(|r| !r.top.as_deref().is_some_and(|t| tops.contains(&t)));
+            p.wts
+                .retain(|r| !r.top.as_deref().is_some_and(|t| tops.contains(&t)));
         }
         save(core, s);
         drop(st);

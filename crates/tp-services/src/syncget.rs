@@ -3841,7 +3841,8 @@ mod tests {
         tgit(&src, &["commit", "-q", "-am", "v2"]);
         let mut s = commits_stream(&src);
         let tip = s.commits.as_ref().unwrap().tip.clone();
-        s.files.insert("p.txt".to_string(), put(&dir, "p.txt", None, b"p\n"));
+        s.files
+            .insert("p.txt".to_string(), put(&dir, "p.txt", None, b"p\n"));
         let mut r = commits_req();
         r.paths = Some(vec!["p.txt".to_string()]);
         let out = apply(&core, &w, &test_ref(&dir), &key, &s, &r).unwrap();

@@ -817,7 +817,7 @@ mod tests {
             assert_eq!(busy_of(&idle, 20, git), busy_in(&idle, 20));
         }
         // Another shell keeps the plain rule.
-        assert_eq!(busy_of(&idle, 20, "/bin/bash"), busy_in(&idle, 20));
+        assert_eq!(busy_of(&idle, 20, "pwsh"), busy_in(&idle, 20));
     }
 
     #[test]
