@@ -1111,6 +1111,7 @@ export async function startRelay({ data = null, env = {} } = {}) {
       SYNC_MAX_OBJ: '',
       SYNC_SWEEP_MS: '',
       SYNC_MAX_DEVICES: '',
+      UPDATES: '0',
       ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
