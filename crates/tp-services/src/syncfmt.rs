@@ -58,6 +58,8 @@ const FILE_MAX: u64 = 8 * 1024 * 1024;
 const BUNDLE_MAX: u64 = 32 * 1024 * 1024;
 /// Files kept per stream.
 const STREAM_FILES_MAX: usize = 5000;
+/// Paths of a record's `got` (2.4, C5.1c).
+pub(crate) const GOT_MAX: usize = 2000;
 /// An incomplete `set` is dropped after this long.
 const SET_TTL_MS: u64 = 10 * 60 * 1000;
 /// The processed set keeps dseqs this long and this many per device.
@@ -367,7 +369,6 @@ pub(crate) struct FileEntry {
     pub base: Option<BaseRef>,
     /// The oid this uploader last received from its peer for this path (2.4, C5.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[allow(dead_code)] // h0 stub, removed at integration
     pub prev: Option<String>,
 }
 
@@ -413,7 +414,6 @@ pub(crate) struct Body {
     pub origins: BTreeMap<String, String>,
     /// What the uploader last received per path (path → oid; 2.4, C5.1c).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[allow(dead_code)] // h0 stub, removed at integration
     pub got: BTreeMap<String, String>,
 }
 
@@ -715,8 +715,15 @@ pub(crate) fn pack_records(
     Ok(out)
 }
 
-/// A body of `kind` with `files`, the rest from `base`.
+/// A body of `kind` with `files`, the rest from `base`; its `got` is `base.got` at the paths of
+/// `files` (each record carries the part of the map it lists, C5.1c).
 fn record_body(base: &Body, kind: &str, files: Vec<FileEntry>, set: Option<SetInfo>) -> Body {
+    let mut got = BTreeMap::new();
+    for f in &files {
+        if let Some(oid) = base.got.get(&f.path) {
+            got.insert(f.path.clone(), oid.clone());
+        }
+    }
     Body {
         v: 1,
         kind: kind.to_string(),
@@ -728,7 +735,30 @@ fn record_body(base: &Body, kind: &str, files: Vec<FileEntry>, set: Option<SetIn
         paths: Vec::new(),
         commits: None,
         origins: BTreeMap::new(),
-        got: BTreeMap::new(),
+        got,
+    }
+}
+
+/// Keeps the first [`GOT_MAX`] paths of a `got` map.
+fn trim_got(got: &mut BTreeMap<String, String>) {
+    while got.len() > GOT_MAX {
+        got.pop_last();
+    }
+}
+
+/// A single record (the `bundle` of an upload) with its `got` cut to [`GOT_MAX`] paths, then
+/// halved until the sealed body fits (C5.1c). The size does not depend on the device, dseq or
+/// tags (they are only in the AAD).
+pub(crate) fn fit_got(key: &SyncKey, mut body: Body) -> Result<Body, String> {
+    trim_got(&mut body.got);
+    loop {
+        let sealed = seal_record(key, "", 0, &[], &body)?;
+        if sealed.body.len() <= BODY_MAX || body.got.is_empty() {
+            return Ok(body);
+        }
+        let keep = body.got.len() / 2;
+        let all = std::mem::take(&mut body.got);
+        body.got = all.into_iter().take(keep).collect();
     }
 }
 
@@ -965,6 +995,15 @@ pub(crate) fn validate_body(body: &mut Body, header_objs: &[String]) -> Result<u
         s.upstream_oid = None;
     }
     s.upstream = s.upstream.as_deref().map(|u| clean_text(u, 255));
+    // 2.4 (C5.1, C5.1c): an invalid `prev` is cleared (the entry stays); `got` keeps the valid
+    // pairs, at most GOT_MAX.
+    for f in &mut body.files {
+        if f.prev.as_deref().is_some_and(|p| !valid_oid(p, &hash)) {
+            f.prev = None;
+        }
+    }
+    body.got.retain(|p, o| valid_path(p) && valid_oid(o, &hash));
+    trim_got(&mut body.got);
     let mut dropped = 0;
     match body.kind.as_str() {
         "put" | "set" => {
@@ -1055,6 +1094,10 @@ pub(crate) struct StreamState {
     /// The uploader's unsaved editors (its newest `buffers` record).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buffers: Option<StreamBuffers>,
+    /// The record-level `got` (path → the oid the uploader last received from here; 2.4,
+    /// C5.1c): a `bundle` record replaces it, `put` and `set` records add to it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub got: BTreeMap<String, String>,
 }
 
 /// The unsaved buffers of a stream: top-relative path → entry (its content and base), and the
@@ -1084,6 +1127,9 @@ pub(crate) struct PendingSet {
     pub meta: Body,
     /// When the first part arrived (this computer's clock).
     pub first: u64,
+    /// The `got` of the parts received so far, merged (2.4).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub got_map: BTreeMap<String, String>,
 }
 
 /// A decrypted, validated record.
@@ -1124,13 +1170,17 @@ pub(crate) fn apply_record(
             for f in body.files {
                 upsert(stream, f);
             }
+            stream.got.extend(body.got);
         }
         "retract" => {
             for p in &body.paths {
                 stream.files.remove(p);
             }
         }
-        "bundle" => stream.commits = body.commits,
+        "bundle" => {
+            stream.commits = body.commits;
+            stream.got = body.got;
+        }
         _ => {}
     }
     cap_files(stream);
@@ -1220,6 +1270,7 @@ fn buffer_set(
     let mut meta = rec.body;
     let files = std::mem::take(&mut meta.files);
     entry.got.insert(set.part, files);
+    entry.got_map.extend(std::mem::take(&mut meta.got));
     if rec.dseq >= entry.dseq || entry.dev.is_empty() {
         entry.dev = rec.dev;
         entry.dseq = rec.dseq;
@@ -1239,6 +1290,7 @@ fn buffer_set(
             upsert(stream, f);
         }
     }
+    stream.got.extend(done.got_map);
     let rec = Incoming {
         dev: done.dev,
         dseq: done.dseq,
@@ -1259,8 +1311,11 @@ pub(crate) fn under_scope(path: &str, scope: &str) -> bool {
     rest.is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// At most 5000 files per stream (the rest is dropped with a warning).
+/// At most 5000 files per stream (the rest is dropped with a warning), and as many `got` paths.
 fn cap_files(stream: &mut StreamState) {
+    while stream.got.len() > STREAM_FILES_MAX {
+        stream.got.pop_last();
+    }
     if stream.files.len() <= STREAM_FILES_MAX {
         return;
     }
@@ -2013,5 +2068,198 @@ mod tests {
         // Old inbox files (without buffers) still load.
         let old: StreamState = serde_json::from_str("{\"id\":\"x\"}").unwrap();
         assert!(old.buffers.is_none());
+    }
+
+    /// `path → c × 40` for each pair.
+    fn got_of(pairs: &[(&str, char)]) -> BTreeMap<String, String> {
+        let each = |(p, c): &(&str, char)| (p.to_string(), c.to_string().repeat(40));
+        pairs.iter().map(each).collect()
+    }
+
+    /// A restore entry (C5.4): a put of `path` over the base the last set listed, which was not
+    /// uploaded again (`objs: null`, `size` present for 2.3 readers).
+    fn restore_put(key: &SyncKey, path: &str) -> FileEntry {
+        let mut f = put_entry(key, path, 10);
+        f.base = Some(BaseRef {
+            oid: "d".repeat(40),
+            size: 7,
+            objs: None,
+        });
+        f
+    }
+
+    /// The restore entry of a file gone from the work tree: a delete over the listed base.
+    fn restore_delete(key: &SyncKey, path: &str) -> FileEntry {
+        let mut f = restore_put(key, path);
+        f.op = "delete".to_string();
+        (f.mode, f.oid, f.size) = (None, None, None);
+        (f.chunk, f.objs) = (None, None);
+        f
+    }
+
+    /// E7: an invalid `prev` is cleared and its entry kept; restore entries pass; `got` keeps
+    /// valid pairs; a 2.3 body (no `prev`, no `got`) still parses and writes neither.
+    #[test]
+    fn prev_and_got_are_checked_and_old_bodies_parse() {
+        let key = test_key();
+        let mut body = base_body("put");
+        let mut bad = put_entry(&key, "bad-prev.txt", 10);
+        bad.prev = Some("not an oid".to_string());
+        let mut good = put_entry(&key, "good-prev.txt", 10);
+        good.prev = Some("a".repeat(40));
+        let restored = restore_put(&key, "restored.txt");
+        let gone = restore_delete(&key, "gone.txt");
+        body.files = vec![bad, good.clone(), restored.clone(), gone.clone()];
+        body.got = got_of(&[("good-prev.txt", 'b'), ("../x", 'b')]);
+        body.got.insert("short.txt".to_string(), "b".repeat(39));
+        let objs = body_objs(&body);
+        assert_eq!(validate_body(&mut body, &objs).unwrap(), 0);
+        assert_eq!(body.files.len(), 4, "no entry is dropped for its prev");
+        assert_eq!(body.files[0].prev, None);
+        assert_eq!(body.files[0].path, "bad-prev.txt");
+        assert_eq!(body.files[1], good);
+        assert_eq!(body.files[2], restored);
+        assert_eq!(body.files[3], gone);
+        assert_eq!(body.got, got_of(&[("good-prev.txt", 'b')]));
+        // At most GOT_MAX paths.
+        let mut many = base_body("bundle");
+        for i in 0..GOT_MAX + 5 {
+            many.got.insert(format!("f{i:05}.txt"), "c".repeat(40));
+        }
+        let plan = plan_blob(&key, &format!("bundle:{}", "f".repeat(64)), 100, LIVE_CHUNK);
+        many.commits = Some(Commits {
+            id: format!("bundle:{}", "f".repeat(64)),
+            size: 100,
+            chunk: LIVE_CHUNK,
+            objs: plan.ids.clone(),
+            base: "a".repeat(40),
+            tip: "b".repeat(40),
+            git_ref: "refs/heads/main".to_string(),
+            count: 1,
+            subjects: Vec::new(),
+        });
+        validate_body(&mut many, &plan.ids).unwrap();
+        assert_eq!(many.got.len(), GOT_MAX);
+        // A 2.3 body.
+        let old = json!({"v": 1, "kind": "put", "files": [
+            {"path": "a.txt", "op": "delete", "base": {"oid": OID_A, "size": 3, "objs": null}}
+        ]});
+        let parsed: Body = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.files[0].prev, None);
+        assert!(parsed.got.is_empty());
+        let text = serde_json::to_string(&parsed).unwrap();
+        let new_fields = text.contains("\"prev\"") || text.contains("\"got\"");
+        assert!(!new_fields, "{text}");
+    }
+
+    /// The 2.3 base: no serde defaults (`size` is required).
+    #[derive(serde::Deserialize)]
+    struct OldBase {
+        oid: String,
+        size: u64,
+        objs: Option<Vec<String>>,
+    }
+
+    /// A 2.3 file entry: no `prev`.
+    #[derive(serde::Deserialize)]
+    struct OldEntry {
+        path: String,
+        op: String,
+        #[serde(default)]
+        oid: Option<String>,
+        #[serde(default)]
+        base: Option<OldBase>,
+    }
+
+    /// A 2.3 body: no `got`.
+    #[derive(serde::Deserialize)]
+    struct OldBody {
+        kind: String,
+        #[serde(default)]
+        files: Vec<OldEntry>,
+    }
+
+    /// E7b: a 2.3-shaped reader parses a 2.4 body with restore entries, `prev` and `got`.
+    #[test]
+    fn a_2_3_reader_parses_restore_entries_prev_and_got() {
+        let key = test_key();
+        let mut body = base_body("set");
+        body.set = Some(SetInfo {
+            id: "0123456789abcdef".to_string(),
+            part: 0,
+            parts: 1,
+            scope: String::new(),
+        });
+        let mut changed = with_base(&key, put_entry(&key, "a.txt", 10), 5);
+        changed.prev = Some(OID_B.to_string());
+        let restored = restore_put(&key, "b.txt");
+        let gone = restore_delete(&key, "c.txt");
+        body.files = vec![changed, restored, gone];
+        body.got = got_of(&[("a.txt", 'e')]);
+        let sealed = seal_record(&key, DEV, 3, &[ROOT_TAG.to_string()], &body).unwrap();
+        let opened = open_all(&key, std::slice::from_ref(&sealed)).remove(0);
+        assert_eq!(opened, body);
+        let text = serde_json::to_string(&body).unwrap();
+        let old: OldBody = serde_json::from_str(&text).unwrap();
+        assert_eq!(old.kind, "set");
+        assert_eq!(old.files.len(), 3);
+        for (o, f) in old.files.iter().zip(&body.files) {
+            assert_eq!((&o.path, &o.op, &o.oid), (&f.path, &f.op, &f.oid));
+            let seen = o.base.as_ref();
+            let seen = seen.map(|b| (b.oid.clone(), b.size, b.objs.clone()));
+            let want = f.base.as_ref();
+            let want = want.map(|b| (b.oid.clone(), b.size, b.objs.clone()));
+            assert_eq!(seen, want);
+        }
+    }
+
+    /// C5.1c: a bundle record replaces a stream's `got`, put and set records add to it (every
+    /// part of a set); each packed record carries the `got` of its own files; `fit_got` cuts a
+    /// map that does not fit.
+    #[test]
+    fn record_got_reaches_the_stream() {
+        let key = test_key();
+        let (mut streams, mut pending) = (Streams::new(), Pending::new());
+        let mut bundle = base_body("bundle");
+        bundle.got = got_of(&[("a.txt", 'a'), ("old.txt", 'a')]);
+        let id = apply_record(&mut streams, &mut pending, incoming(1, bundle), "server", 1);
+        let id = id.unwrap();
+        let mut put = base_body("put");
+        put.files = vec![put_entry(&key, "b.txt", 1)];
+        put.got = got_of(&[("b.txt", 'b')]);
+        apply_record(&mut streams, &mut pending, incoming(2, put), "server", 2);
+        let want = got_of(&[("a.txt", 'a'), ("b.txt", 'b'), ("old.txt", 'a')]);
+        assert_eq!(streams[&id].got, want);
+        let mut bundle = base_body("bundle");
+        bundle.got = got_of(&[("a.txt", 'c')]);
+        apply_record(&mut streams, &mut pending, incoming(3, bundle), "server", 3);
+        assert_eq!(streams[&id].got, got_of(&[("a.txt", 'c')]));
+        let mut p1 = set_part(&key, 1, 2, "", &["y.txt"]);
+        p1.got = got_of(&[("y.txt", 'e')]);
+        let mut p0 = set_part(&key, 0, 2, "", &["x.txt"]);
+        p0.got = got_of(&[("x.txt", 'd')]);
+        apply_record(&mut streams, &mut pending, incoming(5, p1), "server", 4);
+        apply_record(&mut streams, &mut pending, incoming(4, p0), "server", 5);
+        let want = got_of(&[("a.txt", 'c'), ("x.txt", 'd'), ("y.txt", 'e')]);
+        assert_eq!(streams[&id].got, want);
+        // Packing: each record lists the got of its files only.
+        let tags = vec![ROOT_TAG.to_string()];
+        let mut base = base_body("put");
+        base.got = got_of(&[("f1.txt", '1'), ("other.txt", '2')]);
+        let files = vec![put_entry(&key, "f1.txt", 1)];
+        let sealed = pack_records(&key, DEV, 1, &tags, &base, files, "put").unwrap();
+        let opened = open_all(&key, &sealed);
+        assert_eq!(opened[0].got, got_of(&[("f1.txt", '1')]));
+        // fit_got: at most GOT_MAX paths, halved until the body fits.
+        let mut big = base_body("bundle");
+        for i in 0..3000u32 {
+            let h = hex(&crate::util::sha256(&i.to_be_bytes()));
+            let path = format!("src/{}.txt", &h[..24]);
+            big.got.insert(path, h[24..64].to_string());
+        }
+        let fitted = fit_got(&key, big).unwrap();
+        assert!(!fitted.got.is_empty() && fitted.got.len() < GOT_MAX);
+        let sealed = seal_record(&key, DEV, 1, &tags, &fitted).unwrap();
+        assert!(sealed.body.len() <= BODY_MAX);
     }
 }

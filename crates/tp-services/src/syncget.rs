@@ -151,15 +151,24 @@ enum Rule {
 fn rule(rel: &str, e: &FileEntry, l: Option<&str>, lo: Option<&str>, who: &str) -> Rule {
     let t = e.oid.as_deref();
     let b = e.base.as_ref().map(|x| x.oid.as_str());
+    let prev = e.prev.as_deref();
+    // With `prev` (2.4, C5.3) only what the uploader last got from here counts as unchanged here,
+    // and it is the merge base: the uploader's HEAD version never is (a revert to HEAD here must
+    // not be undone).
+    let unchanged = |x: Option<&str>| match prev {
+        Some(p) => x == Some(p),
+        None => x == b,
+    };
+    let base = base_oid(e);
     let merge = |mine: &str| Rule::Merge {
         mine: mine.to_string(),
-        base: b.map(str::to_string),
+        base: base.map(str::to_string),
     };
     match e.op.as_str() {
         "delete" => {
             if l.is_none() {
                 Rule::Have
-            } else if l == b {
+            } else if l == prev || l == b {
                 Rule::Clean
             } else {
                 Rule::Conflict(format!("changed here, deleted on {who}"))
@@ -170,7 +179,7 @@ fn rule(rel: &str, e: &FileEntry, l: Option<&str>, lo: Option<&str>, who: &str) 
                 Rule::Have
             } else if l.is_some() {
                 Rule::Conflict(format!("a file named {rel} already exists here"))
-            } else if lo == b {
+            } else if unchanged(lo) {
                 Rule::Clean
             } else {
                 match lo {
@@ -182,7 +191,7 @@ fn rule(rel: &str, e: &FileEntry, l: Option<&str>, lo: Option<&str>, who: &str) 
         _ => {
             if l == t {
                 Rule::Have
-            } else if l == b {
+            } else if unchanged(l) {
                 Rule::Clean
             } else {
                 match l {
@@ -191,6 +200,15 @@ fn rule(rel: &str, e: &FileEntry, l: Option<&str>, lo: Option<&str>, who: &str) 
                 }
             }
         }
+    }
+}
+
+/// The version a merge starts from: `prev` when the uploader names it (C5.3), else its HEAD
+/// version (`None`: an empty base).
+fn base_oid(e: &FileEntry) -> Option<&str> {
+    match &e.prev {
+        Some(p) => Some(p.as_str()),
+        None => e.base.as_ref().map(|b| b.oid.as_str()),
     }
 }
 
@@ -293,6 +311,9 @@ impl Local {
                 }
                 if let Some(b) = &e.base {
                     bases.insert(b.oid.clone());
+                }
+                if let Some(p) = &e.prev {
+                    bases.insert(p.clone());
                 }
             }
         }
@@ -443,7 +464,9 @@ fn merge_class(v: &View<'_>, e: &FileEntry, c: Class, mine: &str, base: Option<&
     };
     if let Some(b) = base {
         if !v.local.present.contains(b) {
-            let Some(objs) = e.base.as_ref().and_then(|x| x.objs.as_ref()) else {
+            // `prev` is never downloaded: it must be here (C5.3).
+            let uploaded = e.base.as_ref().and_then(|x| x.objs.as_ref());
+            let Some(objs) = uploaded.filter(|_| e.prev.is_none()) else {
                 return c.is(State::Conflict, Some(NO_BASE.to_string()));
             };
             if gone(objs, v.stream) {
@@ -709,13 +732,17 @@ fn theirs_bytes(
 }
 
 /// B's normalised bytes: empty without a base, from this repository, else uploaded (checked and
-/// stored). `Ok(None)`: not available.
+/// stored). With `prev` (C5.3) that version, from this repository only. `Ok(None)`: not
+/// available.
 fn base_bytes(
     core: &Core,
     key: &SyncKey,
     repo: &RepoRef,
     e: &FileEntry,
 ) -> Result<Option<Vec<u8>>, SvcError> {
+    if let Some(p) = &e.prev {
+        return syncgit::read_blob(&repo.top, p);
+    }
     let Some(base) = &e.base else {
         return Ok(Some(Vec::new()));
     };
@@ -961,13 +988,16 @@ pub(crate) fn preview(
     let name = who(stream);
     match which {
         "base" => {
-            let Some(b) = &e.base else {
+            let Some(b) = base_oid(e) else {
                 return Ok(show_value(&shown, which, None));
             };
             if base_bytes(core, key, repo, e)?.is_none() {
+                if e.prev.is_some() {
+                    return Err(SvcError::new("E_NOTFOUND", NO_BASE));
+                }
                 return Err(expired_error(rel, &name));
             }
-            let os = syncgit::os_form(&repo.top, rel, &b.oid)?;
+            let os = syncgit::os_form(&repo.top, rel, b)?;
             Ok(show_value(&shown, which, Some(&os)))
         }
         "merged" => preview_merged(core, key, repo, stream, rel, &shown),
@@ -1026,7 +1056,7 @@ fn preview_merged(
     let mine = mine_bytes(repo, mine_at, &bytes)?;
     let (merged, n) = merge3(core, repo, stream, &mine, &base, &theirs)?;
     let l = syncgit::hash_bytes(&repo.top, &bytes, HashMode::AsPath(mine_at))?;
-    let b = e.base.as_ref().map_or("", |x| x.oid.as_str());
+    let b = base_oid(e).unwrap_or_default();
     syncstore::mark_merge(core, &l, b, t, n);
     if n == BINARY_MARK {
         let mut v = show_value(shown, "merged", Some(&[0u8][..]));
@@ -1051,6 +1081,9 @@ pub(crate) struct ApplyReq {
     pub choices: HashMap<String, String>,
     pub expect: HashMap<String, Option<String>>,
     pub group: Option<String>,
+    /// The versions this computer uploaded, per path (2.4, `Runtime.mine`; `None`: a delete):
+    /// ff-prep's rule 2 (C5.6).
+    pub mine: HashMap<String, Vec<Option<String>>>,
 }
 
 /// The working file as read once for a write decision (RV12).
@@ -1128,6 +1161,13 @@ impl Out {
         self.conflicts.push(json!({"path": path, "binary": binary}));
     }
 
+    /// A conflict with its reason (ff-prep, C5.6).
+    fn conflict_why(&mut self, repo: &RepoRef, rel: &str, reason: &str) {
+        let path = display(&repo.abs(rel));
+        let entry = json!({"path": path, "binary": false, "reason": reason});
+        self.conflicts.push(entry);
+    }
+
     fn skip(&mut self, repo: &RepoRef, rel: &str, reason: &str) {
         let path = display(&repo.abs(rel));
         self.skipped.push(json!({"path": path, "reason": reason}));
@@ -1156,6 +1196,16 @@ struct Cx<'a> {
     stream: &'a StreamState,
     /// One target path only: a `markers` choice that cannot be followed is an error.
     single: bool,
+    /// [`ApplyReq::mine`].
+    mine: &'a HashMap<String, Vec<Option<String>>>,
+}
+
+impl Cx<'_> {
+    /// This computer uploaded `oid` at `rel` (ff-prep's rule 2).
+    fn is_mine(&self, rel: &str, oid: &str) -> bool {
+        let list = self.mine.get(rel);
+        list.is_some_and(|l| l.iter().any(|o| o.as_deref() == Some(oid)))
+    }
 }
 
 /// One file of an apply as read.
@@ -1255,6 +1305,7 @@ pub(crate) fn apply(
         key,
         stream,
         single,
+        mine: &req.mine,
     };
     let mut out = Out::default();
     let targets = targets(&cx, req, &mut out)?;
@@ -1295,7 +1346,7 @@ pub(crate) fn apply(
     let mut batch = Batch::new(&repo.common, &repo.wt, req.group.clone())?;
     let wants_commits = req.commits || (req.paths.is_none() && commits_ready(repo, stream));
     let commits = match (&stream.commits, wants_commits) {
-        (Some(c), true) => Some(apply_commits(&cx, c, &mut batch)?),
+        (Some(c), true) => Some(apply_commits(&cx, c, &mut batch, &mut out)?),
         (None, true) if req.commits => return Err(SvcError::bad_param("commits")),
         _ => None,
     };
@@ -1476,7 +1527,7 @@ fn apply_file(
             Ok(())
         }
         Rule::Conflict(reason) => conflict_choice(cx, batch, out, &f, &reason),
-        Rule::Merge { base, .. } => merge_one(cx, batch, out, &f, base.is_some()),
+        Rule::Merge { base, .. } => merge_one(cx, batch, out, &f, base.as_deref()),
     }
 }
 
@@ -1737,13 +1788,13 @@ fn keep_mine(cx: &Cx<'_>, batch: &mut Batch, out: &mut Out, f: &One<'_>) {
 }
 
 /// Both changed: merge now (§6.4) and write a clean result, or ask (`conflicts`), or follow the
-/// choice. `has_base`: false for add/add (an empty base).
+/// choice. `base`: the rule's base oid (`None` for add/add, an empty base).
 fn merge_one(
     cx: &Cx<'_>,
     batch: &mut Batch,
     out: &mut Out,
     f: &One<'_>,
-    has_base: bool,
+    base_at: Option<&str>,
 ) -> Result<(), SvcError> {
     let (repo, rel) = (cx.repo, f.rel);
     match f.choice {
@@ -1798,10 +1849,7 @@ fn merge_one(
     };
     let mine = mine_bytes(repo, mine_rel(rel, f.e), read)?;
     let (merged, n) = merge3(core, repo, cx.stream, &mine, &base, &theirs)?;
-    let b = match (has_base, &f.e.base) {
-        (true, Some(x)) => x.oid.as_str(),
-        _ => "",
-    };
+    let b = base_at.unwrap_or_default();
     syncstore::mark_merge(core, l, b, t, n);
     let how = match (n, f.choice) {
         (0, _) => "merge",
@@ -1838,20 +1886,23 @@ fn merge_one(
 
 // ---- commits (§6.6) -----------------------------------------------------------------------------
 
-/// Applies the bundle: fast-forward, move or create a branch; logged before any ref moves.
-fn apply_commits(cx: &Cx<'_>, c: &Commits, batch: &mut Batch) -> Result<Value, SvcError> {
-    let (repo, stream) = (cx.repo, cx.stream);
-    let Some(bytes) = download(cx.core, cx.key, &c.id, c.size, c.chunk, &c.objs)? else {
+/// Downloads and checks the stream's bundle and adds its objects here (no ref moves).
+fn fetch_bundle(
+    core: &Core,
+    key: &SyncKey,
+    repo: &RepoRef,
+    stream: &StreamState,
+    c: &Commits,
+) -> Result<(), SvcError> {
+    let Some(bytes) = download(core, key, &c.id, c.size, c.chunk, &c.objs)? else {
         return Err(expired_error("the commits", &who(stream)));
     };
     if format!("bundle:{}", hex(&sha256(&bytes))) != c.id {
         return Err(damaged());
     }
     let top = &repo.top;
-    let Some(b) = c.git_ref.strip_prefix("refs/heads/") else {
-        return Err(SvcError::bad_param("commits"));
-    };
-    if !syncgit::ref_format_ok(top, &c.git_ref)? || !syncgit::valid_oid(&c.tip) {
+    let named = c.git_ref.starts_with("refs/heads/");
+    if !named || !syncgit::ref_format_ok(top, &c.git_ref)? || !syncgit::valid_oid(&c.tip) {
         return Err(SvcError::bad_param("commits"));
     }
     if !syncgit::bundle_apply(repo, &bytes)? {
@@ -1861,20 +1912,27 @@ fn apply_commits(cx: &Cx<'_>, c: &Commits, batch: &mut Batch) -> Result<Value, S
         );
         return Err(SvcError::new("E_BADPARAM", msg));
     }
+    Ok(())
+}
+
+/// Applies the bundle: fast-forward, move or create a branch; logged before any ref moves.
+fn apply_commits(
+    cx: &Cx<'_>,
+    c: &Commits,
+    batch: &mut Batch,
+    out: &mut Out,
+) -> Result<Value, SvcError> {
+    let (repo, stream) = (cx.repo, cx.stream);
+    fetch_bundle(cx.core, cx.key, repo, stream, c)?;
+    let top = &repo.top;
+    let b = c.git_ref.strip_prefix("refs/heads/").unwrap_or_default();
     let tip = c.tip.as_str();
     let result = |how: &str, branch: &str| json!({"how": how, "branch": branch, "tip": tip});
     if repo.branch.as_deref() == Some(b) {
         match repo.head.as_deref() {
             Some(h) if h == tip => return Ok(result("have", b)),
             Some(h) if syncgit::is_ancestor(top, h, tip)? => {
-                batch.ref_line(&c.git_ref, Some(h), tip, "ff")?;
-                let mut args = vec!["merge", "--ff-only", "--no-autostash"];
-                args.extend(["--no-stat", "-q", tip]);
-                let out = syncgit::sgit(top, &args, None, syncgit::LONG)?;
-                if out.code != 0 {
-                    return Err(crate::git::git_fail("merge", &out));
-                }
-                return Ok(result("ff", b));
+                return fast_forward(cx, c, batch, out, h);
             }
             _ => {}
         }
@@ -1889,6 +1947,20 @@ fn apply_commits(cx: &Cx<'_>, c: &Commits, batch: &mut Batch) -> Result<Value, S
             }
         }
     }
+    let (how, branch) = from_branch(repo, stream, batch, b, tip)?;
+    Ok(result(how, &branch))
+}
+
+/// The commits on the first free `<b>-from-<slug>` branch (the branch here has commits the
+/// uploader never got, or is in use): (how, branch).
+fn from_branch(
+    repo: &RepoRef,
+    stream: &StreamState,
+    batch: &mut Batch,
+    b: &str,
+    tip: &str,
+) -> Result<(&'static str, String), SvcError> {
+    let top = &repo.top;
     let worktrees = syncgit::worktree_branches(top)?;
     let slug = syncgit::slug(&stream.name);
     for n in 1..=FROM_BRANCHES {
@@ -1905,11 +1977,57 @@ fn apply_commits(cx: &Cx<'_>, c: &Commits, batch: &mut Batch) -> Result<Value, S
             continue;
         }
         if let Some(how) = move_ref(repo, batch, &full, tip)? {
-            return Ok(result(how, &branch));
+            return Ok((how, branch));
         }
     }
     let msg = "no free branch name was found for the commits";
     Err(SvcError::new("E_GIT", msg))
+}
+
+/// The checked-out branch fast-forwards from `head` to the tip (C5.6): ff-prep first (its own
+/// batch, in the Get's group), then `merge --ff-only`. A path changed here and in the commits
+/// makes the commits a conflict ("how": "conflict"): nothing moves and nothing is written.
+fn fast_forward(
+    cx: &Cx<'_>,
+    c: &Commits,
+    batch: &mut Batch,
+    out: &mut Out,
+    head: &str,
+) -> Result<Value, SvcError> {
+    let (repo, stream) = (cx.repo, cx.stream);
+    let b = c.git_ref.strip_prefix("refs/heads/").unwrap_or_default();
+    let tip = c.tip.as_str();
+    let result = |how: &str| json!({"how": how, "branch": b, "tip": tip});
+    let span = (head, tip);
+    let group = Some(batch.group.clone());
+    let mut prep_batch = Batch::of_kind(&repo.common, &repo.wt, group, "ffprep", span)?;
+    let mine = |rel: &str, oid: &str| cx.is_mine(rel, oid);
+    let prep = prep_into(repo, span, &stream.got, &mine, &mut prep_batch)?;
+    let reason = format!("changed here and in a commit on {}", who(stream));
+    if !prep.conflicts.is_empty() {
+        for rel in &prep.conflicts {
+            out.conflict_why(repo, rel, &reason);
+        }
+        return Ok(result("conflict"));
+    }
+    let prepped = prep_batch.finish(&stream.id, &stream.name, b)?;
+    batch.ref_line(&c.git_ref, Some(head), tip, "ff")?;
+    let mut args = vec!["merge", "--ff-only", "--no-autostash"];
+    args.extend(["--no-stat", "-q", tip]);
+    let merged = syncgit::sgit(&repo.top, &args, None, syncgit::LONG)?;
+    if merged.code == 0 {
+        return Ok(result("ff"));
+    }
+    batch.unref();
+    let Some(id) = prepped else {
+        return Err(crate::git::git_fail("merge", &merged));
+    };
+    // The prep is put back (index and bytes): the paths it readied are the conflict.
+    applylog::roll_back(repo, &id)?;
+    for rel in &prep.staged {
+        out.conflict_why(repo, rel, &reason);
+    }
+    Ok(result("conflict"))
 }
 
 /// A branch that is not checked out: created, fast-forwarded, already there, or `None` when it
@@ -1950,17 +2068,327 @@ pub(crate) struct FfPrep {
     pub batch: Option<String>,
 }
 
-/// Readies the work tree for `merge --ff-only` from `from` to `to` (C5.6).
+/// Readies the work tree for `merge --ff-only` from `from` (HEAD) to `to` (C5.6), as the
+/// apply-log batch `ffprep`. For each path that differs between them and is changed here:
+/// 1. the work tree has the tip's version (or the tip deletes it and it is gone): staged;
+/// 2. it has this computer's uploaded version (`mine`) that the commit was built on (`got`):
+///    the tip's version is written (the old bytes logged), then staged;
+/// 3. anything else: `conflicts`, and nothing is changed at all.
+///
+/// `to` must be here (`E_SYNC_NEEDS_BASE`: fetch it first).
 #[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn ff_prep(
-    _core: &Arc<Core>,
-    _repo: &crate::syncgit::RepoRef,
-    _from: &str,
-    _to: &str,
-    _got: &std::collections::BTreeMap<String, String>,
-    _mine: &dyn Fn(&str, &str) -> bool,
+    core: &Arc<Core>,
+    repo: &crate::syncgit::RepoRef,
+    from: &str,
+    to: &str,
+    got: &std::collections::BTreeMap<String, String>,
+    mine: &dyn Fn(&str, &str) -> bool,
 ) -> Result<FfPrep, SvcError> {
-    Ok(FfPrep::default())
+    let top = &repo.top;
+    if from.starts_with('-') || to.starts_with('-') {
+        return Err(SvcError::bad_param("to"));
+    }
+    let commit = |spec: &str| syncgit::rev_parse(top, &format!("{spec}^{{commit}}"));
+    let head = commit("HEAD")?;
+    let Some(from) = commit(from)?.filter(|f| head.as_ref() == Some(f)) else {
+        return Err(SvcError::bad_param("from"));
+    };
+    let Some(to) = commit(to)? else {
+        let msg = "the commits to fast-forward to are not here: fetch them first";
+        return Err(SvcError::new("E_SYNC_NEEDS_BASE", msg));
+    };
+    let span = (from.as_str(), to.as_str());
+    let mut batch = Batch::of_kind(&repo.common, &repo.wt, None, "ffprep", span)?;
+    let mut prep = prep_into(repo, span, got, mine, &mut batch)?;
+    let branch = repo.branch.clone().unwrap_or_default();
+    prep.batch = batch.finish("", "", &branch)?;
+    if let Some(id) = &prep.batch {
+        let (n, reset) = (prep.staged.len(), prep.reset.len());
+        core.log(&format!("sync: ff-prep {id}: {n} staged, {reset} written"));
+    }
+    Ok(prep)
+}
+
+/// What ff-prep does with one path (C5.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepHow {
+    /// Rule 1: the tip's version is here already: staged.
+    Stage,
+    /// Rule 2: this computer's uploaded version that the commit was built on: the tip's version
+    /// is written, then staged.
+    Reset,
+}
+
+/// A path ff-prep readies.
+struct Prepped {
+    rel: String,
+    how: PrepHow,
+    /// The work tree's oid when it was classified.
+    here: Option<String>,
+    /// The tip's entry: mode and oid (`None`: deleted in the tip).
+    tip: Option<(String, String)>,
+    /// The index entry now: mode and oid.
+    index: Option<(String, String)>,
+}
+
+/// ff-prep's rules for one path (C5.6): `here` = the work tree's oid (`None`: no file), `exec`
+/// its exec bit where git keeps it, `tip` the tip's entry. `None`: a conflict.
+fn prep_rule(
+    rel: &str,
+    here: Option<&str>,
+    exec: Option<bool>,
+    tip: Option<&(String, String)>,
+    got: &std::collections::BTreeMap<String, String>,
+    mine: &dyn Fn(&str, &str) -> bool,
+) -> Option<PrepHow> {
+    let Some(w) = here else {
+        return tip.is_none().then_some(PrepHow::Stage);
+    };
+    if let Some((mode, oid)) = tip {
+        let same_mode = exec.is_none_or(|x| x == (mode == "100755"));
+        if w == oid.as_str() && same_mode {
+            return Some(PrepHow::Stage);
+        }
+    }
+    let built_on = got.get(rel).is_some_and(|g| g == w);
+    (built_on && mine(rel, w)).then_some(PrepHow::Reset)
+}
+
+/// One path of `diff-tree -r -z --no-renames`.
+struct Changed {
+    path: String,
+    /// The modes on both sides ("000000": none).
+    modes: (String, String),
+    /// The second side's mode and oid (`None`: deleted there).
+    to: Option<(String, String)>,
+}
+
+fn parse_diff(raw: &[u8]) -> Vec<Changed> {
+    let mut out = Vec::new();
+    let mut parts = raw.split(|b| *b == 0);
+    while let Some(head) = parts.next() {
+        let Some(path) = parts.next() else {
+            break;
+        };
+        let head = String::from_utf8_lossy(head);
+        let fields: Vec<&str> = head.trim_start_matches(':').split(' ').collect();
+        let [m1, m2, _, o2, ..] = fields[..] else {
+            continue;
+        };
+        let to = (m2 != "000000").then(|| (m2.to_string(), o2.to_string()));
+        out.push(Changed {
+            path: String::from_utf8_lossy(path).into_owned(),
+            modes: (m1.to_string(), m2.to_string()),
+            to,
+        });
+    }
+    out
+}
+
+/// The work tree at some paths: the oid of each regular file (as git hashes it) and the paths
+/// where something else is (a link, a folder, a link on the way).
+#[derive(Default)]
+struct WorkFiles {
+    oids: HashMap<String, String>,
+    odd: HashSet<String>,
+}
+
+fn work_files(repo: &RepoRef, rels: &[String]) -> Result<WorkFiles, SvcError> {
+    let mut found = WorkFiles::default();
+    let mut files: Vec<String> = Vec::new();
+    for rel in rels {
+        if odd_target(repo, rel).is_some() {
+            found.odd.insert(rel.clone());
+        } else if std::fs::symlink_metadata(repo.abs(rel)).is_ok() {
+            files.push(rel.clone());
+        }
+    }
+    let oids = syncgit::hash_paths(&repo.top, &files, false)?;
+    found.oids = files.into_iter().zip(oids).collect();
+    Ok(found)
+}
+
+/// The index entries (mode, oid) of `rels`.
+fn index_entries(
+    top: &Path,
+    rels: &[String],
+) -> Result<HashMap<String, (String, String)>, SvcError> {
+    let mut out = HashMap::new();
+    for chunk in rels.chunks(100) {
+        let mut args = vec!["--literal-pathspecs", "ls-files", "-s", "-z", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        let raw = syncgit::sgit_ok(top, "ls-files", &args, None, syncgit::LONG)?;
+        for record in raw.split(|b| *b == 0) {
+            let text = String::from_utf8_lossy(record);
+            let Some((head, path)) = text.split_once('\t') else {
+                continue;
+            };
+            let mut f = head.split(' ');
+            if let (Some(mode), Some(oid)) = (f.next(), f.next()) {
+                out.insert(path.to_string(), (mode.to_string(), oid.to_string()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Classifies the paths that differ between `span.0` (HEAD) and `span.1` and are changed here
+/// (C5.6): (the paths to ready, the paths in conflict). Submodules are left to git.
+fn prep_plan(
+    repo: &RepoRef,
+    span: (&str, &str),
+    got: &std::collections::BTreeMap<String, String>,
+    mine: &dyn Fn(&str, &str) -> bool,
+) -> Result<(Vec<Prepped>, Vec<String>), SvcError> {
+    let top = &repo.top;
+    let args = ["diff-tree", "-r", "-z", "--no-renames", span.0, span.1];
+    let raw = syncgit::sgit_ok(top, "diff-tree", &args, None, syncgit::LONG)?;
+    let scan = syncgit::scan(top, "")?;
+    let mut dirty: HashSet<&str> = HashSet::new();
+    let mut unmerged: HashSet<&str> = HashSet::new();
+    for e in &scan.entries {
+        dirty.insert(e.path.as_str());
+        if let Some(o) = &e.orig {
+            dirty.insert(o.as_str());
+        }
+        if matches!(e.kind, crate::gitparse::Kind::Unmerged) {
+            unmerged.insert(e.path.as_str());
+        }
+    }
+    let mut changed = parse_diff(&raw);
+    changed.retain(|c| dirty.contains(c.path.as_str()));
+    let rels: Vec<String> = changed.iter().map(|c| c.path.clone()).collect();
+    let here = work_files(repo, &rels)?;
+    let index = index_entries(top, &rels)?;
+    let regular = |m: &str| matches!(m, "000000" | "100644" | "100755");
+    let (mut paths, mut conflicts) = (Vec::new(), Vec::new());
+    for c in changed {
+        let (m1, m2) = (c.modes.0.as_str(), c.modes.1.as_str());
+        if m1 == "160000" || m2 == "160000" {
+            continue;
+        }
+        let w = here.oids.get(&c.path).cloned();
+        let exec = w.as_ref().and_then(|_| exec_of(&repo.abs(&c.path)));
+        let odd = here.odd.contains(&c.path) || unmerged.contains(c.path.as_str());
+        let how = if odd || !regular(m1) || !regular(m2) {
+            None
+        } else {
+            prep_rule(&c.path, w.as_deref(), exec, c.to.as_ref(), got, mine)
+        };
+        match how {
+            Some(how) => paths.push(Prepped {
+                index: index.get(&c.path).cloned(),
+                rel: c.path,
+                how,
+                here: w,
+                tip: c.to,
+            }),
+            None => conflicts.push(c.path),
+        }
+    }
+    Ok((paths, conflicts))
+}
+
+/// The exec bit of a file where git keeps it (unix); `None` elsewhere.
+#[cfg(unix)]
+fn exec_of(abs: &Path) -> Option<bool> {
+    Some(exec_bit(abs))
+}
+
+#[cfg(not(unix))]
+fn exec_of(_abs: &Path) -> Option<bool> {
+    None
+}
+
+/// Stages the planned paths, writing the tip's version first where rule 2 holds; each path is
+/// logged (`stage` line, its bytes backed up) before anything changes.
+fn prep_write(repo: &RepoRef, paths: &[Prepped], batch: &mut Batch) -> Result<(), SvcError> {
+    let zero = syncgit::zero_oid(&repo.hash);
+    let mut input = String::new();
+    for p in paths {
+        let abs = repo.abs(&p.rel);
+        let shown = display(&abs);
+        let current = match std::fs::read(&abs) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(SvcError::io("read", &shown, &e)),
+        };
+        let reset = p.how == PrepHow::Reset;
+        if reset {
+            // Rule 2 only for the version it was decided on.
+            let now = match &current {
+                Some(bytes) => {
+                    let mode = HashMode::AsPath(&p.rel);
+                    Some(syncgit::hash_bytes(&repo.top, bytes, mode)?)
+                }
+                None => None,
+            };
+            if now != p.here {
+                let msg = format!("{shown} was changed since it was read");
+                return Err(SvcError::new("E_CONFLICT", msg));
+            }
+        }
+        let theirs = match (&p.tip, reset) {
+            (Some((_, oid)), true) => Some(syncgit::os_form(&repo.top, &p.rel, oid)?),
+            _ => None,
+        };
+        let kept = if reset { &theirs } else { &current };
+        let after = kept.as_deref().map(|b| hex(&sha256(b)));
+        let now = current.as_deref().map(|b| (b, exec_bit(&abs)));
+        let index = p.index.as_ref().map(|(m, o)| (m.as_str(), o.as_str()));
+        let how = if reset { "reset" } else { "staged" };
+        batch.stage(&p.rel, how, now, index, after.as_deref())?;
+        if reset {
+            match (&theirs, &p.tip) {
+                (Some(bytes), Some((mode, _))) => {
+                    applylog::write_plain(&abs, bytes, mode == "100755")?;
+                }
+                _ => {
+                    let removed = std::fs::remove_file(&abs);
+                    removed.map_err(|e| SvcError::io("delete", &shown, &e))?;
+                }
+            }
+        }
+        match &p.tip {
+            Some((mode, oid)) => input.push_str(&format!("{mode} {oid}\t{}\0", p.rel)),
+            None => input.push_str(&format!("0 {zero}\t{}\0", p.rel)),
+        }
+    }
+    applylog::index_info(repo, input.as_bytes())
+}
+
+/// ff-prep (C5.6) logged into `batch`: classifies every path first; with no conflict the tip's
+/// versions are staged (and written where rule 2 holds). A failure halfway puts back what was
+/// done.
+fn prep_into(
+    repo: &RepoRef,
+    span: (&str, &str),
+    got: &std::collections::BTreeMap<String, String>,
+    mine: &dyn Fn(&str, &str) -> bool,
+    batch: &mut Batch,
+) -> Result<FfPrep, SvcError> {
+    let (paths, conflicts) = prep_plan(repo, span, got, mine)?;
+    let mut prep = FfPrep::default();
+    if !conflicts.is_empty() {
+        prep.conflicts = conflicts;
+        return Ok(prep);
+    }
+    if paths.is_empty() {
+        return Ok(prep);
+    }
+    if let Err(e) = prep_write(repo, &paths, batch) {
+        // What was done goes back; failing that, the batch stays for Undo get.
+        let _ = applylog::roll_back(repo, &batch.id);
+        return Err(e);
+    }
+    for p in paths {
+        if p.how == PrepHow::Reset {
+            prep.reset.push(p.rel.clone());
+        }
+        prep.staged.push(p.rel);
+    }
+    Ok(prep)
 }
 
 /// What [`follow_branch`] works with (C5.8).
@@ -1986,10 +2414,181 @@ pub(crate) struct Followed {
     pub reset: Vec<String>,
 }
 
-/// Follows the peer's branch switch (C5.8).
+/// Follows the peer's branch switch (C5.8), as the apply-log batch `follow`:
+/// 1. the stream's commits are added here;
+/// 2. the target: the local branch (fast-forwarded to the commits), else a new branch at the
+///    commits, at `origin/<b>` (fetched quietly) or at the peer's HEAD. A local branch with
+///    commits the peer never got is not switched to: the commits go to `<b>-from-<slug>`
+///    ("frombranch");
+/// 3. ff-prep of the paths the switch carries (logged);
+/// 4. `git switch <b>` (never forced). A failure puts everything back.
+///
+/// Refused with `E_SYNC_BRANCH_BUSY` (b is checked out in another folder here), `E_SYNC_LOCAL`
+/// (`paths`: changes here that are neither the peer's nor what it got) and `E_SYNC_NEEDS_BASE`.
+/// A detached peer is never followed (`E_BADPARAM`).
 #[allow(dead_code)] // h0 stub, removed at integration
-pub(crate) fn follow_branch(_cx: &FollowCx<'_>) -> Result<Followed, SvcError> {
-    Ok(Followed::default())
+pub(crate) fn follow_branch(cx: &FollowCx<'_>) -> Result<Followed, SvcError> {
+    let (repo, stream, peer) = (cx.repo, cx.stream, cx.peer_name);
+    let top = &repo.top;
+    let b = stream.branch.as_str();
+    let full = format!("refs/heads/{b}");
+    let named = !b.is_empty() && b != "(detached)" && !b.starts_with('-');
+    if !named || !syncgit::ref_format_ok(top, &full)? {
+        return Err(SvcError::bad_param("branch"));
+    }
+    if repo.branch.as_deref() == Some(b) {
+        return Ok(Followed {
+            branch: b.to_string(),
+            how: "switched",
+            reset: Vec::new(),
+        });
+    }
+    let mut worktrees = syncgit::worktree_branches(top)?.into_iter();
+    if worktrees.any(|(dir, r)| r == full && !same_path(&dir, top)) {
+        let msg = format!("{peer} is on {b}, which another folder here uses.");
+        return Err(SvcError::new("E_SYNC_BRANCH_BUSY", msg));
+    }
+    let a = repo.branch.as_deref().unwrap_or("(detached)");
+    let refuse = |rels: &[String]| {
+        let msg = format!("{peer} switched to {b}. This copy has its own changes on {a}.");
+        let paths: Vec<String> = rels.iter().map(|r| display(&repo.abs(r))).collect();
+        SvcError::new("E_SYNC_LOCAL", msg).with_data(json!({ "paths": paths }))
+    };
+    let own = own_changes(cx)?;
+    if !own.is_empty() {
+        return Err(refuse(&own));
+    }
+    let Some(head) = repo.head.clone() else {
+        return Err(SvcError::bad_param("HEAD"));
+    };
+    let tip = match &stream.commits {
+        Some(c) if c.git_ref == full => {
+            fetch_bundle(cx.core, cx.key, repo, stream, c)?;
+            Some(c.tip.clone())
+        }
+        _ => None,
+    };
+    let local = syncgit::rev_parse(top, &full)?;
+    let (target, how) = match (local.as_deref(), tip.as_deref()) {
+        (Some(l), Some(t)) if l == t || syncgit::is_ancestor(top, l, t)? => {
+            (t.to_string(), "switched")
+        }
+        (Some(_), Some(t)) => return diverged(cx, &head, t),
+        (Some(l), None) => (l.to_string(), "switched"),
+        (None, Some(t)) => (t.to_string(), "created"),
+        (None, None) => match origin_tip(repo, b)? {
+            Some(o) => (o, "fetched"),
+            None => (peer_head(repo, stream, peer)?, "created"),
+        },
+    };
+    // Nothing moves when the switch would carry a path that cannot be readied.
+    let span = (head.as_str(), target.as_str());
+    let (paths, conflicts) = prep_plan(repo, span, cx.got, cx.mine)?;
+    if !conflicts.is_empty() {
+        return Err(refuse(&conflicts));
+    }
+    let mut batch = Batch::of_kind(&repo.common, &repo.wt, None, "follow", span)?;
+    if local.as_deref() != Some(target.as_str()) {
+        move_ref(repo, &mut batch, &full, &target)?;
+        if how == "fetched" {
+            // The new branch tracks origin's (best effort).
+            let upstream = format!("--set-upstream-to=origin/{b}");
+            let args = ["branch", "-q", upstream.as_str(), b];
+            syncgit::sgit(top, &args, None, syncgit::LONG)?;
+        }
+    }
+    if !paths.is_empty() {
+        if let Err(e) = prep_write(repo, &paths, &mut batch) {
+            let _ = applylog::roll_back(repo, &batch.id);
+            return Err(e);
+        }
+    }
+    let before = match &repo.branch {
+        Some(a) => format!("refs/heads/{a}"),
+        None => head.clone(),
+    };
+    batch.ref_line("HEAD", Some(&before), &full, "switch")?;
+    let switched = syncgit::sgit(top, &["switch", "-q", b], None, syncgit::LONG)?;
+    if switched.code != 0 {
+        let _ = applylog::roll_back(repo, &batch.id);
+        return Err(crate::git::git_fail("switch", &switched));
+    }
+    batch.finish(&stream.id, &stream.name, b)?;
+    let reset: Vec<String> = paths
+        .into_iter()
+        .filter(|p| p.how == PrepHow::Reset)
+        .map(|p| p.rel)
+        .collect();
+    Ok(Followed {
+        branch: b.to_string(),
+        how,
+        reset,
+    })
+}
+
+/// The paths changed here that are neither the peer's version (`echo`) nor this computer's
+/// upload that the peer got (`mine` and `got`): a switch would carry them away (C5.8).
+fn own_changes(cx: &FollowCx<'_>) -> Result<Vec<String>, SvcError> {
+    let repo = cx.repo;
+    let scan = syncgit::scan(&repo.top, "")?;
+    let mut rels: Vec<String> = Vec::new();
+    for e in scan.entries {
+        rels.extend(e.orig);
+        rels.push(e.path);
+    }
+    rels.sort();
+    rels.dedup();
+    let here = work_files(repo, &rels)?;
+    let mut own = Vec::new();
+    for rel in rels {
+        let w = here.oids.get(&rel).map(String::as_str);
+        let echoed = cx.echo.get(&rel).is_some_and(|e| e.as_deref() == w);
+        let built_on = |w: &str| cx.got.get(&rel).is_some_and(|g| g == w) && (cx.mine)(&rel, w);
+        if here.odd.contains(&rel) || !(echoed || w.is_some_and(built_on)) {
+            own.push(rel);
+        }
+    }
+    Ok(own)
+}
+
+/// A local branch with commits the peer never got: no switch; the peer's commits go to
+/// `<b>-from-<slug>` (C5.8).
+fn diverged(cx: &FollowCx<'_>, head: &str, tip: &str) -> Result<Followed, SvcError> {
+    let (repo, stream) = (cx.repo, cx.stream);
+    let mut batch = Batch::of_kind(&repo.common, &repo.wt, None, "follow", (head, tip))?;
+    let (_, branch) = from_branch(repo, stream, &mut batch, &stream.branch, tip)?;
+    batch.finish(&stream.id, &stream.name, &stream.branch)?;
+    Ok(Followed {
+        branch,
+        how: "frombranch",
+        reset: Vec::new(),
+    })
+}
+
+/// `origin/<b>` here, fetched quietly when missing (a failed fetch: not there).
+fn origin_tip(repo: &RepoRef, b: &str) -> Result<Option<String>, SvcError> {
+    let remote = format!("refs/remotes/origin/{b}");
+    if let Some(oid) = syncgit::rev_parse(&repo.top, &remote)? {
+        return Ok(Some(oid));
+    }
+    let spec = format!("+refs/heads/{b}:{remote}");
+    let args = ["fetch", "--quiet", "--no-tags", "origin", spec.as_str()];
+    let out = syncgit::sgit(&repo.top, &args, None, syncgit::LONG)?;
+    if out.code != 0 {
+        return Ok(None);
+    }
+    syncgit::rev_parse(&repo.top, &remote)
+}
+
+/// The peer's HEAD commit when it is here, else `E_SYNC_NEEDS_BASE`.
+fn peer_head(repo: &RepoRef, stream: &StreamState, peer: &str) -> Result<String, SvcError> {
+    let here = match stream.head.as_deref().filter(|h| syncgit::valid_oid(h)) {
+        Some(h) => syncgit::rev_parse(&repo.top, &format!("{h}^{{commit}}"))?,
+        None => None,
+    };
+    let b = &stream.branch;
+    let msg = format!("the commits of {b} on {peer} are not here: fetch them first");
+    here.ok_or_else(|| SvcError::new("E_SYNC_NEEDS_BASE", msg))
 }
 
 // ---- tests --------------------------------------------------------------------------------------
@@ -2742,13 +3341,21 @@ mod tests {
         let w = crate::fs::test_workspace(vec![dir.clone()]);
         let r = commits_req();
         let get = |r: &ApplyReq| apply(&core, &w, &test_ref(&dir), &key, &s, r);
-        // A local change in a file the commits touch (merge.autoStash on): E_GIT, nothing moved.
+        // A local change in a file the commits touch (merge.autoStash on): a conflict (C5.6),
+        // nothing moved or written.
         twrite(&dir, "a.txt", b"local edit\n");
-        let e = get(&r).err().unwrap();
-        assert_eq!(e.code, "E_GIT", "{}", e.message);
+        let out = get(&r).unwrap();
+        assert_eq!(out["commits"]["how"], "conflict", "{out}");
+        let conflicts = out["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 1, "{out}");
+        let path = conflicts[0]["path"].as_str().unwrap();
+        assert!(path.ends_with("a.txt"), "{out}");
+        let why = "changed here and in a commit on LAPTOP-A";
+        assert_eq!(conflicts[0]["reason"], why);
         assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), head0);
         assert_eq!(read(&dir, "a.txt"), b"local edit\n");
         assert_eq!(tgit(&dir, &["stash", "list"]), "", "no stash entry");
+        assert_eq!(tgit(&dir, &["diff", "--cached", "--name-only"]), "");
         // Clean: a fast-forward, and Undo moves it back.
         tgit(&dir, &["checkout", "-q", "--", "a.txt"]);
         let out = apply(&core, &w, &test_ref(&dir), &key, &s, &r).unwrap();
@@ -2853,6 +3460,614 @@ mod tests {
         // Staged, not written again.
         let after = (mtime(&dir, "a.txt"), mtime(&dir, "b.txt"));
         assert_eq!(before, after, "a.txt and b.txt were written again");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// No path was uploaded from here.
+    fn nobody(_rel: &str, _oid: &str) -> bool {
+        false
+    }
+
+    /// E1's set-up for the tests after it.
+    struct Copied {
+        core: Arc<Core>,
+        w: Workspace,
+        dir: PathBuf,
+        /// The stream with the source's commit of the copied files.
+        commits: StreamState,
+        head0: String,
+        dirs: Vec<PathBuf>,
+    }
+
+    impl Copied {
+        fn clean_up(&self) {
+            for d in &self.dirs {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+
+    /// The source changes a.txt and makes b.txt, this computer gets both, then the source
+    /// commits them.
+    fn copied_then_committed(name: &str) -> Option<Copied> {
+        let (bare, src) = syncgit::test_pushed(name)?;
+        let (core, base) = crate::svccore::test_core(&format!("{name}-core"));
+        let key = crate::synckey::test_key();
+        let dir = clone_of(&bare, &format!("{name}-b"));
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        twrite(&src, "a.txt", b"a, changed\n");
+        twrite(&src, "b.txt", b"b, new\n");
+        let files = stream(vec![
+            put(&dir, "a.txt", Some(b"a.txt\n"), b"a, changed\n"),
+            put(&dir, "b.txt", None, b"b, new\n"),
+        ]);
+        let both = req(Some(&["a.txt", "b.txt"]));
+        let out = apply(&core, &w, &test_ref(&dir), &key, &files, &both).unwrap();
+        assert_eq!(out["applied"].as_array().map(Vec::len), Some(2), "{out}");
+        tgit(&src, &["add", "-A"]);
+        tgit(&src, &["commit", "-q", "-m", "The copied files"]);
+        let commits = commits_stream(&src);
+        let head0 = tgit(&dir, &["rev-parse", "HEAD"]);
+        Some(Copied {
+            core,
+            w,
+            dirs: vec![dir.clone(), src, bare, base],
+            dir,
+            commits,
+            head0,
+        })
+    }
+
+    /// E3: a copied file changed here again: the commits are a conflict on it (not E_GIT) and
+    /// nothing here changes, not even the index.
+    #[test]
+    fn commit_after_copy_differing_local_edit_is_conflict() {
+        let Some(c) = copied_then_committed("get-copy-edit") else {
+            return;
+        };
+        let (dir, key) = (&c.dir, crate::synckey::test_key());
+        twrite(dir, "a.txt", b"a, mine\n");
+        let before = (mtime(dir, "a.txt"), mtime(dir, "b.txt"));
+        let (r, repo) = (commits_req(), test_ref(dir));
+        let out = match apply(&c.core, &c.w, &repo, &key, &c.commits, &r) {
+            Ok(out) => out,
+            Err(e) => panic!("{}: {}", e.code, e.message),
+        };
+        assert_eq!(out["commits"]["how"], "conflict", "{out}");
+        let conflicts = out["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 1, "{out}");
+        let path = conflicts[0]["path"].as_str().unwrap();
+        assert!(path.ends_with("a.txt"), "{out}");
+        let why = "changed here and in a commit on LAPTOP-A";
+        assert_eq!(conflicts[0]["reason"], why);
+        assert_eq!(tgit(dir, &["rev-parse", "HEAD"]), c.head0);
+        assert_eq!(read(dir, "a.txt"), b"a, mine\n");
+        assert_eq!(read(dir, "b.txt"), b"b, new\n");
+        assert_eq!(tgit(dir, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!((mtime(dir, "a.txt"), mtime(dir, "b.txt")), before);
+        assert!(applylog::last_get(&repo.common, &repo.wt).is_some());
+        let kinds = applylog::kinds(&repo.common, &repo.wt);
+        assert_eq!(kinds, ["get"], "only the copy Get is logged");
+        c.clean_up();
+    }
+
+    /// E4: Undo get after the fast-forward brings back what was here before it: HEAD, the
+    /// copied bytes, a.txt changed but not staged, b.txt untracked.
+    #[test]
+    fn ffprep_is_undoable() {
+        let Some(c) = copied_then_committed("get-copy-undo") else {
+            return;
+        };
+        let (dir, key) = (&c.dir, crate::synckey::test_key());
+        let (r, repo) = (commits_req(), test_ref(dir));
+        let out = apply(&c.core, &c.w, &repo, &key, &c.commits, &r).unwrap();
+        assert_eq!(out["commits"]["how"], "ff", "{out}");
+        let kinds = applylog::kinds(&repo.common, &repo.wt);
+        assert_eq!(kinds, ["get", "ffprep", "get"]);
+        let u = applylog::undo(&c.w, &test_ref(dir), None, false).unwrap();
+        assert_eq!(u["skipped"].as_array().map(Vec::len), Some(0), "{u}");
+        assert_eq!(tgit(dir, &["rev-parse", "HEAD"]), c.head0);
+        assert_eq!(read(dir, "a.txt"), b"a, changed\n");
+        assert_eq!(read(dir, "b.txt"), b"b, new\n");
+        assert_eq!(tgit(dir, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(tgit(dir, &["diff", "--name-only"]), "a.txt");
+        assert_eq!(tgit(dir, &["ls-files", "--", "b.txt"]), "");
+        c.clean_up();
+    }
+
+    /// E2: ff-prep from HEAD to a pushed tip (before a pull): the copied files are staged, the
+    /// fast-forward leaves a clean tree, and the log has an `ffprep` batch.
+    #[test]
+    fn ff_prep_to_a_pushed_tip_leaves_a_clean_tree() {
+        let Some((bare, src)) = syncgit::test_pushed("get-prep-pull") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-prep-pull-core");
+        let dir = clone_of(&bare, "get-prep-pull-b");
+        for d in [&src, &dir] {
+            twrite(d, "a.txt", b"a, changed\n");
+            twrite(d, "b.txt", b"b, new\n");
+        }
+        tgit(&src, &["add", "-A"]);
+        tgit(&src, &["commit", "-q", "-m", "Pushed"]);
+        tgit(&src, &["push", "-q"]);
+        tgit(&dir, &["fetch", "-q"]);
+        let tip = tgit(&dir, &["rev-parse", "origin/main"]);
+        let head = tgit(&dir, &["rev-parse", "HEAD"]);
+        let repo = test_ref(&dir);
+        let got = BTreeMap::new();
+        // A tip that is not here: fetch first; nothing is logged.
+        let away = "1".repeat(40);
+        let res = ff_prep(&core, &repo, &head, &away, &got, &nobody);
+        assert_eq!(res.err().unwrap().code, "E_SYNC_NEEDS_BASE");
+        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody).unwrap();
+        assert_eq!(prep.staged, ["a.txt", "b.txt"]);
+        let quiet = prep.reset.is_empty() && prep.conflicts.is_empty();
+        assert!(quiet, "{prep:?}");
+        assert!(prep.batch.is_some());
+        assert_eq!(applylog::kinds(&repo.common, &repo.wt), ["ffprep"]);
+        tgit(&dir, &["merge", "-q", "--ff-only", "origin/main"]);
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(tgit(&dir, &["status", "--porcelain"]), "");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// E10: this computer's upload, built on by the other computer's commit (`got`): the Get
+    /// writes the commit's version and fast-forwards; Undo get puts the upload back. Without
+    /// `mine` it is a conflict.
+    #[test]
+    fn commit_on_top_of_uploaded_content_fast_forwards() {
+        let Some((bare, src)) = syncgit::test_pushed("get-built-on") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-built-on-core");
+        let key = crate::synckey::test_key();
+        let dir = clone_of(&bare, "get-built-on-b");
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        twrite(&dir, "a.txt", b"a, uploaded\n");
+        let up = oid_of(&dir, b"a, uploaded\n");
+        twrite(&src, "a.txt", b"a, uploaded and changed\n");
+        tgit(&src, &["commit", "-q", "-am", "Built on the upload"]);
+        let mut s = commits_stream(&src);
+        s.got.insert("a.txt".to_string(), up.clone());
+        let head0 = tgit(&dir, &["rev-parse", "HEAD"]);
+        let mut r = commits_req();
+        let out = apply(&core, &w, &test_ref(&dir), &key, &s, &r).unwrap();
+        assert_eq!(out["commits"]["how"], "conflict", "{out}");
+        assert_eq!(read(&dir, "a.txt"), b"a, uploaded\n");
+        r.mine.insert("a.txt".to_string(), vec![None, Some(up)]);
+        let out = apply(&core, &w, &test_ref(&dir), &key, &s, &r).unwrap();
+        assert_eq!(out["commits"]["how"], "ff", "{out}");
+        assert_eq!(out["conflicts"].as_array().map(Vec::len), Some(0), "{out}");
+        assert_eq!(read(&dir, "a.txt"), b"a, uploaded and changed\n");
+        assert_eq!(tgit(&dir, &["status", "--porcelain"]), "");
+        let last = applylog::last_get(&test_ref(&dir).common, &test_ref(&dir).wt).unwrap();
+        assert_eq!(last["files"], 1, "{last}");
+        let u = applylog::undo(&w, &test_ref(&dir), None, false).unwrap();
+        assert_eq!(u["skipped"].as_array().map(Vec::len), Some(0), "{u}");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), head0);
+        assert_eq!(read(&dir, "a.txt"), b"a, uploaded\n");
+        assert_eq!(tgit(&dir, &["diff", "--name-only"]), "a.txt");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// ff-prep's rules on known oids (C5.6).
+    #[test]
+    fn ff_prep_rules() {
+        let (tip_oid, other) = ("e".repeat(40), "d".repeat(40));
+        let tip = ("100644".to_string(), tip_oid.clone());
+        let mut got = BTreeMap::new();
+        got.insert("a.txt".to_string(), other.clone());
+        let (t, g) = (Some(&tip), &got);
+        let (w, o) = (Some(tip_oid.as_str()), Some(other.as_str()));
+        let yes = |_: &str, _: &str| true;
+        let stage = Some(PrepHow::Stage);
+        assert_eq!(prep_rule("a.txt", w, None, t, g, &nobody), stage);
+        assert_eq!(prep_rule("a.txt", None, None, None, g, &nobody), stage);
+        // The exec bit counts where git keeps it.
+        assert_eq!(prep_rule("a.txt", w, Some(true), t, g, &nobody), None);
+        assert_eq!(prep_rule("a.txt", w, Some(false), t, g, &nobody), stage);
+        // Rule 2 needs both: uploaded from here and built on by the commit.
+        let reset = Some(PrepHow::Reset);
+        assert_eq!(prep_rule("a.txt", o, None, t, g, &yes), reset);
+        assert_eq!(prep_rule("a.txt", o, None, None, g, &yes), reset);
+        assert_eq!(prep_rule("a.txt", o, None, t, g, &nobody), None);
+        assert_eq!(prep_rule("b.txt", o, None, t, g, &yes), None);
+        assert_eq!(prep_rule("a.txt", None, None, t, g, &yes), None);
+        let zero = "0".repeat(40);
+        let mut raw = format!(":100644 100644 {other} {tip_oid} M\0a.txt\0");
+        raw.push_str(&format!(":000000 100755 {zero} {tip_oid} A\0new file\0"));
+        let changed = parse_diff(raw.as_bytes());
+        assert_eq!(changed.len(), 2);
+        assert_eq!(changed[0].to, Some(tip.clone()));
+        assert_eq!(changed[1].path, "new file");
+        assert_eq!(changed[1].modes.0, "000000");
+        let exec = ("100755".to_string(), tip_oid.clone());
+        assert_eq!(changed[1].to, Some(exec));
+    }
+
+    /// E5: with `prev`, only what the uploader got from here counts as unchanged here, and it is
+    /// the merge base; without it the 2.3 rule holds.
+    #[test]
+    fn prev_rule() {
+        // The oids are only compared here.
+        let (b, p, l, t) = ("b0", "c0", "d0", "e0");
+        let entry = |op: &str, prev: Option<&str>| FileEntry {
+            path: "a.txt".to_string(),
+            op: op.to_string(),
+            orig: (op == "rename").then(|| "old.txt".to_string()),
+            mode: Some("100644".to_string()),
+            oid: Some(t.to_string()),
+            size: Some(1),
+            chunk: None,
+            objs: None,
+            base: Some(BaseRef {
+                oid: b.to_string(),
+                size: 1,
+                objs: None,
+            }),
+            prev: prev.map(str::to_string),
+        };
+        let who = "LAPTOP-A";
+        let merge = |base: &str| Rule::Merge {
+            mine: l.to_string(),
+            base: Some(base.to_string()),
+        };
+        let put = entry("put", Some(p));
+        assert_eq!(rule("a.txt", &put, Some(p), None, who), Rule::Clean);
+        assert_eq!(rule("a.txt", &put, Some(t), None, who), Rule::Have);
+        assert_eq!(rule("a.txt", &put, Some(l), None, who), merge(p));
+        // A revert to HEAD here is a change against prev: merged from prev, not taken.
+        let reverted = Rule::Merge {
+            mine: b.to_string(),
+            base: Some(p.to_string()),
+        };
+        assert_eq!(rule("a.txt", &put, Some(b), None, who), reverted);
+        // No prev: 2.3.
+        let old = entry("put", None);
+        assert_eq!(rule("a.txt", &old, Some(b), None, who), Rule::Clean);
+        assert_eq!(rule("a.txt", &old, Some(l), None, who), merge(b));
+        // Deletes and renames.
+        let del = entry("delete", Some(p));
+        assert_eq!(rule("a.txt", &del, Some(p), None, who), Rule::Clean);
+        assert_eq!(rule("a.txt", &del, None, None, who), Rule::Have);
+        let gone = Rule::Conflict(format!("changed here, deleted on {who}"));
+        assert_eq!(rule("a.txt", &del, Some(l), None, who), gone);
+        let ren = entry("rename", Some(p));
+        assert_eq!(rule("a.txt", &ren, None, Some(p), who), Rule::Clean);
+        assert_eq!(rule("a.txt", &ren, None, Some(l), who), merge(p));
+    }
+
+    /// E6 (receiving side): restore entries carry no `prev`, and the 2.3 rule takes them where
+    /// the file is still what the last set listed (a later edit here is merged, not lost).
+    #[test]
+    fn restore_entries_apply_clean_without_prev() {
+        let (old, head, edited) = ("l0", "h0", "x0");
+        let base = BaseRef {
+            oid: old.to_string(),
+            size: 5,
+            objs: None,
+        };
+        let revert = FileEntry {
+            path: "a.txt".to_string(),
+            op: "put".to_string(),
+            orig: None,
+            mode: Some("100644".to_string()),
+            oid: Some(head.to_string()),
+            size: Some(5),
+            chunk: Some(1024),
+            objs: Some(Vec::new()),
+            base: Some(base.clone()),
+            prev: None,
+        };
+        let gone = FileEntry {
+            path: "gone.txt".to_string(),
+            op: "delete".to_string(),
+            mode: None,
+            oid: None,
+            size: None,
+            chunk: None,
+            objs: None,
+            base: Some(base),
+            ..revert.clone()
+        };
+        let who = "LAPTOP-A";
+        assert_eq!(rule("a.txt", &revert, Some(old), None, who), Rule::Clean);
+        assert_eq!(rule("a.txt", &revert, Some(head), None, who), Rule::Have);
+        let merge = Rule::Merge {
+            mine: edited.to_string(),
+            base: Some(old.to_string()),
+        };
+        assert_eq!(rule("a.txt", &revert, Some(edited), None, who), merge);
+        assert_eq!(rule("gone.txt", &gone, Some(old), None, who), Rule::Clean);
+        assert_eq!(rule("gone.txt", &gone, None, None, who), Rule::Have);
+        let kept = rule("gone.txt", &gone, Some(edited), None, who);
+        assert!(matches!(kept, Rule::Conflict(_)), "{kept:?}");
+    }
+
+    /// E5: the merge starts from `prev` when its blob is here (a HEAD-based merge would
+    /// conflict); a `prev` that is not here is a conflict, never a merge from HEAD.
+    #[test]
+    fn prev_is_the_merge_base() {
+        let Some(dir) = test_repo("get-prev", &["a.txt"]) else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-prev-core");
+        let key = crate::synckey::test_key();
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        let ten = lines(10, None);
+        twrite(&dir, "a.txt", &ten);
+        tgit(&dir, &["commit", "-q", "-am", "ten"]);
+        // The uploader got line 1 = "prev" from here and changed line 5; line 1 changed here
+        // again since.
+        let prev = edit(1, "prev");
+        let text = String::from_utf8(prev.clone()).unwrap();
+        let theirs = text.replace("line 5\n", "theirs\n");
+        twrite(&dir, "a.txt", &edit(1, "mine"));
+        let mut a = put(&dir, "a.txt", Some(&ten), theirs.as_bytes());
+        a.prev = Some(syncgit::hash_bytes(&dir, &prev, HashMode::Store).unwrap());
+        let s = stream(vec![a.clone()]);
+        let repo = test_ref(&dir);
+        let one = req(Some(&["a.txt"]));
+        let out = apply(&core, &w, &repo, &key, &s, &one).unwrap();
+        assert_eq!(out["applied"][0]["how"], "merge", "{out}");
+        let want = theirs.replace("prev\n", "mine\n");
+        assert_eq!(read(&dir, "a.txt"), want.as_bytes());
+        // Not here: a conflict.
+        twrite(&dir, "a.txt", &edit(1, "mine"));
+        a.prev = Some(oid_of(&dir, b"never here\n"));
+        let s = stream(vec![a]);
+        let got = states(&core, &repo, &s);
+        assert_eq!(got["a.txt"], (State::Conflict, NO_BASE.to_string()));
+        let out = apply(&core, &w, &repo, &key, &s, &one).unwrap();
+        assert_eq!(out["conflicts"].as_array().map(Vec::len), Some(1), "{out}");
+        assert_eq!(read(&dir, "a.txt"), edit(1, "mine"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// E5b: the uploader built on X (prev) and this computer went back to HEAD since: its Get
+    /// does not take that as "unchanged here" (2.3 did, and the revert was lost).
+    #[test]
+    fn a_revert_here_is_not_overwritten() {
+        let Some(dir) = test_repo("get-revert", &["a.txt"]) else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-revert-core");
+        let x = b"a.txt\nmore\n";
+        let stored = syncgit::hash_bytes(&dir, x, HashMode::Store).unwrap();
+        let theirs = b"a.txt\nmore\nand more\n";
+        let mut e = put(&dir, "a.txt", Some(b"a.txt\n"), theirs);
+        let repo = test_ref(&dir);
+        let old = states(&core, &repo, &stream(vec![e.clone()]));
+        assert_eq!(old["a.txt"].0, State::Clean, "2.3 takes it");
+        e.prev = Some(stored);
+        let now = states(&core, &repo, &stream(vec![e]));
+        assert_ne!(now["a.txt"].0, State::Clean, "{now:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// E9: the blobs Get downloads are stored here (a later `prev` can name them).
+    #[test]
+    fn get_stores_the_blobs_it_downloads() {
+        let Some(dir) = test_repo("get-stores", &["a.txt"]) else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-stores-core");
+        let key = crate::synckey::test_key();
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        let e = put(&dir, "a.txt", Some(b"a.txt\n"), b"theirs, stored\n");
+        let t = e.oid.clone().unwrap();
+        assert_eq!(syncgit::read_blob(&dir, &t).unwrap(), None);
+        let s = stream(vec![e]);
+        let out = apply(&core, &w, &test_ref(&dir), &key, &s, &req(None)).unwrap();
+        assert_eq!(out["applied"].as_array().map(Vec::len), Some(1), "{out}");
+        tgit(&dir, &["cat-file", "-e", &t]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The source on a new branch `b` (its upstream main) with one more commit: its stream.
+    fn branch_stream(src: &Path, b: &str) -> StreamState {
+        tgit(src, &["checkout", "-q", "-b", b]);
+        tgit(src, &["branch", "-q", "--set-upstream-to=origin/main"]);
+        twrite(src, &format!("{b}.txt"), format!("on {b}\n").as_bytes());
+        tgit(src, &["add", "-A"]);
+        tgit(src, &["commit", "-q", "-m", "On the branch"]);
+        let mut s = commits_stream(src);
+        s.branch = b.to_string();
+        if let Some(c) = s.commits.as_mut() {
+            c.git_ref = format!("refs/heads/{b}");
+        }
+        s
+    }
+
+    /// `follow_branch` as WINDOWS-PC's Get step calls it.
+    fn follow_with(
+        core: &Arc<Core>,
+        dir: &Path,
+        s: &StreamState,
+        echo: &HashMap<String, Option<String>>,
+        mine: &dyn Fn(&str, &str) -> bool,
+    ) -> Result<Followed, SvcError> {
+        let key = crate::synckey::test_key();
+        let repo = test_ref(dir);
+        let cx = FollowCx {
+            core,
+            key: &key,
+            repo: &repo,
+            stream: s,
+            echo,
+            got: &s.got,
+            mine,
+            peer_name: "WINDOWS-PC",
+        };
+        follow_branch(&cx)
+    }
+
+    fn on_branch(dir: &Path) -> String {
+        tgit(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+    }
+
+    /// E8: the branch is made from the bundle, an existing one is fast-forwarded, one that is
+    /// only on origin is fetched (and tracks it); each is switched to and logged.
+    #[test]
+    fn follow_creates_fast_forwards_or_fetches_the_branch() {
+        let Some((bare, src)) = syncgit::test_pushed("get-follow") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-follow-core");
+        let dir = clone_of(&bare, "get-follow-b");
+        let echo = HashMap::new();
+        // An existing branch behind the commits: fast-forwarded.
+        let s = branch_stream(&src, "feature");
+        let tip = s.commits.as_ref().unwrap().tip.clone();
+        tgit(&dir, &["branch", "-q", "feature"]);
+        let f = follow_with(&core, &dir, &s, &echo, &nobody).unwrap();
+        assert_eq!((f.branch.as_str(), f.how), ("feature", "switched"));
+        assert_eq!(on_branch(&dir), "feature");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), tip);
+        // Already there.
+        let f = follow_with(&core, &dir, &s, &echo, &nobody).unwrap();
+        assert_eq!(f.how, "switched");
+        // A new branch from the bundle.
+        tgit(&dir, &["switch", "-q", "main"]);
+        let s = branch_stream(&src, "second");
+        let tip = s.commits.as_ref().unwrap().tip.clone();
+        let f = follow_with(&core, &dir, &s, &echo, &nobody).unwrap();
+        assert_eq!((f.branch.as_str(), f.how), ("second", "created"));
+        assert_eq!(on_branch(&dir), "second");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(read(&dir, "second.txt"), b"on second\n");
+        // Only on origin: fetched quietly, tracking it.
+        tgit(&dir, &["switch", "-q", "main"]);
+        tgit(&src, &["push", "-q", "origin", "second:pushed"]);
+        let mut s = stream(Vec::new());
+        s.branch = "pushed".to_string();
+        let f = follow_with(&core, &dir, &s, &echo, &nobody).unwrap();
+        assert_eq!((f.branch.as_str(), f.how), ("pushed", "fetched"));
+        assert_eq!(on_branch(&dir), "pushed");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), tip);
+        let up = tgit(&dir, &["rev-parse", "--abbrev-ref", "pushed@{upstream}"]);
+        assert_eq!(up, "origin/pushed");
+        // Nowhere: the commits are needed first; a detached peer is never followed.
+        tgit(&dir, &["switch", "-q", "main"]);
+        s.branch = "nowhere".to_string();
+        let e = follow_with(&core, &dir, &s, &echo, &nobody).err().unwrap();
+        assert_eq!(e.code, "E_SYNC_NEEDS_BASE", "{}", e.message);
+        s.branch = "(detached)".to_string();
+        let e = follow_with(&core, &dir, &s, &echo, &nobody).err().unwrap();
+        assert_eq!(e.code, "E_BADPARAM");
+        let repo = test_ref(&dir);
+        let kinds = applylog::kinds(&repo.common, &repo.wt);
+        assert_eq!(kinds, ["follow", "follow", "follow"]);
+        // Undo get goes back to main and removes the fetched branch.
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        tgit(&dir, &["switch", "-q", "pushed"]);
+        let u = applylog::undo(&w, &repo, None, false).unwrap();
+        assert_eq!(u["skipped"].as_array().map(Vec::len), Some(0), "{u}");
+        assert_eq!(on_branch(&dir), "main");
+        let gone = syncgit::rev_parse(&dir, "refs/heads/pushed").unwrap();
+        assert_eq!(gone, None);
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// E8: a branch in use in another folder, changes of this copy's own, and a local branch
+    /// with commits the peer never got (no switch, no ref moved: `<b>-from-<slug>`).
+    #[test]
+    fn follow_refuses_or_keeps_a_diverged_branch() {
+        let Some((bare, src)) = syncgit::test_pushed("get-follow-no") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-follow-no-core");
+        let dir = clone_of(&bare, "get-follow-no-b");
+        let s = branch_stream(&src, "feature");
+        let tip = s.commits.as_ref().unwrap().tip.clone();
+        // This computer has its own commit on feature.
+        tgit(&dir, &["switch", "-q", "-c", "feature"]);
+        twrite(&dir, "here.txt", b"here\n");
+        tgit(&dir, &["add", "-A"]);
+        tgit(&dir, &["commit", "-q", "-m", "Here"]);
+        let ours = tgit(&dir, &["rev-parse", "HEAD"]);
+        tgit(&dir, &["switch", "-q", "main"]);
+        let mut echo = HashMap::new();
+        // feature in use in a linked worktree.
+        let linked = dir.with_file_name(format!("tp-svc-get-follow-no-l-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&linked);
+        let linked_s = linked.to_string_lossy().into_owned();
+        let add = ["worktree", "add", "-q", linked_s.as_str(), "feature"];
+        tgit(&dir, &add);
+        let e = follow_with(&core, &dir, &s, &echo, &nobody).err().unwrap();
+        assert_eq!(e.code, "E_SYNC_BRANCH_BUSY");
+        let busy = "WINDOWS-PC is on feature, which another folder here uses.";
+        assert_eq!(e.message, busy);
+        let remove = ["worktree", "remove", "--force", linked_s.as_str()];
+        tgit(&dir, &remove);
+        // A change of this copy's own: refused, with its path.
+        twrite(&dir, "own.txt", b"own\n");
+        let e = follow_with(&core, &dir, &s, &echo, &nobody).err().unwrap();
+        assert_eq!(e.code, "E_SYNC_LOCAL");
+        let text = "WINDOWS-PC switched to feature. This copy has its own changes on main.";
+        assert_eq!(e.message, text);
+        let paths = e.data.unwrap()["paths"].clone();
+        assert_eq!(paths.as_array().map(Vec::len), Some(1), "{paths}");
+        // The peer's version (echo) is not a change of this copy's own.
+        echo.insert("own.txt".to_string(), Some(oid_of(&dir, b"own\n")));
+        let f = follow_with(&core, &dir, &s, &echo, &nobody).unwrap();
+        assert_eq!(f.how, "frombranch");
+        assert_eq!(f.branch, "feature-from-laptop-a");
+        assert_eq!(on_branch(&dir), "main");
+        assert_eq!(tgit(&dir, &["rev-parse", "feature"]), ours);
+        assert_eq!(tgit(&dir, &["rev-parse", "feature-from-laptop-a"]), tip);
+        assert_eq!(read(&dir, "own.txt"), b"own\n");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// E10b and "never forced": the source's upload (in `mine`) that the peer built its new
+    /// branch on is carried over (the commit's version written); a path that is the peer's
+    /// version but not the commit's stops the follow before anything moves.
+    #[test]
+    fn follow_carries_the_upload_the_peer_built_on() {
+        let Some((bare, src)) = syncgit::test_pushed("get-follow-up") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-follow-up-core");
+        let dir = clone_of(&bare, "get-follow-up-b");
+        twrite(&dir, "a.txt", b"a, uploaded\n");
+        let up = oid_of(&dir, b"a, uploaded\n");
+        twrite(&src, "a.txt", b"a, uploaded and changed\n");
+        let mut s = branch_stream(&src, "feature");
+        let tip = s.commits.as_ref().unwrap().tip.clone();
+        // Echoed but not what the commit was built on: refused, nothing moved.
+        let mut echo = HashMap::new();
+        echo.insert("a.txt".to_string(), Some(up.clone()));
+        let e = follow_with(&core, &dir, &s, &echo, &nobody).err().unwrap();
+        assert_eq!(e.code, "E_SYNC_LOCAL", "{}", e.message);
+        assert_eq!(on_branch(&dir), "main");
+        let made = syncgit::rev_parse(&dir, "refs/heads/feature").unwrap();
+        assert_eq!(made, None);
+        assert_eq!(read(&dir, "a.txt"), b"a, uploaded\n");
+        // Uploaded from here and got there: followed.
+        s.got.insert("a.txt".to_string(), up.clone());
+        let mine = |rel: &str, oid: &str| rel == "a.txt" && oid == up;
+        let f = follow_with(&core, &dir, &s, &HashMap::new(), &mine).unwrap();
+        assert_eq!((f.branch.as_str(), f.how), ("feature", "created"));
+        assert_eq!(f.reset, ["a.txt"]);
+        assert_eq!(on_branch(&dir), "feature");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(read(&dir, "a.txt"), b"a, uploaded and changed\n");
+        assert_eq!(tgit(&dir, &["status", "--porcelain"]), "");
         for d in [&dir, &src, &bare, &base] {
             let _ = std::fs::remove_dir_all(d);
         }

@@ -3,6 +3,7 @@
 //! the candidate pack of a live export (§7.4 step 3), which `synclive` seals and pages.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -11,13 +12,14 @@ use serde_json::{json, Value};
 
 use crate::error::SvcError;
 use crate::fs::set_field;
+use crate::git::{self, OnTimeout};
 use crate::gitparse::{Entry, Kind};
 use crate::search::glob_match;
 use crate::svccore::Core;
 use crate::syncfmt::{
     self, BaseRef, BlobPlan, Body, Commits, FileEntry, RepoInfo, Sealed, SetInfo, StreamInfo,
 };
-use crate::syncgit::{self, IndexChange, RepoRef};
+use crate::syncgit::{self, IndexChange, RepoRef, TreeItem};
 use crate::synckey::SyncKey;
 use crate::syncnet::{self, Limits};
 use crate::syncstore;
@@ -43,6 +45,30 @@ const REQUEST_BYTES: usize = 1024 * 1024;
 const LOAD_BATCH: u64 = 48 * 1024 * 1024;
 const SUBJECTS: usize = 20;
 const SUBJECT_CHARS: usize = 200;
+/// Restore entries per set (2.4, C5.4), and how long one is repeated in later sets.
+const RESTORE_MAX: usize = 500;
+const RESTORE_KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
+/// Paths held back by the secret glob that an upload's answer names.
+const SECRET_SHOWN: usize = 20;
+/// New content read back from a scratch object directory per upload (`store_blobs` false; the
+/// rest is stored as before).
+const SCRATCH_CAP: u64 = 32 * 1024 * 1024;
+/// syncgit's sync flags (no fsmonitor, no safecrlf failure, no LFS filter), for the runs in a
+/// scratch object directory: the oids must be the ones `hash_paths` gives.
+const SCRATCH_FLAGS: [&str; 12] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.safecrlf=false",
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.clean=",
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.required=false",
+];
 
 /// What an upload does to a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,23 +366,40 @@ fn exec_mode(_meta: &std::fs::Metadata) -> &'static str {
 /// Hashes the candidates as `git add` would (and stores the blobs), drops LFS pointers, files
 /// over 8 MiB and puts equal to their base, then pairs deletes with new files into renames.
 pub(crate) fn prepare(repo: &RepoRef, c: Candidates) -> Result<Prepared, SvcError> {
+    Ok(prepare_with(repo, c, true)?.0)
+}
+
+/// [`prepare`]; with `store` false (2.4, C5.2) content git does not have yet is not stored but
+/// returned (oid → normalised bytes), for the upload to send from memory.
+fn prepare_with(
+    repo: &RepoRef,
+    c: Candidates,
+    store: bool,
+) -> Result<(Prepared, HashMap<String, Vec<u8>>), SvcError> {
     let Candidates { list, mut skipped } = c;
     let content: Vec<String> = list
         .iter()
         .filter(|c| c.op != Op::Delete)
         .map(|c| c.rel.clone())
         .collect();
-    let oids = syncgit::hash_paths(&repo.top, &content, true)?;
+    let oids = syncgit::hash_paths(&repo.top, &content, store)?;
     let by_rel: HashMap<String, String> = content.into_iter().zip(oids).collect();
     let mut wanted: Vec<String> = by_rel.values().cloned().collect();
     wanted.extend(list.iter().filter_map(|c| c.base.clone()));
-    let sizes = syncgit::blob_sizes(&repo.top, &wanted)?;
+    let mut sizes = syncgit::blob_sizes(&repo.top, &wanted)?;
+    let loose = if store {
+        HashMap::new()
+    } else {
+        loose_blobs(repo, &list, &by_rel, &mut sizes)?
+    };
     let small: Vec<String> = by_rel
         .values()
-        .filter(|o| sizes.get(*o).is_some_and(|s| *s <= LFS_SNIFF))
+        .filter(|o| !loose.contains_key(*o) && sizes.get(*o).is_some_and(|s| *s <= LFS_SNIFF))
         .cloned()
         .collect();
     let heads = syncgit::read_blobs(&repo.top, &small)?;
+    let sniffed = |o: &String| loose.get(o).filter(|b| b.len() as u64 <= LFS_SNIFF);
+    let head_of = |o: &String| heads.get(o).or_else(|| sniffed(o));
     let mut ready = Vec::new();
     for c in list {
         let oid = by_rel.get(&c.rel).cloned();
@@ -367,7 +410,7 @@ pub(crate) fn prepare(repo: &RepoRef, c: Candidates) -> Result<Prepared, SvcErro
                 skipped.push((c.rel, "large"));
                 continue;
             }
-            if heads.get(o).is_some_and(|b| b.starts_with(LFS_POINTER)) {
+            if head_of(o).is_some_and(|b| b.starts_with(LFS_POINTER)) {
                 skipped.push((c.rel, "lfs"));
                 continue;
             }
@@ -392,7 +435,135 @@ pub(crate) fn prepare(repo: &RepoRef, c: Candidates) -> Result<Prepared, SvcErro
         });
     }
     let ready = pair_renames(repo, ready)?;
-    Ok(Prepared { ready, skipped })
+    Ok((Prepared { ready, skipped }, loose))
+}
+
+/// The normalised content git does not have yet, hashed in a scratch object directory that is
+/// removed after (2.4, C5.2): an upload without `store_blobs` adds no loose objects (Risk 8).
+/// New files a delete may pair with are stored as before (finding renames reads them), and so
+/// is content past [`SCRATCH_CAP`]. Adds every size. Keyed by oid.
+fn loose_blobs(
+    repo: &RepoRef,
+    list: &[Cand],
+    by_rel: &HashMap<String, String>,
+    sizes: &mut HashMap<String, u64>,
+) -> Result<HashMap<String, Vec<u8>>, SvcError> {
+    let pairs = list.iter().any(|c| c.op == Op::Delete);
+    let (mut scratch, mut stored) = (Vec::new(), Vec::new());
+    let mut total = 0u64;
+    for c in list {
+        let Some(oid) = by_rel.get(&c.rel) else {
+            continue;
+        };
+        if sizes.contains_key(oid) {
+            continue;
+        }
+        let size = disk_size(repo, &c.rel);
+        let pairable = pairs && c.op == Op::Put && c.base.is_none();
+        if pairable || total + size > SCRATCH_CAP {
+            stored.push(c.rel.clone());
+        } else {
+            total += size;
+            scratch.push(c.rel.clone());
+        }
+    }
+    let mut loose: HashMap<String, Vec<u8>> = HashMap::new();
+    if !scratch.is_empty() {
+        loose.extend(scratch_hash(repo, &scratch)?);
+    }
+    // Whatever the scratch run did not give back is stored as before.
+    for rel in scratch {
+        if by_rel.get(&rel).is_some_and(|o| !loose.contains_key(o)) {
+            stored.push(rel);
+        }
+    }
+    if !stored.is_empty() {
+        syncgit::hash_paths(&repo.top, &stored, true)?;
+        let oids = stored.iter().filter_map(|r| by_rel.get(r).cloned());
+        let oids: Vec<String> = oids.collect();
+        sizes.extend(syncgit::blob_sizes(&repo.top, &oids)?);
+    }
+    for (oid, bytes) in &loose {
+        sizes.insert(oid.clone(), bytes.len() as u64);
+    }
+    Ok(loose)
+}
+
+/// Hashes working files into a fresh object directory under `termpocket/tmp` and reads them back
+/// as (oid, bytes); the directory is removed after.
+fn scratch_hash(repo: &RepoRef, rels: &[String]) -> Result<Vec<(String, Vec<u8>)>, SvcError> {
+    let tmp = syncgit::tmp_dir(&repo.common);
+    let dir = tmp.join(syncgit::tmp_name("objects-")?);
+    std::fs::create_dir_all(&dir).map_err(internal)?;
+    let found = scratch_run(repo, &dir, rels);
+    remove_scratch(&dir);
+    found
+}
+
+fn scratch_run(
+    repo: &RepoRef,
+    dir: &Path,
+    rels: &[String],
+) -> Result<Vec<(String, Vec<u8>)>, SvcError> {
+    let env = [("GIT_OBJECT_DIRECTORY", dir.as_os_str())];
+    let run = |name: &str, args: &[&str], input: &str| -> Result<Vec<u8>, SvcError> {
+        let mut all: Vec<&str> = SCRATCH_FLAGS.to_vec();
+        all.extend_from_slice(args);
+        let (top, stdin) = (repo.top.as_path(), Some(input.as_bytes()));
+        let out = git::run_git_env(top, &all, stdin, syncgit::LONG, OnTimeout::Kill, &env)?;
+        if out.code != 0 {
+            return Err(git::git_fail(name, &out));
+        }
+        Ok(out.stdout)
+    };
+    let hash = ["hash-object", "-w", "--stdin-paths"];
+    let cat = ["cat-file", "--batch"];
+    let mut out = Vec::new();
+    for chunk in rels.chunks(500) {
+        let mut names = String::new();
+        for rel in chunk {
+            names.push_str(rel);
+            names.push('\n');
+        }
+        let hashed = run("hash-object", &hash, &names)?;
+        let mut oids = String::new();
+        for line in String::from_utf8_lossy(&hashed).lines() {
+            oids.push_str(line.trim());
+            oids.push('\n');
+        }
+        let raw = run("cat-file", &cat, &oids)?;
+        let cut = || internal("git cat-file output was cut");
+        out.extend(syncgit::parse_batch(&raw).ok_or_else(cut)?);
+    }
+    Ok(out)
+}
+
+/// Removes a scratch object directory (git makes objects read-only, which Windows may refuse
+/// to delete).
+fn remove_scratch(dir: &Path) {
+    if std::fs::remove_dir_all(dir).is_ok() {
+        return;
+    }
+    writable(dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Clears the read-only flag of every file under `dir`.
+#[allow(clippy::permissions_set_readonly_false)] // git's own objects, deleted right after
+fn writable(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            writable(&path);
+        } else if let Ok(meta) = std::fs::metadata(&path) {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&path, perms);
+        }
+    }
 }
 
 /// Deletes and new files that git sees as renames become one `rename` (M4 §5.4). Only when there
@@ -934,7 +1105,6 @@ fn last_dseq(e: &SvcError) -> u64 {
 /// restore entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) struct Listed {
     pub oid: Option<String>,
     pub size: Option<u64>,
@@ -951,14 +1121,291 @@ pub(crate) struct UploadReq {
     pub commits: bool,
     pub force: HashSet<String>,
     /// rel → the oid last received from the peer for it (`FileEntry.prev`; 2.4, C5.2).
-    #[allow(dead_code)] // h0 stub, removed at integration
     pub prev: HashMap<String, String>,
     /// What the last set listed; `None` for a manual Upload.
-    #[allow(dead_code)] // h0 stub, removed at integration
     pub listed: Option<BTreeMap<String, Listed>>,
     /// Uploaded content goes into the object store too (pair links).
-    #[allow(dead_code)] // h0 stub, removed at integration
     pub store_blobs: bool,
+}
+
+// ---- 2.4: restore entries, `prev`, `got`, `listed` (C5.1c, C5.2, C5.4) ----------------------
+
+/// What a listed path is here now, for its restore entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Here {
+    /// Clean against HEAD: HEAD's blob, mode and size.
+    Head(String, String, u64),
+    /// Neither in the work tree nor in HEAD (an untracked file that was deleted).
+    Gone,
+    /// Anything else: changed, left out (ignored, too large, LFS), not a regular file.
+    Other,
+}
+
+/// A restore entry: HEAD's version (`None`: a delete) over what the last set listed (`None`: it
+/// listed a delete), and since when the path has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Restore {
+    rel: String,
+    head: Option<(String, String, u64)>,
+    base: Option<(String, u64)>,
+    since: u64,
+}
+
+/// The restore entries of a set (C5.4): each listed path the set does not carry that is clean
+/// against HEAD (a put of HEAD's version, unless that is what was listed) or gone from the work
+/// tree (a delete). Never one for a path that is still there but left out, nor for a secret
+/// name; repeated for 7 days; the newest [`RESTORE_MAX`], at most `room`.
+fn plan_restores(
+    listed: &BTreeMap<String, Listed>,
+    here: &HashMap<String, Here>,
+    now: u64,
+    room: usize,
+) -> Vec<Restore> {
+    let mut out: Vec<Restore> = Vec::new();
+    for (rel, l) in listed {
+        let since = l.restore_since;
+        let old = since.is_some_and(|t| now.saturating_sub(t) > RESTORE_KEEP_MS);
+        if old || is_secret(rel) {
+            continue;
+        }
+        let base = l.oid.clone().map(|o| (o, l.size.unwrap_or(0)));
+        let head = match here.get(rel) {
+            Some(Here::Head(oid, mode, size)) => {
+                if l.oid.as_ref() == Some(oid) || *size > MAX_FILE {
+                    continue;
+                }
+                Some((oid.clone(), mode.clone(), *size))
+            }
+            Some(Here::Gone) if base.is_some() => None,
+            _ => continue,
+        };
+        out.push(Restore {
+            rel: rel.clone(),
+            head,
+            base,
+            since: since.unwrap_or(now),
+        });
+    }
+    // The oldest are dropped.
+    out.sort_by(|a, b| b.since.cmp(&a.since).then_with(|| a.rel.cmp(&b.rel)));
+    out.truncate(RESTORE_MAX.min(room));
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    out
+}
+
+/// What the listed paths outside this upload are here now: HEAD's entry, the work tree's oid
+/// (hashed, not stored) and the LFS attribute.
+fn here_now(repo: &RepoRef, rels: &[String]) -> Result<HashMap<String, Here>, SvcError> {
+    let mut out = HashMap::new();
+    if rels.is_empty() {
+        return Ok(out);
+    }
+    let heads = head_items(repo, rels)?;
+    let work = syncgit::local_oids(repo, rels)?;
+    let lfs = syncgit::lfs_paths(&repo.top, rels)?;
+    for rel in rels {
+        let gone = std::fs::symlink_metadata(repo.abs(rel)).is_err();
+        let now = work.get(rel).and_then(Option::as_deref);
+        let here = match heads.get(rel) {
+            Some(t) => {
+                let regular = matches!(t.mode.as_str(), "100644" | "100755");
+                if regular && now == Some(t.oid.as_str()) && !lfs.contains(rel) {
+                    Here::Head(t.oid.clone(), t.mode.clone(), t.size.unwrap_or(0))
+                } else {
+                    Here::Other
+                }
+            }
+            None if gone => Here::Gone,
+            None => Here::Other,
+        };
+        out.insert(rel.clone(), here);
+    }
+    Ok(out)
+}
+
+/// HEAD's blobs at these paths (`ls-tree -l`; none without HEAD).
+fn head_items(repo: &RepoRef, rels: &[String]) -> Result<HashMap<String, TreeItem>, SvcError> {
+    let mut out = HashMap::new();
+    let Some(head) = repo.head.as_deref() else {
+        return Ok(out);
+    };
+    for chunk in rels.chunks(100) {
+        let mut args = vec!["--literal-pathspecs", "ls-tree", "-l", "-z"];
+        args.extend(["--full-name", head, "--"]);
+        args.extend(chunk.iter().map(String::as_str));
+        let raw = syncgit::sgit_ok(&repo.top, "ls-tree", &args, None, syncgit::LONG)?;
+        for item in syncgit::parse_ls_tree(&raw) {
+            if item.kind == "blob" {
+                out.insert(item.path.clone(), item);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The restore entries of a set upload for what the last set listed (its scope only).
+fn restores_of(
+    repo: &RepoRef,
+    ready: &[Ready],
+    listed: &BTreeMap<String, Listed>,
+) -> Result<Vec<Restore>, SvcError> {
+    let mut carried: HashSet<&str> = HashSet::new();
+    for r in ready {
+        carried.insert(r.rel.as_str());
+        if let Some(o) = &r.orig {
+            carried.insert(o.as_str());
+        }
+    }
+    let rels: Vec<String> = listed
+        .keys()
+        .filter(|p| repo.inside(p) && !carried.contains(p.as_str()))
+        .cloned()
+        .collect();
+    let here = here_now(repo, &rels)?;
+    let room = MAX_FILES.saturating_sub(ready.len());
+    Ok(plan_restores(listed, &here, now_ms(), room))
+}
+
+/// The file entries of restore entries: HEAD's version is uploaded (a put) or the path deleted,
+/// over the listed base, whose objects are not uploaded again (`size` is there for 2.3 readers).
+fn restore_entries(
+    key: &SyncKey,
+    restores: &[Restore],
+    chunk: u64,
+    blobs: &mut Vec<Blob>,
+) -> Vec<FileEntry> {
+    let mut out = Vec::with_capacity(restores.len());
+    for r in restores {
+        let base = r.base.as_ref();
+        let base = base.map(|(oid, size)| BaseRef {
+            oid: oid.clone(),
+            size: *size,
+            objs: None,
+        });
+        let mut e = FileEntry {
+            path: r.rel.clone(),
+            op: "delete".to_string(),
+            orig: None,
+            mode: None,
+            oid: None,
+            size: None,
+            chunk: None,
+            objs: None,
+            base,
+            prev: None,
+        };
+        if let Some((oid, mode, size)) = &r.head {
+            e.op = "put".to_string();
+            e.mode = Some(mode.clone());
+            e.oid = Some(oid.clone());
+            e.size = Some(*size);
+            e.chunk = Some(chunk);
+            e.objs = Some(add_blob(key, blobs, oid, *size, chunk));
+        }
+        out.push(e);
+    }
+    out
+}
+
+/// The `listed` answer: what this upload lists, a restore entry with its base and since when. A
+/// set replaces the paths of its scope; a put adds to the map. A rename's original is listed as
+/// deleted.
+fn next_listed(
+    old: &BTreeMap<String, Listed>,
+    sub: &str,
+    files: &[FileEntry],
+    restores: &[Restore],
+    all: bool,
+) -> BTreeMap<String, Listed> {
+    let mut out = old.clone();
+    if all {
+        out.retain(|p, _| !syncgit::in_sub(sub, p));
+    }
+    for f in files {
+        if let Some(o) = &f.orig {
+            out.insert(o.clone(), Listed::default());
+        }
+        let l = Listed {
+            oid: f.oid.clone(),
+            size: f.size,
+            restore_since: None,
+        };
+        out.insert(f.path.clone(), l);
+    }
+    for r in restores {
+        let (oid, size) = match &r.base {
+            Some((o, s)) => (Some(o.clone()), Some(*s)),
+            None => (None, None),
+        };
+        let l = Listed {
+            oid,
+            size,
+            restore_since: Some(r.since),
+        };
+        out.insert(r.rel.clone(), l);
+    }
+    out
+}
+
+/// `FileEntry.prev` (C5.1): what this computer last got for the path (a rename: for its
+/// original, which the receiver compares).
+fn set_prev(files: &mut [FileEntry], prev: &HashMap<String, String>) {
+    for f in files {
+        let at = match (f.op.as_str(), &f.orig) {
+            ("rename", Some(o)) => o.as_str(),
+            _ => f.path.as_str(),
+        };
+        f.prev = prev.get(at).cloned();
+    }
+}
+
+/// A record's `got` (C5.1c): `prev` at these paths.
+fn got_at<'a>(
+    prev: &HashMap<String, String>,
+    paths: impl Iterator<Item = &'a str>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for p in paths {
+        if let Some(oid) = prev.get(p) {
+            out.insert(p.to_string(), oid.clone());
+        }
+    }
+    out
+}
+
+/// The paths that differ between the bundle's base and its tip.
+fn bundle_paths(repo: &RepoRef, b: &Bundle) -> Result<Vec<String>, SvcError> {
+    let mut args = vec!["diff-tree", "-r", "-z", "--name-only"];
+    args.extend(["--no-renames", b.base.as_str(), b.tip.as_str()]);
+    let raw = syncgit::sgit_ok(&repo.top, "diff-tree", &args, None, syncgit::LONG)?;
+    let names = raw.split(|c| *c == 0).filter(|n| !n.is_empty());
+    let names = names.map(|n| String::from_utf8_lossy(n).into_owned());
+    Ok(names.collect())
+}
+
+/// The first [`SECRET_SHOWN`] paths held back by the secret glob (C5.2).
+fn secret_paths(skipped: &[(String, &'static str)]) -> Vec<String> {
+    let mut out: Vec<String> = skipped
+        .iter()
+        .filter(|(_, r)| *r == "secret")
+        .map(|(p, _)| p.clone())
+        .collect();
+    out.sort();
+    out.truncate(SECRET_SHOWN);
+    out
+}
+
+/// Adds `secret` and, when the upload was given what the last set listed, `listed` (C5.2).
+fn with_lists(
+    mut out: Value,
+    secret: &[String],
+    listed: Option<&BTreeMap<String, Listed>>,
+) -> Value {
+    set_field(&mut out, "secret", json!(secret));
+    if let Some(l) = listed {
+        set_field(&mut out, "listed", json!(l));
+    }
+    out
 }
 
 /// A repository whose lock is held, its status, the relay limits and the key.
@@ -979,7 +1426,7 @@ pub(crate) fn upload(core: &Core, cx: &UploadCtx<'_>, req: &UploadReq) -> Result
     } else {
         None
     };
-    let prepared = prepare(repo, cands)?;
+    let (prepared, mut loose) = prepare_with(repo, cands, req.store_blobs)?;
     if let Some(one) = &req.single {
         too_big_single(repo, one, &prepared)?;
     }
@@ -1000,9 +1447,15 @@ pub(crate) fn upload(core: &Core, cx: &UploadCtx<'_>, req: &UploadReq) -> Result
         unchanged.sort();
         skipped.extend(unchanged.into_iter().map(|p| (p, "unchanged")));
     }
+    let secret = secret_paths(&skipped);
     if prepared.ready.is_empty() && !req.all {
-        return Ok(upload_result(&[], &skipped, &Sent::default(), 0, None));
+        let result = upload_result(&[], &skipped, &Sent::default(), 0, None);
+        return Ok(with_lists(result, &secret, req.listed.as_ref()));
     }
+    let restores = match &req.listed {
+        Some(listed) if req.all => restores_of(repo, &prepared.ready, listed)?,
+        _ => Vec::new(),
+    };
     let chunk = limits.obj.saturating_sub(1024).max(1);
     let mut blobs: Vec<Blob> = Vec::new();
     let opts = EntryOpts {
@@ -1010,11 +1463,26 @@ pub(crate) fn upload(core: &Core, cx: &UploadCtx<'_>, req: &UploadReq) -> Result
         pushed: repo.pushed(),
         live: false,
     };
-    let files = file_entries(key, &prepared.ready, opts, &mut blobs);
+    let mut files = file_entries(key, &prepared.ready, opts, &mut blobs);
+    let listed = req.listed.as_ref();
+    let listed = listed.map(|old| next_listed(old, &repo.sub, &files, &restores, req.all));
+    files.extend(restore_entries(key, &restores, chunk, &mut blobs));
+    set_prev(&mut files, &req.prev);
+    let changed = match &bundle {
+        Some(b) => bundle_paths(repo, b)?,
+        None => Vec::new(),
+    };
     let commits = bundle.map(|b| bundle_commits(key, b, chunk, &mut blobs));
+    // Content git does not keep (no `store_blobs`) is sent from memory.
+    for b in &mut blobs {
+        if let Some(bytes) = loose.remove(&b.plan.o) {
+            b.src = Src::Bytes(bytes);
+        }
+    }
     let sent = send_objects(core, key, repo, &blobs, limits)?;
     let kind = if req.all { "set" } else { "put" };
     let mut base = body_base(core, repo, kind)?;
+    base.got = got_at(&req.prev, files.iter().map(|f| f.path.as_str()));
     if req.all {
         base.set = Some(SetInfo {
             id: String::new(),
@@ -1029,7 +1497,9 @@ pub(crate) fn upload(core: &Core, cx: &UploadCtx<'_>, req: &UploadReq) -> Result
         Some(c) => {
             let mut b = body_base(core, repo, "bundle")?;
             b.commits = Some(c);
-            Some(b)
+            // What the commits were built on (C5.1c): every path they change.
+            b.got = got_at(&req.prev, changed.iter().map(String::as_str));
+            Some(syncfmt::fit_got(key, b).map_err(internal)?)
         }
         None => None,
     };
@@ -1042,11 +1512,15 @@ pub(crate) fn upload(core: &Core, cx: &UploadCtx<'_>, req: &UploadReq) -> Result
     mark_uploads(core, repo, &prepared.ready, req.all, dseq, seq);
     let records = posted.len();
     let result = upload_result(&prepared.ready, &skipped, &sent, records, commit_info);
+    let result = with_lists(result, &secret, listed.as_ref());
     let name = repo.top.file_name().map(|n| n.to_string_lossy());
     let name = name.unwrap_or_default();
     let (files, bytes, objs) = (prepared.ready.len(), sent.bytes, sent.sent);
     let msg = format!("sync: uploaded {files} files ({bytes} bytes, {objs} new objects)");
     core.log(&format!("{msg} for {name}"));
+    if !restores.is_empty() {
+        core.log(&format!("sync: {} restore entries for {name}", restores.len()));
+    }
     Ok(result)
 }
 
@@ -1656,5 +2130,205 @@ mod tests {
         for d in [&dir, &bare, &other, &lone] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// What the last set listed: a synthetic oid and size for each path.
+    fn listed_of(pairs: &[(&str, char)]) -> BTreeMap<String, Listed> {
+        let each = |(p, c): &(&str, char)| {
+            let l = Listed {
+                oid: Some(c.to_string().repeat(40)),
+                size: Some(5),
+                restore_since: None,
+            };
+            (p.to_string(), l)
+        };
+        pairs.iter().map(each).collect()
+    }
+
+    /// E6 (C5.4): a revert to HEAD gets a put of HEAD's blob over what was listed, a deleted
+    /// untracked file a delete over it; a path that is still there but left out (ignored, a
+    /// secret, too large) gets none, nor one the set carries or listed as it is now; a restore
+    /// entry is repeated for 7 days with its first time; `listed` keeps each base.
+    #[test]
+    fn restore_entries_for_reverts_and_deleted_files() {
+        let Some(dir) = test_repo("up-restore", &["a.txt", "kept.txt"]) else {
+            return;
+        };
+        let kept = tgit(&dir, &["rev-parse", "HEAD:kept.txt"]);
+        let head_a = tgit(&dir, &["rev-parse", "HEAD:a.txt"]);
+        twrite(&dir, ".gitignore", b"*.log\n");
+        twrite(&dir, "ignored.log", b"now ignored\n");
+        twrite(&dir, ".env", b"secret\n");
+        twrite(&dir, "new.txt", b"carried\n");
+        let big = std::fs::File::create(dir.join("big.bin")).unwrap();
+        big.set_len(MAX_FILE + 1).unwrap();
+        drop(big);
+        let mut listed = listed_of(&[
+            ("a.txt", '1'),
+            ("gone.txt", '2'),
+            ("ignored.log", '3'),
+            (".env", '4'),
+            ("big.bin", '5'),
+            ("new.txt", '6'),
+        ]);
+        let mut same = listed_of(&[("kept.txt", '0')]);
+        for l in same.values_mut() {
+            l.oid = Some(kept.clone());
+        }
+        listed.extend(same);
+        let now = now_ms();
+        let day = 24 * 3600 * 1000;
+        let mut aged = listed_of(&[("old.txt", '7'), ("recent.txt", '8')]);
+        for l in aged.values_mut() {
+            l.restore_since = Some(now - day);
+        }
+        if let Some(l) = aged.get_mut("old.txt") {
+            l.restore_since = Some(now - 8 * day);
+        }
+        listed.extend(aged);
+        let repo = test_ref(&dir);
+        let found = syncgit::scan(&repo.top, &repo.sub).unwrap();
+        let c = candidates(&repo, &found.entries, None, &HashSet::new()).unwrap();
+        assert_eq!(secret_paths(&c.skipped), [".env"]);
+        let (p, _) = prepare_with(&repo, c, false).unwrap();
+        let restores = restores_of(&repo, &p.ready, &listed).unwrap();
+        let rels: Vec<&str> = restores.iter().map(|r| r.rel.as_str()).collect();
+        assert_eq!(rels, ["a.txt", "gone.txt", "recent.txt"]);
+        let size_a = "a.txt\n".len() as u64;
+        let put = (head_a.clone(), "100644".to_string(), size_a);
+        assert_eq!(restores[0].head, Some(put));
+        assert_eq!(restores[0].base, Some(("1".repeat(40), 5)));
+        assert!(restores[0].since >= now);
+        assert_eq!(restores[1].head, None);
+        assert_eq!(restores[1].base, Some(("2".repeat(40), 5)));
+        assert_eq!(restores[2].since, now - day, "its first time is kept");
+        // The entries: HEAD's blob is uploaded, the listed base is not.
+        let k = crate::synckey::test_key();
+        let mut blobs = Vec::new();
+        let entries = restore_entries(&k, &restores, syncfmt::LIVE_CHUNK, &mut blobs);
+        let first = &entries[0];
+        assert_eq!(first.op, "put");
+        assert_eq!(first.oid.as_deref(), Some(head_a.as_str()));
+        assert_eq!(first.objs.as_ref().map(Vec::len), Some(1));
+        assert_eq!(blobs.len(), 1);
+        let gone = &entries[1];
+        assert_eq!(gone.op, "delete");
+        assert!(gone.oid.is_none() && gone.objs.is_none());
+        assert_eq!(gone.chunk, None);
+        for e in &entries {
+            let base = e.base.as_ref().unwrap();
+            assert_eq!((base.size, base.objs.as_ref()), (5, None));
+        }
+        // `listed`: the set's files, then each restore entry with its base and since when.
+        let opts = EntryOpts {
+            chunk: syncfmt::LIVE_CHUNK,
+            pushed: false,
+            live: false,
+        };
+        let files = file_entries(&k, &p.ready, opts, &mut blobs);
+        let next = next_listed(&listed, "", &files, &restores, true);
+        let keys: Vec<&str> = next.keys().map(String::as_str).collect();
+        let want = [".gitignore", "a.txt", "gone.txt", "new.txt", "recent.txt"];
+        assert_eq!(keys, want);
+        assert_eq!(next["a.txt"].oid, Some("1".repeat(40)));
+        assert_eq!(next["recent.txt"].restore_since, Some(now - day));
+        assert_eq!(next["new.txt"].restore_since, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E6: at most 500 restore entries, the newest; within the room left in the upload; none
+    /// after 7 days.
+    #[test]
+    fn restore_entries_are_capped() {
+        let now = 100 * RESTORE_KEEP_MS;
+        let mut listed = BTreeMap::new();
+        let mut here = HashMap::new();
+        for i in 0..600u64 {
+            let l = Listed {
+                oid: Some(format!("{i:040}")),
+                size: Some(1),
+                restore_since: Some(now - i * 1000),
+            };
+            listed.insert(format!("f{i:03}.txt"), l);
+            here.insert(format!("f{i:03}.txt"), Here::Gone);
+        }
+        let kept = plan_restores(&listed, &here, now, MAX_FILES);
+        assert_eq!(kept.len(), RESTORE_MAX);
+        assert_eq!(kept.last().map(|r| r.rel.as_str()), Some("f499.txt"));
+        assert_eq!(plan_restores(&listed, &here, now, 10).len(), 10);
+        let later = plan_restores(&listed, &here, now + RESTORE_KEEP_MS + 1, MAX_FILES);
+        assert!(later.is_empty());
+        // Listed as a delete: nothing to delete; a clean file is put back over no base.
+        let listed = BTreeMap::from([("a.txt".to_string(), Listed::default())]);
+        let mut here = HashMap::new();
+        here.insert("a.txt".to_string(), Here::Gone);
+        assert!(plan_restores(&listed, &here, now, MAX_FILES).is_empty());
+        let (oid, mode) = ("e".repeat(40), "100644".to_string());
+        let at_head = Here::Head(oid.clone(), mode.clone(), 3);
+        here.insert("a.txt".to_string(), at_head);
+        let back = plan_restores(&listed, &here, now, MAX_FILES);
+        assert_eq!(back[0].head, Some((oid, mode, 3)));
+        assert_eq!(back[0].base, None);
+    }
+
+    /// E9 (C5.2): without `store_blobs` new content is hashed in a scratch object directory; the
+    /// repository gets no loose objects and the bytes come back for the upload. With it, git
+    /// stores them as before.
+    #[test]
+    fn uploads_without_store_blobs_add_no_loose_objects() {
+        let Some(dir) = test_repo("up-loose", &["a.txt"]) else {
+            return;
+        };
+        twrite(&dir, "a.txt", b"changed here\n");
+        twrite(&dir, "new.txt", b"a new file\n");
+        let repo = test_ref(&dir);
+        let before = tgit(&dir, &["count-objects"]);
+        let c = cands(&dir, &[]);
+        let (p, loose) = prepare_with(&repo, c, false).unwrap();
+        assert_eq!(tgit(&dir, &["count-objects"]), before);
+        assert_eq!(p.ready.len(), 2, "{:?}", p.ready);
+        for r in &p.ready {
+            let oid = r.oid.clone().unwrap();
+            let bytes = &loose[&oid];
+            assert_eq!(r.size, bytes.len() as u64);
+            let again = syncgit::hash_bytes(&dir, bytes, syncgit::HashMode::Exact).unwrap();
+            assert_eq!(again, oid);
+            assert_ne!(git_code(&dir, &["cat-file", "-e", oid.as_str()]), 0);
+        }
+        let tmp = syncgit::tmp_dir(&repo.common);
+        let left = std::fs::read_dir(&tmp).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(left, 0, "the scratch directory is removed");
+        // With store_blobs (pair links, and 2.3): stored.
+        let c = cands(&dir, &[]);
+        let (p, loose) = prepare_with(&repo, c, true).unwrap();
+        assert!(loose.is_empty());
+        assert_ne!(tgit(&dir, &["count-objects"]), before);
+        for r in &p.ready {
+            let oid = r.oid.as_deref().unwrap();
+            assert_eq!(git_code(&dir, &["cat-file", "-e", oid]), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E11 (C5.2): the answer names at most 20 paths held back by the secret glob, and `listed`
+    /// when the upload was given the last set's.
+    #[test]
+    fn the_answer_lists_secret_paths() {
+        let mut skipped: Vec<(String, &'static str)> = vec![("big.bin".to_string(), "large")];
+        for i in 0..25 {
+            skipped.push((format!("keys/k{i:02}.pem"), "secret"));
+        }
+        let secret = secret_paths(&skipped);
+        assert_eq!(secret.len(), SECRET_SHOWN);
+        assert_eq!(secret[0], "keys/k00.pem");
+        assert!(secret.iter().all(|p| p.ends_with(".pem")));
+        let listed = BTreeMap::from([("a.txt".to_string(), Listed::default())]);
+        let out = with_lists(json!({"uploaded": []}), &secret, Some(&listed));
+        assert_eq!(out["secret"].as_array().map(Vec::len), Some(SECRET_SHOWN));
+        let want = json!({"oid": null, "size": null, "restoreSince": null});
+        assert_eq!(out["listed"]["a.txt"], want);
+        let out = with_lists(json!({}), &[], None);
+        assert_eq!(out["secret"], json!([]));
+        assert!(out.get("listed").is_none());
     }
 }

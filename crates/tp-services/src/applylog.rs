@@ -93,6 +93,12 @@ pub(crate) struct Batch {
     refs: Vec<Value>,
     /// Files kept as "mine" (dismissed at their version): Undo shows them again (§6.8 step 4).
     mine: Vec<String>,
+    /// "get", or (2.4) "ffprep" (C5.6) and "follow" (C5.8).
+    kind: &'static str,
+    /// The commits an ff-prep or a follow went between: (from, to).
+    span: Option<(String, String)>,
+    /// The `stage` entries of an ff-prep.
+    staged: Vec<Value>,
 }
 
 impl Batch {
@@ -112,7 +118,32 @@ impl Batch {
             files: Vec::new(),
             refs: Vec::new(),
             mine: Vec::new(),
+            kind: "get",
+            span: None,
+            staged: Vec::new(),
         })
+    }
+
+    /// A batch of `kind` "ffprep" or "follow" (2.4) that goes from the commit `span.0` to
+    /// `span.1`.
+    pub(crate) fn of_kind(
+        common: &Path,
+        wt: &str,
+        group: Option<String>,
+        kind: &'static str,
+        span: (&str, &str),
+    ) -> Result<Batch, SvcError> {
+        let mut b = Batch::new(common, wt, group)?;
+        b.kind = kind;
+        b.span = Some((span.0.to_string(), span.1.to_string()));
+        Ok(b)
+    }
+
+    fn span_value(&self) -> Value {
+        match &self.span {
+            Some((from, to)) => json!({"from": from, "to": to}),
+            None => Value::Null,
+        }
     }
 
     /// The `started` line, once, before the first file or ref.
@@ -122,7 +153,7 @@ impl Batch {
         }
         let line = json!({
             "v": 1, "batch": self.id, "group": self.group, "state": "started", "at": now_ms(),
-            "wt": self.wt,
+            "wt": self.wt, "kind": self.kind, "span": self.span_value(),
         });
         append(&self.log, &line)?;
         self.started = true;
@@ -137,6 +168,49 @@ impl Batch {
         how: &str,
         current: Option<(&[u8], bool)>,
     ) -> Result<Before, SvcError> {
+        let (n, before) = self.backup(current)?;
+        let line = json!({
+            "v": 1, "batch": self.id, "state": "file", "n": n, "path": rel, "how": how,
+            "before": before.value(),
+        });
+        append(&self.log, &line)?;
+        Ok(before)
+    }
+
+    /// Before ff-prep stages `rel` (C5.6): backs up the bytes there (`current`) and appends the
+    /// `stage` line with the index entry it had (`index`: mode and oid, `None`: none) and the
+    /// sha256 of the file afterwards (`after`, `None`: no file). `how`: "staged" (the bytes are
+    /// kept) or "reset" (the tip's version is written).
+    pub(crate) fn stage(
+        &mut self,
+        rel: &str,
+        how: &str,
+        current: Option<(&[u8], bool)>,
+        index: Option<(&str, &str)>,
+        after: Option<&str>,
+    ) -> Result<(), SvcError> {
+        let (n, before) = self.backup(current)?;
+        let index = index.map(|(mode, oid)| json!({"mode": mode, "oid": oid}));
+        let after = match after {
+            Some(sha) => json!({"exists": true, "sha256": sha}),
+            None => json!({"exists": false}),
+        };
+        let entry = json!({
+            "n": n, "path": rel, "how": how, "before": before.value(), "index": index,
+            "after": after,
+        });
+        let mut line = json!({"v": 1, "batch": self.id, "state": "stage"});
+        for key in ["n", "path", "how", "before", "index", "after"] {
+            let value = entry.get(key).cloned().unwrap_or(Value::Null);
+            set_field(&mut line, key, value);
+        }
+        append(&self.log, &line)?;
+        self.staged.push(entry);
+        Ok(())
+    }
+
+    /// Backs up `current` (fsynced) as `undo/<batch>/<n>`: `(n, what was there)`.
+    fn backup(&mut self, current: Option<(&[u8], bool)>) -> Result<(u32, Before), SvcError> {
         self.start()?;
         let n = self.next;
         self.next += 1;
@@ -161,12 +235,7 @@ impl Batch {
                 backup: None,
             },
         };
-        let line = json!({
-            "v": 1, "batch": self.id, "state": "file", "n": n, "path": rel, "how": how,
-            "before": before.value(),
-        });
-        append(&self.log, &line)?;
-        Ok(before)
+        Ok((n, before))
     }
 
     /// After a successful write (`after` = the sha256 on disk and, for a write, the normalised
@@ -211,6 +280,11 @@ impl Batch {
         Ok(())
     }
 
+    /// The last ref line did not happen (the move failed): the `done` line leaves it out.
+    pub(crate) fn unref(&mut self) {
+        self.refs.pop();
+    }
+
     /// The `done` line (nothing when nothing was written). Returns the batch id when there is one.
     pub(crate) fn finish(
         self,
@@ -224,7 +298,8 @@ impl Batch {
         let line = json!({
             "v": 1, "batch": self.id, "state": "done", "at": now_ms(), "wt": self.wt,
             "stream": stream, "from": from, "branch": branch, "files": self.files,
-            "refs": self.refs, "mine": self.mine,
+            "refs": self.refs, "mine": self.mine, "kind": self.kind, "span": self.span_value(),
+            "staged": self.staged,
         });
         append(&self.log, &line)?;
         Ok(Some(self.id))
@@ -247,9 +322,23 @@ pub(crate) struct Logged {
     pub undone: bool,
     /// Line numbers (0-based) of every line of this batch, for rotation.
     lines: Vec<usize>,
+    /// "get" (also for 2.3 logs), "ffprep" or "follow".
+    kind: String,
+    /// (from, to) of an ff-prep or a follow.
+    span: Option<(String, String)>,
+    /// The `stage` lines (an unfinished ff-prep is undone from them).
+    stage_lines: Vec<Value>,
 }
 
 impl Logged {
+    /// The ff-prep entries Undo puts back: the `done` list, else the `stage` lines.
+    fn staged(&self) -> Vec<Value> {
+        match self.done_list("staged") {
+            Some(list) => list.clone(),
+            None => self.stage_lines.clone(),
+        }
+    }
+
     /// The list `key` of the `done` line.
     fn done_list(&self, key: &str) -> Option<&Vec<Value>> {
         let list = self.done.as_ref().and_then(|d| d.get(key));
@@ -270,6 +359,12 @@ impl Logged {
             None => self.ref_lines.clone(),
         }
     }
+}
+
+/// The ff-prep entries of a batch that reset a file to the tip.
+fn resets(b: &Logged) -> usize {
+    let is_reset = |s: &&Value| str_of(s, "how") == "reset";
+    b.staged().iter().filter(is_reset).count()
 }
 
 /// A batch of `wt` with id `id` that is not undone.
@@ -329,9 +424,18 @@ fn read_log(common: &Path) -> (Vec<String>, Vec<Logged>) {
                 }
                 b.wt = str_of(&v, "wt").to_string();
                 b.at = v.get("at").and_then(Value::as_u64).unwrap_or(0);
+                b.kind = match str_of(&v, "kind") {
+                    "" => "get".to_string(),
+                    kind => kind.to_string(),
+                };
+                if let Some(span) = v.get("span").filter(|s| s.is_object()) {
+                    let (from, to) = (str_of(span, "from"), str_of(span, "to"));
+                    b.span = Some((from.to_string(), to.to_string()));
+                }
             }
             "file" => b.file_lines.push(v),
             "ref" => b.ref_lines.push(v),
+            "stage" => b.stage_lines.push(v),
             "done" => {
                 if b.wt.is_empty() {
                     b.wt = str_of(&v, "wt").to_string();
@@ -383,10 +487,13 @@ pub(crate) fn last_get(common: &Path, wt: &str) -> Option<Value> {
     let (group, list) = newest_group(&batches, wt)?;
     let live: Vec<&Logged> = list.iter().filter(|b| !b.undone).collect();
     let newest = live.last()?;
-    let files: usize = live.iter().map(|b| b.files().len()).sum();
+    // Files written: ff-prep counts the ones it reset to the tip (staging writes nothing).
+    let files: usize = live.iter().map(|b| b.files().len() + resets(b)).sum();
     let dir = common.join("termpocket");
     let undoable = live.iter().all(|b| {
-        b.files().iter().all(|f| {
+        let mut all = b.files();
+        all.extend(b.staged());
+        all.iter().all(|f| {
             let before = f.get("before");
             let backup = before.map(|x| str_of(x, "backup")).unwrap_or_default();
             backup.is_empty() || dir.join(backup).is_file()
@@ -540,6 +647,14 @@ pub(crate) fn undo(
                 }
             }
         }
+        for s in &b.staged() {
+            let abs = repo.abs(str_of(s, "path"));
+            let now = current_sha(&abs)?;
+            let left = same_as(s.get("after"), now.as_deref());
+            if !left && (b.done.is_some() || !same_as(s.get("before"), now.as_deref())) {
+                changed.push(display(&abs));
+            }
+        }
     }
     if !changed.is_empty() && !force {
         let first = changed.first().cloned().unwrap_or_default();
@@ -573,6 +688,16 @@ pub(crate) fn undo(
             }
         }
     }
+    // ff-prep and follow batches (2.4) after the refs: HEAD is back where they started.
+    for b in &chosen {
+        if b.kind == "get" || b.staged().is_empty() {
+            continue;
+        }
+        match undo_staged(Some(w), repo, b)? {
+            Ok(paths) => restored.extend(paths),
+            Err(reason) => skipped.push(json!({"ref": "index", "reason": reason})),
+        }
+    }
     let log = log_path(&repo.common);
     for b in &chosen {
         let mine: Vec<&String> = restored.iter().collect();
@@ -603,7 +728,31 @@ fn undo_ref(repo: &RepoRef, r: &Value) -> Result<Result<Value, String>, SvcError
     let after = str_of(r, "after");
     let before = r.get("before").and_then(Value::as_str);
     let zero = syncgit::zero_oid(&repo.hash);
-    match str_of(r, "how") {
+    let how = str_of(r, "how");
+    if matches!(how, "moved" | "created") && head_branch(repo)?.as_deref() == Some(name) {
+        // A follow switched to it and could not switch back.
+        return Ok(Err("the branch is checked out here".to_string()));
+    }
+    match how {
+        "switch" => {
+            if head_branch(repo)?.as_deref() != Some(after) {
+                return Ok(Err("the branch has changed since Get".to_string()));
+            }
+            let Some(before) = before else {
+                return Ok(Err("nothing to undo".to_string()));
+            };
+            let mut args = vec!["switch", "-q"];
+            match before.strip_prefix("refs/heads/") {
+                Some(b) => args.push(b),
+                None => args.extend(["--detach", before]),
+            }
+            let out = syncgit::sgit(&repo.top, &args, None, syncgit::LONG)?;
+            if out.code != 0 {
+                let first = out.stderr.lines().next();
+                return Ok(Err(first.unwrap_or("git switch failed").to_string()));
+            }
+            Ok(Ok(Value::from(before)))
+        }
         "ff" => {
             let head = syncgit::rev_parse(&repo.top, "HEAD")?;
             let Some(before) = before else {
@@ -644,6 +793,161 @@ fn undo_ref(repo: &RepoRef, r: &Value) -> Result<Result<Value, String>, SvcError
         }
         _ => Ok(Err("nothing to undo".to_string())),
     }
+}
+
+/// The branch HEAD is on (`refs/heads/…`), `None` when detached.
+fn head_branch(repo: &RepoRef) -> Result<Option<String>, SvcError> {
+    let args = ["symbolic-ref", "-q", "HEAD"];
+    let out = syncgit::sgit(&repo.top, &args, None, syncgit::LONG)?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok((out.code == 0 && !name.is_empty()).then_some(name))
+}
+
+/// The file (sha256 `now`, `None`: no file) is as `side` (an entry's `before` or `after`) tells.
+fn same_as(side: Option<&Value>, now: Option<&str>) -> bool {
+    let exists = opt_flag(side, "exists");
+    match now {
+        Some(sha) => exists == Some(true) && side.map(|x| str_of(x, "sha256")) == Some(sha),
+        None => exists == Some(false),
+    }
+}
+
+/// Puts an ff-prep back (C5.6): with HEAD at the commit it started from, the bytes and index
+/// entries as they were; with HEAD at its tip, only the files it reset (the index stays at the
+/// tip). `Ok(Err(reason))` with HEAD elsewhere. `w`: `None` outside a workspace (the prep's own
+/// rollback).
+fn undo_staged(
+    w: Option<&Workspace>,
+    repo: &RepoRef,
+    b: &Logged,
+) -> Result<Result<Vec<String>, String>, SvcError> {
+    let head = syncgit::rev_parse(&repo.top, "HEAD")?.unwrap_or_default();
+    let Some((from, to)) = &b.span else {
+        return Ok(Err("nothing to undo".to_string()));
+    };
+    let at_from = head == *from;
+    if !at_from && head != *to {
+        return Ok(Err("the branch has moved since Get".to_string()));
+    }
+    let dir = repo.common.join("termpocket");
+    let zero = syncgit::zero_oid(&repo.hash);
+    let mut restored = Vec::new();
+    let mut index = String::new();
+    for s in b.staged().iter().rev() {
+        let rel = str_of(s, "path");
+        if !at_from && str_of(s, "how") != "reset" {
+            continue;
+        }
+        let abs = repo.abs(rel);
+        let was = s.get("before").cloned().unwrap_or(Value::Null);
+        let now = current_sha(&abs)?;
+        if !same_as(Some(&was), now.as_deref()) {
+            put_back(w, &dir, &abs, &was)?;
+            restored.push(display(&abs));
+        }
+        if at_from {
+            let (mode, oid) = match s.get("index").filter(|i| i.is_object()) {
+                Some(i) => (str_of(i, "mode"), str_of(i, "oid")),
+                None => ("0", zero.as_str()),
+            };
+            index.push_str(&format!("{mode} {oid}\t{rel}\0"));
+        }
+    }
+    if !index.is_empty() {
+        index_info(repo, index.as_bytes())?;
+    }
+    Ok(Ok(restored))
+}
+
+/// Puts back the file `was` (an entry's `before`) tells: its backup, or no file.
+fn put_back(w: Option<&Workspace>, dir: &Path, abs: &Path, was: &Value) -> Result<(), SvcError> {
+    if !flag(was, "exists") {
+        return match w {
+            Some(w) => crate::fs::remove_file(w, abs, None),
+            None => remove_plain(abs),
+        };
+    }
+    let backup = dir.join(str_of(was, "backup"));
+    let bytes = std::fs::read(&backup).map_err(|e| io_err("read", &backup, &e))?;
+    let exec = flag(was, "exec");
+    match w {
+        Some(w) => crate::fs::write_bytes(w, abs, &bytes, exec, None).map(|_| ()),
+        None => write_plain(abs, &bytes, exec),
+    }
+}
+
+/// Removes a file outside a workspace (gone already: fine).
+fn remove_plain(abs: &Path) -> Result<(), SvcError> {
+    match std::fs::remove_file(abs) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err("delete", abs, &e)),
+    }
+}
+
+/// Writes `bytes` at `abs` atomically, executable or not, outside a workspace (ff-prep).
+pub(crate) fn write_plain(abs: &Path, bytes: &[u8], exec: bool) -> Result<(), SvcError> {
+    atomic_write(abs, bytes).map_err(|e| io_err("write", abs, &e))?;
+    set_exec(abs, exec).map_err(|e| io_err("write", abs, &e))
+}
+
+#[cfg(unix)]
+fn set_exec(abs: &Path, exec: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(abs)?.permissions();
+    let mode = perms.mode();
+    let mode = if exec {
+        mode | ((mode & 0o444) >> 2)
+    } else {
+        mode & !0o111
+    };
+    perms.set_mode(mode);
+    std::fs::set_permissions(abs, perms)
+}
+
+#[cfg(not(unix))]
+fn set_exec(_abs: &Path, _exec: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// `update-index -z --index-info`: sets index entries (`<mode> <oid>\t<path>\0`; mode 0
+/// removes the path).
+pub(crate) fn index_info(repo: &RepoRef, input: &[u8]) -> Result<(), SvcError> {
+    let args = ["update-index", "-z", "--index-info"];
+    let top = &repo.top;
+    syncgit::sgit_ok(top, "update-index", &args, Some(input), syncgit::LONG)?;
+    Ok(())
+}
+
+/// Undoes one ff-prep or follow batch right away (its merge or switch failed, or it could not
+/// finish: its refs, then its `stage` entries) and marks it undone; outside a workspace.
+pub(crate) fn roll_back(repo: &RepoRef, id: &str) -> Result<(), SvcError> {
+    let (_, batches) = read_log(&repo.common);
+    let Some(b) = batches.iter().find(|b| is_live(b, id, &repo.wt)) else {
+        return Ok(());
+    };
+    for r in b.refs().iter().rev() {
+        // A ref that cannot go back safely stays where it is.
+        let _ = undo_ref(repo, r)?;
+    }
+    let restored = match undo_staged(None, repo, b)? {
+        Ok(paths) => paths,
+        Err(reason) => return Err(SvcError::new("E_GIT", reason)),
+    };
+    let at = now_ms();
+    let line = json!({"v": 1, "batch": b.id, "state": "undone", "at": at, "restored": restored});
+    append(&log_path(&repo.common), &line)
+}
+
+/// The kinds of the batches of `wt`, in log order (tests).
+#[cfg(test)]
+pub(crate) fn kinds(common: &Path, wt: &str) -> Vec<String> {
+    let (_, batches) = read_log(common);
+    batches
+        .iter()
+        .filter(|b| b.wt == wt)
+        .map(|b| b.kind.clone())
+        .collect()
 }
 
 /// Every batch id with its group, for tests and checks: newest group of `wt` → its batch ids.

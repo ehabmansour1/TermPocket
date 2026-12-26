@@ -1530,8 +1530,42 @@ Services pipe: the host may send `{"t":"net","id","req":{method, path, query?, j
 `/sync/v1` path; the engine answers `{"op":"net.res","id","status","json"|"b64"|"e"}` and reports
 `{"op":"sync.net","state","dev","epoch","limits","push"}` and `{"op":"sync.push",…}`.
 
-**Record fields prev, got and restore entries; ff-prep; branch follow.** 2.4; not advertised yet (written with
-the feature).
+**Record fields prev, got and restore entries; ff-prep; branch follow.** 2.4; not advertised (2.3 readers ignore
+the new fields and apply restore entries with their own rule).
+
+- `FileEntry.prev` (optional oid): what the uploader last received from this computer for the path (for a `rename`,
+  for `orig`). With `prev` the receiver takes the entry when its file is `prev` (Clean), else merges from `prev` when
+  that blob is here, else it is a conflict (`NO_BASE`); it never falls back to the uploader's HEAD version, so a
+  revert to HEAD here is not undone. A `delete` is taken when the file is `prev` or the base. Without `prev`: the 2.3
+  rule. An invalid `prev` is dropped and its entry kept.
+- `Body.got` (optional, path → oid, at most 2000 paths): what the uploader last received from this computer, for the
+  paths a record lists and, on a `bundle` record, for every path its commits change (cut until the body fits). A
+  `bundle` record replaces the stream's map; `put` and `set` records add to it.
+- Restore entries: a `set` from a link carries, for each path the previous set listed (oid L) that it no longer
+  carries, `{op:"put", oid:<HEAD's blob>, base:{oid:L, size, objs:null}}` when the file is clean against HEAD here, or
+  `{op:"delete", base:{oid:L, size, objs:null}}` when it is gone from the work tree and not in HEAD; never one for a
+  path that still exists but is left out (ignored, over 8 MiB, LFS, a secret name). A restore entry is repeated in
+  later sets for 7 days, at most 500 per set (the oldest dropped), within the 2000 files of an upload. The link's
+  upload answers `listed` (path → `{oid, size, restoreSince}`, what the next set compares with) and `secret` (at most
+  20 paths held back by the secret names). A publish-only upload hashes new content in a scratch object directory
+  under `termpocket/tmp` (removed after): the repository gets no loose objects.
+- ff-prep, before `merge --ff-only` to a bundle tip: each path that differs between HEAD and the tip and is changed
+  here is staged when it already is the tip's version (or the tip deletes it and it is gone); it is written from the
+  tip and staged when it is this computer's uploaded version and the record's `got` says the commit was built on it;
+  anything else is a conflict. On a conflict nothing changes and Get answers `commits.how:"conflict"`, the paths with
+  "changed here and in a commit on <name>", instead of `E_GIT`. The prep is apply-log batch kind `ffprep`: a `stage`
+  line per path (the old bytes backed up, the index entry it had, the sha256 after) before anything changes, and
+  `staged` on its `done` line. Undo puts the bytes and index entries back once the fast-forward is undone; a merge
+  that fails puts them back at once.
+- Branch follow, when the peer switched to branch b (a detached peer is never followed): refused with `E_SYNC_LOCAL
+  {paths}` ("<name> switched to <b>. This copy has its own changes on <a>.") when a changed path here is neither the
+  peer's version nor this computer's upload that the peer got, and with `E_SYNC_BRANCH_BUSY` ("<name> is on <b>, which
+  another folder here uses."). Otherwise the stream's commits are added, and b is fast-forwarded (`switched`), created
+  at the commits or the peer's HEAD (`created`) or from `origin/<b>` after a quiet fetch (`fetched`); with none of
+  these, `E_SYNC_NEEDS_BASE`. A local b with commits the peer never got is not switched to: the peer's commits go to
+  `<b>-from-<slug>` (`frombranch`). Then ff-prep and `git switch b` (never forced), as apply-log batch kind `follow`
+  (its ref lines, then a `HEAD` ref line `switch` from the old branch); Undo switches back and restores the refs and
+  the staged paths, and a failed switch puts everything back at once.
 
 #### 10.15.1 Terminal shelf (feature `syncShelf`)
 
