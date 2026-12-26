@@ -1678,8 +1678,11 @@ sync.shelf.status {} → {state:"on"|"off"|"consent"|"nokey"|"noserver"|"old"|"n
 - Gate: once `handoff.json` exists, the shelf runs only while handoff, its terminals switch and the consent are on;
   `sync.shelf.set` no longer decides. Without `handoff.json` the 2.3 default stays (on with the key).
 - `trusted`: true when the ref was written by that computer's own device (`dev` of the ref == the device the vault
-  listing names for that machineId), false when not, null on a relay without `dev` (1.3). Continue refuses an
-  untrusted copy.
+  listing names for that machineId), false when not (no `dev`, or another device), null on a relay 1.3 (its listing
+  has no `web`). `sync.shelf.get` reads the listing again and checks the `dev` of the ref version it read (another
+  version: false); it fails when the listing cannot be read. A shelf push clears the cached listing. Continue
+  refuses an untrusted copy, and continues a Claude copy whose `trusted` is null only once confirmed (`confirm`,
+  §10.15.4).
 - `conv`: a Claude terminal's conversation lease `{holder, name, live, beat, at}` (when a computer holds it).
 
 Continuing a copy as a live terminal (`sync.handoff.continue`), Take back, the hand-over and the restore gate of
@@ -2060,27 +2063,33 @@ computer created, uploaded and installed is kept in `<data>/sync/syncclaude.json
 runs the terminals. Progress and change events: §10.15.3.
 
 ```
-sync.handoff.continue {machineId, id, cols?, rows?, ws?, anyway?, fork?, keepLocal?}
+sync.handoff.continue {machineId, id, cols?, rows?, ws?, anyway?, fork?, keepLocal?, confirm?}
   → {id, ws|null, cwd, claude:"resumed"|"fork"|"none"|"shell", notes:[{code, text}], note?, dropped:[flag]}
       a new local terminal from that computer's shelf copy id (§10.15.1): its output as the seed, then
       the marker "── Continued from WINDOWS-PC at 14:05 ──", in this computer's copy of the folder
-      (else the home folder, note NO_COPY), after waiting ≤ 120 s for that copy to catch up (then
-      note MAYBE_STALE). A Claude terminal (Claude handoff on) is seeded with its last 200 lines and
-      resumes its conversation: fetched, the lease taken (fork: none), installed, then the resume
-      typed by the host with this computer's claudeLaunch command. Errors: E_UNTRUSTED, E_MAYBE_RUNNING
-      {name, machineId} (running there; anyway or fork goes on), E_TX_LOCAL {term, title} (a terminal
-      here has it: take it back there), E_TX_BUSY, E_LEASE {holder, name, at}, E_TX_DIVERGED {saved,
-      name, machineId} (it changed on both computers: the lease is given back and nothing is started;
-      fork:true continues the other computer's version as a new conversation, keepLocal:true takes
-      the lease and resumes this computer's version)
+      (else the home folder, note NO_COPY), after waiting for that copy to catch up (≤ 120 s, and
+      only until 50 s (Claude) or 15 s (shell) are left of the call's 140 s; then note MAYBE_STALE).
+      A Claude terminal (Claude handoff on) is seeded with its last 200 lines and resumes its
+      conversation: fetched, the lease taken (fork: none), installed, then the resume typed by the
+      host with this computer's claudeLaunch command. Errors: E_UNTRUSTED, E_CONFIRM {name, machineId}
+      (a Claude copy whose trusted is null or missing: "Your server cannot tell if MACBOOK's
+      TermPocket wrote this copy."; nothing is read or started; confirm:true goes on),
+      E_MAYBE_RUNNING {name, machineId} (running there; anyway or fork goes on), E_TX_LOCAL {term,
+      title} (a terminal here has it: take it back there), E_TX_BUSY, E_LEASE {holder, name, at},
+      E_TX_DIVERGED {saved, name, machineId} (it changed on both computers: the lease is given back
+      and nothing is started; fork:true continues the other computer's version as a new
+      conversation, keepLocal:true takes the lease and resumes this computer's version), E_BUSY (the
+      same shelf terminal is still being continued after 140 s)
 sync.handoff.takeBack {id, fork?, keepLocal?, fromSaved?} → {id, claude:"resumed"|"fork", notes, note?}
-      local terminal id's conversation back from where it continued: fetched and installed first,
-      then the lease taken and the resume typed. Errors: E_NOTFOUND (no Claude conversation), E_PTY
-      (the terminal has exited), E_UNTRUSTED, E_HOLDER_LIVE {name, machineId}, E_CLAUDE_RUNNING (exit
-      Claude here first), E_TX_BUSY, E_LEASE, E_TX_DIVERGED {saved} (nothing taken; fromSaved:true
-      resumes the other computer's version as a new conversation, keepLocal:true takes and resumes
-      this one). "Continue here" while the lease is unknown is takeBack {id}: it resumes at once and
-      takes the lease when the relay answers.
+      local terminal id's conversation back from where it continued: fetched, the lease taken,
+      installed, then the resume typed; when the install or the resume fails, the lease goes back.
+      Errors: E_NOTFOUND (no Claude conversation), E_PTY (the terminal has exited, or the host refused
+      the resume, e.g. "shell is busy"), E_UNTRUSTED, E_HOLDER_LIVE {name, machineId},
+      E_CLAUDE_RUNNING (exit Claude here first), E_TX_BUSY, E_LEASE, E_TX_DIVERGED {saved} (the lease
+      goes back; fromSaved:true resumes the other computer's version as a new conversation with no
+      take, keepLocal:true takes and resumes this one), E_BUSY (the same terminal is still being taken
+      back after 140 s). "Continue here" while the lease is unknown is takeBack {id}: it resumes at
+      once and takes the lease when the relay answers.
 sync.handoff.leases {keepBoth?:id} → {terms:[{id, sid, state:"mine"|"elsewhere"|"unknown"|"waiting"|"held",
                                               holder?, name?, at?, live?, kept?}]}
       the lease of each local Claude terminal (holder, name, at and live when not mine); keepBoth: a
@@ -2089,8 +2098,16 @@ sync.handoff.leases {keepBoth?:id} → {terms:[{id, sid, state:"mine"|"elsewhere
 sync.handoff.ask {machineId, sid} → {asked:true}     ask the holder to hand the conversation over
 sync.handoff.handOver {sid, give} → {answer:"give"|"keep"}
       on the holder, at once; give then works in the background: /exit once its Claude is idle for
-      3 s, ≤ 30 s for it to stop, then the transcript flushed with live:false
+      3 s, ≤ 30 s for it to stop, then its last lines put with live:false (a Claude that still runs
+      then keeps the conversation: the answer is keep)
 ```
+
+`continue` and `takeBack` answer within 140 s (the door waits 150 s), and their downloads are not held to the
+download speed limit. One runs at a time per shelf terminal (`continue`) or local terminal (`takeBack`): a second
+call, such as a retry after the client gave up, waits for the first. A `continue` repeated with the same `anyway`,
+`fork` and `keepLocal` within 10 minutes gets the first call's answer while the terminal it started runs. Clients
+that ran out of time look for the result first: the conversation's terminal in `pty.list` (`continue`), or this
+computer's lease in `leases` (`takeBack`).
 
 Notes: `notes` lists `{code, text}` and `note` is the first one's text. Clients show each `text` as given (it has this
 computer's word, "this PC" or "this Mac", and the real config dir name) and use `code` only to decide what to do.
@@ -2109,7 +2126,8 @@ closed, or now held here); a waiting Take back then goes on.
 
 Restore gating: with Claude handoff and its consent on, the services send the host `policy {historyOnDisk,
 claudeGate:true, claudeLaunch}` (on connect and on every change; `claudeGate:false` otherwise), so a Claude terminal
-restored after a reboot waits (`claude.resumeWaiting`). The services then resume it when no other computer holds its
+restored after a reboot waits (`claude.resumeWaiting`), and so does one restarted with `pty.restore` without `resume`
+unless its lease is this computer's (`mine`). The services then resume it when no other computer holds its
 conversation (taking this computer's lease again first), mark it `elsewhere` when one does, and `unknown` when the
 relay does not answer within 20 s. A conversation that moves away from a Claude running here makes it `elsewhere`; a
 busy one (output in the last 10 s) gets one Esc and its checkout's uploads are held (`held`) until Take back or Keep
@@ -2257,13 +2275,15 @@ rank from the same device. A hidden owner keeps the size; a dormant terminal get
 pty.restore {id, resume?} → Session                restart a dormant terminal: the shell starts again in
                                                    its last folder; a Claude tab runs claude --resume
                                                    (2.4: resume:false restarts it without the resume line;
+                                                   without resume, under the Claude gate (§10.15.4) it is
+                                                   false unless this computer holds the conversation;
                                                    resume is not passed to a host without claudeResume).
 pty.resumeClaude {id, fork?, fromPath?} → Session  2.4: type the terminal's Claude resume line now (host op
                                                    resume); fork: as a new conversation; fromPath: an
                                                    absolute .jsonl to resume from. Host refusals: "claude
                                                    is running", "no conversation", "shell not supported",
-                                                   "resumed elsewhere" (E_PTY). Needs a host with feature
-                                                   claudeResume (else E_UNSUPPORTED).
+                                                   "shell is busy", "resumed elsewhere" (E_PTY). Needs a
+                                                   host with feature claudeResume (else E_UNSUPPORTED).
 pty.procs {id} → {busy, programs:[…], claude:null|{running, sessionId}}
 pty.policy {restoreAfterRestart?:"all"|"ask"} → {restoreAfterRestart}   read, or set, what happens after a reboot
 pty.create {…, profile?:"claude"}                  a shell that starts claude --session-id <uuid>
@@ -2361,14 +2381,14 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
 | `unsub` | `{sid}` | `true` | |
 | `snapshot` | `{sid, lines?}` | `AttachR` with mode `snapshot` (or `raw` when the VT is poisoned) | no subscription |
 | `restore` | `{sid, cols?, rows?, resume?:bool}` | Meta2 | restarts a dormant terminal (§10.17). The shell starts with `CLAUDE_CONFIG_DIR=<configDir>` added when the conversation's `configDir` is not `<home>/.claude` and has no `claudeLaunch` command; the resume line starts with that command, else `claude`. `resume:false` (ptyd 2.2.0): no resume line, the hint line instead; with `claudeGate` on, `claude.resumeWaiting:true` (and `running:false`) instead, no hint, in Claude's folder. Errors: `no such session: <sid>`, `terminal is not dormant`, `terminal cannot be restarted: <reason>` |
-| `resume` | `{sid, fork?:bool, fromPath?:string}` | `true` | ptyd 2.2.0 (feature `claudeResume`). A live terminal whose `claude` has a `sessionId` and does not run gets `<cmd> --resume <id> [--fork-session] [carried flags] --settings <file>` typed once its prompt is ready (`<cmd>`: the `claudeLaunch` command of its `configDir`, else `claude`); clears `resumeWaiting`. `fork`: `--fork-session` (a new conversation from the old one). `fromPath`: an existing absolute `.jsonl` file, without `.`/`..` parts, under `<data>/sync/claude/`, `<configDir>/projects/`, `$CLAUDE_CONFIG_DIR/projects/` or `<home>/.claude*/projects/`, typed in place of the id. For 20 s after the line is typed, the terminal counts as running that conversation. Errors: `no such session: <sid>`, `session has exited`, `no conversation` (no valid `sessionId`, or a `fromPath` that is not allowed), `claude is running` (seen since the shell started, typed in the last 20 s, or found by a fresh scan), `shell not supported` (only PowerShell, cmd, POSIX shells and fish are typed into), `resumed elsewhere` (another live terminal runs it, is resuming it or waits for it; not checked with `fork`) |
+| `resume` | `{sid, fork?:bool, fromPath?:string}` | `true` | ptyd 2.2.0 (feature `claudeResume`). A live terminal whose `claude` has a `sessionId` and does not run gets `<cmd> --resume <id> [--fork-session] [carried flags] --settings <file>` typed once its prompt is ready (`<cmd>`: the `claudeLaunch` command of its `configDir`, else `claude`); clears `resumeWaiting`. The line starts with a line-kill (Ctrl-U for POSIX shells and fish; End then Ctrl+Home for PowerShell and cmd), and, for a conversation whose shell would be started with `CLAUDE_CONFIG_DIR` (see `restore`), with that variable set for the command (`NAME='v' cmd`, `$env:NAME='v'; cmd`, `set "NAME=v" && cmd`; nothing is typed when it cannot be). `fork`: `--fork-session` (a new conversation from the old one). `fromPath`: an existing absolute `.jsonl` file, without `.`/`..` parts, under `<data>/sync/claude/`, `<configDir>/projects/`, `$CLAUDE_CONFIG_DIR/projects/` or `<home>/.claude*/projects/`, typed in place of the id. For 20 s after the line is typed, the terminal counts as running that conversation. Errors: `no such session: <sid>`, `session has exited`, `no conversation` (no valid `sessionId`, or a `fromPath` that is not allowed), `claude is running` (seen since the shell started, typed in the last 20 s, or found by a fresh scan), `shell not supported` (only PowerShell, cmd, POSIX shells and fish are typed into), `shell is busy` (another program runs in front of the shell), `resumed elsewhere` (another live terminal runs it, is resuming it or waits for it; not checked with `fork`) |
 | `procs` | `{sid}` | `{busy:bool, programs:[string≤5], claude:{running, sessionId}\|null}` | fresh scan, ≤ 300 ms |
 | `policy` | `{restoreAfterRestart?:"all"\|"ask", historyOnDisk?:bool, claudeGate?:bool, claudeLaunch?:{name:cmd}}` | `true` | writes `policy.json` (`historyOnDisk` absent → true). ptyd 2.2.0: `claudeGate` and `claudeLaunch` absent → the stored value (default false and `{}`). `claudeGate:true`: an automatic restore, and `restore {resume:false}`, type no resume line; the first terminal of each conversation gets `claude.resumeWaiting` and waits for `resume`. `claudeLaunch`: a config folder name (`^\.claude[A-Za-z0-9._-]{0,32}$`) → the command that starts Claude with it (`^[A-Za-z0-9._-]{1,64}$`, a wrapper that sets its own environment); at most 32, invalid entries dropped |
 | `checkpoint` | `{}` | `true` | flushes logs and meta (fsync) and writes snapshots, answering once they are on disk (an error after 10 s: `checkpoint: the store did not finish in 10 s`); ptyd 2.1.1. Used by tests (ptyd saves on its own at the end of a Windows session and when it stops) |
 | `adoptedBy` | `{pid, version}` | `{released:[sid…]}` | the receiver enters **drain** (a newer ptyd took its sessions over) and unloads its dormant and exited sessions, whose sids it returns |
 | `shutdown` | `{keepStore?:bool, ifIdle?:bool}` | `true` | v1 semantics: kills every live session. Without `keepStore`, it also deletes every session directory (`end all terminals`). With `keepStore`, used for a drained upstream, the directories stay. With `ifIdle`, the check and the shutdown are atomic: if any session is live or another client is connected, it fails with `pty host is busy` and nothing happens. |
 | `meta` (v2 extras) | `{…v1 args, resetTitle?:true}` | `true` | `resetTitle`: `title` = the shell's name, `titleSet` false (written to `meta.json`); `meta` follows |
-| `spawn` (v2 extras) | `{…v1 args, profile?:"shell"\|"claude", envAdd?:{K:V}, userTitle?:bool, seed?:string, seedMarker?:string, claudeResume?:{sessionId, args?:[string], fork?:bool, cmd?:string, fromPath?:string}}` | Meta2 | **No `env` on v2** (ptyd builds each shell's environment): `env` is ignored on a v2 connection. `envAdd` overlays at most 32 entries, and keys matching `^TERMPOCKET_` are refused. ptyd 2.2.0 (feature `claudeResume`): `seed` (at most 1 MiB, else `seed too large`; not a string: `seed must be a string`) is output shown before the shell's first output, **sanitized** first: DCS, SOS, PM and APC strings, every OSC but 0, 2 and 8, CSI queries and reports (DA `c`, DSR `n`, CPR `R`, window reports `t`, DECRQM `$p`, DECRPM `$y`, XTVERSION `>q`, …), DECID (`ESC Z`), a lone BEL, the C1 controls (an 8-bit CSI or OSC is kept as `ESC [` / `ESC ]`) and any unterminated or broken sequence are removed, so no emulator answers into the new shell and OSC 52 never reaches a clipboard. Then `ESC[?2026l` and a mode reset, and `seedMarker` (at most 200 characters, control characters removed) on its own dim line; on Windows, `rows` blank lines follow. A title in the seed is not the terminal's `programTitle`. `claudeResume`: `sessionId` a UUID, `args` at most 32 strings (normalized to the carried flags), `cmd` `^[A-Za-z0-9._-]{1,64}$` (default `claude`), `fork` and `fromPath` as in `resume`. `claude` becomes `{running:true, sessionId, source:"profile", args, configDir}` (`configDir`: `envAdd.CLAUDE_CONFIG_DIR`, else `<home>/<name>` of the `claudeLaunch` entry whose command is `cmd`), and the resume line is typed once the prompt is ready (instead of the Claude profile's start line). Errors: `claudeResume must be an object`, `claudeResume: invalid sessionId`, `claudeResume: invalid cmd`, `claudeResume: at most 32 args`, `claudeResume: args must be strings`, `shell not supported`, `resumed elsewhere` (not with `fork`), `no conversation` (a `fromPath` that is not allowed); then nothing is started |
+| `spawn` (v2 extras) | `{…v1 args, profile?:"shell"\|"claude", envAdd?:{K:V}, userTitle?:bool, seed?:string, seedMarker?:string, claudeResume?:{sessionId, args?:[string], fork?:bool, cmd?:string, fromPath?:string}}` | Meta2 | **No `env` on v2** (ptyd builds each shell's environment): `env` is ignored on a v2 connection. `envAdd` overlays at most 32 entries, and keys matching `^TERMPOCKET_` are refused. ptyd 2.2.0 (feature `claudeResume`): `seed` (at most 1 MiB, else `seed too large`; not a string: `seed must be a string`) is output shown before the shell's first output, **sanitized** first: DCS, SOS, PM and APC strings, every OSC but 0, 2 and 8, CSI queries and reports (DA `c`, DSR `n`, CPR `R`, window reports `t`, DECRQM `$p`, DECRPM `$y`, XTVERSION `>q`, …), DECID (`ESC Z`), a lone BEL, the C1 controls (an 8-bit CSI or OSC is kept as `ESC [` / `ESC ]`) and any unterminated or broken sequence are removed, so no emulator answers into the new shell and OSC 52 never reaches a clipboard. Then `ESC[?2026l` and a mode reset (the reset preamble, then SI, ASCII in G0 and G1, insert and LNM off, autowrap on, origin mode off, the X10, UTF-8 and urxvt mouse encodings off, alternate scroll on), and `seedMarker` (at most 200 characters, control characters removed) on its own dim line; on Windows, `rows` blank lines follow. A title in the seed is not the terminal's `programTitle`. `claudeResume`: `sessionId` a UUID, `args` at most 32 strings (normalized to the carried flags, without `--mcp-config`, `--plugin-dir` and any flag whose value looks like a flag), `cmd` `^[A-Za-z0-9._-]{1,64}$` (default `claude`), `fork` and `fromPath` as in `resume`. `claude` becomes `{running:true, sessionId, source:"profile", args, configDir}` (`configDir`: `envAdd.CLAUDE_CONFIG_DIR`, else `<home>/<name>` of the `claudeLaunch` entry whose command is `cmd`), and the resume line is typed once the prompt is ready (instead of the Claude profile's start line). Errors: `claudeResume must be an object`, `claudeResume: invalid sessionId`, `claudeResume: invalid cmd`, `claudeResume: at most 32 args`, `claudeResume: args must be strings`, `shell not supported`, `resumed elsewhere` (not with `fork`), `no conversation` (a `fromPath` that is not allowed); then nothing is started |
 | `status` (v2 extras) | | v1 fields + `primary, draining, dormant:<count>, upstreams, legacy, vt:{poisoned:<count>}` | |
 
 **`AttachR`** (the same shape for `sub`, `snapshot` and `restore`-then-`sub`):
