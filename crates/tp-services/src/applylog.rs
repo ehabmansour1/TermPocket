@@ -773,6 +773,9 @@ fn undo_ref(repo: &RepoRef, r: &Value) -> Result<Result<Value, String>, SvcError
             if head.as_deref() != Some(after) {
                 return Ok(Err("the branch has moved since Get".to_string()));
             }
+            // `reset --keep` reads the index's file times only: a file Undo get just put back
+            // would look changed ("not uptodate") although it is the tip's version.
+            syncgit::checkout_git(&repo.top, &["update-index", "-q", "--refresh"])?;
             let args = ["reset", "-q", "--keep", before];
             let out = syncgit::checkout_git(&repo.top, &args)?;
             if out.code != 0 {

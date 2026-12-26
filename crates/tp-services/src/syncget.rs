@@ -4192,7 +4192,11 @@ mod tests {
         let out = apply(&core, &w, &test_ref(&dir), &key, &s, &one).unwrap();
         assert_eq!(out["commits"]["how"], "conflict", "{out}");
         assert_eq!(out["applied"].as_array().map(Vec::len), Some(0), "{out}");
-        assert_eq!(read(&dir, "r.txt"), ten, "r.txt was merged without the commit");
+        assert_eq!(
+            read(&dir, "r.txt"),
+            ten,
+            "r.txt was merged without the commit"
+        );
         let skipped = out["skipped"].as_array().unwrap();
         let path = skipped[0]["path"].as_str().unwrap();
         assert!(path.ends_with("r.txt"), "{out}");
@@ -4346,7 +4350,10 @@ mod tests {
         s.branch = "mine".to_string();
         s.head = Some(f1.clone());
         let f = follow_with(&core, &dir, &s, &echo, &nobody).unwrap();
-        assert_eq!((f.branch.as_str(), f.how), ("mine-from-laptop-a", "frombranch"));
+        assert_eq!(
+            (f.branch.as_str(), f.how),
+            ("mine-from-laptop-a", "frombranch")
+        );
         assert_eq!(on_branch(&dir), "main");
         assert_eq!(tgit(&dir, &["rev-parse", "mine"]), ours);
         assert_eq!(tgit(&dir, &["rev-parse", "mine-from-laptop-a"]), f1);
@@ -4365,7 +4372,10 @@ mod tests {
         let (core, base) = crate::svccore::test_core("get-follow-nested-core");
         let dir = clone_of(&bare, "get-follow-nested-b");
         twrite(&dir, ".claude/worktrees/x/inner.txt", b"inner\n");
-        tgit(&dir.join(".claude").join("worktrees").join("x"), &["init", "-q"]);
+        tgit(
+            &dir.join(".claude").join("worktrees").join("x"),
+            &["init", "-q"],
+        );
         let s = branch_stream(&src, "feature");
         let f = follow_with(&core, &dir, &s, &HashMap::new(), &nobody).unwrap();
         assert_eq!((f.branch.as_str(), f.how), ("feature", "created"));
@@ -4388,12 +4398,18 @@ mod tests {
         let dir = clone_of(&bare, "get-follow-lfs-b");
         let s = branch_stream(&src, "feature");
         twrite(&dir, ".git/info/attributes", b"feature.txt filter=lfs\n");
-        tgit(&dir, &["config", "filter.lfs.smudge", "tp-no-such-lfs-filter"]);
+        tgit(
+            &dir,
+            &["config", "filter.lfs.smudge", "tp-no-such-lfs-filter"],
+        );
         tgit(&dir, &["config", "filter.lfs.required", "true"]);
         let res = follow_with(&core, &dir, &s, &HashMap::new(), &nobody);
         assert!(res.is_err(), "the switch ran without the filter: {res:?}");
         assert_eq!(on_branch(&dir), "main");
-        assert_eq!(syncgit::rev_parse(&dir, "refs/heads/feature").unwrap(), None);
+        assert_eq!(
+            syncgit::rev_parse(&dir, "refs/heads/feature").unwrap(),
+            None
+        );
         assert!(!dir.join("feature.txt").exists());
         for d in [&dir, &src, &bare, &base] {
             let _ = std::fs::remove_dir_all(d);
@@ -4412,7 +4428,14 @@ mod tests {
         let other = clone_of(&bare, "get-cut-f");
         let s = branch_stream(&src, "feature");
         *lock(&syncgit::CUT_CHECKOUTS) = Some(dir.clone());
-        let res = apply(&c.core, &c.w, &test_ref(dir), &key, &c.commits, &commits_req());
+        let res = apply(
+            &c.core,
+            &c.w,
+            &test_ref(dir),
+            &key,
+            &c.commits,
+            &commits_req(),
+        );
         let e = res.err().unwrap();
         assert_eq!(e.code, "E_TIMEOUT", "{}", e.message);
         assert_eq!(tgit(dir, &["rev-parse", "HEAD"]), c.head0);
@@ -4425,7 +4448,10 @@ mod tests {
         let e = res.err().unwrap();
         assert_eq!(e.code, "E_TIMEOUT", "{}", e.message);
         assert_eq!(on_branch(&other), "main");
-        assert_eq!(syncgit::rev_parse(&other, "refs/heads/feature").unwrap(), None);
+        assert_eq!(
+            syncgit::rev_parse(&other, "refs/heads/feature").unwrap(),
+            None
+        );
         let _ = std::fs::remove_dir_all(&other);
         c.clean_up();
     }

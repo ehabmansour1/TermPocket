@@ -194,7 +194,9 @@ fn cut_off(top: &Path, args: &[&str]) -> Result<(), SvcError> {
     if cut.is_some_and(|p| same_path(&p, top)) {
         let sub = args.first().copied().unwrap_or("git");
         let secs = CHECKOUT_TIMEOUT.as_secs();
-        return Err(SvcError::timeout(format!("git {sub} took longer than {secs} s")));
+        return Err(SvcError::timeout(format!(
+            "git {sub} took longer than {secs} s"
+        )));
     }
     Ok(())
 }
