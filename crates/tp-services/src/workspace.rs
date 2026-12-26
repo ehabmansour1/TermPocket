@@ -427,6 +427,44 @@ fn existing_root(core: &Core, ws: &str) -> Option<(String, PathBuf)> {
     Some((meta.name, root))
 }
 
+/// The workspace of a checkout published without a window (2.4, C3): its `ws`, the same id
+/// `workspace.open` gives the folder. `meta.json` is written when it is missing (marked
+/// `hidden`); Recent, the registry and the switcher are left alone.
+pub(crate) fn open_hidden(core: &Core, top: &Path) -> Result<String, SvcError> {
+    let root = canonical_root(&display(top))?;
+    let machine_id = core.machine_id()?;
+    let ws = ws_id(&machine_id, &[root_key(&root)]);
+    if read_meta(core, &ws).is_some() {
+        return Ok(ws);
+    }
+    let meta = json!({
+        "v": 1,
+        "ws": ws,
+        "machineId": machine_id,
+        "roots": [display(&root)],
+        "name": name_for(&root),
+        "created": now_ms(),
+        "lastOpened": 0,
+        "hidden": true,
+    });
+    let file = core.workspaces_dir().join(&ws).join("meta.json");
+    if let Err(e) = atomic_write(&file, &json_bytes(&meta)) {
+        return Err(SvcError::io("write", &display(&file), &e));
+    }
+    Ok(ws)
+}
+
+/// Recent's workspaces with their stored roots, newest first: `(ws, roots, lastOpened)`.
+pub(crate) fn recent_roots(core: &Core) -> Vec<(String, Vec<PathBuf>, u64)> {
+    let mut out = Vec::new();
+    for (ws, at) in read_recent(core) {
+        if let Some(meta) = read_meta(core, &ws) {
+            out.push((ws, meta.roots, at));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,6 +692,40 @@ mod tests {
         let entry = entry_of(&core, ws);
         let want = json!({"live": 1, "attention": 1, "dormant": 1});
         assert_eq!(entry["terminals"], want);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_hidden_workspace_stays_out_of_recent() {
+        let (core, base) = test_core("ws-hidden");
+        let proj = folder(&base, "proj");
+        let ws = open_hidden(&core, &proj).unwrap();
+        assert!(valid_ws(&ws));
+        assert!(recent_ws(&core).is_empty(), "not in Recent");
+        assert!(core.loaded().is_empty(), "not in the registry");
+        let file = core.workspaces_dir().join(&ws).join("meta.json");
+        let meta = load_json(&file).unwrap().unwrap();
+        assert_eq!(meta["hidden"], true);
+        assert_eq!(meta["name"], "proj");
+        assert_eq!(meta["lastOpened"], 0);
+        let again = open_hidden(&core, &proj).unwrap();
+        assert_eq!(again, ws, "the same id again");
+        let w = load(&core, &ws).unwrap();
+        assert_eq!(w.roots, [proj.clone()]);
+        assert!(recent_roots(&core).is_empty());
+        // Opened as a window later: the same workspace, now in Recent.
+        let opened = open_folder(&core, &proj).unwrap();
+        assert_eq!(opened["ws"], ws.as_str());
+        assert_eq!(recent_ws(&core), [ws.clone()]);
+        let roots = recent_roots(&core);
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].0, ws);
+        assert_eq!(roots[0].1, [proj.clone()]);
+        let meta = load_json(&file).unwrap().unwrap();
+        assert_eq!(meta["hidden"], Value::Null);
+        assert_eq!(open_hidden(&core, &proj).unwrap(), ws);
+        let gone = open_hidden(&core, &base.join("nope"));
+        assert_eq!(gone.unwrap_err().code, "E_NOTFOUND");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
