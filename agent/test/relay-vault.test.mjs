@@ -81,6 +81,7 @@ async function startRelay({ data, env = {} } = {}) {
       SYNC_SWEEP_MS: '200',
       SYNC_MAX_DEVICES: '',
       VAULT_QUOTA_MB: '',
+      UPDATES: '0',
       ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],

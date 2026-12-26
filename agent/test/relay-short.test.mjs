@@ -88,6 +88,7 @@ async function startRelay({ data, env = {} } = {}) {
       WEB_DEVICE_MB: '',
       WEB_UPLOAD_MB: '',
       SYNC_MAX_BROWSERS: '',
+      UPDATES: '0',
       ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],

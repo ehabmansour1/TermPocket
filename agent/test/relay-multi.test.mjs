@@ -81,6 +81,7 @@ async function startRelay({ data, web, env = {}, expectExit = false } = {}) {
       RELAY_DATA: dataDir,
       RELAY_DEFAULT_MACHINE: '',
       RELAY_MAX_MACHINES: '',
+      UPDATES: '0',
       ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],

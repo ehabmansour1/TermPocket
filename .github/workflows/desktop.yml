@@ -505,7 +505,7 @@ jobs:
           set -euo pipefail
           ver=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
           [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || { echo "::error::no version in tauri.conf.json ($ver)"; exit 1; }
-          for f in relay/server.js relay/sync.js relay/package.json relay/package-lock.json web/index.html web/vendor/xterm.js web/vendor/monaco/vs/loader.js; do
+          for f in relay/server.js relay/sync.js relay/updates.js relay/package.json relay/package-lock.json web/index.html web/vendor/xterm.js web/vendor/monaco/vs/loader.js; do
             [ -f "$f" ] || { echo "::error::$f is missing (web/vendor comes from npm ci in agent/)"; exit 1; }
           done
           tracked=$(git ls-files relay)
@@ -522,7 +522,7 @@ jobs:
           file="termpocket-relay-$ver.tar.gz"
           tar -C out --sort=name --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -czf "$file" relay
           list=$(tar -tzf "$file")
-          for want in relay/server.js relay/sync.js relay/package.json relay/package-lock.json relay/LICENSE relay/web/index.html relay/web/vendor/xterm.js relay/web/vendor/monaco/vs/loader.js; do
+          for want in relay/server.js relay/sync.js relay/updates.js relay/package.json relay/package-lock.json relay/LICENSE relay/web/index.html relay/web/vendor/xterm.js relay/web/vendor/monaco/vs/loader.js; do
             grep -qx "$want" <<<"$list" || { echo "::error::$file has no $want"; exit 1; }
           done
           if grep -Eq '(^|/)(node_modules|data)/|(^|/)\.env' <<<"$list"; then echo "::error::$file holds node_modules, data/ or .env"; exit 1; fi
@@ -754,6 +754,7 @@ jobs:
         run: |
           node --check relay/server.js
           node --check relay/sync.js
+          node --check relay/updates.js
 
       # ci.yml only runs these on main / pull requests; the desktop branch needs them too. From M6a they gate
       # on macOS as well (m67-spec §12.1, gap G7): a test that cannot pass there is fixed or skipped by name.

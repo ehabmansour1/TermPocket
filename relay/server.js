@@ -35,6 +35,13 @@
 //   WEB_DEVICE_MB, WEB_UPLOAD_MB, SYNC_MAX_BROWSERS  Relay 1.4: browser devices (the website's server copy):
 //               what one browser may keep in the vault (32), store in one UTC day (128) and how many there may
 //               be (8).
+//   UPDATES, UPDATES_FEED, UPDATES_POLL_MIN, UPDATES_MAX_MB
+//               Relay 1.5 / TermPocket 2.4: mirrors the desktop app's updates under RELAY_DATA/updates (updates.js;
+//               PROTOCOL.md §10.17): reads UPDATES_FEED (default the project's GitHub desktop-updates/latest.json)
+//               every UPDATES_POLL_MIN minutes (10), keeps packages up to UPDATES_MAX_MB (150) each, and tells the
+//               PCs at once. UPDATES=0 turns it off; it is off as well when RELAY_DATA is memory-only.
+//   UPDATES_TEST_POLL_MS  tests only (50-600000): the first poll and the interval in ms, and http:// allowed to
+//               127.0.0.1 / [::1] / localhost. Never set it on a real relay.
 //
 // The PC side is configured in <agent config dir>/relay.json: { "url": "wss://pc.example.com", "key": "<RELAY_KEY>" }.
 
@@ -45,6 +52,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { createSync } from './sync.js';
+import { createUpdates } from './updates.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 loadDotEnv(path.join(HERE, '.env'));
@@ -307,6 +315,21 @@ const sync = createSync({
   lastSeen: (m) => (machines.has(m) ? Date.now() : (state.machines[m]?.lastSeen ?? null)),
 });
 
+// Relay 1.5: /updates/v1 (the desktop app's updates, mirrored from the feed). createUpdates touches no file;
+// start() runs once the port is ours.
+const updates = createUpdates({
+  dataDir: persist ? path.join(RELAY_DATA, 'updates') : null,
+  env: process.env,
+  log,
+  notify: (msg) => {
+    for (const [k, m] of machines) if (k !== LEGACY && m.ws.readyState === 1) m.ws.send(JSON.stringify(msg));
+  },
+  keyMatches,
+  clientIp,
+  makeLimiter,
+  version: VERSION,
+});
+
 /** The default machine id (may be offline), or null. */
 const defaultKey = () => ENV_DEFAULT ?? state.default;
 
@@ -409,7 +432,7 @@ function healthz(req, res, url) {
   if (m === null) {
     const d = defaultKey();
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, relay: VERSION, multi: true, pcOnline: machines.has(LEGACY) || (d !== null && machines.has(d)), sync: sync.enabled ? 1 : 0 }));
+    res.end(JSON.stringify({ ok: true, relay: VERSION, multi: true, pcOnline: machines.has(LEGACY) || (d !== null && machines.has(d)), sync: sync.enabled ? 1 : 0, ...updatesField() }));
     return;
   }
   if (!MACHINE_RE.test(m)) {
@@ -420,12 +443,18 @@ function healthz(req, res, url) {
   const online = machines.has(m);
   const lastSeen = online ? Date.now() : (state.machines[m]?.lastSeen ?? null);
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ ok: true, relay: VERSION, multi: true, online, pcOnline: online, lastSeen, default: defaultKey() === m, sync: sync.enabled ? 1 : 0 }));
+  res.end(JSON.stringify({ ok: true, relay: VERSION, multi: true, online, pcOnline: online, lastSeen, default: defaultKey() === m, sync: sync.enabled ? 1 : 0, ...updatesField() }));
+}
+
+/** /healthz `updates`: the mirrored desktop version or null; absent when the mirror is off. */
+function updatesField() {
+  return updates.enabled ? { updates: updates.current() } : {};
 }
 
 const server = http.createServer((req, res) => {
   securityHeaders(res);
   const url = req.url || '/';
+  if (updates.enabled && (url === '/updates/v1' || url.startsWith('/updates/v1/') || url.startsWith('/updates/v1?'))) { updates.handle(req, res); return; }
   if (url.startsWith('/sync/v1/') || url === '/sync/v1' || url.startsWith('/sync/v1?')) { sync.handle(req, res); return; }
   if (url === '/healthz' || url.startsWith('/healthz?')) { healthz(req, res, url); return; }
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
@@ -580,6 +609,9 @@ function onAgent(ws, ip, key, mayDefault) {
   ws.on('error', () => {});
   if (ws.readyState === 1) {
     ws.send(JSON.stringify({ t: 'hello', relay: VERSION, multi: true, machine: key === LEGACY ? null : key, isDefault: key !== LEGACY && defaultKey() === key, sync: sync.hello() }));
+    // A PC that was off learns of a mirrored update at once (PROTOCOL.md §10.14; older PCs ignore it).
+    const u = updates.current();
+    if (key !== LEGACY && u) ws.send(JSON.stringify({ t: 'update', version: u }));
   }
 }
 
@@ -620,10 +652,12 @@ server.on('error', (e) => {
 server.listen(PORT, HOST, () => {
   log('INFO', `TermPocket relay ${VERSION} on ${HOST}:${PORT}, web ${WEB_ROOT}, data ${persist ? RELAY_DATA : '(memory only)'}${ENV_DEFAULT ? `, default PC ${label(ENV_DEFAULT)} (RELAY_DEFAULT_MACHINE)` : ''}`);
   sync.start();
+  updates.start();
 });
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     log('INFO', `${sig}, exiting`);
+    updates.stop();
     Promise.race([sync.flush().catch(() => {}), new Promise((r) => setTimeout(r, 2000))]).finally(() => process.exit(0));
   });
 }

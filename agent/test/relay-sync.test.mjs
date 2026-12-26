@@ -83,6 +83,7 @@ async function startRelay({ data, web, env = {}, port, expectExit = false } = {}
       SYNC_MAX_OBJ: '',
       SYNC_SWEEP_MS: '200',
       SYNC_MAX_DEVICES: '',
+      UPDATES: '0',
       ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
