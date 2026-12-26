@@ -1519,7 +1519,8 @@ pub(crate) fn upload(core: &Core, cx: &UploadCtx<'_>, req: &UploadReq) -> Result
     let msg = format!("sync: uploaded {files} files ({bytes} bytes, {objs} new objects)");
     core.log(&format!("{msg} for {name}"));
     if !restores.is_empty() {
-        core.log(&format!("sync: {} restore entries for {name}", restores.len()));
+        let n = restores.len();
+        core.log(&format!("sync: {n} restore entries for {name}"));
     }
     Ok(result)
 }
