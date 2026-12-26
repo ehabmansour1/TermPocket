@@ -12,6 +12,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 - [Upload/Get](#uploadget)
 - [Copies and the vault (relay 1.3)](#copies-and-the-vault-relay-13)
 - [The server copy in a browser (TermPocket 2.3, relay 1.4)](#the-server-copy-in-a-browser-termpocket-23-relay-14)
+- [Terminals and Claude conversations on your server (TermPocket 2.4)](#terminals-and-claude-conversations-on-your-server-termpocket-24)
 - [What an attacker with the token can do](#what-an-attacker-with-the-token-can-do)
 - [What is out of scope](#what-is-out-of-scope)
 - [Do and don't](#do-and-dont)
@@ -400,6 +401,47 @@ and edit it while all your computers are off; the edits reach your computers whe
   computer yet.
 - **iPhone and iPad:** Safari deletes a website's data after 7 days without a visit, unless TermPocket is added
   to the Home Screen; the panel says so. Edits not sent yet would be lost with it.
+
+## Terminals and Claude conversations on your server (TermPocket 2.4)
+
+With **Keep working when a computer is off** (Welcome, relay 1.3 or newer), your computers keep the output of their
+terminals and the Claude conversations running in them on your relay, so another computer of yours can continue a
+conversation while the first one is off.
+
+- **Only after you agree, and only from the computer itself.** Terminal output and conversations are uploaded only
+  after you choose **Turn on** when you set it up on that computer; **Files only** keeps them off. The consent, the
+  terminal and Claude switches, the speed caps and the Claude launch command (`claudeLaunch`) can be set only in a
+  window on that computer. A phone, another computer or a remote window can at most turn handoff off, or on again
+  after you agreed.
+- **What is sealed:** the transcripts (Claude's `.jsonl` files and their session folders), the terminal output and
+  the conversation records are encrypted with the sync key like every vault record, each bound to its tag or object
+  id. A transcript holds everything you and Claude wrote and read in that conversation: file contents, command
+  output, possibly secrets. Only your computers (and browsers you set up) with the sync code can read it.
+- **One computer writes a conversation at a time.** Its record names the computer that holds it; only that computer
+  uploads it, and every write is a compare-and-set, so two computers never both continue it unknowingly. When you
+  continue on another computer, that one takes the conversation and the first stops uploading it. A Claude you start
+  by hand while another computer holds the conversation is not uploaded.
+- **What a changed relay can do:** withhold or delete records (a conversation cannot be continued), or replay an old
+  one. It cannot read or change their contents. An incoming transcript never overwrites a longer local one that does
+  not continue what this computer uploaded last: the incoming one is kept as a copy beside it, so a replay can at worst
+  leave two versions, both kept. On relay 1.4 and newer a conversation record counts only when the computer that holds
+  it wrote it; any other is shown read-only, with no Continue and no Take back.
+- **What the relay sees** (and whoever runs it or breaks into it): which conversations and terminals are active, how
+  large they are, when they change and which computer holds them. It sees repeats of identical pieces, never their
+  contents.
+- **Nothing from another computer runs by itself.** Restored terminal output (at most 1 MiB) is cleaned before it is
+  shown: control strings other than titles and links, and terminal queries, are removed, so it cannot answer the
+  terminal or write your clipboard. Claude is started only with this computer's own launch command (letters, digits,
+  `.`, `_`, `-`); the other computer's resume flags are filtered (no `--mcp-config`, no `--plugin-dir`, `--add-dir`
+  only for a folder that maps here), and the flags kept, such as `--dangerously-skip-permissions`, are shown in the
+  tab before Enter. No environment values (secrets) travel; a Claude settings folder is used only inside your home
+  folder.
+- **Local only:** the download proxy for git listens on 127.0.0.1 and connects only to port 443. The check whether
+  Claude already runs a conversation reads only the session id and process id of `<settings folder>/sessions/*.json`.
+- **Where to run the relay:** on a host that only you use, kept up to date. Whoever controls the host sees the
+  metadata above and could change the relay. On a shared host, keep **Server copy** off: the relay serves the
+  website, and a changed website could read the sync code as you type it (see
+  [The server copy in a browser](#the-server-copy-in-a-browser-termpocket-23-relay-14)).
 
 ## New repositories and GitHub
 
