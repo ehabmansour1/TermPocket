@@ -78,6 +78,8 @@ import {
 const TABS_W_KEY = 'wbTermTabsW';
 const MIRROR_TIP_KEY = 'wbTermMirrorTip'; // the one-time "make new terminals phone-visible" tip was shown
 const CALL_TIMEOUT_MS = 15000;
+/** A call that ran out of time (the door's E_TIMEOUT, or this window's own wait): it may still have worked. */
+const timedOut = (err) => !!err && (err.code === 'E_TIMEOUT' || /timed out waiting for the pc/i.test(String(err.message || '')));
 const CREATE_TIMEOUT_MS = 30000; // terminals.create: pty.create {ws} resolves the workspace first
 const CREATED_MAX = 200;         // termpocket.ptyCreated.<uid>: the terminals this device created (newest kept)
 
@@ -1097,18 +1099,47 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     progressTid = t.tid;
     const v = views.get(t.tid);
     if (v) setShelfBanner(t, { ...shelfBannerOf(t, { ...v, banner: null }), actions: [] });
+    const before = knownPtyIds();
     let ans;
     try {
       ans = await app.thisComputer.call('sync.handoff.continue', p, { timeout: CONTINUE_TIMEOUT_MS });
     } catch (err) {
       if (progressTid === t.tid) progressTid = null;
       if (disposed) return { err };
-      return { err, banner: continueFailed(t, err) };
+      // Out of time: the services go on, so the terminal may be here already (then no retry, no second one).
+      const late = timedOut(err) ? await continuedAnyway(t, before) : null;
+      if (disposed) return { err };
+      if (!late) return { err, banner: continueFailed(t, err) };
+      ans = late;
     }
     if (progressTid === t.tid) progressTid = null;
     if (disposed) return { ans };
     const done = await afterContinue(t, ans, { all });
     return { ans, done };
+  }
+  /** The terminal ids this panel knows now (this window's, the others, pty.list). */
+  function knownPtyIds() {
+    const ids = [...terms, ...others].map((x) => x && (x.ptyId || x.tid)).concat(sessions.map((s) => s && s.id));
+    return new Set(ids.filter((id) => typeof id === 'string' && id));
+  }
+  /**
+   * A Continue that ran out of time may have started its terminal all the same (the services go on;
+   * a retry waits for them): this computer's running terminal that holds the conversation, or (a new
+   * one since `before`) has the row's title → an answer as the services give it, or null.
+   */
+  async function continuedAnyway(t, before) {
+    let list = null;
+    try { list = await app.thisComputer.call('pty.list', {}, { timeout: CALL_TIMEOUT_MS }); } catch { return null; }
+    loadLeasesSoon();
+    const sid = claudeSid(t);
+    const live = (Array.isArray(list) ? list : []).filter((s) => s && typeof s.id === 'string' && s.id
+      && s.exited !== true && !(s.dormant && typeof s.dormant === 'object'));
+    const sidOfS = (s) => (s.claude && typeof s.claude.sessionId === 'string' ? s.claude.sessionId.toLowerCase() : '');
+    const title = (s) => (typeof s.title === 'string' ? s.title.trim() : '');
+    const hit = (sid && live.find((s) => sidOfS(s) === sid)) || live.find((s) => !before.has(s.id) && title(s) === t.name);
+    if (!hit) return null;
+    const ws = typeof hit.ws === 'string' && WS_ID_RE.test(hit.ws) ? hit.ws : null;
+    return { id: hit.id, ws, claude: sid ? 'resumed' : 'shell', notes: [] };
   }
   /** The banner of a Continue that failed (spec C14), shown on its tab. */
   function continueFailed(t, err) {
@@ -1392,11 +1423,25 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       for (const n of noteTexts(notesOf(r), { here: pcLabel(), name: who })) notify(n, 'info', { timeout: 20000 });
       loadLeasesSoon();
     } catch (err) {
-      if (!disposed) takeBackFailed(id, err, who, opts);
+      // Out of time: the services go on, so it may be back here already (its lease is this computer's).
+      if (!disposed && timedOut(err) && await takenBackAnyway(id)) {
+        waitingBack.delete(id);
+        setLeaseUi(id, null);
+      } else if (!disposed) takeBackFailed(id, err, who, opts);
     } finally {
       tbBusy.delete(id);
       if (progressTerm === id) progressTerm = null;
     }
+  }
+  /** A Take back that ran out of time: the leases again; true when terminal `id`'s is this computer's now. */
+  async function takenBackAnyway(id) {
+    let r = null;
+    try { r = await app.thisComputer.call('sync.handoff.leases', {}, { timeout: CALL_TIMEOUT_MS }); } catch { return false; }
+    if (disposed || !r || !Array.isArray(r.terms)) return false;
+    setLeases(r.terms);
+    renderLeases();
+    const l = leases.get(id);
+    return !!l && l.state === 'mine';
   }
   function takeBackFailed(id, err, who, opts) {
     const d = err && err.data && typeof err.data === 'object' ? err.data : {};

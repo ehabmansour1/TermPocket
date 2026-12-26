@@ -8,8 +8,10 @@
 // with {timeout: 150000}, Enter on a shelf tab continues it, E_MAYBE_RUNNING offers Start a copy, rows are
 // merged by sessionId, the lease banner and Take back (with the hand-over request: claudeStatus.asks /
 // requests, sync.handoff.changed {handOver: "stopped"}), Keep both (sync.handoff.leases {keepBoth}),
-// E_TX_DIVERGED on Continue (keepLocal), the services' notes [{code, text}], the feature appearing later
-// (features.changed), the worktree tab suffix, and the website mode shows no Continue (the 2.3 read-only rows).
+// E_TX_DIVERGED on Continue (keepLocal), the services' notes [{code, text}], a Continue or Take back that
+// ran out of time (E_TIMEOUT: the services go on) looking for its terminal or lease before it offers a retry,
+// the feature appearing later (features.changed), the worktree tab suffix, and the website mode shows no
+// Continue (the 2.3 read-only rows).
 // Run in Node: the real panel on a tiny fake DOM, a fake workbench, connection and this computer's
 // engine. The terminal views (termview.js, vsterm.js: xterm) are stubs (module.registerHooks: Node 22.15
 // and later; the panel tests are skipped on an older Node). All data is made up.
@@ -906,6 +908,91 @@ panelTest('handoff panel: Continue of a conversation changed on both computers (
   assert.equal(c[1].p.fork, undefined);
   assert.ok(P.notes.some((n) => n.message === 'The last 4 lines here never reached your server. They are saved as a copy.'), 'the services\' note is told');
   assert.ok(!P.notes.some((n) => /no copy of this folder/.test(n.message)), 'notes win over the older note');
+  clean();
+});
+
+panelTest('handoff panel: a Continue that ran out of time (E_TIMEOUT) looks for its terminal before it offers Continue here', async (t) => {
+  const clean = noConsoleErrors(t);
+  let started = false; // the services went on after the door gave up: the terminal came later
+  const late = session('n2', 'fix login', WT_WS, { profile: 'claude', claude: { running: true, sessionId: SID } });
+  const P = await mountPanel({
+    mine: [session('a', 'build', WS)],
+    computer: {
+      'sync.shelf.list': { terms: [FOLDER_SHELF[0], FOLDER_SHELF[1]] },
+      'sync.handoff.map': FOLDER_MAPS,
+      'pty.list': () => [session('a', 'build', WS), ...(started ? [late] : [])],
+      'sync.handoff.continue': (p) => {
+        if (p.id === 't2') started = true;
+        throw rpcError('E_TIMEOUT');
+      },
+    },
+    wbAnswers: { 'git.worktrees': WORKTREES },
+  });
+  t.after(() => P.view.dispose());
+  assert.deepEqual(P.sections()[0].rows.map(P.label), ['build', 'fix login']);
+  const failed = (v) => v.banners.some((b) => !!b && typeof b.note === 'string' && b.note.startsWith('Could not continue'));
+  // The Claude row: the terminal of its conversation is here after all, so it was continued.
+  await P.click(P.sections()[0].rows[1]);
+  const v = P.shelfView('fix login · from WINDOWS-PC');
+  fire(v.host, 'keydown', { key: 'Enter' });
+  await settle(60);
+  assert.equal(P.called('sync.handoff.continue').length, 1);
+  assert.equal(failed(v), false, 'no failure banner, no retry');
+  const rec = JSON.parse(sessionStorage.getItem('termpocket.handoff.continued'));
+  assert.deepEqual(rec.map((r) => r.term), ['n2']);
+  // The shell row: no new terminal with its title (the "build" here was here before): Continue here.
+  await P.click(P.sections()[0].rows[0]);
+  const w = P.shelfView('build · from WINDOWS-PC');
+  fire(w.host, 'keydown', { key: 'Enter' });
+  await settle(60);
+  assert.equal(P.called('sync.handoff.continue').length, 2);
+  const b = bannerOf(w);
+  assert.match(b.note, /^Could not continue build/);
+  assert.deepEqual(b.actions.map((a) => a.label), ['Continue here']);
+  clean();
+});
+
+panelTest('handoff panel: a Take back that ran out of time (E_TIMEOUT) but brought the conversation back says no error', async (t) => {
+  const clean = noConsoleErrors(t);
+  const local = session('a', 'build', PC_WS, { cwd: 'C:\\src\\app', profile: 'claude', claude: { running: false, sessionId: SID } });
+  let leaseState = 'elsewhere';
+  let back = true; // the services went on after the door gave up
+  const P = await mountPanel({
+    windowId: PC_WS, folders: ['C:\\src\\app'], thisEngine: PC, offlinePc: null, pcOfFolder: null,
+    mine: [local],
+    computer: {
+      'sync.handoff.get': { peers: [{ machineId: MAC, name: 'MACBOOK', online: true }], claudeLaunch: {} },
+      'sync.links': { links: [{ ws: PC_WS, root: 'C:\\src\\app', tags: ['t1'], peer: { machineId: MAC, ws: MAC_WS } }] },
+      'pty.list': [local],
+      'sync.handoff.leases': () => ({ terms: [{ id: 'a', sid: SID, state: leaseState, holder: MAC, name: 'MACBOOK', at: at(14, 5) }] }),
+      'sync.handoff.takeBack': () => {
+        if (back) leaseState = 'mine';
+        throw rpcError('E_TIMEOUT');
+      },
+    },
+  });
+  t.after(() => P.view.dispose());
+  const pane = P.views().find((v) => v.id === 'a').host;
+  const lease = () => pane.querySelector('.wbc-term-lease');
+  const btns = () => lease().querySelectorAll('.btn').map((x) => x.textContent);
+  const press = async (text) => { fire(lease().querySelectorAll('.btn').find((x) => x.textContent === text), 'click'); await settle(); };
+  const errors = () => P.notes.filter((n) => n.severity === 'error').map((n) => n.message);
+  assert.deepEqual(btns(), ['Take back']);
+  await press('Take back');
+  assert.equal(P.called('sync.handoff.takeBack').length, 1);
+  assert.deepEqual(errors(), [], 'its lease is this computer\'s: no error');
+  assert.equal(lease().textContent, '', 'back here: no banner');
+  // Not back yet (the services still work on it): the error, as before.
+  back = false;
+  leaseState = 'elsewhere';
+  P.emit('sync.handoff.changed', {});
+  await sleep(650);
+  await settle();
+  assert.deepEqual(btns(), ['Take back']);
+  await press('Take back');
+  assert.equal(P.called('sync.handoff.takeBack').length, 2);
+  assert.equal(errors().length, 1);
+  assert.match(errors()[0], /^Could not take back build/);
   clean();
 });
 
