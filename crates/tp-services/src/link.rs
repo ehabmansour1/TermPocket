@@ -40,8 +40,9 @@ pub(crate) const FEATURES: [&str; 8] = [
 /// (`wsFocus`: `workspace.focus` / `workspace.focused`, the machine's focus; `syncMirror`:
 /// `sync.mirror.get` / `sync.mirror.set`, PROTOCOL §10.15; `syncShelf`: `sync.shelf.*`, the
 /// terminal shelf of PROTOCOL.md §10.15.1; `syncWeb`: `sync.web.*`, the server copy for the
-/// website of PROTOCOL.md §10.15.2).
-const LAST_FEATURES: [&str; 4] = ["wsFocus", "syncMirror", "syncShelf", "syncWeb"];
+/// website of PROTOCOL.md §10.15.2; `handoff`: `sync.handoff.*`, continuing on the other
+/// computer, PROTOCOL.md §10.15.3).
+const LAST_FEATURES: [&str; 5] = ["wsFocus", "syncMirror", "syncShelf", "syncWeb", "handoff"];
 /// A client id is at most this long: a phone ("c12") or a VS Code window's pseudo client
 /// `vs:<windowId>` (a UUID; the engine caps window ids at 200 characters), never cut.
 const CLIENT_ID_MAX: usize = 256;
@@ -182,6 +183,7 @@ pub(crate) fn on_message(ctx: &LinkCtx, msg: &Value) {
         "sync.vault" => {
             crate::syncmirror::on_vault_push(&ctx.core, msg);
             crate::syncshelf::on_vault(&ctx.core, msg);
+            crate::syncclaude::on_vault(&ctx.core, msg);
             crate::syncweb::on_vault(&ctx.core, msg);
         }
         _ => {}

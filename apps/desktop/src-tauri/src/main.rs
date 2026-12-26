@@ -51,8 +51,6 @@ pub const BEFORE_QUIT_EVENT: &str = "tp-before-quit";
 const BACKUP_GRACE: Duration = Duration::from_millis(1500);
 /// How often the tray tooltip asks for the safe line (2.4, C4.5).
 const TIP_EVERY: Duration = Duration::from_secs(30);
-/// The tray icon's id (tray.rs `TRAY_ID`).
-const TRAY_ID: &str = "main";
 
 pub const NO_SERVICES: &str = "File services are not running. Restart TermPocket from the tray.";
 const NOT_MOVED: &str = "Move TermPocket into the app first (Welcome page) to open folders.";
@@ -814,7 +812,7 @@ fn show_safe_line(app: &AppHandle, host: &Host, line: Option<String>) {
         }
         *shown = line;
     }
-    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+    let Some(tray) = app.tray_by_id(tray::TRAY_ID) else {
         return;
     };
     let status = hoststatus::status_line(&host.status());
