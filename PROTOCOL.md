@@ -1548,12 +1548,16 @@ Catalogue: repos:[{…, wt?, lastUp?, at?, active?}]   wt: the main checkout's w
   after each other; https ones go through the local download proxy (127.0.0.1, port 443 only), so the download
   speed limit applies.
 - A worktree of a mirrored computer is made inside the main copy at `rel`, else beside it (`name`, `name (2)`, …),
-  on its branch (the local one, else a tracking branch after a quiet fetch, else a new branch at `base`, else
-  detached at `head`), then linked with `peer_wt`. One that was first made on this computer is linked to its
-  checkout here. A copy is removed only when the peer lists it in `gone` and it has nothing that would be lost (no
-  changes, only empty ignored files, no commits the peer lacks), never with `--force` and never its branch;
-  otherwise it is kept with a Sync problems row ([Remove here]). A worktree missing from the catalogue is never
-  removed.
+  on its branch (the local one, else a tracking branch after a quiet fetch, else a new branch at `base`, else, with
+  no commits of its own (`unpushed` 0), a new branch at `head`, else detached at `head`), then linked with
+  `peer_wt`. A worktree folder deleted by hand there is forgotten by git (by the path git keeps) right before the
+  copy is made again. One that was first made on this computer is linked to its checkout here, unless it was made
+  here again with the id of a removed one and the peer's copy is on another branch (a `worktree` row "MACBOOK has an
+  older copy of worktree <name>, on branch <b>."). A copy is removed only when the peer lists it in `gone` and it
+  has nothing that would be lost (no changes, only empty ignored files, no commits the peer lacks), never with
+  `--force` and never its branch; otherwise it is kept with a Sync problems row ([Remove here]): its links go, and it
+  is never the copy of a worktree the peer makes again with that id (that one gets a copy of its own; the kept row
+  stays, and Remove here then removes only the kept copy). A worktree missing from the catalogue is never removed.
 - The worktrees of a mirrored computer are not listed in `sync.mirror.get` `repos`: they appear only as Sync
   problems rows (§10.15.3) when something needs the user.
 
@@ -1595,8 +1599,9 @@ the new fields and apply restore entries with their own rule).
   under `termpocket/tmp` (removed after): the repository gets no loose objects.
 - ff-prep, before `merge --ff-only` to a bundle tip: each path that differs between HEAD and the tip and is changed
   here is staged when it already is the tip's version (or the tip deletes it and it is gone); it is written from the
-  tip and staged when it is this computer's uploaded version and the record's `got` says the commit was built on it;
-  anything else is a conflict. On a conflict nothing changes and Get answers `commits.how:"conflict"`, the paths with
+  tip and staged when it is this computer's uploaded version and the record's `got` says the commit was built on it,
+  or when it is the uploader's own version that this computer received from it (the link's `got` and echo; HEAD's
+  file is then exactly what the peer sent); anything else is a conflict. On a conflict nothing changes and Get answers `commits.how:"conflict"`, the paths with
   "changed here and in a commit on <name>", instead of `E_GIT`. The prep is apply-log batch kind `ffprep`: a `stage`
   line per path (the old bytes backed up, the index entry it had, the sha256 after) before anything changes, and
   `staged` on its `done` line. Undo puts the bytes and index entries back once the fast-forward is undone; a merge
@@ -1606,7 +1611,8 @@ the new fields and apply restore entries with their own rule).
   peer's version nor this computer's upload that the peer got, and with `E_SYNC_BRANCH_BUSY` ("<name> is on <b>, which
   another folder here uses."). Otherwise the stream's commits are added, and b is fast-forwarded (`switched`), created
   at the commits or the peer's HEAD (`created`) or from `origin/<b>` after a quiet fetch (`fetched`); with none of
-  these, `E_SYNC_NEEDS_BASE`. A local b with commits the peer never got is not switched to: the peer's commits go to
+  these, `E_SYNC_NEEDS_BASE`. A peer HEAD that is not here yet is fetched first: a new b is never made at an older
+  `origin/<b>`. A local b with commits the peer never got is not switched to: the peer's commits go to
   `<b>-from-<slug>` (`frombranch`). Then ff-prep and `git switch b` (never forced), as apply-log batch kind `follow`
   (its ref lines, then a `HEAD` ref line `switch` from the old branch); Undo switches back and restores the refs and
   the staged paths, and a failed switch puts everything back at once.
@@ -1928,7 +1934,7 @@ that computer names: a repository's top folder there, or a worktree's id (§10.1
 | `worktree` "MACBOOK has a copy of worktree <name>, which is gone here." | `copy` | Make it again | `sync.handoff.fix {action:"copy", machineId, entry}` |
 | `clone` ("<name>: not copied: <message>") | `retry` | Try again | `sync.handoff.fix {action:"retry", machineId, entry}` |
 | `worktree` "WINDOWS-PC removed worktree <name>. The copy here has files that are not on WINDOWS-PC, so it was kept." | `remove` | Remove here | asks first ("Remove the copy of worktree <name> here?"), then `sync.handoff.fix {action:"remove", machineId, entry}` |
-| `noremote`, `secret`, `budget`, `full`, `old`, `nokey`, `shelf`, `claude`, worktree "Waiting: branch …" or "not safe" | none | | |
+| `noremote`, `secret`, `budget`, `full`, `old`, `nokey`, `shelf`, `claude`, worktree "Waiting: branch …", "not safe" or "MACBOOK has an older copy of worktree <name>, on branch <b>." | none | | |
 
 `fix` (local callers only, else `E_LOCAL_ONLY` "Only this computer's own windows can change this."; door timeout
 30 s): `copy` and `retry` note the entry as wanted and start a mirror pass now, which makes that clone or worktree
@@ -2063,7 +2069,7 @@ computer created, uploaded and installed is kept in `<data>/sync/syncclaude.json
 runs the terminals. Progress and change events: §10.15.3.
 
 ```
-sync.handoff.continue {machineId, id, cols?, rows?, ws?, anyway?, fork?, keepLocal?, confirm?}
+sync.handoff.continue {machineId, id, cols?, rows?, ws?, anyway?, fork?, keepLocal?, confirm?, retry?}
   → {id, ws|null, cwd, claude:"resumed"|"fork"|"none"|"shell", notes:[{code, text}], note?, dropped:[flag]}
       a new local terminal from that computer's shelf copy id (§10.15.1): its output as the seed, then
       the marker "── Continued from WINDOWS-PC at 14:05 ──", in this computer's copy of the folder
@@ -2076,20 +2082,24 @@ sync.handoff.continue {machineId, id, cols?, rows?, ws?, anyway?, fork?, keepLoc
       TermPocket wrote this copy."; nothing is read or started; confirm:true goes on),
       E_MAYBE_RUNNING {name, machineId} (running there; anyway or fork goes on), E_TX_LOCAL {term,
       title} (a terminal here has it: take it back there), E_TX_BUSY, E_LEASE {holder, name, at},
-      E_TX_DIVERGED {saved, name, machineId} (it changed on both computers: the lease is given back
-      and nothing is started; fork:true continues the other computer's version as a new
+      E_TX_DIVERGED {saved, name, machineId} (it changed on both computers: found before the take,
+      so the lease is not taken and nothing is started; fork:true continues the other computer's version as a new
       conversation, keepLocal:true takes the lease and resumes this computer's version), E_BUSY (the
       same shelf terminal is still being continued after 140 s)
-sync.handoff.takeBack {id, fork?, keepLocal?, fromSaved?} → {id, claude:"resumed"|"fork", notes, note?}
+sync.handoff.takeBack {id, fork?, keepLocal?, fromSaved?, retry?} → {id, claude:"resumed"|"fork", notes, note?}
       local terminal id's conversation back from where it continued: fetched, the lease taken,
-      installed, then the resume typed; when the install or the resume fails, the lease goes back.
+      installed, then the resume typed; when the install or the resume fails, the lease goes back (a
+      resume that fails after the install has the install's notes in its error data: `notes`).
       Errors: E_NOTFOUND (no Claude conversation), E_PTY (the terminal has exited, or the host refused
-      the resume, e.g. "shell is busy"), E_UNTRUSTED, E_HOLDER_LIVE {name, machineId},
-      E_CLAUDE_RUNNING (exit Claude here first), E_TX_BUSY, E_LEASE, E_TX_DIVERGED {saved} (the lease
-      goes back; fromSaved:true resumes the other computer's version as a new conversation with no
-      take, keepLocal:true takes and resumes this one), E_BUSY (the same terminal is still being taken
-      back after 140 s). "Continue here" while the lease is unknown is takeBack {id}: it resumes at
-      once and takes the lease when the relay answers.
+      the resume), E_SHELL_BUSY "Close the program in this terminal first, then Take back." (another
+      program runs in front of the shell; checked before anything is downloaded or taken), E_UNTRUSTED,
+      E_HOLDER_LIVE {name, machineId}, E_CLAUDE_RUNNING (exit Claude here first), E_TX_BUSY, E_LEASE,
+      E_TX_DIVERGED {saved} (found before the take: the lease is not taken; fromSaved:true resumes the
+      other computer's version as a new conversation with no take, keepLocal:true takes and resumes
+      this one), E_BUSY (the same terminal is still being taken back after 140 s). "Continue here"
+      while the lease is unknown is takeBack {id}: it resumes at once and takes the lease when the
+      relay answers. A takeBack of a terminal whose lease is this computer's and whose Claude runs (or
+      was typed a moment ago) answers "resumed" again.
 sync.handoff.leases {keepBoth?:id} → {terms:[{id, sid, state:"mine"|"elsewhere"|"unknown"|"waiting"|"held",
                                               holder?, name?, at?, live?, kept?}]}
       the lease of each local Claude terminal (holder, name, at and live when not mine); keepBoth: a
@@ -2099,15 +2109,18 @@ sync.handoff.ask {machineId, sid} → {asked:true}     ask the holder to hand th
 sync.handoff.handOver {sid, give} → {answer:"give"|"keep"}
       on the holder, at once; give then works in the background: /exit once its Claude is idle for
       3 s, ≤ 30 s for it to stop, then its last lines put with live:false (a Claude that still runs
-      then keeps the conversation: the answer is keep)
+      then keeps the conversation: the answer is keep; so do last lines that do not fit the server's
+      daily budget: no live:false is written for a copy without them)
 ```
 
 `continue` and `takeBack` answer within 140 s (the door waits 150 s), and their downloads are not held to the
 download speed limit. One runs at a time per shelf terminal (`continue`) or local terminal (`takeBack`): a second
 call, such as a retry after the client gave up, waits for the first. A `continue` repeated with the same `anyway`,
-`fork` and `keepLocal` within 10 minutes gets the first call's answer while the terminal it started runs. Clients
-that ran out of time look for the result first: the conversation's terminal in `pty.list` (`continue`), or this
-computer's lease in `leases` (`takeBack`).
+`fork` and `keepLocal` within 10 minutes gets the first call's answer while the terminal it started runs. With
+`retry:true` (the same call again after the client gave up on it), `continue` or `takeBack` with the same options
+gets the first call's answer, or its error once. Clients that ran out of time send the same call once more with
+`retry:true`; when that runs out of time too, they look for the result: the conversation's terminal in `pty.list`
+(`continue`, by its sessionId only), or this computer's lease in `leases` (`takeBack`).
 
 Notes: `notes` lists `{code, text}` and `note` is the first one's text. Clients show each `text` as given (it has this
 computer's word, "this PC" or "this Mac", and the real config dir name) and use `code` only to decide what to do.
@@ -2381,7 +2394,7 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
 | `unsub` | `{sid}` | `true` | |
 | `snapshot` | `{sid, lines?}` | `AttachR` with mode `snapshot` (or `raw` when the VT is poisoned) | no subscription |
 | `restore` | `{sid, cols?, rows?, resume?:bool}` | Meta2 | restarts a dormant terminal (§10.17). The shell starts with `CLAUDE_CONFIG_DIR=<configDir>` added when the conversation's `configDir` is not `<home>/.claude` and has no `claudeLaunch` command; the resume line starts with that command, else `claude`. `resume:false` (ptyd 2.2.0): no resume line, the hint line instead; with `claudeGate` on, `claude.resumeWaiting:true` (and `running:false`) instead, no hint, in Claude's folder. Errors: `no such session: <sid>`, `terminal is not dormant`, `terminal cannot be restarted: <reason>` |
-| `resume` | `{sid, fork?:bool, fromPath?:string}` | `true` | ptyd 2.2.0 (feature `claudeResume`). A live terminal whose `claude` has a `sessionId` and does not run gets `<cmd> --resume <id> [--fork-session] [carried flags] --settings <file>` typed once its prompt is ready (`<cmd>`: the `claudeLaunch` command of its `configDir`, else `claude`); clears `resumeWaiting`. The line starts with a line-kill (Ctrl-U for POSIX shells and fish; End then Ctrl+Home for PowerShell and cmd), and, for a conversation whose shell would be started with `CLAUDE_CONFIG_DIR` (see `restore`), with that variable set for the command (`NAME='v' cmd`, `$env:NAME='v'; cmd`, `set "NAME=v" && cmd`; nothing is typed when it cannot be). `fork`: `--fork-session` (a new conversation from the old one). `fromPath`: an existing absolute `.jsonl` file, without `.`/`..` parts, under `<data>/sync/claude/`, `<configDir>/projects/`, `$CLAUDE_CONFIG_DIR/projects/` or `<home>/.claude*/projects/`, typed in place of the id. For 20 s after the line is typed, the terminal counts as running that conversation. Errors: `no such session: <sid>`, `session has exited`, `no conversation` (no valid `sessionId`, or a `fromPath` that is not allowed), `claude is running` (seen since the shell started, typed in the last 20 s, or found by a fresh scan), `shell not supported` (only PowerShell, cmd, POSIX shells and fish are typed into), `shell is busy` (another program runs in front of the shell), `resumed elsewhere` (another live terminal runs it, is resuming it or waits for it; not checked with `fork`) |
+| `resume` | `{sid, fork?:bool, fromPath?:string}` | `true` | ptyd 2.2.0 (feature `claudeResume`). A live terminal whose `claude` has a `sessionId` and does not run gets `<cmd> --resume <id> [--fork-session] [carried flags] --settings <file>` typed once its prompt is ready (`<cmd>`: the `claudeLaunch` command of its `configDir`, else `claude`); clears `resumeWaiting`. The line starts with a line-kill (Ctrl-U for POSIX shells and fish; End then Ctrl+Home for PowerShell and cmd; End then Ctrl-U for PowerShell outside Windows), and, for a conversation whose shell would be started with `CLAUDE_CONFIG_DIR` (see `restore`), with that variable set for the command (`NAME='v' cmd`, `$env:NAME='v'; cmd`, `set "NAME=v" && cmd`; nothing is typed when it cannot be). `fork`: `--fork-session` (a new conversation from the old one). `fromPath`: an existing absolute `.jsonl` file, without `.`/`..` parts, under `<data>/sync/claude/`, `<configDir>/projects/`, `$CLAUDE_CONFIG_DIR/projects/` or `<home>/.claude*/projects/`, typed in place of the id. For 20 s after the line is typed, the terminal counts as running that conversation. Errors: `no such session: <sid>`, `session has exited`, `no conversation` (no valid `sessionId`, or a `fromPath` that is not allowed), `claude is running` (seen since the shell started, typed in the last 20 s, or found by a fresh scan), `shell not supported` (only PowerShell, cmd, POSIX shells and fish are typed into), `shell is busy` (another program runs in front of the shell; for Git Bash, counted from its real shell, the `bash` it starts), `resumed elsewhere` (another live terminal runs it, is resuming it or waits for it; not checked with `fork`) |
 | `procs` | `{sid}` | `{busy:bool, programs:[string≤5], claude:{running, sessionId}\|null}` | fresh scan, ≤ 300 ms |
 | `policy` | `{restoreAfterRestart?:"all"\|"ask", historyOnDisk?:bool, claudeGate?:bool, claudeLaunch?:{name:cmd}}` | `true` | writes `policy.json` (`historyOnDisk` absent → true). ptyd 2.2.0: `claudeGate` and `claudeLaunch` absent → the stored value (default false and `{}`). `claudeGate:true`: an automatic restore, and `restore {resume:false}`, type no resume line; the first terminal of each conversation gets `claude.resumeWaiting` and waits for `resume`. `claudeLaunch`: a config folder name (`^\.claude[A-Za-z0-9._-]{0,32}$`) → the command that starts Claude with it (`^[A-Za-z0-9._-]{1,64}$`, a wrapper that sets its own environment); at most 32, invalid entries dropped |
 | `checkpoint` | `{}` | `true` | flushes logs and meta (fsync) and writes snapshots, answering once they are on disk (an error after 10 s: `checkpoint: the store did not finish in 10 s`); ptyd 2.1.1. Used by tests (ptyd saves on its own at the end of a Windows session and when it stops) |

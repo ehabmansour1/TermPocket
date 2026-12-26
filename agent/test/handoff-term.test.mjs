@@ -144,6 +144,7 @@ test('handoff texts: Continue (progress, notes, errors), Take back, leases', () 
   assert.equal(takeBackText('waiting', { name: 'MACBOOK' }), 'Waiting for MACBOOK to hand it over…');
   assert.equal(takeBackText('kept', { name: 'MACBOOK' }), 'MACBOOK keeps this conversation.');
   assert.equal(takeBackText('exitFirst'), 'Exit Claude here first (type /exit), then press Take back.');
+  assert.equal(takeBackText('shellBusy'), 'Close the program in this terminal first, then Take back.');
   assert.equal(takeBackText('asks', { name: 'WINDOWS-PC' }), 'WINDOWS-PC asks to continue this conversation.');
   assert.equal(askText('MACBOOK'), 'Ask MACBOOK to hand it over');
   assert.equal(newVersionText('WINDOWS-PC'), "Continue WINDOWS-PC's version as a new conversation");
@@ -936,16 +937,19 @@ panelTest('handoff panel: a Continue that ran out of time (E_TIMEOUT) looks for 
   const v = P.shelfView('fix login · from WINDOWS-PC');
   fire(v.host, 'keydown', { key: 'Enter' });
   await settle(60);
-  assert.equal(P.called('sync.handoff.continue').length, 1);
+  // The same call once more (retry: it waits for the first one and gets its answer), then the terminals.
+  const calls = P.called('sync.handoff.continue');
+  assert.deepEqual(calls.map((c) => c.p.retry === true), [false, true]);
+  assert.equal(calls[1].p.id, 't2');
   assert.equal(failed(v), false, 'no failure banner, no retry');
   const rec = JSON.parse(sessionStorage.getItem('termpocket.handoff.continued'));
   assert.deepEqual(rec.map((r) => r.term), ['n2']);
-  // The shell row: no new terminal with its title (the "build" here was here before): Continue here.
+  // The shell row: a title is no proof (a terminal with the same name may be another one): Continue here.
   await P.click(P.sections()[0].rows[0]);
   const w = P.shelfView('build · from WINDOWS-PC');
   fire(w.host, 'keydown', { key: 'Enter' });
   await settle(60);
-  assert.equal(P.called('sync.handoff.continue').length, 2);
+  assert.equal(P.called('sync.handoff.continue').length, 4);
   const b = bannerOf(w);
   assert.match(b.note, /^Could not continue build/);
   assert.deepEqual(b.actions.map((a) => a.label), ['Continue here']);
@@ -979,7 +983,9 @@ panelTest('handoff panel: a Take back that ran out of time (E_TIMEOUT) but broug
   const errors = () => P.notes.filter((n) => n.severity === 'error').map((n) => n.message);
   assert.deepEqual(btns(), ['Take back']);
   await press('Take back');
-  assert.equal(P.called('sync.handoff.takeBack').length, 1);
+  // The same call once more (retry: it waits for the first one and gets its answer), then the lease.
+  const calls = P.called('sync.handoff.takeBack');
+  assert.deepEqual(calls.map((c) => c.p.retry === true), [false, true]);
   assert.deepEqual(errors(), [], 'its lease is this computer\'s: no error');
   assert.equal(lease().textContent, '', 'back here: no banner');
   // Not back yet (the services still work on it): the error, as before.
@@ -990,7 +996,7 @@ panelTest('handoff panel: a Take back that ran out of time (E_TIMEOUT) but broug
   await settle();
   assert.deepEqual(btns(), ['Take back']);
   await press('Take back');
-  assert.equal(P.called('sync.handoff.takeBack').length, 2);
+  assert.equal(P.called('sync.handoff.takeBack').length, 4);
   assert.equal(errors().length, 1);
   assert.match(errors()[0], /^Could not take back build/);
   clean();

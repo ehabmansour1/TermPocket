@@ -1273,7 +1273,7 @@ impl Registry {
         // applies the sticky rule (§4.8, R17), which this scan must not overwrite.
         let ending = ctx.ending.load(Ordering::SeqCst) != 0;
         for (s, pid, shell) in live {
-            let (busy, _) = crate::procs::busy_in(&table, pid);
+            let (busy, _) = crate::procs::busy_of(&table, pid, &shell);
             let found = crate::claude::detect(&table, pid, &s.dir);
             let cwd = crate::cwd::scan_cwd(&s.dir, Some(pid), &shell);
             let mut g = s.lock();

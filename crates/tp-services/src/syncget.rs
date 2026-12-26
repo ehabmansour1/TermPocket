@@ -1084,6 +1084,9 @@ pub(crate) struct ApplyReq {
     /// The versions this computer uploaded, per path (2.4, `Runtime.mine`; `None`: a delete):
     /// ff-prep's rule 2 (C5.6).
     pub mine: HashMap<String, Vec<Option<String>>>,
+    /// What the Get step received from the uploader per path (2.4, `Runtime.got` and `echo`;
+    /// `None`: a delete): ff-prep's rule 2b, the uploader's own older version (C5.6).
+    pub received: HashMap<String, Option<String>>,
 }
 
 /// The working file as read once for a write decision (RV12).
@@ -1198,6 +1201,8 @@ struct Cx<'a> {
     single: bool,
     /// [`ApplyReq::mine`].
     mine: &'a HashMap<String, Vec<Option<String>>>,
+    /// [`ApplyReq::received`].
+    received: &'a HashMap<String, Option<String>>,
 }
 
 impl Cx<'_> {
@@ -1306,6 +1311,7 @@ pub(crate) fn apply(
         stream,
         single,
         mine: &req.mine,
+        received: &req.received,
     };
     let mut out = Out::default();
     let targets = targets(&cx, req, &mut out)?;
@@ -1353,8 +1359,9 @@ pub(crate) fn apply(
     // A commits conflict moves nothing and writes nothing (C5.6): the files wait for the commits
     // too, as their versions are based on them (a merge here would drop what the commits change).
     let how = commits.as_ref().and_then(|c| c.get("how"));
-    if how.and_then(Value::as_str) == Some("conflict") {
-        let reason = format!("waits for the commits from {}", who(stream));
+    let waits = how.and_then(Value::as_str) == Some("conflict");
+    let reason = format!("waits for the commits from {}", who(stream));
+    if waits {
         let listed: HashSet<String> = out
             .conflicts
             .iter()
@@ -1367,6 +1374,10 @@ pub(crate) fn apply(
             }
         }
     }
+    // The uploader's HEAD is not here (its commits went to another branch, or a fetch of them
+    // failed): a file merged against its HEAD version would lose what they change (R2A4).
+    let behind = !waits && head_behind(repo, stream)?;
+    let behind = behind.then_some(reason.as_str());
     // `.gitattributes` first: they decide how the other files are written (RV19).
     checked.sort_by_key(|rel| !is_attributes(rel));
     let collide = case_collisions(stream);
@@ -1379,7 +1390,7 @@ pub(crate) fn apply(
         } else {
             None
         };
-        apply_file(&cx, &mut batch, &mut out, rel, choice, forced)?;
+        apply_file(&cx, &mut batch, &mut out, rel, choice, forced, behind)?;
     }
     let group = batch.group.clone();
     let id = batch.finish(&stream.id, &stream.name, &stream.branch)?;
@@ -1437,6 +1448,25 @@ fn outside_reason<'a>(repo: &RepoRef, c: &'a Class) -> &'a str {
     c.reason.as_deref().unwrap_or("outside")
 }
 
+/// The uploader's HEAD is neither HEAD here nor behind it, or is not here at all: the HEAD
+/// versions its files name as their base come from commits this copy does not have.
+fn head_behind(repo: &RepoRef, stream: &StreamState) -> Result<bool, SvcError> {
+    let Some(h) = stream.head.as_deref().filter(|h| syncgit::valid_oid(h)) else {
+        return Ok(false);
+    };
+    let top = &repo.top;
+    let Some(now) = syncgit::rev_parse(top, "HEAD")? else {
+        return Ok(false);
+    };
+    if now == h {
+        return Ok(false);
+    }
+    let Some(theirs) = syncgit::rev_parse(top, &format!("{h}^{{commit}}"))? else {
+        return Ok(true);
+    };
+    Ok(!syncgit::is_ancestor(top, &theirs, &now)?)
+}
+
 /// Get all applies the commits when they can go somewhere (§6.5 step 4).
 fn commits_ready(repo: &RepoRef, stream: &StreamState) -> bool {
     let Some(c) = &stream.commits else {
@@ -1447,7 +1477,8 @@ fn commits_ready(repo: &RepoRef, stream: &StreamState) -> bool {
 
 /// One file of an apply; errors only for a broken apply log or a `markers` choice that cannot be
 /// followed on a single path. `forced`: why the file is a conflict whatever the rule says (a case
-/// collision, or an unsaved editor with a copy choice).
+/// collision, or an unsaved editor with a copy choice). `behind`: why a file without a choice
+/// that would merge against the uploader's HEAD version is a conflict ([`head_behind`]).
 fn apply_file(
     cx: &Cx<'_>,
     batch: &mut Batch,
@@ -1455,6 +1486,7 @@ fn apply_file(
     rel: &str,
     choice: Option<&str>,
     forced: Option<&str>,
+    behind: Option<&str>,
 ) -> Result<(), SvcError> {
     let (repo, stream) = (cx.repo, cx.stream);
     let Some(e) = stream.files.get(rel) else {
@@ -1544,7 +1576,16 @@ fn apply_file(
             Ok(())
         }
         Rule::Conflict(reason) => conflict_choice(cx, batch, out, &f, &reason),
-        Rule::Merge { base, .. } => merge_one(cx, batch, out, &f, base.as_deref()),
+        Rule::Merge { base, .. } => {
+            // Its base is the uploader's HEAD version, whose commits are not here: a conflict
+            // until they come (a merge would lose what they change).
+            let head_based = e.prev.is_none() && e.base.is_some();
+            if let Some(why) = behind.filter(|_| head_based && choice.is_none()) {
+                out.conflict_why(repo, rel, why);
+                return Ok(());
+            }
+            merge_one(cx, batch, out, &f, base.as_deref())
+        }
     }
 }
 
@@ -2019,7 +2060,7 @@ fn fast_forward(
     let group = Some(batch.group.clone());
     let mut prep_batch = Batch::of_kind(&repo.common, &repo.wt, group, "ffprep", span)?;
     let mine = |rel: &str, oid: &str| cx.is_mine(rel, oid);
-    let prep = prep_into(repo, span, &stream.got, &mine, &mut prep_batch)?;
+    let prep = prep_into(repo, span, &stream.got, &mine, cx.received, &mut prep_batch)?;
     let reason = format!("changed here and in a commit on {}", who(stream));
     if !prep.conflicts.is_empty() {
         for rel in &prep.conflicts {
@@ -2101,8 +2142,9 @@ pub(crate) struct FfPrep {
 /// Readies the work tree for `merge --ff-only` from `from` (HEAD) to `to` (C5.6), as the
 /// apply-log batch `ffprep`. For each path that differs between them and is changed here:
 /// 1. the work tree has the tip's version (or the tip deletes it and it is gone): staged;
-/// 2. it has this computer's uploaded version (`mine`) that the commit was built on (`got`):
-///    the tip's version is written (the old bytes logged), then staged;
+/// 2. it has this computer's uploaded version (`mine`) that the commit was built on (`got`),
+///    or (2b) the uploader's own older version as the Get step wrote it here (`received`): the
+///    tip's version is written (the old bytes logged), then staged;
 /// 3. anything else: `conflicts`, and nothing is changed at all.
 ///
 /// `to` must be here (`E_SYNC_NEEDS_BASE`: fetch it first). Nothing is done when `to` is not a
@@ -2114,6 +2156,7 @@ pub(crate) fn ff_prep(
     to: &str,
     got: &std::collections::BTreeMap<String, String>,
     mine: &dyn Fn(&str, &str) -> bool,
+    received: &HashMap<String, Option<String>>,
 ) -> Result<FfPrep, SvcError> {
     let top = &repo.top;
     if from.starts_with('-') || to.starts_with('-') {
@@ -2135,7 +2178,7 @@ pub(crate) fn ff_prep(
     }
     let span = (from.as_str(), to.as_str());
     let mut batch = Batch::of_kind(&repo.common, &repo.wt, None, "ffprep", span)?;
-    let mut prep = prep_into(repo, span, got, mine, &mut batch)?;
+    let mut prep = prep_into(repo, span, got, mine, received, &mut batch)?;
     let branch = repo.branch.clone().unwrap_or_default();
     prep.batch = batch.finish("", "", &branch)?;
     if let Some(id) = &prep.batch {
@@ -2150,8 +2193,8 @@ pub(crate) fn ff_prep(
 enum PrepHow {
     /// Rule 1: the tip's version is here already: staged.
     Stage,
-    /// Rule 2: this computer's uploaded version that the commit was built on: the tip's version
-    /// is written, then staged.
+    /// Rule 2: this computer's uploaded version that the commit was built on, or (2b) the
+    /// uploader's own older version: the tip's version is written, then staged.
     Reset,
 }
 
@@ -2176,9 +2219,16 @@ fn prep_rule(
     tip: Option<&(String, String)>,
     got: &std::collections::BTreeMap<String, String>,
     mine: &dyn Fn(&str, &str) -> bool,
+    received: &HashMap<String, Option<String>>,
 ) -> Option<PrepHow> {
+    // Rule 2b: the uploader's own older version as the Get step wrote it here (an echo): its
+    // commit has its newer version.
+    let echoed = received.get(rel).is_some_and(|r| r.as_deref() == here);
     let Some(w) = here else {
-        return tip.is_none().then_some(PrepHow::Stage);
+        if tip.is_none() {
+            return Some(PrepHow::Stage);
+        }
+        return echoed.then_some(PrepHow::Reset);
     };
     if let Some((mode, oid)) = tip {
         let same_mode = exec.is_none_or(|x| x == (mode == "100755"));
@@ -2187,7 +2237,7 @@ fn prep_rule(
         }
     }
     let built_on = got.get(rel).is_some_and(|g| g == w);
-    (built_on && mine(rel, w)).then_some(PrepHow::Reset)
+    (echoed || (built_on && mine(rel, w))).then_some(PrepHow::Reset)
 }
 
 /// One path of `diff-tree -r -z --no-renames`.
@@ -2275,6 +2325,7 @@ fn prep_plan(
     span: (&str, &str),
     got: &std::collections::BTreeMap<String, String>,
     mine: &dyn Fn(&str, &str) -> bool,
+    received: &HashMap<String, Option<String>>,
 ) -> Result<(Vec<Prepped>, Vec<String>), SvcError> {
     let top = &repo.top;
     let args = ["diff-tree", "-r", "-z", "--no-renames", span.0, span.1];
@@ -2309,7 +2360,8 @@ fn prep_plan(
         let how = if odd || !regular(m1) || !regular(m2) {
             None
         } else {
-            prep_rule(&c.path, w.as_deref(), exec, c.to.as_ref(), got, mine)
+            let tip = c.to.as_ref();
+            prep_rule(&c.path, w.as_deref(), exec, tip, got, mine, received)
         };
         match how {
             Some(how) => paths.push(Prepped {
@@ -2401,9 +2453,10 @@ fn prep_into(
     span: (&str, &str),
     got: &std::collections::BTreeMap<String, String>,
     mine: &dyn Fn(&str, &str) -> bool,
+    received: &HashMap<String, Option<String>>,
     batch: &mut Batch,
 ) -> Result<FfPrep, SvcError> {
-    let (paths, conflicts) = prep_plan(repo, span, got, mine)?;
+    let (paths, conflicts) = prep_plan(repo, span, got, mine, received)?;
     let mut prep = FfPrep::default();
     if !conflicts.is_empty() {
         prep.conflicts = conflicts;
@@ -2435,6 +2488,8 @@ pub(crate) struct FollowCx<'a> {
     pub echo: &'a HashMap<String, Option<String>>,
     pub got: &'a std::collections::BTreeMap<String, String>,
     pub mine: &'a dyn Fn(&str, &str) -> bool,
+    /// What the Get step received from the peer ([`ApplyReq::received`]).
+    pub received: &'a HashMap<String, Option<String>>,
     pub peer_name: &'a str,
 }
 
@@ -2509,31 +2564,35 @@ pub(crate) fn follow_branch(cx: &FollowCx<'_>) -> Result<Followed, SvcError> {
         // No commits: the peer's HEAD (its files are based on it), fetched when missing. A local
         // branch behind it is fast-forwarded to it, never switched to as it is.
         (Some(l), None) => {
-            let h = match peer_head(repo, stream, peer) {
-                Ok(h) => h,
-                // A peer without a commit on it: the branch as it is here.
-                Err(_) if stream.head.is_none() => l.to_string(),
-                Err(e) => {
-                    if !fetch_origin(cx, b)? {
-                        return Err(e);
-                    }
-                    peer_head(repo, stream, peer)?
-                }
-            };
+            // A peer without a commit on it: the branch as it is here.
+            let h = follow_head(cx, b)?.unwrap_or_else(|| l.to_string());
             if l != h && !syncgit::is_ancestor(top, l, &h)? {
                 return diverged(cx, &head, &h);
             }
             (h, "switched")
         }
         (None, Some(t)) => (t.to_string(), "created"),
-        (None, None) => match origin_tip(cx, b)? {
-            Some(o) => (o, "fetched"),
-            None => (peer_head(repo, stream, peer)?, "created"),
+        // The new branch starts at the peer's HEAD too: an `origin/<b>` an earlier fetch left
+        // behind it would drop the commits in between. It tracks `origin/<b>` when that is the
+        // HEAD or behind it.
+        (None, None) => match follow_head(cx, b)? {
+            Some(h) => {
+                let remote = format!("refs/remotes/origin/{b}");
+                let tracks = match syncgit::rev_parse(top, &remote)? {
+                    Some(o) => o == h || syncgit::is_ancestor(top, &o, &h)?,
+                    None => false,
+                };
+                (h, if tracks { "fetched" } else { "created" })
+            }
+            None => match origin_tip(cx, b)? {
+                Some(o) => (o, "fetched"),
+                None => (peer_head(repo, stream, peer)?, "created"),
+            },
         },
     };
     // Nothing moves when the switch would carry a path that cannot be readied.
     let span = (head.as_str(), target.as_str());
-    let (paths, conflicts) = prep_plan(repo, span, cx.got, cx.mine)?;
+    let (paths, conflicts) = prep_plan(repo, span, cx.got, cx.mine, cx.received)?;
     if !conflicts.is_empty() {
         return Err(refuse(&conflicts));
     }
@@ -2627,6 +2686,22 @@ fn diverged(cx: &FollowCx<'_>, head: &str, tip: &str) -> Result<Followed, SvcErr
     })
 }
 
+/// The peer's HEAD commit here, fetched from origin when it is missing (C5.8); `None` for a peer
+/// without a commit on it, `E_SYNC_NEEDS_BASE` when it cannot be found.
+fn follow_head(cx: &FollowCx<'_>, b: &str) -> Result<Option<String>, SvcError> {
+    let (repo, stream, peer) = (cx.repo, cx.stream, cx.peer_name);
+    match peer_head(repo, stream, peer) {
+        Ok(h) => Ok(Some(h)),
+        Err(_) if stream.head.is_none() => Ok(None),
+        Err(e) => {
+            if !fetch_origin(cx, b)? {
+                return Err(e);
+            }
+            peer_head(repo, stream, peer).map(Some)
+        }
+    }
+}
+
 /// `origin/<b>` here, fetched quietly when missing (a failed fetch: not there).
 fn origin_tip(cx: &FollowCx<'_>, b: &str) -> Result<Option<String>, SvcError> {
     let top = &cx.repo.top;
@@ -2651,7 +2726,12 @@ fn fetch_origin(cx: &FollowCx<'_>, b: &str) -> Result<bool, SvcError> {
         args.extend(["-c", flag]);
     }
     args.extend(["fetch", "--quiet", "--no-tags", "origin", spec.as_str()]);
-    let out = syncgit::sgit(top, &args, None, syncgit::LONG)?;
+    // At the download proxy's pace a fetch gets a clone's time.
+    let timeout = match proxy {
+        Some(_) => crate::gitclone::CLONE_TIMEOUT,
+        None => syncgit::LONG,
+    };
+    let out = syncgit::sgit(top, &args, None, timeout)?;
     Ok(out.code == 0)
 }
 
@@ -3685,9 +3765,9 @@ mod tests {
         let got = BTreeMap::new();
         // A tip that is not here: fetch first; nothing is logged.
         let away = "1".repeat(40);
-        let res = ff_prep(&core, &repo, &head, &away, &got, &nobody);
+        let res = ff_prep(&core, &repo, &head, &away, &got, &nobody, &HashMap::new());
         assert_eq!(res.err().unwrap().code, "E_SYNC_NEEDS_BASE");
-        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody).unwrap();
+        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody, &HashMap::new()).unwrap();
         assert_eq!(prep.staged, ["a.txt", "b.txt"]);
         let quiet = prep.reset.is_empty() && prep.conflicts.is_empty();
         assert!(quiet, "{prep:?}");
@@ -3742,6 +3822,43 @@ mod tests {
         }
     }
 
+    /// R2A1: the file here is the uploader's own older version (the Get step wrote it) and the
+    /// uploader changed it again in a commit, then uploaded without it: the fast-forward writes
+    /// the commit's version and the upload's other files go too. Without `received` it is a
+    /// conflict and nothing is written.
+    #[test]
+    fn an_echo_of_the_uploader_fast_forwards() {
+        let Some((bare, src)) = syncgit::test_pushed("get-echo-ff") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-echo-ff-core");
+        let key = crate::synckey::test_key();
+        let dir = clone_of(&bare, "get-echo-ff-b");
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        twrite(&dir, "a.txt", b"a, v1\n");
+        let v1 = oid_of(&dir, b"a, v1\n");
+        twrite(&src, "a.txt", b"a, v2\n");
+        tgit(&src, &["commit", "-q", "-am", "v2"]);
+        let mut s = commits_stream(&src);
+        let tip = s.commits.as_ref().unwrap().tip.clone();
+        s.files.insert("p.txt".to_string(), put(&dir, "p.txt", None, b"p\n"));
+        let mut r = commits_req();
+        r.paths = Some(vec!["p.txt".to_string()]);
+        let out = apply(&core, &w, &test_ref(&dir), &key, &s, &r).unwrap();
+        assert_eq!(out["commits"]["how"], "conflict", "{out}");
+        assert_eq!(read(&dir, "a.txt"), b"a, v1\n");
+        assert!(!dir.join("p.txt").exists());
+        r.received.insert("a.txt".to_string(), Some(v1));
+        let out = apply(&core, &w, &test_ref(&dir), &key, &s, &r).unwrap();
+        assert_eq!(out["commits"]["how"], "ff", "{out}");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(read(&dir, "a.txt"), b"a, v2\n");
+        assert_eq!(read(&dir, "p.txt"), b"p\n");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     /// ff-prep's rules on known oids (C5.6).
     #[test]
     fn ff_prep_rules() {
@@ -3751,20 +3868,32 @@ mod tests {
         got.insert("a.txt".to_string(), other.clone());
         let (t, g) = (Some(&tip), &got);
         let (w, o) = (Some(tip_oid.as_str()), Some(other.as_str()));
-        let yes = |_: &str, _: &str| true;
+        let y: &dyn Fn(&str, &str) -> bool = &|_: &str, _: &str| true;
+        let n: &dyn Fn(&str, &str) -> bool = &nobody;
+        let none = HashMap::new();
+        let e = &none;
         let stage = Some(PrepHow::Stage);
-        assert_eq!(prep_rule("a.txt", w, None, t, g, &nobody), stage);
-        assert_eq!(prep_rule("a.txt", None, None, None, g, &nobody), stage);
+        assert_eq!(prep_rule("a.txt", w, None, t, g, n, e), stage);
+        assert_eq!(prep_rule("a.txt", None, None, None, g, n, e), stage);
         // The exec bit counts where git keeps it.
-        assert_eq!(prep_rule("a.txt", w, Some(true), t, g, &nobody), None);
-        assert_eq!(prep_rule("a.txt", w, Some(false), t, g, &nobody), stage);
+        assert_eq!(prep_rule("a.txt", w, Some(true), t, g, n, e), None);
+        assert_eq!(prep_rule("a.txt", w, Some(false), t, g, n, e), stage);
         // Rule 2 needs both: uploaded from here and built on by the commit.
         let reset = Some(PrepHow::Reset);
-        assert_eq!(prep_rule("a.txt", o, None, t, g, &yes), reset);
-        assert_eq!(prep_rule("a.txt", o, None, None, g, &yes), reset);
-        assert_eq!(prep_rule("a.txt", o, None, t, g, &nobody), None);
-        assert_eq!(prep_rule("b.txt", o, None, t, g, &yes), None);
-        assert_eq!(prep_rule("a.txt", None, None, t, g, &yes), None);
+        assert_eq!(prep_rule("a.txt", o, None, t, g, y, e), reset);
+        assert_eq!(prep_rule("a.txt", o, None, None, g, y, e), reset);
+        assert_eq!(prep_rule("a.txt", o, None, t, g, n, e), None);
+        assert_eq!(prep_rule("b.txt", o, None, t, g, y, e), None);
+        assert_eq!(prep_rule("a.txt", None, None, t, g, y, e), None);
+        // Rule 2b: the uploader's own older version, as the Get step wrote it here (or deleted).
+        let mut echo = HashMap::new();
+        echo.insert("b.txt".to_string(), Some(other.clone()));
+        echo.insert("c.txt".to_string(), None);
+        let r = &echo;
+        assert_eq!(prep_rule("b.txt", o, None, t, g, n, r), reset);
+        assert_eq!(prep_rule("c.txt", None, None, t, g, n, r), reset);
+        assert_eq!(prep_rule("b.txt", w, Some(true), t, g, n, r), None);
+        assert_eq!(prep_rule("c.txt", o, None, t, g, n, r), None);
         let zero = "0".repeat(40);
         let mut raw = format!(":100644 100644 {other} {tip_oid} M\0a.txt\0");
         raw.push_str(&format!(":000000 100755 {zero} {tip_oid} A\0new file\0"));
@@ -3992,6 +4121,7 @@ mod tests {
             echo,
             got: &s.got,
             mine,
+            received: &HashMap::new(),
             peer_name: "WINDOWS-PC",
         };
         follow_branch(&cx)
@@ -4208,6 +4338,52 @@ mod tests {
         }
     }
 
+    /// R2A4: the uploader's HEAD is not here (this copy has a commit of its own, so the commits
+    /// do not come): a file that would merge against the uploader's HEAD version is a conflict
+    /// that waits for them, and a clean file is written. With its HEAD here the file merges.
+    #[test]
+    fn a_merge_waits_for_the_uploader_head() {
+        let Some((bare, src)) = syncgit::test_pushed("get-behind") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-behind-core");
+        let key = crate::synckey::test_key();
+        let ten = lines(10, None);
+        twrite(&src, "r.txt", &ten);
+        tgit(&src, &["add", "-A"]);
+        tgit(&src, &["commit", "-q", "-m", "ten"]);
+        tgit(&src, &["push", "-q"]);
+        let dir = clone_of(&bare, "get-behind-b");
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        twrite(&dir, "here.txt", b"here\n");
+        tgit(&dir, &["add", "-A"]);
+        tgit(&dir, &["commit", "-q", "-m", "Here"]);
+        // The source commits line 2 of r.txt, then edits line 9.
+        let committed = edit(2, "committed");
+        twrite(&src, "r.txt", &committed);
+        tgit(&src, &["commit", "-q", "-am", "Change"]);
+        let text = String::from_utf8(committed.clone()).unwrap();
+        let theirs = text.replace("line 9\n", "theirs\n");
+        let r = put(&dir, "r.txt", Some(committed.as_slice()), theirs.as_bytes());
+        let mut s = stream(vec![r, put(&dir, "n.txt", None, b"new\n")]);
+        s.head = Some(tgit(&src, &["rev-parse", "HEAD"]));
+        let both = req(Some(&["r.txt", "n.txt"]));
+        let out = apply(&core, &w, &test_ref(&dir), &key, &s, &both).unwrap();
+        let conflicts = out["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 1, "{out}");
+        let reason = "waits for the commits from LAPTOP-A";
+        assert_eq!(conflicts[0]["reason"], reason, "{out}");
+        assert_eq!(read(&dir, "r.txt"), ten);
+        assert_eq!(read(&dir, "n.txt"), b"new\n");
+        s.head = Some(tgit(&dir, &["rev-parse", "HEAD"]));
+        let out = apply(&core, &w, &test_ref(&dir), &key, &s, &both).unwrap();
+        assert_eq!(out["conflicts"].as_array().map(Vec::len), Some(0), "{out}");
+        assert_eq!(read(&dir, "r.txt"), edit(9, "theirs"));
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     /// A8: the commit's version of a copied file, then the source's newer edit of it, in one Get:
     /// Undo get puts back what was here before it (it said "edited after Get").
     #[test]
@@ -4258,10 +4434,10 @@ mod tests {
         let (repo, got) = (test_ref(&dir), BTreeMap::new());
         let head = tgit(&dir, &["rev-parse", "HEAD"]);
         let tip = tgit(&dir, &["rev-parse", "origin/main"]);
-        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody).unwrap();
+        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody, &HashMap::new()).unwrap();
         assert_eq!(prep, FfPrep::default());
         assert_eq!(tgit(&dir, &["diff", "--cached", "--name-only"]), "");
-        let prep = ff_prep(&core, &repo, &head, &h0, &got, &nobody).unwrap();
+        let prep = ff_prep(&core, &repo, &head, &h0, &got, &nobody, &HashMap::new()).unwrap();
         assert_eq!(prep, FfPrep::default());
         assert!(applylog::kinds(&repo.common, &repo.wt).is_empty());
         assert_eq!(read(&dir, "a.txt"), b"v2\n");
@@ -4288,19 +4464,50 @@ mod tests {
         let (repo, got) = (test_ref(&dir), BTreeMap::new());
         let head = tgit(&dir, &["rev-parse", "HEAD"]);
         let tip = tgit(&dir, &["rev-parse", "origin/main"]);
-        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody).unwrap();
+        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody, &HashMap::new()).unwrap();
         assert_eq!(prep.staged, ["a.txt"]);
         let id = prep.batch.clone().unwrap();
         assert!(applylog::roll_back_unmoved(&repo, &id).unwrap());
         assert_eq!(tgit(&dir, &["diff", "--cached", "--name-only"]), "");
         assert_eq!(tgit(&dir, &["diff", "--name-only"]), "a.txt");
         assert_eq!(read(&dir, "a.txt"), b"a, changed\n");
-        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody).unwrap();
+        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody, &HashMap::new()).unwrap();
         let id = prep.batch.clone().unwrap();
         tgit(&dir, &["merge", "-q", "--ff-only", "origin/main"]);
         assert!(!applylog::roll_back_unmoved(&repo, &id).unwrap());
         assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), tip);
         assert_eq!(tgit(&dir, &["status", "--porcelain"]), "");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// R2A6: a file edited after the ff-prep (during the pull) stays as it is when the prep is
+    /// put back: only its index entry goes back.
+    #[test]
+    fn putting_an_ff_prep_back_keeps_a_newer_edit() {
+        let Some((bare, src)) = syncgit::test_pushed("get-prep-edit") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-prep-edit-core");
+        let dir = clone_of(&bare, "get-prep-edit-b");
+        for d in [&src, &dir] {
+            twrite(d, "a.txt", b"a, changed\n");
+        }
+        tgit(&src, &["commit", "-q", "-am", "Pushed"]);
+        tgit(&src, &["push", "-q"]);
+        tgit(&dir, &["fetch", "-q"]);
+        let (repo, got) = (test_ref(&dir), BTreeMap::new());
+        let head = tgit(&dir, &["rev-parse", "HEAD"]);
+        let tip = tgit(&dir, &["rev-parse", "origin/main"]);
+        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody, &HashMap::new()).unwrap();
+        assert_eq!(prep.staged, ["a.txt"]);
+        twrite(&dir, "a.txt", b"a, edited during the pull\n");
+        let id = prep.batch.clone().unwrap();
+        assert!(applylog::roll_back_unmoved(&repo, &id).unwrap());
+        assert_eq!(read(&dir, "a.txt"), b"a, edited during the pull\n");
+        assert_eq!(tgit(&dir, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), head);
         for d in [&dir, &src, &bare, &base] {
             let _ = std::fs::remove_dir_all(d);
         }
@@ -4362,6 +4569,42 @@ mod tests {
         }
     }
 
+    /// R2A3: no local branch and no commits, and an `origin/<b>` an earlier fetch left behind the
+    /// peer's pushed HEAD: the new branch starts at the peer's HEAD (fetched), not at the old
+    /// `origin/<b>`, and tracks it.
+    #[test]
+    fn follow_never_starts_at_an_old_origin_branch() {
+        let Some((bare, src)) = syncgit::test_pushed("get-follow-old") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-follow-old-core");
+        let dir = clone_of(&bare, "get-follow-old-b");
+        tgit(&src, &["checkout", "-q", "-b", "feature"]);
+        twrite(&src, "a.txt", b"a, F1\n");
+        tgit(&src, &["commit", "-q", "-am", "F1"]);
+        tgit(&src, &["push", "-q", "origin", "feature"]);
+        tgit(&dir, &["fetch", "-q"]);
+        let f1 = tgit(&src, &["rev-parse", "HEAD"]);
+        assert_eq!(tgit(&dir, &["rev-parse", "origin/feature"]), f1);
+        twrite(&src, "a.txt", b"a, F2\n");
+        tgit(&src, &["commit", "-q", "-am", "F2"]);
+        tgit(&src, &["push", "-q", "origin", "feature"]);
+        let f2 = tgit(&src, &["rev-parse", "HEAD"]);
+        let mut s = stream(Vec::new());
+        s.branch = "feature".to_string();
+        s.head = Some(f2.clone());
+        let f = follow_with(&core, &dir, &s, &HashMap::new(), &nobody).unwrap();
+        assert_eq!((f.branch.as_str(), f.how), ("feature", "fetched"));
+        assert_eq!(on_branch(&dir), "feature");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), f2);
+        assert_eq!(read(&dir, "a.txt"), b"a, F2\n");
+        let up = tgit(&dir, &["rev-parse", "--abbrev-ref", "feature@{upstream}"]);
+        assert_eq!(up, "origin/feature");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     /// A5: a folder that is its own repository (a nested worktree) is carried by the switch as it
     /// is: not a change of this copy's own.
     #[test]
@@ -4397,12 +4640,9 @@ mod tests {
         let (core, base) = crate::svccore::test_core("get-follow-lfs-core");
         let dir = clone_of(&bare, "get-follow-lfs-b");
         let s = branch_stream(&src, "feature");
-        twrite(&dir, ".git/info/attributes", b"feature.txt filter=lfs\n");
-        tgit(
-            &dir,
-            &["config", "filter.lfs.smudge", "tp-no-such-lfs-filter"],
-        );
-        tgit(&dir, &["config", "filter.lfs.required", "true"]);
+        twrite(&dir, ".git/info/attributes", b"feature.txt filter=tpx\n");
+        tgit(&dir, &["config", "filter.tpx.smudge", "tp-no-such-filter"]);
+        tgit(&dir, &["config", "filter.tpx.required", "true"]);
         let res = follow_with(&core, &dir, &s, &HashMap::new(), &nobody);
         assert!(res.is_err(), "the switch ran without the filter: {res:?}");
         assert_eq!(on_branch(&dir), "main");
@@ -4411,6 +4651,30 @@ mod tests {
             None
         );
         assert!(!dir.join("feature.txt").exists());
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// R2A5: commits from a bundle carry no LFS objects: an LFS smudge that cannot get one (here
+    /// it cannot run at all, `required` as `git lfs install` sets it) leaves the file as stored
+    /// and the switch goes on.
+    #[test]
+    fn follow_switch_keeps_a_missing_lfs_object_as_stored() {
+        let Some((bare, src)) = syncgit::test_pushed("get-follow-nolfs") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-follow-nolfs-core");
+        let dir = clone_of(&bare, "get-follow-nolfs-b");
+        let s = branch_stream(&src, "feature");
+        twrite(&dir, ".git/info/attributes", b"feature.txt filter=lfs\n");
+        let smudge = ["config", "filter.lfs.smudge", "tp-no-such-lfs-filter"];
+        tgit(&dir, &smudge);
+        tgit(&dir, &["config", "filter.lfs.required", "true"]);
+        let f = follow_with(&core, &dir, &s, &HashMap::new(), &nobody).unwrap();
+        assert_eq!((f.branch.as_str(), f.how), ("feature", "created"));
+        assert_eq!(on_branch(&dir), "feature");
+        assert_eq!(read(&dir, "feature.txt"), b"on feature\n");
         for d in [&dir, &src, &bare, &base] {
             let _ = std::fs::remove_dir_all(d);
         }

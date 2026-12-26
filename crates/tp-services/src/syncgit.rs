@@ -179,10 +179,12 @@ pub(crate) fn sgit_ok(
 
 /// git that writes the work tree from commits (`switch`, `merge --ff-only`, `reset --keep`), in
 /// `top`: no fsmonitor hook, but the repository's own filters run (git-lfs writes its files, not
-/// their pointers). Never [`sgit`]: its flags are for hashing.
+/// their pointers). An LFS object that cannot be downloaded (commits from a bundle) leaves its
+/// pointer instead of stopping the checkout halfway. Never [`sgit`]: its flags are for hashing.
 pub(crate) fn checkout_git(top: &Path, args: &[&str]) -> Result<GitOut, SvcError> {
     cut_off(top, args)?;
     let mut all: Vec<&str> = vec!["-c", "core.fsmonitor=false"];
+    all.extend(["-c", "filter.lfs.required=false"]);
     all.extend_from_slice(args);
     git::run_git_env(top, &all, None, CHECKOUT_TIMEOUT, OnTimeout::Kill, &[])
 }
@@ -571,6 +573,27 @@ pub(crate) fn merge_base(top: &Path, a: &str, b: &str) -> Result<Option<String>,
     let out = sgit(top, &["merge-base", a, b], None, LONG)?;
     let oid = text(&out.stdout);
     Ok((out.code == 0 && valid_oid(&oid)).then_some(oid))
+}
+
+/// The base of a branch's own commits (C6.4 `base`, "Upload with commits"): the merge-base of
+/// HEAD with its upstream, else with `origin/HEAD`; else (a new branch without an upstream in a
+/// repository that was not cloned) the parent of the oldest commit of HEAD that is on no
+/// remote. `None` for a root commit, or when nothing fits.
+pub(crate) fn commits_base(top: &Path) -> Result<Option<String>, SvcError> {
+    for other in ["@{u}", "refs/remotes/origin/HEAD"] {
+        if let Some(oid) = merge_base(top, "HEAD", other)? {
+            return Ok(Some(oid));
+        }
+    }
+    let mut args = vec!["rev-list", "--topo-order", "--reverse", "HEAD"];
+    args.extend(["--not", "--remotes"]);
+    let out = sgit(top, &args, None, LONG)?;
+    let listed = text(&out.stdout);
+    let first = listed.lines().next().map(str::trim).unwrap_or_default();
+    if out.code != 0 || !valid_oid(first) {
+        return Ok(None);
+    }
+    rev_parse(top, &format!("{first}^"))
 }
 
 /// `rev-list --count <range>`.

@@ -513,7 +513,7 @@ pub(crate) fn resume_claude(core: &Arc<Core>, p: &Value) -> SvcResult {
 }
 
 /// `pty.procs {id}` → `{busy, programs, claude}` (a fresh scan).
-fn procs(core: &Arc<Core>, p: &Value) -> SvcResult {
+pub(crate) fn procs(core: &Arc<Core>, p: &Value) -> SvcResult {
     need_pty2(core)?;
     let id = id_param(p);
     if ptysess::status_of(core, &id).is_none() {

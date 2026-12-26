@@ -902,32 +902,10 @@ fn catalog_wts(core: &Core, in_use: &InUse, views: &[LinkView]) -> Vec<CatWt> {
     ranked.into_iter().map(|(_, _, w)| w).collect()
 }
 
-/// The merge-base of HEAD with its upstream, else with `origin/HEAD` (C6.4 `base`); else (a new
-/// branch without an upstream in a repository that was not cloned) the parent of the oldest
-/// commit of HEAD that is on no remote.
+/// C6.4 `base`: [`syncgit::commits_base`], the same base "Upload with commits" bundles from (a
+/// copy made at it gets the commits as a fast-forward).
 fn merge_base(top: &Path) -> Option<String> {
-    for other in ["@{u}", "origin/HEAD"] {
-        let Ok(out) = crate::git::git_op(top, &["merge-base", "HEAD", other]) else {
-            continue;
-        };
-        let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if out.code == 0 && syncgit::valid_oid(&oid) {
-            return Some(oid);
-        }
-    }
-    let mut args = vec!["rev-list", "--topo-order", "--reverse", "HEAD"];
-    args.extend(["--not", "--remotes"]);
-    let out = crate::git::git_op(top, &args).ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let first = text.lines().next().map(str::trim)?;
-    if out.code != 0 || !syncgit::valid_oid(first) {
-        return None;
-    }
-    let parent = format!("{first}^");
-    let args = ["rev-parse", "-q", "--verify", parent.as_str()];
-    let out = crate::git::git_op(top, &args).ok()?;
-    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.code == 0 && syncgit::valid_oid(&oid)).then_some(oid)
+    syncgit::commits_base(top).ok().flatten()
 }
 
 /// A remote URL as the catalogue carries it: never a password, and no user name except in an
@@ -1693,7 +1671,14 @@ fn mirror_wts(
                 let place = (Path::new(&ck.top), ws);
                 link_status(core, cx, out, place, w.ws.as_deref(), wt_extra(w))
             }
-            (true, Some(_)) => wt_status(w, "waiting"),
+            // A worktree made here again with the id of a removed one: the peer's copy on
+            // another branch is of the removed one (R2B2).
+            (true, Some(_)) => {
+                let (peer, name) = (cx.peer_name(), &w.name);
+                let b = w.branch.as_deref().unwrap_or_default();
+                let text = format!("{peer} has an older copy of worktree {name}, on branch {b}.");
+                wt_status(w, "waiting").problem("worktree", text, None)
+            }
             (true, None) if !cx.peer.wanted.contains(&w.wt) => {
                 let (peer, name) = (cx.peer_name(), &w.name);
                 let text = format!("{peer} has a copy of worktree {name}, which is gone here.");
@@ -1722,13 +1707,24 @@ fn mirror_wts(
 }
 
 /// The checkout `ck` made here takes the link to the peer's copy `w` of it when it has that link
-/// already, or when it is on the copy's branch (or the copy is detached): git gives a new worktree
-/// the id of a removed one, and a copy of the old one must not switch the new one to its branch.
+/// already, when it is on the copy's branch (or the copy is detached), or when it was never made
+/// again: git gives a new worktree the id of a removed one, and a copy of the old one must not
+/// switch the new one to its branch. A copy that switched branches before its first link is
+/// still this worktree's.
 fn takes_link(cx: &PassCtx, ck: &CheckoutEntry, w: &CatWt) -> bool {
     let theirs = |v: &LinkView| v.peer_machine == cx.peer.machine_id && v.wt == ck.wt;
     let to_copy = |v: &LinkView| v.peer_wt.as_deref() == Some(w.wt.as_str());
     let linked = cx.views.iter().any(|v| theirs(v) && to_copy(v));
-    linked || w.detached || w.branch == ck.branch
+    linked || w.detached || w.branch == ck.branch || ck.remade_at.is_none()
+}
+
+/// A worktree's path as git keeps it ('/'-separated, also on Windows): git finds a worktree
+/// whose folders are gone only by that text.
+fn git_form(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        return PathBuf::from(display(path).replace('\\', "/"));
+    }
+    path.to_path_buf()
 }
 
 /// A listed worktree whose folder is not there any more (deleted by hand): git keeps it until
@@ -1762,18 +1758,28 @@ fn wt_copy(
     w: &CatWt,
     prev: Option<&RepoStatus>,
 ) -> Option<(PathBuf, Option<String>)> {
-    if let Some(found) = linked_copy(core, cx, Some(&w.wt)) {
+    // A copy kept after the peer removed a worktree with this id is not this one's (R2B3).
+    let fresh = |top: &Path| !kept_copy(core, top);
+    if let Some(found) = linked_copy(core, cx, Some(&w.wt)).filter(|f| fresh(&f.0)) {
         return Some(found);
     }
     let same = |c: &CheckoutEntry| !c.main && c.origin.as_ref() == Some(&w.origin);
-    let there = |c: &CheckoutEntry| same(c) && Path::new(&c.top).is_dir();
+    let ours = |c: &CheckoutEntry| same(c) && c.kept_from.is_none();
+    let there = |c: &CheckoutEntry| ours(c) && Path::new(&c.top).is_dir();
     if let Some(c) = syncwt::known_checkouts(core).into_iter().find(there) {
         let ws = Some(c.ws).filter(|ws| valid_ws(ws));
         return Some((PathBuf::from(c.top), ws));
     }
     let prev = prev?;
-    let top = prev.top.as_ref().filter(|t| Path::new(t).is_dir())?;
+    let usable = |t: &&String| Path::new(t).is_dir() && fresh(Path::new(t));
+    let top = prev.top.as_ref().filter(usable)?;
     Some((PathBuf::from(top), prev.ws.clone()))
+}
+
+/// The folder `top` holds a copy kept after the peer removed its worktree.
+fn kept_copy(core: &Core, top: &Path) -> bool {
+    let kept = |c: &CheckoutEntry| c.kept_from.is_some() && same_path(Path::new(&c.top), top);
+    syncwt::known_checkouts(core).iter().any(kept)
 }
 
 /// One of the peer's worktrees (C6.6): its copy here, else a new worktree of the main copy at
@@ -1798,7 +1804,14 @@ fn mirror_wt(
         Err(e) => return out.failed(&e),
     };
     let branch = w.branch.as_deref().filter(|_| !w.detached);
-    let slot = |p: &Path| slot_of(&listed, p, branch);
+    // A copy kept after a removal there is never reused for a worktree made again.
+    let slot = |p: &Path| {
+        if kept_copy(core, p) {
+            Slot::Taken
+        } else {
+            slot_of(&listed, p, branch)
+        }
+    };
     let Some((path, reuse)) = syncwt::plan_path(main_top, w.rel.as_deref(), &w.name, &slot) else {
         let e = SvcError::new("E_EXISTS", "no free folder for the worktree here");
         return out.failed(&e);
@@ -1815,15 +1828,21 @@ fn mirror_wt(
         if !wait_turn(core) {
             return out;
         }
-        let old_here = listed.iter().any(old);
-        let forgot = old_here.then(|| gitclone::worktree_remove(main_top, &path));
-        if let Some(Err(e)) = forgot {
-            return out.failed(&e);
-        }
         let spec = wt_spec(core, main_top, w);
         downloaded(core);
-        let made = spec.and_then(|spec| gitclone::worktree_add(main_top, &path, &spec));
-        if let Err(e) = made {
+        let spec = match spec {
+            Ok(spec) => spec,
+            Err(e) => return out.failed(&e),
+        };
+        // git forgets the stale entry right before the new worktree is made (a discovery in a
+        // gap would take it for a removal), named as git keeps it: its parent folder may be
+        // gone too.
+        if let Some(l) = listed.iter().find(|l| old(*l)) {
+            if let Err(e) = gitclone::worktree_remove(main_top, &git_form(&l.path)) {
+                return out.failed(&e);
+            }
+        }
+        if let Err(e) = gitclone::worktree_add(main_top, &path, &spec) {
             return out.failed(&e);
         }
     }
@@ -1846,8 +1865,8 @@ fn mirror_wt(
 }
 
 /// How to make the peer's worktree here (C6.6): its branch when it is here or on the remote
-/// (after a quiet fetch), else a new branch at `base` (Get brings the commits), else its commit
-/// detached.
+/// (after a quiet fetch), else a new branch at `base` (Get brings the commits) or, with no
+/// commit of its own, at its HEAD; else its commit detached.
 fn wt_spec(core: &Arc<Core>, main_top: &Path, w: &CatWt) -> Result<WtSpec, SvcError> {
     let commit = |oid: &str| {
         let spec = format!("{oid}^{{commit}}");
@@ -1869,6 +1888,12 @@ fn wt_spec(core: &Arc<Core>, main_top: &Path, w: &CatWt) -> Result<WtSpec, SvcEr
         }
         if let Some(base) = w.base.clone().filter(|o| commit(o.as_str())) {
             return Ok(WtSpec::FromBase { branch: b, base });
+        }
+        // A new branch without a commit of its own yet is at the peer's HEAD: the copy is on it
+        // from the start, so the copy's commits can go back as bundles.
+        let fresh = w.base.is_none() && w.unpushed == 0;
+        if let Some(head) = w.head.clone().filter(|o| fresh && commit(o.as_str())) {
+            return Ok(WtSpec::FromBase { branch: b, base: head });
         }
     }
     match w.head.clone().filter(|o| commit(o.as_str())) {
@@ -1897,7 +1922,8 @@ fn bury(core: &Core, cx: &PassCtx, catalog: &Catalog) -> (Vec<RepoStatus>, Vec<S
         for ck in copies.iter().filter(ours) {
             let top = PathBuf::from(&ck.top);
             let name = display(Path::new(top.file_name().unwrap_or_default()));
-            match remove_copy(core, ck, &top, prev.and_then(|s| s.head.as_deref())) {
+            let head = prev.and_then(|s| s.head.as_deref());
+            match remove_copy(core, ck, &top, head) {
                 Ok(true) => {
                     // The row of a kept copy has no link key: the links to that worktree go.
                     let keys = crate::syncauto::link_keys_of(core, &cx.peer.machine_id, &g.wt);
@@ -1910,19 +1936,16 @@ fn bury(core: &Core, cx: &PassCtx, catalog: &Catalog) -> (Vec<RepoStatus>, Vec<S
                     core.log(&format!("sync-mirror: removed worktree {name} ({peer})"));
                 }
                 Ok(false) => {
-                    let text = format!(
-                        "{peer} removed worktree {name}. The copy here has files that are not \
-                         on {peer}, so it was kept."
-                    );
-                    let row = RepoStatus {
-                        name,
-                        state: "copied".to_string(),
-                        top: Some(ck.top.clone()),
-                        peer_wt: Some(g.wt.clone()),
-                        ws: Some(ck.ws.clone()).filter(|ws| valid_ws(ws)),
-                        ..RepoStatus::default()
-                    };
-                    rows.push(row.problem("worktree", text, Some("remove")).since(prev));
+                    // Kept: its links go, and it is marked, so a worktree the peer makes again
+                    // with this id gets a copy of its own (R2B3).
+                    let keys = crate::syncauto::link_keys_of(core, &cx.peer.machine_id, &g.wt);
+                    for key in keys {
+                        if !unlinked.contains(&key) {
+                            unlinked.push(key);
+                        }
+                    }
+                    syncwt::mark_kept(core, &ck.wt, g.at);
+                    rows.push(kept_row(ck, &g.wt, peer, before));
                 }
                 Err(e) => {
                     let why = e.message;
@@ -1931,7 +1954,41 @@ fn bury(core: &Core, cx: &PassCtx, catalog: &Catalog) -> (Vec<RepoStatus>, Vec<S
             }
         }
     }
+    // A copy kept before stays told, also once the peer made a worktree with its id again.
+    for ck in syncwt::known_checkouts(core) {
+        let theirs = ck.origin.as_ref().filter(|o| o.0 == cx.peer.machine_id);
+        let Some(origin) = theirs.filter(|_| ck.kept_from.is_some() && !ck.main) else {
+            continue;
+        };
+        let at_top = |r: &RepoStatus| r.top.as_deref() == Some(ck.top.as_str());
+        let told = rows.iter().any(at_top);
+        if !told && Path::new(&ck.top).is_dir() {
+            rows.push(kept_row(&ck, &origin.1, peer, before));
+        }
+    }
     (rows, unlinked)
+}
+
+/// The row of a copy kept here after the peer removed its worktree `peer_wt` (C6.6): [Remove
+/// here]. Its time stays from the last pass (`before`, by its folder).
+fn kept_row(ck: &CheckoutEntry, peer_wt: &str, peer: &str, before: &[RepoStatus]) -> RepoStatus {
+    let top = PathBuf::from(&ck.top);
+    let name = display(Path::new(top.file_name().unwrap_or_default()));
+    let text = format!(
+        "{peer} removed worktree {name}. The copy here has files that are not on {peer}, so it \
+         was kept."
+    );
+    let row = RepoStatus {
+        name,
+        state: "copied".to_string(),
+        top: Some(ck.top.clone()),
+        peer_wt: Some(peer_wt.to_string()),
+        ws: Some(ck.ws.clone()).filter(|ws| valid_ws(ws)),
+        ..RepoStatus::default()
+    };
+    let same = |s: &&RepoStatus| s.top.as_deref() == Some(ck.top.as_str());
+    let prev = before.iter().find(same);
+    row.problem("worktree", text, Some("remove")).since(prev)
 }
 
 /// Removes the copy at `top` when it holds nothing the peer lacks (its last HEAD there:
@@ -2035,12 +2092,31 @@ pub(crate) fn pass_soon(core: &Core) {
 pub(crate) fn remove_here(core: &Core, machine: &str, wt: &str) -> Result<(), SvcError> {
     let origin = (machine.to_string(), wt.to_string());
     let copy_of = |c: &CheckoutEntry| !c.main && c.origin.as_ref() == Some(&origin);
-    let copies: Vec<CheckoutEntry> = syncwt::known_checkouts(core)
+    let mut copies: Vec<CheckoutEntry> = syncwt::known_checkouts(core)
         .into_iter()
         .filter(copy_of)
         .collect();
     if copies.is_empty() {
         return Err(SvcError::new("E_NOTFOUND", COPY_GONE));
+    }
+    // A kept copy next to the copy of a worktree the peer made again with that id (R2B3): only
+    // the kept one goes; the other keeps its link and its row.
+    let kept = |c: &CheckoutEntry| c.kept_from.is_some();
+    if copies.iter().any(kept) && !copies.iter().all(kept) {
+        copies.retain(kept);
+        for ck in &copies {
+            remove_forced(core, ck)?;
+        }
+        let tops: Vec<&str> = copies.iter().map(|c| c.top.as_str()).collect();
+        let mut st = state(core);
+        let s = &mut *st;
+        if let Some(p) = s.peers.iter_mut().find(|p| p.machine_id == machine) {
+            p.wts.retain(|r| !r.top.as_deref().is_some_and(|t| tops.contains(&t)));
+        }
+        save(core, s);
+        drop(st);
+        emit_changed(core);
+        return Ok(());
     }
     for ck in &copies {
         remove_forced(core, ck)?;
@@ -2716,9 +2792,9 @@ mod tests {
         };
         let none: Vec<LinkView> = Vec::new();
         let cx = pass_ctx(&peer, &[], &none);
-        // Made here again with the id of a removed worktree, on another branch than the
-        // peer's copy of the removed one.
-        let ck = CheckoutEntry {
+        // Never made again: the peer's copy is of it even on another branch (it switched before
+        // the first link, R2B2).
+        let mut ck = CheckoutEntry {
             wt: "c".repeat(16),
             branch: Some("fix-b".to_string()),
             ..CheckoutEntry::default()
@@ -2726,6 +2802,10 @@ mod tests {
         let mut w = cat_wt(&"d".repeat(16), 1, "/mac/app/fix");
         w.origin = (TEST_MACHINE.to_string(), ck.wt.clone());
         w.branch = Some("fix-a".to_string());
+        assert!(takes_link(&cx, &ck, &w), "a copy that switched branches");
+        // Made here again with the id of a removed worktree, on another branch than the
+        // peer's copy of the removed one.
+        ck.remade_at = Some(1);
         assert!(!takes_link(&cx, &ck, &w), "a copy of the old one");
         w.branch = Some("fix-b".to_string());
         assert!(takes_link(&cx, &ck, &w));
@@ -2746,6 +2826,68 @@ mod tests {
         assert!(takes_link(&cx, &ck, &w));
     }
 
+    /// R2B6: a new branch with no commit of its own (nothing unpushed, on no remote) is made at
+    /// the peer's HEAD, not detached; with commits but no base here, or detached, it is.
+    #[test]
+    fn a_fresh_branch_is_copied_on_its_branch() {
+        let Some(dir) = crate::syncgit::test_repo("mirror-fresh", &["a.txt"]) else {
+            return;
+        };
+        let (core, base) = test_core("mirror-fresh-core");
+        let head = tgit(&dir, &["rev-parse", "HEAD"]);
+        let mut w = cat_wt(&"f".repeat(16), now_ms(), "C:\\src\\app\\feat");
+        w.head = Some(head.clone());
+        let fresh = WtSpec::FromBase {
+            branch: "feat".to_string(),
+            base: head.clone(),
+        };
+        assert_eq!(wt_spec(&core, &dir, &w).unwrap(), fresh);
+        let detached = WtSpec::Detached(head);
+        w.unpushed = 2;
+        assert_eq!(wt_spec(&core, &dir, &w).unwrap(), detached);
+        w.unpushed = 0;
+        w.detached = true;
+        assert_eq!(wt_spec(&core, &dir, &w).unwrap(), detached);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R2B3: a copy kept after the peer removed its worktree is not the copy of a worktree the
+    /// peer makes again with that id, nor is its folder of the last pass.
+    #[test]
+    fn a_kept_copy_is_not_bound_to_a_worktree_made_again() {
+        let (core, base) = test_core("mirror-kept");
+        let peer = PeerRec {
+            machine_id: PEER.to_string(),
+            ..PeerRec::default()
+        };
+        let none: Vec<LinkView> = Vec::new();
+        let cx = pass_ctx(&peer, &[], &none);
+        let theirs = "e".repeat(16);
+        let top = base.join("app-fix");
+        std::fs::create_dir_all(&top).unwrap();
+        let ck = CheckoutEntry {
+            repo_key: "1".repeat(16),
+            wt: "c".repeat(16),
+            main_wt: "a".repeat(16),
+            top: display(&top),
+            origin: Some((PEER.to_string(), theirs.clone())),
+            ..CheckoutEntry::default()
+        };
+        syncwt::note_checkout(&core, ck.clone());
+        let w = cat_wt(&theirs, 1, "/mac/app/fix");
+        assert!(wt_copy(&core, &cx, &w, None).is_some());
+        syncwt::mark_kept(&core, &ck.wt, 5);
+        assert!(kept_copy(&core, &top));
+        assert!(wt_copy(&core, &cx, &w, None).is_none());
+        let row = RepoStatus {
+            top: Some(ck.top.clone()),
+            ..RepoStatus::default()
+        };
+        assert!(wt_copy(&core, &cx, &w, Some(&row)).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn a_new_branch_without_an_upstream_has_a_base() {
         let Some((bare, src)) = test_pushed("mirror-base") else {
@@ -2763,8 +2905,10 @@ mod tests {
             tgit(&wt, &["commit", "-q", "-m", name]);
         }
         // No upstream, and no `origin/HEAD` (the repository was not cloned): the last commit
-        // that is on a remote.
+        // that is on a remote; the upload bundles the commits from it (R2B1).
         assert_eq!(merge_base(&wt), Some(pushed));
+        let info = crate::syncup::commits_info(&crate::syncgit::test_ref(&wt));
+        assert_eq!(info, json!({"ok": true, "count": 2}));
         let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&bare);
@@ -2786,12 +2930,13 @@ mod tests {
         tgit(&src, &["add", "-A"]);
         tgit(&src, &["commit", "-q", "-m", "feat"]);
         tgit(&src, &["push", "-q", "origin", "feat"]);
-        // The copy was made, then its folder was deleted by hand: git still lists it.
+        // The copy was made, then its folder was deleted by hand with the folders above it
+        // (R2B5): git still lists it.
         let made = copy.join(".claude").join("worktrees").join("feat");
         let made_s = display(&made);
         tgit(&copy, &["fetch", "-q", "origin", "feat:feat"]);
         tgit(&copy, &["worktree", "add", "-q", made_s.as_str(), "feat"]);
-        std::fs::remove_dir_all(&made).unwrap();
+        std::fs::remove_dir_all(copy.join(".claude")).unwrap();
         let listed = syncgit::worktrees(&copy).unwrap();
         assert!(listed.iter().any(stale), "{listed:?}");
         assert_eq!(slot_of(&listed, &made, Some("feat")), Slot::Free);

@@ -1085,7 +1085,7 @@ export function isDivergedNote(note) {
 
 /**
  * The texts of Take back by kind: getting {name} · holderLive {name} · waiting {name} · kept {name} ·
- * exitFirst · asks {name} (on the holder) · diverged.
+ * exitFirst · shellBusy · asks {name} (on the holder) · diverged.
  */
 export function takeBackText(kind, o = {}) {
   const name = nameOr(objOf(o).name, 'the other computer');
@@ -1095,6 +1095,7 @@ export function takeBackText(kind, o = {}) {
     case 'waiting': return `Waiting for ${name} to hand it over…`;
     case 'kept': return `${name} keeps this conversation.`;
     case 'exitFirst': return 'Exit Claude here first (type /exit), then press Take back.';
+    case 'shellBusy': return 'Close the program in this terminal first, then Take back.';
     case 'asks': return `${name} asks to continue this conversation.`;
     case 'diverged': return continueText('diverged');
     default: return '';

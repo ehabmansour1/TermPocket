@@ -22,6 +22,20 @@ const SYNC_END: &str = "\x1b[?2026l";
 /// origin mode off, the X10, UTF-8 and urxvt mouse off, alternate scroll on (its reset state).
 const SEED_RESET: &str =
     "\x0f\x1b(B\x1b)B\x1b[4l\x1b[20l\x1b[?7h\x1b[?6l\x1b[?9l\x1b[?1005l\x1b[?1015l\x1b[?1007h";
+/// Leaves the alternate screen (and brings back the main screen's cursor).
+const ALT_END: &str = "\x1b[?1049l";
+/// After ESC 8, which brings back the pen, the charsets and the hyperlink of the saved cursor:
+/// SI, G0/G1 ASCII, the default pen, and no hyperlink (OSC 8 closed).
+const PEN_RESET: &str = "\x0f\x1b(B\x1b)B\x1b[0m\x1b]8;;\x1b\\";
+
+/// The reset after a seed or after a restored session's output: out of the alternate screen,
+/// then the restore preamble and [`SEED_RESET`] between ESC 7 and ESC 8, so that the cursor stays
+/// after the old output (`ESC[r` and `ESC[?6l` move it to the top), then [`PEN_RESET`].
+pub(crate) fn restore_reset() -> String {
+    let pre = crate::snapshot::reset_preamble();
+    let rest = pre.strip_prefix(ALT_END).unwrap_or(pre);
+    format!("{ALT_END}\x1b7{rest}{SEED_RESET}\x1b8{PEN_RESET}")
+}
 
 const ESC: char = '\x1b';
 const BEL: char = '\x07';
@@ -214,8 +228,7 @@ pub(crate) fn seed_text(seed: &str, marker: &str, pad: u16) -> String {
     }
     let mut out = sanitize(seed);
     out.push_str(SYNC_END);
-    out.push_str(crate::snapshot::reset_preamble());
-    out.push_str(SEED_RESET);
+    out.push_str(&restore_reset());
     out.push_str("\r\n");
     if !marker.is_empty() {
         out.push_str("\x1b[2m");
@@ -298,7 +311,11 @@ mod tests {
     #[test]
     fn seed_text_order_and_marker() {
         assert_eq!(seed_text("", "", 30), "");
-        let pre = format!("{}{SEED_RESET}", crate::snapshot::reset_preamble());
+        let pre = restore_reset();
+        let full = crate::snapshot::reset_preamble();
+        let rest = full.replace("\x1b[?1049l", "");
+        let modes = format!("\x1b[?1049l\x1b7{rest}{SEED_RESET}\x1b8");
+        assert_eq!(pre, format!("{modes}\x0f\x1b(B\x1b)B\x1b[0m\x1b]8;;\x1b\\"));
         let marker = "\u{2500}\u{2500} Continued from PC at 14:05 \u{2500}\u{2500}";
         let t = seed_text("old\x1b[c\r\n", marker, 2);
         let want = format!("old\r\n\x1b[?2026l{pre}\r\n\x1b[2m{marker}\x1b[22m\r\n\r\n\r\n");
@@ -320,7 +337,8 @@ mod tests {
             "\x1b[?1007l",
             "\x1b[?1005h",
         ];
-        let seed = format!("old{}", modes.concat());
+        // … and an OSC 8 link it never closes (R2D5): the marker and the shell are no link.
+        let seed = format!("old{}\x1b]8;;https://x\x1b\\", modes.concat());
         let mut vt = crate::vt::Vt::new(80, 24, 100);
         vt.feed(seed_text(&seed, "-- marker --", 0).as_bytes());
         vt.feed(b"query");
@@ -330,5 +348,26 @@ mod tests {
         for mode in modes {
             assert!(!snap.vt.contains(mode), "{mode:?} in {:?}", snap.vt);
         }
+        assert!(!snap.vt.contains("https://x"), "{:?}", snap.vt);
+    }
+
+    /// R2D4: the marker comes right after the seed's last line (the reset keeps the cursor
+    /// there), and the shell's first clear keeps the seed in the history.
+    #[test]
+    fn the_marker_follows_the_seed() {
+        let rows: u16 = 24;
+        let lines: Vec<String> = (0..rows + 10).map(|i| format!("line {i}")).collect();
+        let mut vt = crate::vt::Vt::new(80, rows, 1000);
+        let text = seed_text(&lines.join("\r\n"), "-- marker --", rows);
+        vt.feed(text.as_bytes());
+        vt.feed(b"\x1b[2J");
+        let snap = vt.snapshot(1000, 1 << 20).unwrap();
+        let last = format!("line {}", rows + 9);
+        let a = snap.vt.find(&last).unwrap();
+        let b = snap.vt.find("-- marker --").unwrap();
+        assert!(a < b, "{:?}", snap.vt);
+        let between = &snap.vt[a + last.len()..b];
+        assert!(!between.contains("line"), "{between:?}");
+        assert_eq!(between.matches("\r\n").count(), 1, "{between:?}");
     }
 }

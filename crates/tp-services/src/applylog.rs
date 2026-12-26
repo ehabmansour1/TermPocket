@@ -705,7 +705,7 @@ pub(crate) fn undo(
         if b.kind == "get" || b.staged().is_empty() {
             continue;
         }
-        match undo_staged(Some(w), repo, b)? {
+        match undo_staged(Some(w), repo, b, None)? {
             Ok(paths) => restored.extend(paths),
             Err(reason) => skipped.push(json!({"ref": "index", "reason": reason})),
         }
@@ -830,11 +830,13 @@ fn same_as(side: Option<&Value>, now: Option<&str>) -> bool {
 /// Puts an ff-prep back (C5.6): with HEAD at the commit it started from, the bytes and index
 /// entries as they were; with HEAD at its tip, only the files it reset (the index stays at the
 /// tip). `Ok(Err(reason))` with HEAD elsewhere. `w`: `None` outside a workspace (the prep's own
-/// rollback).
+/// rollback). `keep`: a file edited since the prep stays as it is and is listed there (an
+/// automatic rollback); without it every file goes back (Undo get, which asked first).
 fn undo_staged(
     w: Option<&Workspace>,
     repo: &RepoRef,
     b: &Logged,
+    mut keep: Option<&mut Vec<String>>,
 ) -> Result<Result<Vec<String>, String>, SvcError> {
     let head = syncgit::rev_parse(&repo.top, "HEAD")?.unwrap_or_default();
     let Some((from, to)) = &b.span else {
@@ -857,8 +859,14 @@ fn undo_staged(
         let was = s.get("before").cloned().unwrap_or(Value::Null);
         let now = current_sha(&abs)?;
         if !same_as(Some(&was), now.as_deref()) {
-            put_back(w, &dir, &abs, &was)?;
-            restored.push(display(&abs));
+            let edited = !same_as(s.get("after"), now.as_deref());
+            match keep.as_mut() {
+                Some(list) if edited => list.push(display(&abs)),
+                _ => {
+                    put_back(w, &dir, &abs, &was)?;
+                    restored.push(display(&abs));
+                }
+            }
         }
         if at_from {
             let (mode, oid) = match s.get("index").filter(|i| i.is_object()) {
@@ -935,7 +943,8 @@ pub(crate) fn index_info(repo: &RepoRef, input: &[u8]) -> Result<(), SvcError> {
 }
 
 /// Undoes one ff-prep or follow batch right away (its merge or switch failed, or it could not
-/// finish: its refs, then its `stage` entries) and marks it undone; outside a workspace.
+/// finish: its refs, then its `stage` entries) and marks it undone; outside a workspace. A file
+/// edited since the batch wrote it stays as it is (`kept` in the `undone` line).
 pub(crate) fn roll_back(repo: &RepoRef, id: &str) -> Result<(), SvcError> {
     let (_, batches) = read_log(&repo.common);
     let Some(b) = batches.iter().find(|b| is_live(b, id, &repo.wt)) else {
@@ -945,12 +954,15 @@ pub(crate) fn roll_back(repo: &RepoRef, id: &str) -> Result<(), SvcError> {
         // A ref that cannot go back safely stays where it is.
         let _ = undo_ref(repo, r)?;
     }
-    let restored = match undo_staged(None, repo, b)? {
+    let mut kept = Vec::new();
+    let restored = match undo_staged(None, repo, b, Some(&mut kept))? {
         Ok(paths) => paths,
         Err(reason) => return Err(SvcError::new("E_GIT", reason)),
     };
     let at = now_ms();
-    let line = json!({"v": 1, "batch": b.id, "state": "undone", "at": at, "restored": restored});
+    let line = json!({
+        "v": 1, "batch": b.id, "state": "undone", "at": at, "restored": restored, "kept": kept,
+    });
     append(&log_path(&repo.common), &line)
 }
 

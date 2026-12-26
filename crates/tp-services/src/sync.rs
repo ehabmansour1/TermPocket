@@ -583,6 +583,7 @@ fn apply_req(
         expect,
         group: group.map(str::to_string),
         mine: HashMap::new(),
+        received: HashMap::new(),
     })
 }
 
@@ -596,6 +597,8 @@ pub(crate) fn apply(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult 
     let mut req = apply_req(&w, &repo, &stream, p)?;
     // What this computer uploaded on the folder's link (a Get by hand is ff-prep's too, C5.6).
     req.mine = crate::syncauto::mine_of(core, &w.ws, &repo.repo_key);
+    let peer = stream.machine.as_str();
+    req.received = crate::syncauto::received_of(core, &w.ws, &repo.repo_key, peer);
     let guard = lock_repo(&repo.repo_key, "get", &repo.top)?;
     syncgit::clean_tmp(&repo.common);
     let result = syncget::apply(core, &w, &repo, &key, &stream, &req);

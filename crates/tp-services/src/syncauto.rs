@@ -95,6 +95,8 @@ const GOT_MAX: usize = 5000;
 const SECRET_MAX: usize = 20;
 /// A flush uploads at most this many links (C4.4).
 const FLUSH_LINKS: usize = 8;
+/// A quiet fetch that failed is tried again for the same upload after this long.
+const FETCH_RETRY: Duration = Duration::from_secs(600);
 /// `tp-seed` looks again this often while another checkout seeds.
 const SEED_RETRY: Duration = Duration::from_secs(5);
 /// Upload holds (`hold_upload`), at most.
@@ -356,8 +358,9 @@ struct Runtime {
     /// (stream id, at) last restored.
     bufs_sent: Option<String>,
     bufs_got: Option<(String, u64)>,
-    /// The peer HEAD a quiet fetch already ran for.
+    /// The peer HEAD a quiet fetch already ran for, and when it last failed.
     fetched_for: Option<String>,
+    fetch_failed: Option<Instant>,
     /// What the Get step received per path (rel → oid; 2.4, C5.1b) and when: uploads send it as
     /// `prev` and never clear it.
     got: HashMap<String, Option<String>>,
@@ -1042,6 +1045,26 @@ pub(crate) fn mine_of(
     let st = lock(&core.auto);
     let rt = st.runtime.get(&link_key(ws, repo_key));
     rt.map(|r| r.mine.clone()).unwrap_or_default()
+}
+
+/// What the Get step received from computer `machine` on the link of folder `ws`'s repository
+/// `repo_key` (rel → oid, `None`: a delete; `got` and the echo): ff-prep takes that version as
+/// the uploader's own (`ApplyReq.received`, C5.6). Empty without a link to `machine`.
+pub(crate) fn received_of(
+    core: &Core,
+    ws: &str,
+    repo_key: &str,
+    machine: &str,
+) -> HashMap<String, Option<String>> {
+    let st = state(core);
+    let key = link_key(ws, repo_key);
+    let peer = st.links.iter().any(|l| l.key() == key && l.peer_machine == machine);
+    let Some(rt) = st.runtime.get(&key).filter(|_| peer) else {
+        return HashMap::new();
+    };
+    let mut out = rt.echo.clone();
+    out.extend(rt.got.iter().map(|(rel, oid)| (rel.clone(), oid.clone())));
+    out
 }
 
 /// The keys of the links to worktree `peer_wt` of computer `machine` (its copies here, C6.6).
@@ -2410,32 +2433,43 @@ fn needs_fetch(repo: &RepoRef, stream: &StreamState, value: &Value, branch: &str
 fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState) -> bool {
     let version = format!("{}\n{}", stream.id, stream.at);
     let repo = &o.repo;
-    let held = {
+    {
         let mut st = lock(&core.auto);
-        let s = &mut *st;
-        let rt = s.runtime.entry(rec.key()).or_default();
-        if rt.fetched_for.as_deref() == Some(version.as_str()) {
+        let rt = st.runtime.entry(rec.key()).or_default();
+        // A failed fetch goes again after a while (the other computer may stay off).
+        let failed = rt.fetch_failed.map(|t| t.elapsed());
+        let retry = failed.is_some_and(|d| d >= FETCH_RETRY);
+        if rt.fetched_for.as_deref() == Some(version.as_str()) && !retry {
             return false;
         }
         rt.fetched_for = Some(version);
-        !held_in(&s.holds, &repo.top).is_empty()
-    };
+        rt.fetch_failed = None;
+    }
+    let auth = |url: &str| crate::github::token_auth(core, url);
+    let p = json!({"root": display(&repo.top)});
+    // An https remote is fetched through the download proxy (C4.1), at its pace: outside the
+    // repository lock, as a fetch moves no branch and writes no file.
+    let proxy = syncpace::proxy_port(core);
+    if crate::gitnet::fetch_capped(&o.w, &p, &auth, proxy).is_err() {
+        let mut st = lock(&core.auto);
+        if let Some(rt) = st.runtime.get_mut(&rec.key()) {
+            rt.fetch_failed = Some(Instant::now());
+        }
+        return false;
+    }
+    let held = !held_in(&lock(&core.auto).holds, &repo.top).is_empty();
     let Ok(guard) = crate::sync::lock_repo(&repo.repo_key, "get", &repo.top) else {
         return false;
     };
-    let auth = |url: &str| crate::github::token_auth(core, url);
-    let p = json!({"root": display(&repo.top)});
-    // An https remote is fetched through the download proxy (C4.1).
-    let proxy = syncpace::proxy_port(core);
-    let fetched = crate::gitnet::fetch_capped(&o.w, &p, &auth, proxy).is_ok();
-    let ready = if fetched && !held {
-        ff_ready(core, rec, o, stream)
-    } else {
+    let ready = if held {
         Ok(None)
+    } else {
+        ff_ready(core, rec, o, stream)
     };
+    // The fast-forward to what was just fetched, here (no second download).
     let mut pulled = false;
-    if fetched && !held && may_pull(&ready) {
-        pulled = crate::gitnet::pull_capped(&o.w, &p, &auth, proxy).is_ok();
+    if !held && may_pull(&ready) {
+        pulled = ff_upstream(&repo.top);
     }
     // A prep whose fast-forward did not happen (the pull failed or did nothing) is put back.
     let prepped = match &ready {
@@ -2466,19 +2500,25 @@ fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState
             "sync-auto: {in_way} files here are in the way of the fast-forward of {top}"
         ));
     }
-    if fetched {
-        git::on_activity_now(core, &o.w);
-        let how = if pulled {
-            "fetched and fast-forwarded"
-        } else {
-            "fetched"
-        };
-        core.log(&format!(
-            "sync-auto: {how} {} for {}",
-            rec.top, rec.peer_name
-        ));
-    }
-    fetched
+    git::on_activity_now(core, &o.w);
+    let how = if pulled {
+        "fetched and fast-forwarded"
+    } else {
+        "fetched"
+    };
+    core.log(&format!(
+        "sync-auto: {how} {} for {}",
+        rec.top, rec.peer_name
+    ));
+    true
+}
+
+/// `merge --ff-only @{u}` after a quiet fetch (the pull's merge without its download): the
+/// repository's own filters run, as in a Get's fast-forward.
+fn ff_upstream(top: &Path) -> bool {
+    let mut args = vec!["merge", "--ff-only", "--no-autostash"];
+    args.extend(["--no-stat", "-q", "@{u}"]);
+    syncgit::checkout_git(top, &args).is_ok_and(|out| out.code == 0)
 }
 
 /// Readies the work tree for the fast-forward to the upstream just fetched (C5.6): `None` when
@@ -2500,8 +2540,9 @@ fn ff_ready(
     }
     let got = syncstore::stream_got(core, &stream.id);
     let mine = mine_of(core, &rec.ws, &rec.repo_key);
+    let received = received_of(core, &rec.ws, &rec.repo_key, &stream.machine);
     let uploaded = |rel: &str, oid: &str| uploaded_oid(&mine, rel, oid);
-    syncget::ff_prep(core, &o.repo, &from, &to, &got, &uploaded).map(Some)
+    syncget::ff_prep(core, &o.repo, &from, &to, &got, &uploaded, &received).map(Some)
 }
 
 /// The fast-forward may run: nothing here is in the way of it (and its prep worked).
@@ -2574,6 +2615,7 @@ fn follow(
     if !may_follow(held, &dirty, &echo, &mine, &got) {
         return paused("", branch);
     }
+    let received = received_of(core, &rec.ws, &rec.repo_key, &stream.machine);
     let guard = crate::sync::lock_repo(&repo.repo_key, "get", &repo.top);
     let guard = guard.map_err(|e| Stop::of(&e))?;
     running(core, rec, State::Getting);
@@ -2586,6 +2628,7 @@ fn follow(
         echo: &echo,
         got: &got,
         mine: &uploaded,
+        received: &received,
         peer_name: &rec.peer_name,
     };
     let result = syncget::follow_branch(&cx);
@@ -2686,6 +2729,7 @@ fn take(core: &Arc<Core>, rec: &LinkRec, o: &Opened, plan: Plan) -> Result<GetDo
         expect: plan.expect.into_iter().collect(),
         group: None,
         mine: mine_of(core, &rec.ws, &rec.repo_key),
+        received: received_of(core, &rec.ws, &rec.repo_key, &plan.stream.machine),
     };
     let result = syncget::apply(core, &o.w, repo, &o.key, &plan.stream, &req);
     drop(guard);
@@ -4328,7 +4372,7 @@ mod tests {
     #[test]
     fn follow_now_runs_the_repository_filters() {
         // `sync.auto {follow:true}` is a checkout: the repository's filters write the files (here
-        // an LFS smudge filter that cannot run), so a failing one stops the switch.
+        // a required smudge filter that cannot run), so a failing one stops the switch.
         let Some(dir) = test_repo("auto-follow-lfs", &["a.txt"]) else {
             return;
         };
@@ -4338,10 +4382,10 @@ mod tests {
         syncgit::tgit(&dir, &["add", "-A"]);
         syncgit::tgit(&dir, &["commit", "-q", "-m", "feature"]);
         syncgit::tgit(&dir, &["switch", "-q", "main"]);
-        syncgit::twrite(&dir, ".git/info/attributes", b"big.bin filter=lfs\n");
-        let smudge = ["config", "filter.lfs.smudge", "tp-no-such-lfs-filter"];
+        syncgit::twrite(&dir, ".git/info/attributes", b"big.bin filter=tpx\n");
+        let smudge = ["config", "filter.tpx.smudge", "tp-no-such-filter"];
         syncgit::tgit(&dir, &smudge);
-        syncgit::tgit(&dir, &["config", "filter.lfs.required", "true"]);
+        syncgit::tgit(&dir, &["config", "filter.tpx.required", "true"]);
         let loc = syncgit::test_loc(&dir);
         let rec = LinkRec {
             top: display(&dir),
@@ -4360,8 +4404,8 @@ mod tests {
         assert_eq!(branch(&dir), "main");
         assert!(!dir.join("big.bin").exists());
         // Once the filter can run (here: none is set), the follow switches.
-        syncgit::tgit(&dir, &["config", "--unset", "filter.lfs.smudge"]);
-        syncgit::tgit(&dir, &["config", "--unset", "filter.lfs.required"]);
+        syncgit::tgit(&dir, &["config", "--unset", "filter.tpx.smudge"]);
+        syncgit::tgit(&dir, &["config", "--unset", "filter.tpx.required"]);
         follow_now(&core, &rec).unwrap();
         assert_eq!(branch(&dir), "feature");
         assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), b"big\n");

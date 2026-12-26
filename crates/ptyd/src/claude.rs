@@ -713,10 +713,12 @@ fn env_prefix(kind: ShellKind, name: &str, value: &str) -> Option<String> {
 /// Typed before the `resume` op's line into a shell that has been up a while (C8.5): clears
 /// what may be half-typed at its prompt, so it is not run with the resume line. Posix and fish:
 /// Ctrl-U; PowerShell and cmd: End, then Ctrl+Home (deletes from the start of the line to the
-/// cursor; a lone Esc would read as Alt with the next key through ConPTY).
+/// cursor; a lone Esc would read as Alt with the next key through ConPTY). PowerShell outside
+/// Windows (PSReadLine's Emacs mode there): End, then Ctrl-U.
 pub(crate) fn line_kill(kind: ShellKind) -> &'static str {
     match kind {
         ShellKind::Posix | ShellKind::Fish => "\x15",
+        ShellKind::PowerShell if cfg!(not(windows)) => "\x1b[F\x15",
         ShellKind::PowerShell | ShellKind::Cmd => "\x1b[F\x1b[1;5H",
         ShellKind::Other => "",
     }
@@ -1557,7 +1559,12 @@ mod tests {
         // What may be half-typed at a prompt is cleared first (the `resume` op).
         assert_eq!(line_kill(ShellKind::Posix), "\u{15}");
         assert_eq!(line_kill(ShellKind::Fish), "\u{15}");
-        assert_eq!(line_kill(ShellKind::PowerShell), "\x1b[F\x1b[1;5H");
+        // R2D6: Windows edit mode on Windows, Emacs mode elsewhere.
+        if cfg!(windows) {
+            assert_eq!(line_kill(ShellKind::PowerShell), "\x1b[F\x1b[1;5H");
+        } else {
+            assert_eq!(line_kill(ShellKind::PowerShell), "\x1b[F\x15");
+        }
         assert_eq!(line_kill(ShellKind::Cmd), "\x1b[F\x1b[1;5H");
         assert_eq!(line_kill(ShellKind::Other), "");
     }

@@ -139,7 +139,29 @@ pub(crate) fn busy(live: &LiveRef) -> (bool, Vec<String>) {
     let Some(pid) = live.pid else {
         return (false, Vec::new());
     };
-    snapshot().map_or_else(|_| (false, Vec::new()), |t| busy_in(&t, pid))
+    let of = |t: ProcTable| busy_of(&t, pid, &live.shell);
+    snapshot().map_or_else(|_| (false, Vec::new()), of)
+}
+
+/// `busy` of a session's shell `shell`. Git Bash on Windows (`Git\bin\bash.exe`) only runs
+/// `usr\bin\bash.exe`, the real shell, as its child: busy is measured from that child (the newest
+/// `bash` child started after the shell), so a Git Bash at its prompt is not busy.
+pub(crate) fn busy_of(t: &ProcTable, shell_pid: u32, shell: &str) -> (bool, Vec<String>) {
+    if !crate::shell::is_git_bash(shell) {
+        return busy_in(t, shell_pid);
+    }
+    let start = t.get(shell_pid).and_then(|p| start_key(&p.start));
+    let after = |p: &ProcInfo| match (start, start_key(&p.start)) {
+        (Some(a), Some(b)) => b >= a,
+        _ => true,
+    };
+    let inner = |p: &&ProcInfo| {
+        p.ppid == shell_pid && p.pid != shell_pid && base_name(&p.name) == "bash" && after(p)
+    };
+    match t.procs.iter().find(inner) {
+        Some(p) => busy_in(t, p.pid),
+        None => busy_in(t, shell_pid),
+    }
 }
 
 /// `busy` against a table already taken (the tick shares one table across sessions).
@@ -768,6 +790,34 @@ mod tests {
         }
         assert_eq!(t.chain_to(12, 10).map(|c| c.len()), Some(1));
         assert_eq!(t.chain_to(12, 99), None);
+    }
+
+    /// R2D1: Git Bash at its prompt (the launcher and the real shell) is not busy; a program run
+    /// from the real shell (through MSYS's forked bash) is.
+    #[test]
+    fn git_bash_counts_from_its_real_shell() {
+        let git = r"C:\Program Files\Git\bin\bash.exe";
+        let idle = ProcTable::from_vec(vec![
+            p(20, 1, "bash.exe", "100"),
+            p(21, 20, "bash.exe", "110"),
+        ]);
+        let busy = ProcTable::from_vec(vec![
+            p(20, 1, "bash.exe", "100"),
+            p(21, 20, "bash.exe", "110"),
+            p(22, 21, "bash.exe", "120"),
+            p(23, 22, "vim.exe", "130"),
+        ]);
+        if cfg!(windows) {
+            assert_eq!(busy_of(&idle, 20, git), (false, Vec::new()));
+            let (yes, programs) = busy_of(&busy, 20, git);
+            assert!(yes);
+            assert_eq!(programs, vec!["bash".to_string(), "vim".to_string()]);
+        } else {
+            // Not Git Bash elsewhere: the plain rule.
+            assert_eq!(busy_of(&idle, 20, git), busy_in(&idle, 20));
+        }
+        // Another shell keeps the plain rule.
+        assert_eq!(busy_of(&idle, 20, "/bin/bash"), busy_in(&idle, 20));
     }
 
     #[test]

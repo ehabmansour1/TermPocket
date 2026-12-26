@@ -778,6 +778,22 @@ pub(crate) fn discard(core: &Arc<Core>, f: &Fetched, target: &Path) {
     let _ = std::fs::remove_dir_all(with_suffix(target, ".tp-files"));
 }
 
+/// Whether installing `f` as `target` would find the conversation changed on both computers
+/// (rule d): the rule read under the gate, with nothing moved (a dry run before a take).
+pub(crate) fn diverged(core: &Arc<Core>, f: &Fetched, target: &Path) -> Result<bool, SvcError> {
+    let cl = claude_of(core);
+    let _gate = gate_now(&cl);
+    let sid = sid_for(&cl, f, target)?;
+    let mark = {
+        let mut st = lock(&cl.st);
+        load(core, &mut st);
+        let rec = st.file.convs.get(&sid);
+        rec.and_then(|r| r.uploaded.clone())
+    };
+    let rule = rule_for(target, &f.tmp, mark.as_ref()).map_err(io_err("read", target))?;
+    Ok(matches!(rule, Rule::Diverged))
+}
+
 /// Installs `f` as `target` (`E_TX_BUSY`, `E_TX_DIVERGED {saved}`).
 pub(crate) fn install(core: &Arc<Core>, f: &Fetched, target: &Path) -> Result<Installed, SvcError> {
     let cl = claude_of(core);
@@ -1177,6 +1193,9 @@ struct Ctx<'a> {
 fn run_pass(cx: &Ctx, look: Look) -> Result<(), SvcError> {
     cx.sent.set(0);
     let mut tracks = take_tracks(cx, look);
+    // The later uploads (tails, live:false, closed) before the first uploads, each group newest
+    // first: a large first upload does not hold back the other conversations.
+    tracks.sort_by_key(|t| t.first);
     let mut result = Ok(());
     for t in &mut tracks {
         if syncpace::cancelled() {
@@ -1396,6 +1415,14 @@ fn sync_one(cx: &Ctx, t: &mut Track, look: Look) -> Result<(), SvcError> {
         went_elsewhere(cx, t, look);
         return Ok(());
     }
+    if look.flush.is_some() && t.first {
+        // A flush has no time for a first upload: the lease only (live, closed), and the upload
+        // goes on after (the snapshot size stays).
+        return match lease_plan(cx, t, base.as_ref(), look)? {
+            Some(plan) => write(cx, t, ver, plan, look),
+            None => Ok(()),
+        };
+    }
     if ver == 0 && !may_create(cx, look)? {
         problem(cx, "many", "claude", TOO_MANY, look.ms);
         t.retry = Some(look.now + RETRY);
@@ -1602,15 +1629,16 @@ fn plan_put(
 }
 
 /// Over a budget, with growth that does not fit: the ref as it is with the lease now (live,
-/// closed, the beat), so a quit, a shutdown or a hand-over still says so; the growth waits (the
-/// snapshot size stays).
+/// closed, the beat), so a quit or a shutdown still says so; the growth waits (the snapshot size
+/// stays). Not for a hand-over: `live:false` on a transcript without its last lines would hand
+/// over a stale copy (the holder keeps it instead).
 fn lease_plan(
     cx: &Ctx,
     t: &Track,
     base: Option<&Body>,
     look: Look,
 ) -> Result<Option<Plan>, SvcError> {
-    let Some(b) = base else {
+    let Some(b) = base.filter(|_| look.flush != Some("give")) else {
         return Ok(None);
     };
     let live = live_of(t, look.flush);
@@ -1865,9 +1893,13 @@ fn missing_of(vault: &dyn Vault, needs: Vec<Need>) -> Result<Vec<Need>, SvcError
 fn send(cx: &Ctx, t: &mut Track, path: &Path, plan: &Plan, look: Look) -> Result<bool, SvcError> {
     let class = class_of(t, look);
     let cap = look.flush.map_or(SEND_MAX, |_| u64::MAX);
+    // First uploads (Bulk) share SEND_MAX per pass; a later upload has SEND_MAX of its own.
+    let bulk = class == Class::Bulk;
+    let mut own = 0u64;
     let dir = session_dir(path, &t.sid);
     for need in &plan.missing {
-        if cx.sent.get() >= cap || syncpace::cancelled() {
+        let used = if bulk { cx.sent.get() } else { own };
+        if used >= cap || syncpace::cancelled() {
             return Ok(false);
         }
         let source = match &need.file {
@@ -1882,7 +1914,8 @@ fn send(cx: &Ctx, t: &mut Track, path: &Path, plan: &Plan, look: Look) -> Result
         }
         let sealed = cx.vault.seal_obj(&need.o, &raw)?;
         match syncpace::with_class(class, || cx.vault.put_obj(&need.id, &sealed)) {
-            Ok(()) => cx.sent.set(cx.sent.get().saturating_add(need.len)),
+            Ok(()) if bulk => cx.sent.set(cx.sent.get().saturating_add(need.len)),
+            Ok(()) => own = own.saturating_add(need.len),
             // Preempted while it waited for the speed limit: the rest goes at the next look.
             Err(_) if syncpace::cancelled() => return Ok(false),
             Err(e) => return Err(e),
@@ -2551,9 +2584,16 @@ fn answer_in(cx: &Ctx, sid: &str, give: bool, look: Look) -> Result<(), SvcError
     let Some((ver, mut req)) = read_request(cx.vault, &tag, sid)? else {
         return Err(SvcError::new("E_NOREF", NO_REQUEST));
     };
-    if give {
-        give_up(cx, sid, look)?;
-    }
+    // Over the budget the last lines could not go up: the conversation stays here (keep).
+    let give = if give {
+        match give_up(cx, sid, look) {
+            Ok(()) => true,
+            Err(e) if e.code == "E_BUDGET" => false,
+            Err(e) => return Err(e),
+        }
+    } else {
+        false
+    };
     let word = if give { "give" } else { "keep" };
     req.answer = Some(word.to_string());
     req.answered_at = Some(look.ms);
@@ -2571,15 +2611,27 @@ fn give_up(cx: &Ctx, sid: &str, look: Look) -> Result<(), SvcError> {
     let Some(mut t) = track else {
         return Ok(());
     };
+    let was = t.running;
     t.running = false;
     let last = Look {
         flush: Some("give"),
         ..look
     };
     let result = sync_one(cx, &mut t, last);
+    // The last lines did not go up (over the budget): it is not handed over.
+    let short = !t.elsewhere && t.path.is_some() && t.snap_size.is_none_or(|s| s < t.size);
+    let kept = result.is_ok() && short;
     let mut st = lock(&cx.cl.st);
-    st.hold.insert(sid.to_string(), look.now + GIVE_HOLD);
+    if kept {
+        t.running = was;
+    } else {
+        st.hold.insert(sid.to_string(), look.now + GIVE_HOLD);
+    }
     st.tracks.insert(sid.to_string(), t);
+    drop(st);
+    if kept {
+        return Err(SvcError::new("E_BUDGET", BUDGET));
+    }
     result
 }
 
@@ -4808,6 +4860,50 @@ mod tests {
         // the budget allows it again: the growth goes
         me.env.budget.set(true);
         run_pass(&cx, flushed(base, 50, "quit")).unwrap();
+        assert_eq!(vault.body(SID).tx.size, len_of(&path));
+    }
+
+    /// R2C4: over the budget, a hand-over whose last lines cannot go up writes no live:false and
+    /// is not handed over (its answer is keep).
+    #[test]
+    fn over_the_budget_a_hand_over_keeps_the_conversation() {
+        let me = Side::new("claude-budget-give", TEST_MACHINE, "PC-1", DEV_ME);
+        let vault = Fake::new();
+        let cx = me.cx(&vault);
+        let path = tx_path(&me.cfg(), SID);
+        append(&path, &lines(0, 300, 1000));
+        me.set_terms(vec![me.runs("t1", SID, true)]);
+        let base = Instant::now();
+        run_pass(&cx, at(base, 0)).unwrap();
+        me.env.budget.set(false);
+        append(&path, &lines(300, 600, 1000));
+        let err = give_up(&cx, SID, at(base, 40)).unwrap_err();
+        assert_eq!(err.code, "E_BUDGET");
+        assert!(vault.body(SID).live, "no live:false for a stale copy");
+        assert!(!held(&cx, SID, at(base, 41).now));
+        // the budget allows it again: handed over with its last lines
+        me.env.budget.set(true);
+        give_up(&cx, SID, at(base, 50)).unwrap();
+        let body = vault.body(SID);
+        assert!(!body.live);
+        assert_eq!(body.tx.size, len_of(&path));
+    }
+
+    /// R2C2: a flush sends no first upload (there is no time for it): it waits for the next pass.
+    #[test]
+    fn a_flush_sends_no_first_upload() {
+        let me = Side::new("claude-flush-first", TEST_MACHINE, "PC-1", DEV_ME);
+        let vault = Fake::new();
+        let cx = me.cx(&vault);
+        let path = tx_path(&me.cfg(), SID);
+        append(&path, &lines(0, 300, 1000));
+        me.set_terms(vec![me.runs("t1", SID, true)]);
+        let base = Instant::now();
+        run_pass(&cx, flushed(base, 0, "quit")).unwrap();
+        assert!(vault.objs.borrow().is_empty());
+        let tag = vault.tag(&conv_label(SID));
+        assert!(!vault.refs.borrow().contains_key(&tag));
+        run_pass(&cx, at(base, 10)).unwrap();
         assert_eq!(vault.body(SID).tx.size, len_of(&path));
     }
 

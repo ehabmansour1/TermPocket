@@ -1102,47 +1102,53 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     progressTid = t.tid;
     const v = views.get(t.tid);
     if (v) setShelfBanner(t, { ...shelfBannerOf(t, { ...v, banner: null }), actions: [] });
-    const before = knownPtyIds();
     let ans;
     try {
       ans = await app.thisComputer.call('sync.handoff.continue', p, { timeout: CONTINUE_TIMEOUT_MS });
     } catch (err) {
-      if (progressTid === t.tid) progressTid = null;
-      if (disposed) return { err };
-      // Out of time: the services go on, so the terminal may be here already (then no retry, no second one).
-      const late = timedOut(err) ? await continuedAnyway(t, before) : null;
-      if (disposed) return { err };
-      if (!late) return { err, banner: continueFailed(t, err) };
-      ans = late;
+      let e = err;
+      // Out of time: the services go on. The same call again waits for the first one and gets its
+      // answer or its error (retry), so no second terminal is started.
+      if (!disposed && timedOut(e)) {
+        try {
+          ans = await app.thisComputer.call('sync.handoff.continue', { ...p, retry: true }, { timeout: CONTINUE_TIMEOUT_MS });
+          e = null;
+        } catch (err2) { e = err2; }
+      }
+      if (e) {
+        if (progressTid === t.tid) progressTid = null;
+        if (disposed) return { err: e };
+        // Out of time again: the terminal may be here already.
+        const late = timedOut(e) ? await continuedAnyway(t) : null;
+        if (disposed) return { err: e };
+        if (!late) return { err: e, banner: continueFailed(t, e) };
+        ans = late;
+      }
     }
     if (progressTid === t.tid) progressTid = null;
     if (disposed) return { ans };
     const done = await afterContinue(t, ans, { all });
     return { ans, done };
   }
-  /** The terminal ids this panel knows now (this window's, the others, pty.list). */
-  function knownPtyIds() {
-    const ids = [...terms, ...others].map((x) => x && (x.ptyId || x.tid)).concat(sessions.map((s) => s && s.id));
-    return new Set(ids.filter((id) => typeof id === 'string' && id));
-  }
   /**
-   * A Continue that ran out of time may have started its terminal all the same (the services go on;
-   * a retry waits for them): this computer's running terminal that holds the conversation, or (a new
-   * one since `before`) has the row's title → an answer as the services give it, or null.
+   * A Continue whose retry ran out of time too may have started its terminal all the same: this
+   * computer's running terminal that holds the conversation → an answer as the services give it, or
+   * null. A title is no proof (a new terminal with the same name may be another one): a shell is not
+   * looked for.
    */
-  async function continuedAnyway(t, before) {
+  async function continuedAnyway(t) {
+    const sid = claudeSid(t);
+    if (!sid) return null;
     let list = null;
     try { list = await app.thisComputer.call('pty.list', {}, { timeout: CALL_TIMEOUT_MS }); } catch { return null; }
     loadLeasesSoon();
-    const sid = claudeSid(t);
     const live = (Array.isArray(list) ? list : []).filter((s) => s && typeof s.id === 'string' && s.id
       && s.exited !== true && !(s.dormant && typeof s.dormant === 'object'));
     const sidOfS = (s) => (s.claude && typeof s.claude.sessionId === 'string' ? s.claude.sessionId.toLowerCase() : '');
-    const title = (s) => (typeof s.title === 'string' ? s.title.trim() : '');
-    const hit = (sid && live.find((s) => sidOfS(s) === sid)) || live.find((s) => !before.has(s.id) && title(s) === t.name);
+    const hit = live.find((s) => sidOfS(s) === sid);
     if (!hit) return null;
     const ws = typeof hit.ws === 'string' && WS_ID_RE.test(hit.ws) ? hit.ws : null;
-    return { id: hit.id, ws, claude: sid ? 'resumed' : 'shell', notes: [] };
+    return { id: hit.id, ws, claude: 'resumed', notes: [] };
   }
   /** The banner of a Continue that failed (spec C14), shown on its tab. */
   function continueFailed(t, err) {
@@ -1425,13 +1431,21 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     setLeaseUi(id, { note: takeBackText('getting', { name: who }), tone: 'info', actions: [] });
     progressTerm = id;
     try {
-      const r = await app.thisComputer.call('sync.handoff.takeBack', { id, ...opts }, { timeout: CONTINUE_TIMEOUT_MS });
+      let r;
+      try {
+        r = await app.thisComputer.call('sync.handoff.takeBack', { id, ...opts }, { timeout: CONTINUE_TIMEOUT_MS });
+      } catch (err) {
+        // Out of time: the services go on. The same call again waits for the first one and gets its
+        // answer or its error (retry), so nothing is downloaded twice.
+        if (disposed || !timedOut(err)) throw err;
+        r = await app.thisComputer.call('sync.handoff.takeBack', { id, ...opts, retry: true }, { timeout: CONTINUE_TIMEOUT_MS });
+      }
       waitingBack.delete(id);
       setLeaseUi(id, null);
       for (const n of noteTexts(notesOf(r), { here: pcLabel(), name: who })) notify(n, 'info', { timeout: 20000 });
       loadLeasesSoon();
     } catch (err) {
-      // Out of time: the services go on, so it may be back here already (its lease is this computer's).
+      // Out of time again: it may be back here already (its lease is this computer's).
       if (!disposed && timedOut(err) && await takenBackAnyway(id)) {
         waitingBack.delete(id);
         setLeaseUi(id, null);
@@ -1468,6 +1482,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       case 'E_CLAUDE_RUNNING':
         setLeaseUi(id, { note: takeBackText('exitFirst'), tone: 'warn', actions: [{ label: TAKE_BACK_TEXT, primary: true, run: () => takeBack(id, opts, { name }) }] });
         return;
+      case 'E_SHELL_BUSY': // another program runs in front of the shell: nothing was downloaded
+        setLeaseUi(id, { note: takeBackText('shellBusy'), tone: 'warn', actions: [{ label: TAKE_BACK_TEXT, primary: true, run: () => takeBack(id, opts, { name }) }] });
+        return;
       case 'E_TX_DIVERGED':
         setLeaseUi(id, { note: continueText('diverged'), tone: 'warn', actions: [
           { label: newVersionText(name), primary: true, run: () => takeBack(id, { fromSaved: true }, { name }) },
@@ -1480,6 +1497,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
         waitingBack.delete(id);
         setLeaseUi(id, null);
         reportError(err, `Could not take back ${termTitle(id)}`);
+        // data.notes: what the install did before the resume failed (a copy that was saved).
+        for (const n of noteTexts(notesOf(d), { here: pcLabel(), name })) notify(n, 'info', { timeout: 20000 });
     }
   }
   const termTitle = (id) => { const t = findTerm(id); return t ? labelOf(t) : 'the terminal'; };

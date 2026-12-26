@@ -730,7 +730,8 @@ fn internal(e: impl std::fmt::Display) -> SvcError {
 
 // ---- commits (M4 §5.7) -----------------------------------------------------------------------
 
-/// The base of "Upload with commits": the upstream, else `merge-base HEAD origin/HEAD`.
+/// The base of "Upload with commits": the upstream, else as the mirror's worktree catalogue
+/// has it ([`syncgit::commits_base`]: a new branch without an upstream has one too).
 fn commits_base(repo: &RepoRef) -> Result<Option<String>, SvcError> {
     if let Some(up) = &repo.upstream_oid {
         return Ok(Some(up.clone()));
@@ -738,7 +739,7 @@ fn commits_base(repo: &RepoRef) -> Result<Option<String>, SvcError> {
     if repo.head.is_none() {
         return Ok(None);
     }
-    syncgit::merge_base(&repo.top, "HEAD", "refs/remotes/origin/HEAD")
+    syncgit::commits_base(&repo.top)
 }
 
 /// `SyncRepo.commits`: whether "Upload with commits" is possible, and how many commits.
@@ -2133,6 +2134,28 @@ mod tests {
         assert!(e.message.contains("upstream"), "{}", e.message);
         assert_eq!(commits_info(&test_ref(&lone))["ok"], false);
         for d in [&dir, &bare, &other, &lone] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// R2B1: a new branch without an upstream in a repository that was not cloned (no
+    /// `origin/HEAD`): its commits go, based on the last commit that is on a remote.
+    #[test]
+    fn bundles_of_a_new_branch_without_an_upstream() {
+        let Some((bare, dir)) = syncgit::test_pushed("up-bundle-new") else {
+            return;
+        };
+        let pushed = tgit(&dir, &["rev-parse", "HEAD"]);
+        tgit(&dir, &["checkout", "-q", "-b", "feat"]);
+        for n in 1..=2 {
+            twrite(&dir, "a.txt", format!("feat {n}\n").as_bytes());
+            tgit(&dir, &["commit", "-q", "-am", &format!("Feat {n}")]);
+        }
+        let repo = test_ref(&dir);
+        assert_eq!(commits_info(&repo), json!({"ok": true, "count": 2}));
+        let b = make_bundle(&repo).unwrap();
+        assert_eq!((b.base.as_str(), b.count), (pushed.as_str(), 2));
+        for d in [&dir, &bare] {
             let _ = std::fs::remove_dir_all(d);
         }
     }

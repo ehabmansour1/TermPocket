@@ -18,8 +18,9 @@ use crate::params::{opt_str, req_str};
 use crate::svccore::{Caller, Core};
 use crate::util::{display, path_starts_with, same_path};
 
-/// A clone may take this long (large repositories over a slow line).
-const CLONE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// A clone may take this long (large repositories over a slow line); so may a background fetch
+/// through the download proxy (C4.1).
+pub(crate) const CLONE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_URL: usize = 2048;
 const MAX_BRANCH: usize = 255;
 const OWN_FOLDERS: &str = "TermPocket's own folders cannot hold repositories";

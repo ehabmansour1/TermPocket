@@ -602,7 +602,7 @@ fn restore_inner(ctx: &Arc<Ctx>, sid: &str, allow: AllowResume) -> Result<proto:
     let ended = local_hhmm(u(&v, "endedAt").unwrap_or(0));
     let rows = u(&v, "rows").unwrap_or(30);
     let mut text = marker(
-        crate::snapshot::reset_preamble(),
+        &crate::seed::restore_reset(),
         reason,
         &ended,
         &local_hhmm(now_ms()),

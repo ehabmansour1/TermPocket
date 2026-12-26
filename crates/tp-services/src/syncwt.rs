@@ -70,6 +70,14 @@ pub(crate) struct CheckoutEntry {
     pub last_seen: u64,
     pub changes: u32,
     pub unpushed: u32,
+    /// When this worktree was made here again with the id of a removed one (its tombstone
+    /// went): a copy of it elsewhere on another branch may be of the removed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remade_at: Option<u64>,
+    /// A copy kept here after the peer removed its worktree (the tombstone's time): never the
+    /// copy of a worktree the peer makes again with that id; it goes with Remove here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_from: Option<u64>,
 }
 
 /// A checkout as `checkouts.json` keeps it: published (the main one, or a linked worktree that
@@ -310,6 +318,14 @@ fn note(core: &Core, mut ck: CheckoutEntry, active: bool, at: u64) {
         let tombstones = s.gone.len();
         s.gone.retain(|g| g.wt != ck.wt);
         let back = s.gone.len() != tombstones;
+        if back {
+            ck.remade_at = Some(now);
+        } else if ck.remade_at.is_none() {
+            ck.remade_at = prev.as_ref().and_then(|p| p.ck.remade_at);
+        }
+        if ck.kept_from.is_none() {
+            ck.kept_from = prev.as_ref().and_then(|p| p.ck.kept_from);
+        }
         let kept = prev.as_ref().filter(|p| p.active == active);
         let same = !back && kept.is_some_and(|p| same_entry(&p.ck, &ck));
         s.cks.insert(ck.wt.clone(), Rec { ck, active, at });
@@ -381,6 +397,18 @@ pub(crate) fn tombstones(core: &Core) -> Vec<Gone> {
     with_store(core, |s, _| s.gone.iter().filter(fresh).cloned().collect())
 }
 
+/// Marks the copy `wt` as kept after the peer removed its worktree (tombstone time `at`).
+pub(crate) fn mark_kept(core: &Core, wt: &str, at: u64) {
+    let Some(rec) = with_store(core, |s, _| s.cks.get(wt).cloned()) else {
+        return;
+    };
+    let mut ck = rec.ck;
+    if ck.kept_from.is_none() {
+        ck.kept_from = Some(at);
+        note(core, ck, rec.active, rec.at);
+    }
+}
+
 /// Forgets checkout `wt` (a copy that was removed here), without a tombstone.
 pub(crate) fn forget(core: &Core, wt: &str) {
     let removed = with_store(core, |s, path| {
@@ -434,6 +462,8 @@ pub(crate) fn note_ref(core: &Core, repo: &RepoRef, ws: &str) {
         last_seen: 0,
         changes,
         unpushed,
+        remade_at: None,
+        kept_from: None,
     };
     note_checkout(core, ck);
 }
@@ -623,6 +653,8 @@ fn look_at(
         last_seen: ctx.now,
         changes: look.changes,
         unpushed: look.unpushed,
+        remade_at: None,
+        kept_from: None,
     };
     if !main {
         ck.tags = Vec::new();
@@ -1312,12 +1344,20 @@ mod tests {
         bury_gone(&core, &linked.repo_key, &[], TEST_MACHINE, now_ms());
         assert_eq!(tombstones(&core).len(), 1);
         assert!(checkout(&core, &linked.wt).is_none());
-        // Made again at the same place, git gives it the same id: it is here, not gone.
+        // Made again at the same place, git gives it the same id: it is here, not gone, and
+        // noted as made again (R2B2), also after a later look.
         note_checkout(&core, linked.clone());
         assert!(tombstones(&core).is_empty());
         reload(&core);
         assert!(tombstones(&core).is_empty(), "saved");
-        assert!(checkout(&core, &linked.wt).is_some());
+        assert!(checkout(&core, &linked.wt).is_some_and(|c| c.remade_at.is_some()));
+        note_checkout(&core, linked.clone());
+        assert!(checkout(&core, &linked.wt).is_some_and(|c| c.remade_at.is_some()));
+        // R2B3: kept after a removal there, also after a later look and a reload.
+        mark_kept(&core, &linked.wt, 7);
+        note_checkout(&core, linked.clone());
+        reload(&core);
+        assert_eq!(checkout(&core, &linked.wt).and_then(|c| c.kept_from), Some(7));
         let _ = std::fs::remove_dir_all(&base);
     }
 

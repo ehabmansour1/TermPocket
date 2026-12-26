@@ -214,8 +214,12 @@ impl<'a> Net<'a> {
         Ok(crate::gitclone::proxy_flag(&url, self.proxy))
     }
 
-    /// The time the next git run may take.
-    fn left(&self, sub: &str) -> Result<Duration, SvcError> {
+    /// The time the next git run may take. A run through the download proxy is a background
+    /// fetch at the proxy's pace: it gets a clone's time, not what is left of the call's.
+    fn left(&self, sub: &str, capped: bool) -> Result<Duration, SvcError> {
+        if capped {
+            return Ok(crate::gitclone::CLONE_TIMEOUT);
+        }
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left < MIN_LEFT {
             let msg = format!("there was no time left for git {sub}: try again");
@@ -243,6 +247,7 @@ impl<'a> Net<'a> {
     /// without it when the sign-in is refused), else as the user's setup has it.
     fn run(&self, remote: &str, sub: &str, args: &[&str]) -> Result<GitOut, SvcError> {
         let flag = self.proxy_flag(remote)?;
+        let capped = flag.is_some();
         let mut all: Vec<&str> = Vec::new();
         if let Some(flag) = flag.as_deref() {
             all.extend(["-c", flag]);
@@ -256,7 +261,7 @@ impl<'a> Net<'a> {
                 .map(|(k, v)| (*k, OsStr::new(v.as_str())))
                 .collect();
             let secrets: Vec<&str> = token.secrets.iter().map(String::as_str).collect();
-            let timeout = self.left(sub)?;
+            let timeout = self.left(sub, capped)?;
             match run_git_env(self.top, args, None, timeout, OnTimeout::Kill, &env) {
                 Ok(mut out) => {
                     out.stderr = redact(&out.stderr, &secrets);
@@ -270,7 +275,7 @@ impl<'a> Net<'a> {
                 }
             }
         }
-        let timeout = self.left(sub)?;
+        let timeout = self.left(sub, capped)?;
         run_git_env(self.top, args, None, timeout, OnTimeout::Kill, &[])
     }
 }
@@ -671,6 +676,10 @@ mod tests {
         git(&a, &["remote", "set-url", "origin", url]);
         let flag = net.proxy_flag("origin").unwrap();
         assert_eq!(flag.as_deref(), Some("http.proxy=http://127.0.0.1:9"));
+        // R2A2: at the proxy's pace a fetch takes longer than a call may.
+        assert!(net.left("fetch", false).unwrap() <= NET_TIMEOUT);
+        let long = net.left("fetch", true).unwrap();
+        assert_eq!(long, crate::gitclone::CLONE_TIMEOUT);
         let port = {
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
             listener.local_addr().unwrap().port()

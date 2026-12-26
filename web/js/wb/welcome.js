@@ -60,6 +60,7 @@ import {
 import {
   createStrip, bannerNode, handoffCard, problemsCard, awayCard, showMacSetup, runPcSetup, handoffAsk,
 } from './handoff-ui.js';
+import { noteTexts, notesOf } from './alwayson.js';
 
 // Shown only when the PC has no file services (the previous TermPocket install serves it, or an
 // older version): folders open through the services (PROTOCOL §10.7).
@@ -587,10 +588,20 @@ export function installWelcome(wb, bridge) {
         const t = want ? terms.find((x) => sidOf(x) === want) : null;
         if (!t) { missing++; continue; }
         try {
-          await hoCall('sync.handoff.takeBack', { id: t.id }, { timeout: 150000 });
+          try {
+            await hoCall('sync.handoff.takeBack', { id: t.id }, { timeout: 150000 });
+          } catch (err) {
+            // Out of time: the services go on. The same call again waits for the first one and gets
+            // its answer or its error (retry), so nothing is downloaded twice.
+            if (!stillWorking(err)) throw err;
+            await hoCall('sync.handoff.takeBack', { id: t.id, retry: true }, { timeout: 150000 });
+          }
         } catch (err) {
-          // Out of time: the services go on, so it may be back here already (its lease is this computer's).
+          // Out of time again: it may be back here already (its lease is this computer's).
           if (!(stillWorking(err) && await leaseMineNow(t.id))) wb.notify(errText(err), { severity: 'warning' });
+          // data.notes: what the install did before the resume failed (a copy that was saved).
+          const d = err && err.data && typeof err.data === 'object' ? err.data : {};
+          for (const n of noteTexts(notesOf(d))) wb.notify(n, { severity: 'info' });
         }
       }
       if (missing) wb.notify(HANDOFF_TEXTS.noTerminalHere, { severity: 'info' });

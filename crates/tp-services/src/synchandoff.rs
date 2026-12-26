@@ -47,8 +47,8 @@ const CATCHUP_MS: u64 = 120_000;
 const CALL_MS: u64 = 140_000;
 const CLAUDE_MS: u64 = 50_000;
 const START_MS: u64 = 15_000;
-/// A Continue's answer is given again, while its terminal runs, for this long (a retry after the
-/// client gave up gets the terminal the first one started); at most this many are kept.
+/// A Continue's or Take back's answer is given again for this long (a retry after the client
+/// gave up gets the terminal the first one started, or its error); at most this many are kept.
 const AGAIN_MS: u64 = 10 * 60 * 1000;
 const AGAIN_MAX: usize = 64;
 const POLL: Duration = Duration::from_secs(1);
@@ -110,6 +110,9 @@ const MISSING: &str = "Its last messages may be missing.";
 const DIVERGED: &str = "This conversation changed on both computers.";
 const BUSY_TEXT: &str = "Claude already runs this conversation in another terminal here.";
 const EXIT_FIRST: &str = "Exit Claude here first (type /exit), then press Take back.";
+const SHELL_BUSY: &str = "Close the program in this terminal first, then Take back.";
+/// ptyd's `resume` refusal while Claude runs in the terminal (or was typed a moment ago).
+const PTY_RUNNING: &str = "claude is running";
 const UNTRUSTED: &str = "this copy was not written by that computer's TermPocket";
 const LOCAL_ONLY: &str = "only this computer's own windows can do this";
 const STILL_RUNNING: &str = "this terminal is still being continued here: try again in a moment";
@@ -138,10 +141,7 @@ pub(crate) fn take_back(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResu
     local_only(caller)?;
     let st = state_of(core);
     let env = Live::new(core, Some(caller));
-    let start = env.now();
-    let key = format!("term:{}", req_str(p, "id")?);
-    let run = || take_back_by(&env, &st, p, start);
-    syncpace::with_user(|| one_at_a_time(&env, &st, &key, run))
+    syncpace::with_user(|| take_back_once(&env, &st, p))
 }
 
 /// `sync.handoff.leases {keepBoth?}` → `{terms:[{id, sid, state:"mine"|"elsewhere"|"unknown"|
@@ -305,12 +305,16 @@ trait Env {
     fn spawn(&self, params: Map<String, Value>) -> SvcResult;
     fn resume(&self, id: &str, fork: bool, from: Option<&Path>) -> SvcResult;
     fn input(&self, id: &str, d: &str) -> Result<(), SvcError>;
+    /// `pty.procs {id}`: a program runs in front of terminal `id`'s shell.
+    fn shell_busy(&self, id: &str) -> bool;
     /// The conversation refs (C9, C10).
     fn conv(&self, sid: &str, fresh: bool) -> Result<Option<Conv>, SvcError>;
     fn fetch(&self, sid: &str, target: &Path) -> Result<Fetched, SvcError>;
     fn take(&self, sid: &str, from: &Conv, term: &str) -> Result<Conv, SvcError>;
     fn release(&self, sid: &str, back_to: &Conv) -> Result<(), SvcError>;
     fn install(&self, f: &Fetched, target: &Path) -> Result<Installed, SvcError>;
+    /// The install's rule, read without moving anything: changed on both computers (rule d).
+    fn diverged(&self, f: &Fetched, target: &Path) -> bool;
     /// A take that keeps this computer's transcript (no install): its uploads go on now.
     fn unhold(&self, sid: &str);
     /// A fetch that is not installed: its download goes.
@@ -432,6 +436,11 @@ impl Env for Live<'_> {
         ptysess::input(self.core, &json!({"id": id, "d": d})).map(|_| ())
     }
 
+    fn shell_busy(&self, id: &str) -> bool {
+        let r = crate::ptyrpc::procs(self.core, &json!({"id": id}));
+        r.is_ok_and(|v| v.get("busy") == Some(&Value::Bool(true)))
+    }
+
     fn conv(&self, sid: &str, fresh: bool) -> Result<Option<Conv>, SvcError> {
         syncclaude::conv_of(self.core, sid, fresh)
     }
@@ -450,6 +459,10 @@ impl Env for Live<'_> {
 
     fn install(&self, f: &Fetched, target: &Path) -> Result<Installed, SvcError> {
         syncclaude::install(self.core, f, target)
+    }
+
+    fn diverged(&self, f: &Fetched, target: &Path) -> bool {
+        syncclaude::diverged(self.core, f, target).unwrap_or(false)
     }
 
     fn unhold(&self, sid: &str) {
@@ -768,25 +781,47 @@ fn continue_once(env: &dyn Env, st: &Mutex<St>, p: &Value) -> SvcResult {
     let start = env.now();
     let key = format!("{}/{}", req_str(p, "machineId")?, req_str(p, "id")?);
     let how = [flag(p, "anyway"), flag(p, "fork"), flag(p, "keepLocal")];
+    let retry = flag(p, "retry");
     one_at_a_time(env, st, &key, || {
-        if let Some(out) = again(env, st, &key, how) {
-            return Ok(out);
+        if let Some(out) = again(env, st, &key, how, true, retry) {
+            return out;
         }
-        let out = continue_by(env, p, start)?;
-        let now = env.now();
-        let mut s = lock(st);
-        s.again.retain(|_, a| now.saturating_sub(a.at) < AGAIN_MS);
-        let room = s.again.len() < AGAIN_MAX || s.again.contains_key(&key);
-        if room {
-            let entry = Again {
-                at: now,
-                how,
-                out: out.clone(),
-            };
-            s.again.insert(key.clone(), entry);
-        }
-        Ok(out)
+        let out = continue_by(env, p, start);
+        keep(env, st, &key, how, &out);
+        out
     })
+}
+
+/// `sync.handoff.takeBack` over `env`, one at a time per terminal: a retry (`retry`: the client
+/// gave up on the first call) waits for the first, then gets its answer or its error.
+fn take_back_once(env: &dyn Env, st: &Mutex<St>, p: &Value) -> SvcResult {
+    let start = env.now();
+    let key = format!("term:{}", req_str(p, "id")?);
+    let how = [flag(p, "fork"), flag(p, "keepLocal"), flag(p, "fromSaved")];
+    let retry = flag(p, "retry");
+    one_at_a_time(env, st, &key, || {
+        if let Some(out) = again(env, st, &key, how, false, retry) {
+            return out;
+        }
+        let out = take_back_by(env, st, p, start);
+        keep(env, st, &key, how, &out);
+        out
+    })
+}
+
+/// Keeps the answer or the error of a Continue or Take back (`how`) for a retry.
+fn keep(env: &dyn Env, st: &Mutex<St>, key: &str, how: [bool; 3], out: &SvcResult) {
+    let now = env.now();
+    let mut s = lock(st);
+    s.again.retain(|_, a| now.saturating_sub(a.at) < AGAIN_MS);
+    if s.again.len() < AGAIN_MAX || s.again.contains_key(key) {
+        let entry = Again {
+            at: now,
+            how,
+            out: out.clone(),
+        };
+        s.again.insert(key.to_string(), entry);
+    }
 }
 
 /// One Continue or Take back of the same terminal at a time (two would download next to each
@@ -821,20 +856,40 @@ impl Drop for Running<'_> {
     }
 }
 
-/// The answer of the same Continue (`how`: anyway, fork, keepLocal) a moment ago, while the
-/// terminal it started runs.
-fn again(env: &dyn Env, st: &Mutex<St>, key: &str, how: [bool; 3]) -> Option<Value> {
-    let a = lock(st).again.get(key).cloned()?;
+/// The answer of the same Continue or Take back (`how`) a moment ago: to a retry (`retry`) its
+/// answer, or its error (given once); a Continue's answer (`answers`) also to a new call. An
+/// answer only while the terminal it started runs.
+fn again(
+    env: &dyn Env,
+    st: &Mutex<St>,
+    key: &str,
+    how: [bool; 3],
+    answers: bool,
+    retry: bool,
+) -> Option<SvcResult> {
+    let mut s = lock(st);
+    let a = s.again.get(key).cloned()?;
     if a.how != how || env.now().saturating_sub(a.at) >= AGAIN_MS {
         return None;
     }
-    let id = str_of(&a.out, "id").to_string();
-    let runs = |s: &Value| {
-        let exited = s.get("exited") == Some(&Value::Bool(true));
-        let dormant = s.get("dormant").is_some_and(Value::is_object);
-        str_of(s, "id") == id && !exited && !dormant
+    let out = match a.out {
+        Err(e) => {
+            if retry {
+                s.again.remove(key);
+            }
+            return retry.then_some(Err(e));
+        }
+        Ok(out) if answers || retry => out,
+        Ok(_) => return None,
     };
-    env.terms().iter().any(runs).then_some(a.out)
+    drop(s);
+    let id = str_of(&out, "id").to_string();
+    let runs = |x: &Value| {
+        let exited = x.get("exited") == Some(&Value::Bool(true));
+        let dormant = x.get("dormant").is_some_and(Value::is_object);
+        str_of(x, "id") == id && !exited && !dormant
+    };
+    env.terms().iter().any(runs).then_some(Ok(out))
 }
 
 /// `sync.handoff.continue` over `env` (C11.2).
@@ -1067,11 +1122,16 @@ fn carry_claude(env: &dyn Env, cx: &ClaudeCx, notes: &mut Vec<Note>) -> Result<C
             back_to: None,
         });
     }
+    let before = match before_take(env, &fetched, &target, cx.keep_local) {
+        Ok(before) => before,
+        Err(e) if e.code == DIVERGED_CODE => return Err(diverged_for(&e, &conv, cx.machine)),
+        Err(e) => return Err(e),
+    };
     if let Err(e) = env.take(sid, &conv, "") {
         env.discard(&fetched, &target);
         return Err(e);
     }
-    match env.install(&fetched, &target) {
+    match installed_after(env, before, &fetched, &target) {
         Ok(done) => note_tail(env, &done, notes),
         // Changed on both computers, and the user keeps this computer's version: nothing is
         // installed, so its uploads go on now.
@@ -1080,12 +1140,11 @@ fn carry_claude(env: &dyn Env, cx: &ClaudeCx, notes: &mut Vec<Note>) -> Result<C
             env.discard(&fetched, &target);
         }
         Err(e) if e.code == DIVERGED_CODE => {
-            // Changed on both computers: the lease goes back and the user chooses a version.
+            // Changed on both computers since the dry run: the lease goes back and the user
+            // chooses a version.
             give_back(env, sid, &conv);
             env.discard(&fetched, &target);
-            let saved = saved_of(&e).map(|s| display(&s));
-            let data = json!({"saved": saved, "name": conv.holder.1, "machineId": cx.machine});
-            return Err(SvcError::new(DIVERGED_CODE, DIVERGED).with_data(data));
+            return Err(diverged_for(&e, &conv, cx.machine));
         }
         Err(e) => {
             give_back(env, sid, &conv);
@@ -1126,6 +1185,62 @@ fn note_tail(env: &dyn Env, done: &Installed, notes: &mut Vec<Note>) {
             display(saved)
         ));
         notes.push(tail_saved(*lines));
+    }
+}
+
+/// `E_TX_DIVERGED {saved, name, machineId}` of a Continue from `machine`.
+fn diverged_for(e: &SvcError, conv: &Conv, machine: &str) -> SvcError {
+    let saved = saved_of(e).map(|s| display(&s));
+    let data = json!({"saved": saved, "name": conv.holder.1, "machineId": machine});
+    SvcError::new(DIVERGED_CODE, DIVERGED).with_data(data)
+}
+
+/// What the dry run before a take found (rule d, C11.3).
+enum Before {
+    /// Not changed on both computers: taken, then installed.
+    Take,
+    /// Changed on both, and the user keeps this computer's version: taken, nothing installed.
+    KeepLocal,
+    /// It changed meanwhile: already installed.
+    Installed(Installed),
+}
+
+/// The dry run before a take: a conversation that changed on both computers is not taken (the
+/// other computer's lease and beat stay as they are) unless the user keeps this computer's
+/// version; the other computer's version is saved as a copy (`install`), and its
+/// `E_TX_DIVERGED {saved}` comes back.
+fn before_take(
+    env: &dyn Env,
+    f: &Fetched,
+    target: &Path,
+    keep_local: bool,
+) -> Result<Before, SvcError> {
+    if !env.diverged(f, target) {
+        return Ok(Before::Take);
+    }
+    if keep_local {
+        return Ok(Before::KeepLocal);
+    }
+    match env.install(f, target) {
+        Ok(done) => Ok(Before::Installed(done)),
+        Err(e) => {
+            env.discard(f, target);
+            Err(e)
+        }
+    }
+}
+
+/// The install after the take, as the dry run decided (KeepLocal: rule d, nothing installed).
+fn installed_after(
+    env: &dyn Env,
+    before: Before,
+    f: &Fetched,
+    target: &Path,
+) -> Result<Installed, SvcError> {
+    match before {
+        Before::Take => env.install(f, target),
+        Before::KeepLocal => Err(SvcError::new(DIVERGED_CODE, DIVERGED)),
+        Before::Installed(done) => Ok(done),
     }
 }
 
@@ -1255,6 +1370,11 @@ fn take_back_by(env: &dyn Env, st: &Mutex<St>, p: &Value, start: u64) -> SvcResu
     if t.running {
         return Err(SvcError::new("E_CLAUDE_RUNNING", EXIT_FIRST));
     }
+    // Another program in front of the shell would get the resume line: nothing is downloaded or
+    // taken until it is closed.
+    if env.shell_busy(id) {
+        return Err(shell_busy());
+    }
     let mut notes = Vec::new();
     let until = catch_up_until(start, CLAUDE_MS);
     if t.ws
@@ -1292,14 +1412,16 @@ fn take_back_by(env: &dyn Env, st: &Mutex<St>, p: &Value, start: u64) -> SvcResu
                 return Err(e);
             }
         };
-        env.resume(id, true, from.as_deref())?;
+        let r = env.resume(id, true, from.as_deref());
+        r.map_err(|e| with_notes(e, &notes))?;
         return Ok(taken_back(env, &t, "fork", &notes));
     }
+    let before = before_take(env, &fetched, &target, keep_local)?;
     if let Err(e) = env.take(&t.sid, &conv, id) {
         env.discard(&fetched, &target);
         return Err(e);
     }
-    match env.install(&fetched, &target) {
+    match installed_after(env, before, &fetched, &target) {
         Ok(done) => note_tail(env, &done, &mut notes),
         Err(e) if e.code == DIVERGED_CODE && keep_local => {
             // This computer's version: taken and resumed; the saved copy stays, and nothing is
@@ -1320,15 +1442,47 @@ fn take_back_by(env: &dyn Env, st: &Mutex<St>, p: &Value, start: u64) -> SvcResu
     }
     if let Err(e) = env.resume(id, false, from_path.as_deref()) {
         give_back(env, &t.sid, &conv);
-        return Err(e);
+        return Err(with_notes(e, &notes));
     }
     mine(st, &t, false);
     Ok(taken_back(env, &t, "resumed", &notes))
 }
 
-/// Nobody else holds it (or "Continue here" while unknown): resumed now.
+fn shell_busy() -> SvcError {
+    SvcError::new("E_SHELL_BUSY", SHELL_BUSY)
+}
+
+/// An error after the install, with the notes of that install in its data (`notes`, next to its
+/// own fields): a copy that was saved is told about even when the resume fails.
+fn with_notes(mut e: SvcError, notes: &[Note]) -> SvcError {
+    if notes.is_empty() {
+        return e;
+    }
+    let mut data = match e.data.take() {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    let shown: Vec<Value> = notes.iter().map(Note::json).collect();
+    data.insert("notes".to_string(), Value::from(shown));
+    e.data = Some(Value::Object(data));
+    e
+}
+
+/// Nobody else holds it (or "Continue here" while unknown): resumed now. A Take back retried
+/// after it resumed Claude here (the client gave up waiting) has the same answer.
 fn resumed(env: &dyn Env, st: &Mutex<St>, t: &Local, take_later: bool) -> SvcResult {
-    env.resume(&t.id, false, None)?;
+    let again = !take_later && lease_state(st, &t.id) == "mine";
+    if again && t.running {
+        return Ok(taken_back(env, t, "resumed", &[]));
+    }
+    if !again && !t.running && env.shell_busy(&t.id) {
+        return Err(shell_busy());
+    }
+    match env.resume(&t.id, false, None) {
+        Err(e) if again && e.message.contains(PTY_RUNNING) => {}
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
     mine(st, t, take_later);
     Ok(taken_back(env, t, "resumed", &[]))
 }
@@ -1548,9 +1702,9 @@ struct St {
 struct Again {
     /// When it was given (ms).
     at: u64,
-    /// Its anyway, fork and keepLocal.
+    /// Its anyway, fork and keepLocal (Take back: fork, keepLocal and fromSaved).
     how: [bool; 3],
-    out: Value,
+    out: SvcResult,
 }
 
 /// What a look starts from.
@@ -1867,7 +2021,7 @@ fn gate(env: &dyn Env, t: &Local, l: &mut Lease, cx: &LookCx) {
         let read = env.conv(&t.sid, true);
         let c = match (gate_step(&read, &cx.me, waited), read) {
             (Gate::Resume, _) => {
-                resume_gated(env, t, l);
+                resume_gated(env, t, l, waited);
                 return;
             }
             (Gate::Elsewhere, Ok(Some(c))) => {
@@ -1885,7 +2039,7 @@ fn gate(env: &dyn Env, t: &Local, l: &mut Lease, cx: &LookCx) {
             Ok(_) => {
                 // Its own transcript goes on (nothing to install): it uploads at once.
                 env.unhold(&t.sid);
-                resume_gated(env, t, l);
+                resume_gated(env, t, l, waited);
                 return;
             }
             Err(e) if e.code == "E_STALE" || e.code == "E_LEASE" => {}
@@ -1897,13 +2051,20 @@ fn gate(env: &dyn Env, t: &Local, l: &mut Lease, cx: &LookCx) {
     }
 }
 
-fn resume_gated(env: &dyn Env, t: &Local, l: &mut Lease) {
+/// The resume of a waiting terminal (`waited` ms so far). A program in front of the shell (a
+/// helper that runs at start) is waited for: the next look tries again, for 20 s in all.
+fn resume_gated(env: &dyn Env, t: &Local, l: &mut Lease, waited: u64) {
     match env.resume(&t.id, false, None) {
         Ok(_) => l.state = "mine",
         Err(e) => {
             let line = format!("handoff: a waiting terminal did not resume: {}", e.message);
             env.log(&line);
-            l.state = "unknown";
+            let busy = e.message.contains("shell is busy");
+            l.state = if busy && waited < GATE_WAIT_MS {
+                "waiting"
+            } else {
+                "unknown"
+            };
         }
     }
 }
@@ -2090,6 +2251,8 @@ mod tests {
         spawned: RefCell<Option<Map<String, Value>>>,
         spawn_err: Option<SvcError>,
         resume_err: Option<SvcError>,
+        /// A program runs in front of the shell (`pty.procs` busy).
+        shell_busy: Cell<bool>,
         policy: RefCell<Map<String, Value>>,
     }
 
@@ -2226,6 +2389,10 @@ mod tests {
             }
         }
 
+        fn shell_busy(&self, _id: &str) -> bool {
+            self.shell_busy.get()
+        }
+
         fn input(&self, id: &str, d: &str) -> Result<(), SvcError> {
             self.note(format!("input {id} {}", d.escape_debug()));
             self.typed_at.set(self.clock.get());
@@ -2260,6 +2427,10 @@ mod tests {
         fn install(&self, _f: &Fetched, _target: &Path) -> Result<Installed, SvcError> {
             self.note("install".to_string());
             self.installed.clone()
+        }
+
+        fn diverged(&self, _f: &Fetched, _target: &Path) -> bool {
+            matches!(&self.installed, Err(e) if e.code == DIVERGED_CODE)
         }
 
         fn unhold(&self, _sid: &str) {
@@ -2350,6 +2521,7 @@ mod tests {
             takes: RefCell::default(),
             installed: Ok(Installed::Written),
             busy: false,
+            shell_busy: Cell::new(false),
             pdn: Some("C--work-app".to_string()),
             spawned: RefCell::default(),
             spawn_err: None,
@@ -2914,16 +3086,17 @@ mod tests {
         assert_eq!(err.message, DIVERGED_TEXT);
         let data = json!({"saved": saved, "name": "MACBOOK", "machineId": PEER});
         assert_eq!(err.data, Some(data));
-        assert_eq!(f.count("take"), 1);
-        assert_eq!(f.count("release"), 1);
+        // Not taken (R2C1: the other computer's lease and beat stay as they are).
+        assert_eq!(f.count("take"), 0);
+        assert_eq!(f.count("release"), 0);
         assert_eq!(f.count("spawn"), 0);
         assert_eq!(f.count("discard"), 1);
         // [Keep this computer's version]: its own transcript goes on, and uploads at once.
         let keep = json!({"machineId": PEER, "id": "s1", "keepLocal": true});
         let out = continue_with(&f, &keep).unwrap();
         assert_eq!(out["claude"], json!("resumed"));
-        assert_eq!(f.count("take"), 2);
-        assert_eq!(f.count("release"), 1, "the take is kept");
+        assert_eq!(f.count("take"), 1);
+        assert_eq!(f.count("release"), 0, "the take is kept");
         assert_eq!(f.count("unhold"), 1);
         assert!(f.at("unhold") > f.at("install"));
         let spawned = f.spawned();
@@ -2935,7 +3108,7 @@ mod tests {
         assert_eq!(out["claude"], json!("fork"));
         let spawned = f.spawned();
         assert_eq!(spawned["claudeResume"]["fromPath"], json!(saved));
-        assert_eq!(f.count("take"), 2, "a fork takes nothing");
+        assert_eq!(f.count("take"), 1, "a fork takes nothing");
         assert_eq!(f.count("unhold"), 1);
     }
 
@@ -3076,6 +3249,77 @@ mod tests {
         assert!(lock(&st).ops.is_empty());
     }
 
+    /// R2D3: a program in front of the shell: nothing is downloaded or taken. R2C5: a resume that
+    /// fails after a copy was saved still tells about it.
+    #[test]
+    fn take_back_into_a_busy_shell_does_nothing() {
+        let f = fake("back-busy");
+        f.terms.borrow_mut().push(term(TERM, false, false));
+        f.read(Ok(Some(conv(PEER, false, 0))));
+        f.shell_busy.set(true);
+        let st = Mutex::new(St::default());
+        let err = take_back_with(&f, &st, &json!({"id": TERM})).unwrap_err();
+        assert_eq!(err.code, "E_SHELL_BUSY");
+        assert_eq!(err.message, SHELL_BUSY);
+        assert_eq!((f.count("fetch"), f.count("take")), (0, 0));
+        // Nobody else holds it: the same.
+        f.read(Ok(None));
+        let p = json!({"id": TERM});
+        assert_eq!(code(take_back_with(&f, &st, &p)), "E_SHELL_BUSY");
+        assert_eq!(f.count("resume"), 0);
+        // The resume fails after a copy was saved: the notes come with the error.
+        let mut f = fake("back-notes");
+        f.terms.borrow_mut().push(term(TERM, false, false));
+        let saved = f.home.join("local.jsonl");
+        f.installed = Ok(Installed::ReplacedTail { saved, lines: 12 });
+        let busy = json!({"pid": 1});
+        f.resume_err = Some(SvcError::new("E_PTY", "no prompt").with_data(busy));
+        let err = take_back_with(&f, &st, &json!({"id": TERM})).unwrap_err();
+        let data = err.data.unwrap();
+        assert_eq!(data["pid"], json!(1));
+        assert_eq!(data["notes"][0]["code"], json!("TAIL_SAVED"));
+        assert_eq!(f.count("release"), 1);
+    }
+
+    /// R2C6, R2C7: a Take back retried after the client gave up gets the first one's answer, or
+    /// its error once; a retry after Claude resumed here is the same answer, not "claude is
+    /// running".
+    #[test]
+    fn a_retried_take_back_gets_the_first_answer() {
+        let mut f = fake("back-again");
+        f.terms.borrow_mut().push(term(TERM, false, false));
+        f.read(Ok(Some(conv(PEER, false, 0))));
+        let st = Mutex::new(St::default());
+        let first = take_back_once(&f, &st, &json!({"id": TERM})).unwrap();
+        let retry = json!({"id": TERM, "retry": true});
+        assert_eq!(take_back_once(&f, &st, &retry).unwrap(), first);
+        assert_eq!(f.count("fetch"), 1);
+        // A new Take back (no retry) runs again: it is this computer's now, and Claude runs.
+        f.read(Ok(Some(conv(ME, true, NOW))));
+        look(&f, &st);
+        assert_eq!(lease_of(&st).state, "mine");
+        f.terms.borrow_mut()[0] = term(TERM, true, false);
+        let out = take_back_once(&f, &st, &json!({"id": TERM})).unwrap();
+        assert_eq!(out["claude"], json!("resumed"));
+        // Typed a moment ago, not seen running yet: ptyd's refusal is the same answer.
+        f.terms.borrow_mut()[0] = term(TERM, false, false);
+        f.resume_err = Some(SvcError::new("E_PTY", PTY_RUNNING));
+        let out = take_back_with(&f, &st, &json!({"id": TERM})).unwrap();
+        assert_eq!(out["claude"], json!("resumed"));
+        // An error is kept for one retry only.
+        let f = fake("back-again-err");
+        f.terms.borrow_mut().push(term(TERM, false, false));
+        f.read(Ok(Some(conv(PEER, false, 0))));
+        f.shell_busy.set(true);
+        let st = Mutex::new(St::default());
+        let p = json!({"id": TERM});
+        assert_eq!(code(take_back_once(&f, &st, &p)), "E_SHELL_BUSY");
+        f.shell_busy.set(false);
+        assert_eq!(code(take_back_once(&f, &st, &retry)), "E_SHELL_BUSY");
+        let out = take_back_once(&f, &st, &retry).unwrap();
+        assert_eq!(out["claude"], json!("resumed"));
+    }
+
     #[test]
     fn take_back_after_both_changed_asks_which_version() {
         let mut f = fake("back-diverged");
@@ -3084,9 +3328,9 @@ mod tests {
         let st = Mutex::new(St::default());
         let err = take_back_with(&f, &st, &json!({"id": TERM})).unwrap_err();
         assert_eq!(err.code, "E_TX_DIVERGED");
-        // Taken, then given back: the user chooses.
-        assert_eq!(f.count("take"), 1);
-        assert_eq!(f.count("release"), 1);
+        // Not taken (R2C1: the other computer's lease stays as it is): the user chooses.
+        assert_eq!(f.count("take"), 0);
+        assert_eq!(f.count("release"), 0);
         assert_eq!(f.count("resume"), 0);
         assert_eq!(f.count("discard"), 1);
         // The other computer's version, as a new conversation.
@@ -3095,12 +3339,14 @@ mod tests {
         let out = take_back_with(&f, &st, &p).unwrap();
         assert_eq!(out["claude"], json!("fork"));
         assert_eq!(f.count(&format!("resume t1 true {saved}")), 1);
-        assert_eq!(f.count("take"), 1, "no take");
-        // This computer's version: taken and resumed; the copy stays; it uploads at once.
+        assert_eq!(f.count("take"), 0, "no take");
+        // This computer's version: taken and resumed with nothing installed; it uploads at once.
         let p = json!({"id": TERM, "keepLocal": true});
+        let installs = f.count("install");
         take_back_with(&f, &st, &p).unwrap();
-        assert_eq!(f.count("take t1"), 2);
-        assert_eq!(f.count("release"), 1, "the take is kept");
+        assert_eq!(f.count("take t1"), 1);
+        assert_eq!(f.count("install"), installs);
+        assert_eq!(f.count("release"), 0, "the take is kept");
         assert_eq!(f.count("unhold"), 1);
         assert_eq!(f.count("resume t1 false"), 1);
     }
@@ -3244,6 +3490,22 @@ mod tests {
         keep_both(&st, TERM).unwrap();
         let missing = keep_both(&st, "t7").map(|_| Value::Null);
         assert_eq!(code(missing), "E_NOTFOUND");
+    }
+
+    /// R2D2: a helper in front of the shell at start: the gate tries again, for 20 s in all.
+    #[test]
+    fn the_gate_waits_for_a_busy_shell() {
+        let mut f = fake("gate-busy");
+        f.terms.borrow_mut().push(term(TERM, false, true));
+        f.read(Ok(None));
+        f.resume_err = Some(SvcError::new("E_PTY", "shell is busy"));
+        let st = Mutex::new(St::default());
+        look(&f, &st);
+        assert_eq!(lease_of(&st).state, "waiting");
+        f.clock.set(NOW + 25_000);
+        look(&f, &st);
+        assert_eq!(lease_of(&st).state, "unknown");
+        assert_eq!(f.count("resume"), 2);
     }
 
     #[test]

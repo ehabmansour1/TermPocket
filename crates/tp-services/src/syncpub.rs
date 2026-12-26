@@ -2750,6 +2750,8 @@ fn publish(
         last_seen: now_ms(),
         changes,
         unpushed: unpushed(&whole.top),
+        remade_at: None,
+        kept_from: None,
     };
     crate::syncwt::note_checkout(core, ck.clone());
     crate::syncauto::ensure_publish(core, &ck)?;
