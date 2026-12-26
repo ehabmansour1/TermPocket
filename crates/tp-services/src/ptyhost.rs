@@ -791,8 +791,7 @@ impl Supervisor {
         crate::ptysess::on_host_ready(core, v2, &ready);
         // handoff: T1 begin
         if v2 {
-            let history = config_flag(core, "terminalHistoryOnDisk");
-            let policy = args(json!({"historyOnDisk": history}));
+            let policy = crate::synchandoff::policy_args(core);
             let _ = core.host.send("policy", policy);
         }
         // handoff: T1 end

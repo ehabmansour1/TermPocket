@@ -26,6 +26,14 @@ const DEFAULT_COLS: i64 = 120;
 const DEFAULT_ROWS: i64 = 30;
 /// A title is cut to this many UTF-16 units.
 const TITLE_MAX: usize = 200;
+/// 2.4 (handoff, C11.5): a continued terminal's old output (bytes), its marker line (characters),
+/// and the carried Claude flags (strings, characters each).
+const SEED_MAX: usize = 1_048_576;
+const MARKER_MAX: usize = 200;
+const RESUME_ARGS_MAX: usize = 32;
+const RESUME_ARG_MAX: usize = 512;
+/// The one variable `envAdd` may set.
+const CONFIG_DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
 
 /// The calls of §7.1 handled on the reader task, in arrival order. False when `m` is not one of
 /// them; otherwise the answer goes through `out` (at once, or when the host answers).
@@ -57,6 +65,7 @@ pub(crate) fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> Svc
         "pty.rename" => ptysess::rename(core, p),
         "pty.assign" => assign(core, p),
         "pty.restore" => restore(core, p),
+        "pty.resumeClaude" => resume_claude(core, p),
         "pty.procs" => procs(core, p),
         "pty.policy" => policy(core, p),
         "pty.shells" => Ok(shells(core)),
@@ -115,9 +124,10 @@ fn list(core: &Core, p: &Value) -> Value {
     ptysess::list(core, ws)
 }
 
-/// `pty.create {shell?, args?, cwd?, cols?, rows?, title?, ws?, profile?, vscodeWindowId?}`. The
-/// caller's device is the terminal's creator (its size rank 1, §7.2); host-internal calls create
-/// none.
+/// `pty.create {shell?, args?, cwd?, cols?, rows?, title?, ws?, profile?, vscodeWindowId?, seed?,
+/// seedMarker?, claudeResume?, envAdd?}`. The caller's device is the terminal's creator (its size
+/// rank 1, §7.2); host-internal calls create none. The 2.4 fields (a continued terminal, C11.5)
+/// need pipe v2.
 fn create(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     let ws = match p.get("ws") {
         None | Some(Value::Null) => None,
@@ -127,6 +137,10 @@ fn create(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     };
     let claude = p.get("profile").and_then(Value::as_str) == Some("claude");
     if claude {
+        need_pty2(core)?;
+    }
+    let continued = handoff_params(p, &home_dir())?;
+    if !continued.is_empty() {
         need_pty2(core)?;
     }
     let given = p.get("cwd").and_then(Value::as_str).map(str::trim);
@@ -190,6 +204,7 @@ fn create(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     if !config_flag(core, "terminalShellIntegration") {
         spawn.insert("integration".to_string(), Value::Bool(false));
     }
+    spawn.extend(continued);
     let creator = (!caller.client.is_empty()).then(|| Creator::of(caller));
     let hook: Hook = Box::new(move |core: &Arc<Core>, reply: &Reply| {
         if let Ok(meta) = reply {
@@ -202,6 +217,101 @@ fn create(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     core.log(&format!("terminals: {id} started"));
     ptysess::wait_pid(core, id, PID_WAIT);
     Ok(ptysess::session(core, id).unwrap_or(meta))
+}
+
+/// The 2.4 fields of `pty.create`, checked (E_BADPARAM): `seed` (at most 1 MiB), `seedMarker` (at
+/// most 200 characters), `claudeResume {sessionId, args?, fork?, cmd?, fromPath?}` and `envAdd`,
+/// which may only be `{CLAUDE_CONFIG_DIR: <an existing folder inside the home folder>}`.
+fn handoff_params(p: &Value, home: &Path) -> Result<Map<String, Value>, SvcError> {
+    let mut out = Map::new();
+    if let Some(seed) = given(p, "seed") {
+        let seed = seed.as_str().filter(|s| s.len() <= SEED_MAX);
+        let seed = param(seed, "seed")?;
+        out.insert("seed".to_string(), Value::from(seed));
+    }
+    if let Some(marker) = given(p, "seedMarker") {
+        let marker = marker.as_str().filter(|m| m.chars().count() <= MARKER_MAX);
+        let marker = param(marker, "seedMarker")?;
+        out.insert("seedMarker".to_string(), Value::from(marker));
+    }
+    if let Some(resume) = given(p, "claudeResume") {
+        let resume = param(claude_resume(resume), "claudeResume")?;
+        out.insert("claudeResume".to_string(), resume);
+    }
+    if let Some(env) = given(p, "envAdd") {
+        let env = param(env_add(env, home), "envAdd")?;
+        out.insert("envAdd".to_string(), env);
+    }
+    Ok(out)
+}
+
+/// A field that is there and not null.
+fn given<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
+    p.get(key).filter(|v| !v.is_null())
+}
+
+fn param<T>(v: Option<T>, key: &str) -> Result<T, SvcError> {
+    v.ok_or_else(|| SvcError::bad_param(key))
+}
+
+/// `claudeResume` as the host gets it; None when it is not one: `sessionId` a Claude uuid, `args`
+/// at most 32 strings of at most 512 characters, `fork` a bool, `cmd` a command name
+/// (`^[A-Za-z0-9._-]{1,64}$`), `fromPath` an absolute path.
+fn claude_resume(v: &Value) -> Option<Value> {
+    let sid = v.get("sessionId").and_then(Value::as_str)?;
+    if !crate::syncshelf::valid_uuid(sid) {
+        return None;
+    }
+    let args: Vec<&str> = match given(v, "args") {
+        None => Vec::new(),
+        Some(Value::Array(list)) if list.len() <= RESUME_ARGS_MAX => {
+            let args: Option<Vec<&str>> = list.iter().map(resume_arg).collect();
+            args?
+        }
+        Some(_) => return None,
+    };
+    let mut out = json!({"sessionId": sid, "args": args});
+    if let Some(fork) = given(v, "fork") {
+        out["fork"] = Value::Bool(fork.as_bool()?);
+    }
+    if let Some(cmd) = given(v, "cmd") {
+        let cmd = cmd.as_str().filter(|c| valid_cmd(c))?;
+        out["cmd"] = Value::from(cmd);
+    }
+    if let Some(from) = given(v, "fromPath") {
+        let from = from.as_str().filter(|f| Path::new(f).is_absolute())?;
+        out["fromPath"] = Value::from(from);
+    }
+    Some(out)
+}
+
+fn resume_arg(a: &Value) -> Option<&str> {
+    a.as_str().filter(|s| s.chars().count() <= RESUME_ARG_MAX)
+}
+
+/// A launch command (`claudeLaunch`): `^[A-Za-z0-9._-]{1,64}$`.
+pub(crate) fn valid_cmd(cmd: &str) -> bool {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    (1..=64).contains(&cmd.len()) && cmd.bytes().all(ok)
+}
+
+/// `envAdd` as the host gets it: only `CLAUDE_CONFIG_DIR`, an existing folder inside `home` (not
+/// `home` itself); None otherwise.
+fn env_add(v: &Value, home: &Path) -> Option<Value> {
+    let map = v.as_object().filter(|m| m.len() == 1)?;
+    let dir = map.get(CONFIG_DIR_VAR).and_then(Value::as_str)?;
+    let dir = Path::new(dir);
+    if !dir.is_absolute() || !dir.is_dir() {
+        return None;
+    }
+    let real = dunce::canonicalize(dir).ok()?;
+    let home = dunce::canonicalize(home).ok()?;
+    if real == home || !real.starts_with(&home) {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert(CONFIG_DIR_VAR.to_string(), Value::from(display(&real)));
+    Some(Value::Object(out))
 }
 
 /// The shell to ask for: the parameter, else config.json's `defaultShell` (never
@@ -307,7 +417,8 @@ fn assign(core: &Arc<Core>, p: &Value) -> SvcResult {
     ptysess::assign(core, &id, at, ws)
 }
 
-/// `pty.restore {id, cols?, rows?}` → Session: a dormant terminal starts again.
+/// `pty.restore {id, cols?, rows?, resume?}` → Session: a dormant terminal starts again (2.4:
+/// `resume:false` starts its Claude terminal without the resume line; it waits, C8).
 fn restore(core: &Arc<Core>, p: &Value) -> SvcResult {
     need_pty2(core)?;
     let id = id_param(p);
@@ -321,14 +432,50 @@ fn restore(core: &Arc<Core>, p: &Value) -> SvcResult {
     if let Some(rows) = clamp_js(p.get("rows"), 1, 500) {
         host_args.insert("rows".to_string(), Value::from(rows));
     }
-    let hook: Hook = Box::new(|core: &Arc<Core>, reply: &Reply| {
-        if let Ok(meta) = reply {
-            ptysess::update(core, meta);
-        }
-    });
+    if let Some(resume) = given(p, "resume") {
+        let resume = param(resume.as_bool(), "resume")?;
+        host_args.insert("resume".to_string(), Value::Bool(resume));
+    }
+    let hook = meta_hook();
     let meta = core.host.call("restore", host_args, HOST_WAIT, Some(hook));
     let meta = meta.map_err(|e| e.svc())?;
     core.log(&format!("terminals: {id} restarted"));
+    Ok(ptysess::session(core, &id).unwrap_or(meta))
+}
+
+/// The host's answer is the session's new meta.
+fn meta_hook() -> Hook {
+    Box::new(|core: &Arc<Core>, reply: &Reply| {
+        if let Ok(meta) = reply {
+            ptysess::update(core, meta);
+        }
+    })
+}
+
+/// `pty.resumeClaude {id, fork?, fromPath?}` → Session (2.4, C11.5): the host types the
+/// terminal's Claude resume line now (host op `resume`; it refuses with "claude is running", "no
+/// conversation", "shell not supported" or "resumed elsewhere"). `fork`: as a new conversation;
+/// `fromPath`: from that transcript file.
+pub(crate) fn resume_claude(core: &Arc<Core>, p: &Value) -> SvcResult {
+    need_pty2(core)?;
+    let id = id_param(p);
+    if ptysess::status_of(core, &id).is_none() {
+        return Err(no_such(&id));
+    }
+    let mut host_args = args(json!({"sid": id}));
+    if let Some(fork) = given(p, "fork") {
+        let fork = param(fork.as_bool(), "fork")?;
+        host_args.insert("fork".to_string(), Value::Bool(fork));
+    }
+    if let Some(from) = given(p, "fromPath") {
+        let from = from.as_str().filter(|f| Path::new(f).is_absolute());
+        let from = param(from, "fromPath")?;
+        host_args.insert("fromPath".to_string(), Value::from(from));
+    }
+    let hook = meta_hook();
+    let meta = core.host.call("resume", host_args, HOST_WAIT, Some(hook));
+    let meta = meta.map_err(|e| e.svc())?;
+    core.log(&format!("terminals: {id} resumed its Claude conversation"));
     Ok(ptysess::session(core, &id).unwrap_or(meta))
 }
 
@@ -345,7 +492,7 @@ fn procs(core: &Arc<Core>, p: &Value) -> SvcResult {
 }
 
 /// `pty.policy {restoreAfterRestart?}` → `{restoreAfterRestart}`: reads `<data>/ptyd/policy.json`
-/// or writes through the host.
+/// or writes through the host (2.4: with `historyOnDisk`, `claudeGate` and `claudeLaunch`, C11.6).
 fn policy(core: &Arc<Core>, p: &Value) -> SvcResult {
     need_pty2(core)?;
     let wanted = match p.get("restoreAfterRestart") {
@@ -359,9 +506,9 @@ fn policy(core: &Arc<Core>, p: &Value) -> SvcResult {
         let value = value.and_then(Value::as_str).filter(|v| *v == "ask");
         return Ok(json!({"restoreAfterRestart": value.unwrap_or("all")}));
     };
-    let history = config_flag(core, "terminalHistoryOnDisk");
-    let body = json!({"restoreAfterRestart": wanted, "historyOnDisk": history});
-    let host_args = args(body);
+    let mut host_args = crate::synchandoff::policy_args(core);
+    let restore = Value::from(wanted.as_str());
+    host_args.insert("restoreAfterRestart".to_string(), restore);
     let reply = core.host.call("policy", host_args, HOST_WAIT, None);
     reply.map_err(|e| e.svc())?;
     Ok(json!({"restoreAfterRestart": wanted}))
@@ -412,6 +559,8 @@ mod tests {
         assert_eq!(e.code, "E_PTYHOST");
         let e = call(&core, "pty.restore", &p, &me).unwrap_err();
         assert_eq!(e.code, "E_PTYHOST");
+        let e = call(&core, "pty.resumeClaude", &p, &me).unwrap_err();
+        assert_eq!(e.code, "E_PTYHOST");
         let e = call(&core, "pty.nope", &p, &me).unwrap_err();
         assert_eq!(e.code, "E_NOMETHOD");
         assert_eq!(call(&core, "pty.list", &p, &me).unwrap(), json!([]));
@@ -448,11 +597,81 @@ mod tests {
             let e = call(&core, m, &size, &me).unwrap_err();
             assert_eq!(e.code, "E_UNSUPPORTED", "{m}");
         }
+        let e = call(&core, "pty.resumeClaude", &size, &me).unwrap_err();
+        assert_eq!(e.code, "E_UNSUPPORTED");
         let claude = json!({"profile": "claude"});
         let e = call(&core, "pty.create", &claude, &me).unwrap_err();
         assert_eq!(e.code, "E_UNSUPPORTED");
+        // A continued terminal needs pipe v2 too.
+        let continued = json!({"seed": "old output", "seedMarker": "-- marker --"});
+        let e = call(&core, "pty.create", &continued, &me).unwrap_err();
+        assert_eq!(e.code, "E_UNSUPPORTED");
         // The pre-M5 resize still works.
         assert_eq!(call(&core, "pty.resize", &size, &me).unwrap(), json!(true));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_continued_terminal_takes_checked_fields_only() {
+        let (_core, base) = crate::svccore::test_core("ptyrpc-continued");
+        let home = base.join("home");
+        let cfg = home.join(".claude-a");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let sid = "0123abcd-0000-4000-8000-0123456789ab";
+        let resume = json!({"sessionId": sid, "args": ["--model", "opus"], "fork": true,
+            "cmd": "claudea"});
+        let p = json!({"seed": "a\r\nb", "seedMarker": "-- marker --", "claudeResume": resume,
+            "envAdd": {"CLAUDE_CONFIG_DIR": display(&cfg)}});
+        let got = handoff_params(&p, &home).unwrap();
+        assert_eq!(got["seed"], "a\r\nb");
+        assert_eq!(got["seedMarker"], "-- marker --");
+        assert_eq!(got["claudeResume"], resume);
+        let real = dunce::canonicalize(&cfg).unwrap();
+        assert_eq!(got["envAdd"], json!({"CLAUDE_CONFIG_DIR": display(&real)}));
+        let nothing = handoff_params(&json!({"seed": null}), &home).unwrap();
+        assert!(nothing.is_empty());
+        // envAdd: one name, a folder inside the home folder.
+        let refused = [
+            json!({"PATH": display(&cfg)}),
+            json!({"CLAUDE_CONFIG_DIR": display(&cfg), "PATH": "/bin"}),
+            json!({"CLAUDE_CONFIG_DIR": display(&base)}),
+            json!({"CLAUDE_CONFIG_DIR": display(&home)}),
+            json!({"CLAUDE_CONFIG_DIR": display(&home.join(".claude-missing"))}),
+            json!({"CLAUDE_CONFIG_DIR": ".claude-a"}),
+            json!({"CLAUDE_CONFIG_DIR": 7}),
+            json!("CLAUDE_CONFIG_DIR"),
+        ];
+        for env in refused {
+            assert_eq!(env_add(&env, &home), None, "{env}");
+            let e = handoff_params(&json!({"envAdd": env}), &home).unwrap_err();
+            assert_eq!(e.code, "E_BADPARAM");
+        }
+        // seed, marker and claudeResume within their limits.
+        let big = "x".repeat(SEED_MAX + 1);
+        let long = "x".repeat(MARKER_MAX + 1);
+        let many: Vec<String> = (0..=RESUME_ARGS_MAX).map(|i| format!("a{i}")).collect();
+        let wide = "x".repeat(RESUME_ARG_MAX + 1);
+        let bad = [
+            json!({"seed": big}),
+            json!({"seed": 3}),
+            json!({"seedMarker": long}),
+            json!({"claudeResume": {"sessionId": "not-a-uuid"}}),
+            json!({"claudeResume": {"sessionId": sid, "args": many}}),
+            json!({"claudeResume": {"sessionId": sid, "args": [wide]}}),
+            json!({"claudeResume": {"sessionId": sid, "args": [7]}}),
+            json!({"claudeResume": {"sessionId": sid, "cmd": "claude a"}}),
+            json!({"claudeResume": {"sessionId": sid, "fork": "yes"}}),
+            json!({"claudeResume": {"sessionId": sid, "fromPath": "relative.jsonl"}}),
+        ];
+        for p in bad {
+            let e = handoff_params(&p, &home).unwrap_err();
+            assert_eq!(e.code, "E_BADPARAM", "{p}");
+        }
+        let plain = claude_resume(&json!({"sessionId": sid})).unwrap();
+        assert_eq!(plain, json!({"sessionId": sid, "args": []}));
+        assert!(valid_cmd("claude-glm_2.x"));
+        assert!(!valid_cmd(""));
+        assert!(!valid_cmd(&"c".repeat(65)));
         let _ = std::fs::remove_dir_all(&base);
     }
 

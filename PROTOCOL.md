@@ -1609,6 +1609,80 @@ Services pipe: the engine passes the relay's vault push as `{"op":"sync.vault","
 generation of its hello as `{"op":"sync.vault","gen"}` (a new generation: every shelf is read again). `syncShelf` is
 advertised after `wsFocus`.
 
+**2.4 additions (feature `handoff`).** All additive: a 2.3 reader ignores the new fields, and the inline `vt` keeps
+its 2.3 fit.
+
+```
+sync.shelf.list {machineId} → terms:[{…, lines, hasFull, claude?, closed?, trusted, conv?}]
+sync.shelf.get {machineId, id, full?, tail?} → {…, lines, hasFull, full, claude?, closed?, trusted}
+                                                 full:true: the full scrollback when the ref has one
+                                                 (full says whether vt is it); tail:n (1..3000): only
+                                                 the last n lines
+sync.shelf.status {} → {state:"on"|"off"|"consent"|"nokey"|"noserver"|"old"|"nohistory"|"budget",
+                        copies, at|null, error?}  read-only; the shelf's state now
+```
+
+- Body (still `v:1`): `claude:{sessionId, running, configDir, cfgName, cwd, lastCwd?, args}` (a Claude terminal;
+  `cfgName` is the last part of `configDir`, e.g. `.claude-a`), `lines` (history lines in `vt`), `full:{o, size,
+  chunk, lines, at}` and `closed:{at, why:"shutdown"|"sleep"|"quit"|"exit"}` (written by the last flush before the
+  computer stops, cleared by the next normal put). The index entry adds `claude:{sessionId, running, cfgName}`,
+  `lines`, `hasFull` and `closed`.
+- Full scrollback: 3000 history lines (1000 when 3000 do not fit in 2 MiB), deflated and sealed as the objects of
+  `plan_blob(key, "vt:" + sha256hex(plain), size, chunk)`, listed in the ref's `objs`. Put on exit and dormant, in
+  the quit and exit flushes, and at most every 30 minutes while the terminal changes; an unchanged snapshot keeps its
+  `o`. It counts against the daily `fullvt` budget (over it: skipped, state `budget`).
+- Gate: once `handoff.json` exists, the shelf runs only while handoff, its terminals switch and the consent are on;
+  `sync.shelf.set` no longer decides. Without `handoff.json` the 2.3 default stays (on with the key).
+- `trusted`: true when the ref was written by that computer's own device (`dev` of the ref == the device the vault
+  listing names for that machineId), false when not, null on a relay without `dev` (1.3). Continue refuses an
+  untrusted copy.
+- `conv`: a Claude terminal's conversation lease `{holder, name, live, beat, at}` (when a computer holds it).
+
+**Continue, Take back and hand-over (2.4).** Local callers only (`E_LOCAL_ONLY`).
+
+```
+sync.handoff.continue {machineId, id, cols?, rows?, ws?, anyway?, fork?}
+  → {id, ws|null, cwd, claude:"resumed"|"fork"|"none"|"shell", note?, notes:[{code, text}], dropped:[flag]}
+      a new local terminal from the shelf copy: its output as the seed, in this computer's copy of
+      the folder (else the home folder, note NO_COPY), after waiting ≤ 120 s for that copy to catch
+      up (events sync.handoff.progress {id, phase:"catchup", done, total, waited}; then note
+      MAYBE_STALE). A Claude terminal (claude handoff on) is seeded with its last 200 lines and
+      resumes its conversation: fetched, the lease taken (fork: none), installed, then typed by the
+      host. Errors: E_UNTRUSTED, E_MAYBE_RUNNING {name, machineId} (running there; anyway or fork
+      goes on), E_TX_LOCAL {term, title} (a terminal here has it: take it back there), E_TX_BUSY,
+      E_LEASE; when both computers changed it, a shell with claude:"none" and note DIVERGED.
+sync.handoff.takeBack {id, fork?, keepLocal?, fromSaved?} → {id, claude:"resumed"|"fork", note?, notes}
+      local terminal id's conversation back from where it continued: fetched and installed first,
+      then the lease taken and the resume typed. Errors: E_UNTRUSTED, E_HOLDER_LIVE {name,
+      machineId}, E_CLAUDE_RUNNING (exit Claude here first), E_TX_BUSY, E_TX_DIVERGED {saved}
+      (nothing taken; fromSaved:true resumes the other computer's version as a new conversation,
+      keepLocal:true takes and resumes this one). "Continue here" while the lease is unknown resumes
+      at once and takes the lease when the relay answers.
+sync.handoff.leases {keepBoth?:id} → {terms:[{id, sid, state:"mine"|"elsewhere"|"unknown"|"waiting"|"held",
+                                              holder?, name?, at?, live?, kept?}]}
+      the lease of each local Claude terminal; keepBoth: a held terminal's checkout uploads again
+      (its conversation stays on this computer only)
+sync.handoff.ask {machineId, sid} → {asked:true}     ask the holder to hand the conversation over
+sync.handoff.handOver {sid, give} → {answer:"give"|"keep"}
+      on the holder: give types /exit once its Claude is idle for 3 s, waits ≤ 30 s, flushes the
+      transcript and answers (in the background)
+Event sync.handoff.changed {terms} | {id, sid, state} | {sid, handOver:"give"|"keep"|"stopped"}
+```
+
+Note codes and texts: `NO_COPY` "There is no copy of this folder on this PC. The terminal starts in your home
+folder.", `NO_CFG` "The Claude settings folder .claude-a is not on this PC. Using ~/.claude.", `MAYBE_STALE` "This
+copy may be missing the last changes.", `TAIL_SAVED` "The last 12 lines here never reached your server. They are
+saved as a copy.", `WENT_OFF` "MACBOOK went off while Claude was running there. Its last messages may be missing.",
+`DIVERGED` "This conversation changed on both computers." ("this Mac" on macOS).
+
+Restore gating: with Claude handoff and its consent on, the services send the host `policy {historyOnDisk,
+claudeGate:true, claudeLaunch}` (on connect and on every change; `claudeGate:false` otherwise), so a Claude terminal
+restored after a reboot waits (`claude.resumeWaiting`). The services then resume it when no other computer holds its
+conversation (taking this computer's lease again first), mark it `elsewhere` when one does, and `unknown` when the
+relay does not answer within 20 s. A conversation that moves away from a Claude running here makes it `elsewhere`; a
+busy one (output in the last 10 s) gets one Esc and its checkout's uploads are held (`held`) until Take back or Keep
+both.
+
 #### 10.15.2 Server copy for the website (feature `syncWeb`)
 
 With Server copy on (Welcome › Server copy, off by default), a computer keeps an end-to-end encrypted copy of its
@@ -1995,13 +2069,17 @@ Session (additive; old clients ignore the new keys):
           creator: null | {deviceId, device}, policy: "rank"},
    dormant: null | {endedAt, reason:"restart"|"crash", restorable, lastCwd, claude},
    restored: null | {endedAt, at, reason},
-   profile: "shell"|"claude", cwdNow, busy, claude: null | {running, sessionId},
+   profile: "shell"|"claude", cwdNow, busy,
+   claude: null | {running, sessionId, cwd?, configDir?, resumeWaiting?, args?},
    titleSet, programTitle, conpty}
   createdAt and uid never change, not even when a terminal is restarted after a reboot; startedAt does.
   A dormant terminal is sent as exited:true, exitCode:null.
   conpty: "bundled" | "inbox" | null (Windows: the ConPTY the terminal runs on, Meta2 `conpty`; a terminal
   adopted from an older ptyd keeps its own, "inbox" when that ptyd predates the key; null when unknown,
   e.g. a Node host terminal, adopted or not).
+  claude (2.4): cwd (where Claude started), configDir (its config folder), resumeWaiting (restored
+  without its resume line, waiting for the handoff gate) and args (its flags, ≤ 32 strings), each when
+  the host has it.
 
 seq: the number of bytes (UTF-8) the terminal has written since it was created. It never goes back,
 including across restarts and host updates. pty.data {id, d, seq}: seq is the offset after d.
@@ -2030,12 +2108,28 @@ that created the terminal (pty.create's caller; not kept across a terminal host 
 other. An auto claim from the current owner (the same client) always succeeds, so the owner follows
 its own pane; any other needs rank ≥ 1 and: no owner, a higher rank than the owner's, or the same
 rank from the same device. A hidden owner keeps the size; a dormant terminal gets no owner.
-pty.restore {id} → Session                         restart a dormant terminal: the shell starts again in
-                                                   its last folder; a Claude tab runs claude --resume.
+pty.restore {id, resume?} → Session                restart a dormant terminal: the shell starts again in
+                                                   its last folder; a Claude tab runs claude --resume
+                                                   (2.4: resume:false restarts it without the resume line).
+pty.resumeClaude {id, fork?, fromPath?} → Session  2.4: type the terminal's Claude resume line now (host op
+                                                   resume); fork: as a new conversation; fromPath: an
+                                                   absolute .jsonl to resume from. Host refusals: "claude
+                                                   is running", "no conversation", "shell not supported",
+                                                   "resumed elsewhere" (E_PTY).
 pty.procs {id} → {busy, programs:[…], claude:null|{running, sessionId}}
 pty.policy {restoreAfterRestart?:"all"|"ask"} → {restoreAfterRestart}   read, or set, what happens after a reboot
 pty.create {…, profile?:"claude"}                  a shell that starts claude --session-id <uuid>
 pty.create {…, title, userTitle:true}              the title is a name the user typed: titleSet is true
+pty.create {…, seed?, seedMarker?, claudeResume?, envAdd?}   2.4 (Continue): seed (≤ 1 MiB of VT text) is shown
+                                                   before the shell's output (the host removes queries,
+                                                   DCS and OSC other than 0/2/8), then seedMarker (≤ 200
+                                                   characters) on its own dim line; claudeResume
+                                                   {sessionId (uuid), args (≤ 32 strings of ≤ 512
+                                                   characters), fork?, cmd? (^[A-Za-z0-9._-]{1,64}$),
+                                                   fromPath? (absolute)}: the resume line typed once the
+                                                   prompt is ready; envAdd only {CLAUDE_CONFIG_DIR: an
+                                                   existing folder inside the home folder}. Anything else
+                                                   → E_BADPARAM. All need pty2 (else E_UNSUPPORTED).
 pty.rename {id, reset:true} → true                 "Reset name" (feature ptyTitle): title = the shell's
                                                    name, titleSet false; the new title comes with pty.changed
 pty.kill on a dormant terminal removes it. pty.input on it fails with "session has exited".

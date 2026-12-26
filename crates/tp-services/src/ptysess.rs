@@ -37,6 +37,8 @@ const MAX_INPUT_UNITS: usize = 1_048_576;
 const TITLE_MAX: usize = 200;
 /// The prefix of the engine's VS Code pseudo clients.
 const PSEUDO_PREFIX: &str = "vs:";
+/// A Session's `claude.args`: at most this many strings.
+const CLAUDE_ARGS_MAX: usize = 32;
 
 /// Who owns a terminal's size (§7.2), with the rank it claimed with (policy "rank").
 #[derive(Clone, Debug, PartialEq)]
@@ -269,9 +271,28 @@ impl Sess {
     }
 }
 
-/// The Session's `claude`: what the host knows, without its source.
+/// The Session's `claude`: what the host knows, without its source. 2.4 (handoff, C7) also passes
+/// `cwd`, `configDir`, `resumeWaiting` and the carried `args` (strings, at most 32) when the host
+/// has them.
 fn claude_json(c: &Value) -> Value {
-    json!({"running": c.get("running"), "sessionId": c.get("sessionId")})
+    let mut out = Map::new();
+    for key in ["running", "sessionId"] {
+        let v = c.get(key).cloned().unwrap_or(Value::Null);
+        out.insert(key.to_string(), v);
+    }
+    for key in ["cwd", "configDir"] {
+        if let Some(v) = c.get(key).filter(|v| v.is_string()) {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
+    if let Some(v) = c.get("resumeWaiting").filter(|v| v.is_boolean()) {
+        out.insert("resumeWaiting".to_string(), v.clone());
+    }
+    if let Some(list) = c.get("args").and_then(Value::as_array) {
+        let strings = list.iter().filter(|a| a.is_string()).take(CLAUDE_ARGS_MAX);
+        out.insert("args".to_string(), Value::Array(strings.cloned().collect()));
+    }
+    Value::Object(out)
 }
 
 fn created_at_of(meta: &Map<String, Value>) -> u64 {
@@ -2201,6 +2222,35 @@ mod tests {
         let e = input(&core, &json!({"id": "p1", "d": "x"})).unwrap_err();
         assert_eq!(e.message, "session has exited");
         assert_eq!(counts(&core), (0, 0));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn claude_json_passes_the_new_fields() {
+        let c = json!({"running": false, "sessionId": "s1", "source": "hook", "cwd": "/w",
+            "configDir": "/h/.claude-a", "resumeWaiting": true, "args": ["--model", "opus", 3],
+            "seenAt": 5});
+        let want = json!({"running": false, "sessionId": "s1", "cwd": "/w",
+            "configDir": "/h/.claude-a", "resumeWaiting": true, "args": ["--model", "opus"]});
+        assert_eq!(claude_json(&c), want);
+        // A 2.1 host: only what it has.
+        let old = json!({"running": true, "sessionId": "s1", "source": "argv"});
+        let only = json!({"running": true, "sessionId": "s1"});
+        assert_eq!(claude_json(&old), only);
+        let bad = json!({"cwd": 3, "configDir": null, "resumeWaiting": "yes"});
+        let none = json!({"running": null, "sessionId": null});
+        assert_eq!(claude_json(&bad), none);
+        let many: Vec<String> = (0..40).map(|i| format!("a{i}")).collect();
+        let got = claude_json(&json!({"args": many}));
+        assert_eq!(got["args"].as_array().unwrap().len(), CLAUDE_ARGS_MAX);
+        // pty.list and ptysess::session carry it.
+        let (core, base) = test_core("ptysess-claude");
+        let mut m = meta("p1", 1000);
+        m["claude"] = c;
+        let (mut host, _) = fake_host(&core, true, json!([m]));
+        drain(&mut host);
+        assert_eq!(session(&core, "p1").unwrap()["claude"], want);
+        assert_eq!(list(&core, None)[0]["claude"]["resumeWaiting"], true);
         let _ = std::fs::remove_dir_all(base);
     }
 }

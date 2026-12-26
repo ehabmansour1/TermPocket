@@ -122,6 +122,12 @@ fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
         // git.worktrees: S2's handler in git.rs (none in h24-0), routed at integration.
         // handoff: S end
         // handoff: T begin
+        "sync.shelf.status" => Ok(crate::syncshelf::status(core)),
+        "sync.handoff.continue" => crate::synchandoff::continue_call(core, p, caller),
+        "sync.handoff.takeBack" => crate::synchandoff::take_back(core, p, caller),
+        "sync.handoff.leases" => crate::synchandoff::leases(core, p),
+        "sync.handoff.ask" => crate::synchandoff::ask(core, p, caller),
+        "sync.handoff.handOver" => crate::synchandoff::hand_over(core, p, caller),
         // handoff: T end
         _ if m.starts_with("pty.") => crate::ptyrpc::call(core, m, p, caller),
         _ => Err(SvcError::new("E_NOMETHOD", format!("unknown method: {m}"))),
