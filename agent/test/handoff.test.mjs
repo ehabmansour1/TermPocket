@@ -17,7 +17,7 @@ const {
   cardStateText, overCapText, problemText, problemRows, awayText, offSinceText, offlineFolderText, openCopyLabel,
   claudeQuestionText, claudeAsks, launchValue, speedValue, codeCountText, codeGroups, syncPartOf, bannerState,
   isSnoozed, snooze, writeSetupFlag, takeSetupFlag, findCopy, createSetup, clockText, secondsAgo, mbNumber, etaText,
-  problemPcName, removeHereDialog, catchUpState,
+  problemPcName, removeHereDialog, catchUpState, leaseIsMine,
 } = H;
 
 const MiB = 1048576;
@@ -292,6 +292,21 @@ test('handoff: While you were away', () => {
   assert.deepEqual([TEXTS.takeBack, TEXTS.takeBackAll, TEXTS.open, TEXTS.dismiss], ['Take back', 'Take back all', 'Open', 'Dismiss']);
   assert.equal(awayText({ peers: [] }).empty, true);
   assert.equal(awayText(null).empty, true);
+});
+
+test('handoff: a Take back from the away card that ran out of time counts when its lease is this computer\'s', () => {
+  // welcome.js asks sync.handoff.leases after an E_TIMEOUT (the services go on): "mine" → no warning.
+  const leases = { terms: [
+    { id: 'a', sid: 's1', state: 'mine' },
+    { id: 'b', sid: 's2', state: 'elsewhere', holder: 'macEngine001', name: 'MACBOOK' },
+    null,
+  ] };
+  assert.equal(leaseIsMine(leases, 'a'), true);
+  assert.equal(leaseIsMine(leases, 'b'), false, 'still with MACBOOK: the warning is shown');
+  assert.equal(leaseIsMine(leases, 'c'), false);
+  assert.equal(leaseIsMine(leases, null), false);
+  assert.equal(leaseIsMine({ terms: 'x' }, 'a'), false);
+  assert.equal(leaseIsMine(null, 'a'), false);
 });
 
 test('handoff: a PC that is off (Welcome, status bar, folder)', () => {

@@ -48,13 +48,14 @@ import { desktopRepoUi, repoSupported } from './newrepo.js';
 import { createPcs } from './pcs.js';
 import { renderDevicesCard, installDeviceNotices } from './devices.js';
 import { offlineText, othersOpenOn, routeLabel } from '../routes.js';
-import { splitCode, normalizeAnyCode, formatSyncCode, formatComputerCode, kidText, agoText } from './sync.js';
+import { splitCode, normalizeAnyCode, formatSyncCode, formatComputerCode, kidText, agoText, stillWorking } from './sync.js';
 import {
   WEB_FEATURE, REMOVED_TEXT, createWebCopy, webPending, rotatePendingText, enrolledText, removeWebBrowser, isBrowserDevice,
 } from './webcopy.js';
 import {
   TEXTS as HANDOFF_TEXTS, HANDOFF_FEATURE, ASKED_KEY, createSetup, bannerState, isSnoozed, snooze, takeSetupFlag, safeText,
   offSinceText, offlineStatusText, offlineFolderText, openCopyLabel, findCopy, inSentence, catchUpState, removeHereDialog,
+  leaseIsMine,
 } from './handoff.js';
 import {
   createStrip, bannerNode, handoffCard, problemsCard, awayCard, showMacSetup, runPcSetup, handoffAsk,
@@ -588,7 +589,8 @@ export function installWelcome(wb, bridge) {
         try {
           await hoCall('sync.handoff.takeBack', { id: t.id }, { timeout: 150000 });
         } catch (err) {
-          wb.notify(errText(err), { severity: 'warning' });
+          // Out of time: the services go on, so it may be back here already (its lease is this computer's).
+          if (!(stillWorking(err) && await leaseMineNow(t.id))) wb.notify(errText(err), { severity: 'warning' });
         }
       }
       if (missing) wb.notify(HANDOFF_TEXTS.noTerminalHere, { severity: 'info' });
@@ -596,6 +598,11 @@ export function installWelcome(wb, bridge) {
       ho.busy = false;
       loadHandoff();
     }
+  }
+
+  /** sync.handoff.leases again: true when terminal `id`'s conversation is this computer's now. */
+  async function leaseMineNow(id) {
+    try { return leaseIsMine(await hoCall('sync.handoff.leases', {}, { timeout: 15000 }), id); } catch { return false; }
   }
 
   /** sync.handoff.get peers (this computer's view of the others), objects only. */

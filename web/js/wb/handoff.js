@@ -559,6 +559,15 @@ export function awayText(away, { here = 'This computer', now = Date.now() } = {}
   return { title, rows, takeBack: free.length >= 2 ? free : [], needs, needsText: needs ? `${plural(needs, 'project')} ${needs === 1 ? 'needs' : 'need'} you` : '', empty: !rows.length && !needs };
 }
 
+/**
+ * sync.handoff.leases → true when terminal `id`'s conversation is this computer's ("mine"): a Take back
+ * that ran out of time (sync.js stillWorking) may have brought it back all the same.
+ */
+export function leaseIsMine(leases, id) {
+  const terms = leases && typeof leases === 'object' && Array.isArray(leases.terms) ? leases.terms : [];
+  return id != null && terms.some((l) => !!l && typeof l === 'object' && String(l.id) === String(id) && l.state === 'mine');
+}
+
 /* ------------------------------------------------------------------ a PC that is off */
 
 /** "WINDOWS-PC is off since 12:40." (a window of that PC, Welcome). */
