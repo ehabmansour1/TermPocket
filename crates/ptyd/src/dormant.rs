@@ -10,7 +10,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 use tp_ipc::proto;
 use tp_ipc::util::now_ms;
 
-use crate::claude::{self, ClaudeState, ShellKind};
-use crate::registry::{Ctx, MetaUpdate, SessionMeta};
+use crate::claude::{self, ClaudeState, Resume, ShellKind};
+use crate::registry::{ClaudeResume, Ctx, MetaUpdate, SessionMeta};
 
 /// Auto-restore: at most this many sessions per start, two at a time, one second apart.
 const MAX_AUTO_RESTORE: usize = 32;
@@ -32,6 +32,11 @@ const CRASH_GUARD_MS: u64 = 10 * 60 * 1000;
 /// "Prompt ready" for the typed resume line: first output then this much quiet, at most 10 s.
 const QUIET_MS: u64 = 400;
 const READY_MAX: Duration = Duration::from_secs(10);
+/// A typed resume line counts as a running Claude for this long: the prompt wait (at most 10 s)
+/// and Claude's start, until the scans see it.
+const RESUME_PENDING_MS: u64 = 20_000;
+/// `claudeLaunch` entries kept.
+const LAUNCH_MAX: usize = 32;
 /// `on_end_session` budget (§5.1).
 const END_BUDGET: Duration = Duration::from_secs(4);
 /// The `--test-end-session` trigger file in `<data>/ptyd` (tests only).
@@ -45,10 +50,14 @@ pub(crate) enum RestoreMode {
 }
 
 /// `<data>/ptyd/policy.json`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Policy {
     pub restore_after_restart: RestoreMode,
     pub history_on_disk: bool,
+    /// `claudeGate` (C8.4): restores type no resume line; the `resume` op is awaited.
+    pub claude_gate: bool,
+    /// `claudeLaunch` (C8.3): config folder name → the command that starts Claude with it.
+    pub claude_launch: BTreeMap<String, String>,
 }
 
 impl Default for Policy {
@@ -56,6 +65,8 @@ impl Default for Policy {
         Policy {
             restore_after_restart: RestoreMode::All,
             history_on_disk: true,
+            claude_gate: false,
+            claude_launch: BTreeMap::new(),
         }
     }
 }
@@ -64,7 +75,7 @@ fn policy_file(data: &Path) -> PathBuf {
     data.join("ptyd").join("policy.json")
 }
 
-/// Missing or unreadable → the defaults (`all`, history on disk).
+/// Missing or unreadable → the defaults (`all`, history on disk, no gate, no launchers).
 pub(crate) fn read_policy(data: &Path) -> Policy {
     let text = std::fs::read_to_string(policy_file(data)).unwrap_or_default();
     parse_policy(&text)
@@ -83,15 +94,37 @@ fn parse_policy(text: &str) -> Policy {
     Policy {
         restore_after_restart: mode,
         history_on_disk: history,
+        claude_gate: v.get("claudeGate").and_then(Value::as_bool) == Some(true),
+        claude_launch: launch_map(v.get("claudeLaunch")).unwrap_or_default(),
     }
 }
 
-pub(crate) fn write_policy(data: &Path, p: Policy) -> Result<(), String> {
+/// `claudeLaunch` (C8.4): the valid entries (names `^\.claude[A-Za-z0-9._-]{0,32}$`, commands
+/// `^[A-Za-z0-9._-]{1,64}$`), at most 32; None when it is not an object.
+pub(crate) fn launch_map(v: Option<&Value>) -> Option<BTreeMap<String, String>> {
+    let Some(Value::Object(map)) = v else {
+        return None;
+    };
+    let valid = map.iter().filter_map(|(name, cmd)| {
+        let cmd = cmd.as_str()?;
+        (claude::valid_cfg_name(name) && claude::valid_cmd(cmd))
+            .then(|| (name.clone(), cmd.to_string()))
+    });
+    Some(valid.take(LAUNCH_MAX).collect())
+}
+
+pub(crate) fn write_policy(data: &Path, p: &Policy) -> Result<(), String> {
     let mode = match p.restore_after_restart {
         RestoreMode::All => "all",
         RestoreMode::Ask => "ask",
     };
-    let v = json!({"v": 1, "restoreAfterRestart": mode, "historyOnDisk": p.history_on_disk});
+    let v = json!({
+        "v": 1,
+        "restoreAfterRestart": mode,
+        "historyOnDisk": p.history_on_disk,
+        "claudeGate": p.claude_gate,
+        "claudeLaunch": p.claude_launch,
+    });
     let file = policy_file(data);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)
@@ -289,9 +322,18 @@ fn is_dormant(meta: &Value) -> bool {
         && matches!(s(meta, "endReason"), Some("restart") | Some("crash"))
 }
 
-/// The Claude state a dormant session ended with (`meta.claude`, running).
+/// The Claude state a dormant session ended with (`meta.claude`, running or waiting for its
+/// resume).
 fn dormant_claude(meta: &Value) -> Option<ClaudeState> {
-    claude::from_json(meta.get("claude")?).filter(|c| c.running)
+    claude::from_json(meta.get("claude")?).filter(|c| c.running || c.resume_waiting)
+}
+
+/// The Claude conversation a live terminal holds: Claude running in it (seen since its shell
+/// started; a state from before a restore is stale), or a resume it waits for.
+fn live_claude(meta: &Value) -> Option<ClaudeState> {
+    let c = meta.get("claude")?;
+    let fresh = u(c, "seenAt").unwrap_or(0) >= u(meta, "startedAt").unwrap_or(0);
+    claude::from_json(c).filter(|st| st.resume_waiting || (st.running && fresh))
 }
 
 /// `Meta2.dormant` of a session (§3.3), or None when it is not dormant.
@@ -409,7 +451,8 @@ pub(crate) fn scan_on_start(ctx: &Arc<Ctx>) -> Vec<String> {
 /// adoption and after the info file is written; also used for proxied Node sessions whose host
 /// died (they become dormant with reason `crash`, §6.4-6).
 pub(crate) fn schedule_auto_restore(ctx: &Arc<Ctx>, sids: Vec<String>) {
-    if sids.is_empty() || read_policy(&ctx.opts.data).restore_after_restart == RestoreMode::Ask {
+    let policy = read_policy(&ctx.opts.data);
+    if sids.is_empty() || policy.restore_after_restart == RestoreMode::Ask {
         return;
     }
     let mut picked: Vec<(u64, String, Value)> = Vec::new();
@@ -430,6 +473,7 @@ pub(crate) fn schedule_auto_restore(ctx: &Arc<Ctx>, sids: Vec<String>) {
             .into_iter()
             .map(|(at, sid, v)| (at, sid, dormant_claude(&v).and_then(|c| c.session_id)))
             .collect(),
+        policy.claude_gate,
     );
     let ctx2 = Arc::clone(ctx);
     let spawned = std::thread::Builder::new()
@@ -457,15 +501,26 @@ pub(crate) fn schedule_auto_restore(ctx: &Arc<Ctx>, sids: Vec<String>) {
 /// The auto-restore order (§5.2): newest `lastOutputAt` first, at most 32. Each entry says
 /// whether that terminal may resume its Claude conversation: one resume per `sessionId`, given
 /// to the most recently active terminal (two Claude processes on one transcript corrupt it, R18).
-fn auto_restore_plan(mut picked: Vec<(u64, String, Option<String>)>) -> Vec<(String, bool)> {
+/// With the Claude gate on (C8.4), that terminal waits for the `resume` op instead.
+fn auto_restore_plan(
+    mut picked: Vec<(u64, String, Option<String>)>,
+    gate: bool,
+) -> Vec<(String, AllowResume)> {
     picked.sort_by_key(|(at, _, _)| std::cmp::Reverse(*at));
     picked.truncate(MAX_AUTO_RESTORE);
     let mut claimed: HashSet<String> = HashSet::new();
     picked
         .into_iter()
         .map(|(_, sid, id)| {
-            let resume = id.is_none_or(|id| claimed.insert(id));
-            (sid, resume)
+            let has_id = id.is_some();
+            // The first terminal of its conversation (or one without).
+            let first = id.is_none_or(|id| claimed.insert(id));
+            let allow = match (first, gate && has_id) {
+                (false, _) => AllowResume::No,
+                (true, true) => AllowResume::Wait,
+                (true, false) => AllowResume::Type,
+            };
+            (sid, allow)
         })
         .collect()
 }
@@ -487,12 +542,30 @@ fn auto_restore_due(meta: &Value, now: u64) -> bool {
     }
 }
 
-/// The `restore` op (§5.3).
-pub(crate) fn restore(ctx: &Arc<Ctx>, sid: &str) -> Result<proto::Meta2, String> {
-    restore_inner(ctx, sid, true)
+/// What a restore may do about the Claude conversation of the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllowResume {
+    /// Type the resume line when it is due (§5.3).
+    Type,
+    /// No resume: the hint line.
+    No,
+    /// The Claude gate (C8.4): when a resume is due, `claude.resumeWaiting` instead of the line
+    /// (and no hint), until the `resume` op.
+    Wait,
 }
 
-fn restore_inner(ctx: &Arc<Ctx>, sid: &str, allow_resume: bool) -> Result<proto::Meta2, String> {
+/// The `restore` op (§5.3); `resume: false` (C8.5) types no resume line. With the Claude gate
+/// on, that terminal waits for the `resume` op, as an auto-restore does.
+pub(crate) fn restore(ctx: &Arc<Ctx>, sid: &str, resume: bool) -> Result<proto::Meta2, String> {
+    let allow = match (resume, read_policy(&ctx.opts.data).claude_gate) {
+        (true, _) => AllowResume::Type,
+        (false, true) => AllowResume::Wait,
+        (false, false) => AllowResume::No,
+    };
+    restore_inner(ctx, sid, allow)
+}
+
+fn restore_inner(ctx: &Arc<Ctx>, sid: &str, allow: AllowResume) -> Result<proto::Meta2, String> {
     let meta = ctx
         .reg
         .meta(sid)
@@ -515,8 +588,14 @@ fn restore_inner(ctx: &Arc<Ctx>, sid: &str, allow_resume: bool) -> Result<proto:
     let st = dormant_claude(&v);
     let plan = st
         .as_ref()
-        .map(|c| resume_plan(ctx, sid, c, kind, allow_resume));
+        .map(|c| resume_plan(ctx, sid, c, kind, allow != AllowResume::No));
+    // The gate: a resume that is due waits for the `resume` op (in Claude's folder, no hint).
+    let waiting = allow == AllowResume::Wait && plan == Some(ResumePlan::Type);
     let start_dir = start_folder(plan.as_ref(), st.as_ref(), last_cwd);
+    // The conversation's config folder and launcher (C8.3).
+    let launch = read_policy(&ctx.opts.data).claude_launch;
+    let config_dir = st.as_ref().and_then(|c| c.config_dir.as_deref());
+    let (cmd, env) = claude::launch_of(config_dir, &launch, &crate::cwd::home_dir());
     // The marker (and a hint when Claude cannot be resumed) goes into the stream first: ring,
     // log, VT and subscribers, counted in seq.
     let reason = s(&v, "endReason").unwrap_or("crash");
@@ -537,14 +616,164 @@ fn restore_inner(ctx: &Arc<Ctx>, sid: &str, allow_resume: bool) -> Result<proto:
     ctx.reg.push_output(sid, text.as_bytes());
     crate::cwd::clear_cwd_file(&dir);
     let spawned_at = SystemTime::now();
-    let m2 = ctx.reg.respawn(ctx, sid, &start_dir)?;
-    if let (Some(ResumePlan::Type), Some(c)) = (plan, st) {
-        if let Some(line) = claude::resume_line(kind, &c, &dir, &ctx.exe) {
-            remember_resume(c.session_id.as_deref());
-            type_when_ready(ctx, sid, line, &dir, spawned_at);
+    let m2 = ctx.reg.respawn(ctx, sid, &start_dir, env)?;
+    let (Some(ResumePlan::Type), Some(c)) = (plan, st) else {
+        return Ok(m2);
+    };
+    if waiting {
+        let w = ClaudeState {
+            running: false,
+            resume_waiting: true,
+            ..c
+        };
+        set_claude(ctx, sid, &w);
+        return Ok(ctx.reg.find(sid).map_or(m2, |s| s.meta2()));
+    }
+    let how = Resume {
+        cmd: &cmd,
+        fork: false,
+        from_path: None,
+    };
+    if let Some(line) = claude::resume_line(kind, &c, &how, &dir, &ctx.exe) {
+        remember_resume(&dir, c.session_id.as_deref());
+        if c.resume_waiting {
+            let typed = ClaudeState {
+                running: false,
+                resume_waiting: false,
+                ..c
+            };
+            set_claude(ctx, sid, &typed);
         }
+        type_when_ready(ctx, sid, line, &dir, spawned_at);
     }
     Ok(m2)
+}
+
+/// Writes `meta.claude` of a session (and announces it).
+fn set_claude(ctx: &Ctx, sid: &str, c: &ClaudeState) {
+    let u = MetaUpdate {
+        claude: Some(Some(claude::to_json(c, now_ms()))),
+        ..MetaUpdate::default()
+    };
+    ctx.reg.update_meta(sid, u);
+}
+
+/// The `resume` op (C8.5): a live terminal whose Claude conversation is known and not running
+/// gets its resume line typed once the prompt is ready (`--fork-session` when `fork`;
+/// `from_path`, a transcript file, in place of the id). Clears `resumeWaiting`.
+pub(crate) fn resume(
+    ctx: &Arc<Ctx>,
+    sid: &str,
+    fork: bool,
+    from_path: Option<&Path>,
+) -> Result<(), String> {
+    let sess = ctx
+        .reg
+        .find(sid)
+        .ok_or_else(|| format!("no such session: {sid}"))?;
+    let (meta, live) = {
+        let st = sess.lock();
+        (st.meta.clone(), st.live())
+    };
+    if !live {
+        return Err("session has exited".into());
+    }
+    let v = serde_json::to_value(&meta).map_err(|e| e.to_string())?;
+    let c = v
+        .get("claude")
+        .and_then(claude::from_json)
+        .ok_or_else(|| "no conversation".to_string())?;
+    let id = c
+        .session_id
+        .as_deref()
+        .and_then(claude::valid_uuid)
+        .ok_or_else(|| "no conversation".to_string())?;
+    // Claude runs: seen since the shell started (a state from before a restore is stale), a resume
+    // typed a moment ago, or found now.
+    let running = live_claude(&v).is_some_and(|l| l.running);
+    let typing = pending_resumes().iter().any(|(d, _)| *d == sess.dir);
+    if running || typing || claude_found(&meta, &sess.dir) {
+        return Err("claude is running".into());
+    }
+    let kind = claude::shell_kind(&meta.shell);
+    if kind == ShellKind::Other {
+        return Err("shell not supported".into());
+    }
+    if !fork && resumed_elsewhere(ctx, sid, &id) {
+        return Err("resumed elsewhere".into());
+    }
+    if let Some(p) = from_path {
+        let roots = resume_roots(ctx, c.config_dir.as_deref());
+        if !claude::transcript_ok(p, &crate::cwd::home_dir(), &roots) {
+            return Err("no conversation".into());
+        }
+    }
+    let launch = read_policy(&ctx.opts.data).claude_launch;
+    // The shell has the environment of its start: only the launcher counts here.
+    let (cmd, _) = claude::launch_of(c.config_dir.as_deref(), &launch, &crate::cwd::home_dir());
+    let how = Resume {
+        cmd: &cmd,
+        fork,
+        from_path,
+    };
+    let line = claude::resume_line(kind, &c, &how, &sess.dir, &ctx.exe)
+        .ok_or_else(|| "shell not supported".to_string())?;
+    remember_resume(&sess.dir, (!fork).then_some(id.as_str()));
+    // Not running until the scans see it (a typed resume counts as running for 20 s).
+    let cleared = ClaudeState {
+        running: false,
+        resume_waiting: false,
+        ..c
+    };
+    set_claude(ctx, sid, &cleared);
+    // The shell has been up since its start: a prompt that is already there counts.
+    let started = SystemTime::UNIX_EPOCH + Duration::from_millis(meta.started_at);
+    type_when_ready(ctx, sid, line, &sess.dir, started);
+    Ok(())
+}
+
+/// Does a fresh scan find Claude running in the session?
+fn claude_found(meta: &SessionMeta, session_dir: &Path) -> bool {
+    let (Some(pid), Ok(t)) = (meta.pid, crate::procs::snapshot()) else {
+        return false;
+    };
+    claude::detect(&t, pid, session_dir).is_some_and(|c| c.running)
+}
+
+/// Where a `fromPath` may be (C8.5): `<data>/sync/claude/`, and `projects/` of the
+/// conversation's config folder and of ptyd's own `CLAUDE_CONFIG_DIR` (`<home>/.claude*`
+/// folders count too, see `claude::transcript_ok`).
+pub(crate) fn resume_roots(ctx: &Ctx, config_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = vec![ctx.opts.data.join("sync").join("claude")];
+    if let Some(d) = config_dir {
+        roots.push(d.join("projects"));
+    }
+    if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        roots.push(PathBuf::from(d).join("projects"));
+    }
+    roots
+}
+
+/// The checks of `spawn {claudeResume}` before its shell starts (C8.6).
+pub(crate) fn spawn_resume_ok(
+    ctx: &Ctx,
+    shell: &str,
+    cr: &ClaudeResume,
+    config_dir: Option<&Path>,
+) -> Result<(), String> {
+    if claude::shell_kind(shell) == ShellKind::Other {
+        return Err("shell not supported".into());
+    }
+    if !cr.fork && resumed_elsewhere(ctx, "", &cr.session_id) {
+        return Err("resumed elsewhere".into());
+    }
+    if let Some(p) = &cr.from_path {
+        let roots = resume_roots(ctx, config_dir);
+        if !claude::transcript_ok(p, &crate::cwd::home_dir(), &roots) {
+            return Err("no conversation".into());
+        }
+    }
+    Ok(())
 }
 
 /// What a restore does about a Claude that ran in the session.
@@ -612,30 +841,54 @@ fn hint(plan: &ResumePlan, c: &ClaudeState) -> Option<String> {
     Some(format!("\x1b[2m{line}\x1b[22m\r\n"))
 }
 
-/// Claude ids typed by this process (two Claude processes writing one transcript corrupt it).
-static RESUMED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-
-fn remember_resume(id: Option<&str>) {
-    if let Some(id) = id {
-        let mut g = RESUMED.lock().unwrap_or_else(PoisonError::into_inner);
-        g.get_or_insert_with(HashSet::new).insert(id.to_string());
-    }
+/// A resume line typed by this process: the session folder, the conversation (None for a fork,
+/// which writes a new one) and the time.
+struct Typed {
+    dir: PathBuf,
+    id: Option<String>,
+    at: u64,
 }
 
-/// Is the conversation already running (or being resumed) in another live terminal?
+/// Resume lines typed in the last 20 s (two Claude processes writing one transcript corrupt it).
+static TYPED: Mutex<Vec<Typed>> = Mutex::new(Vec::new());
+
+pub(crate) fn remember_resume(session_dir: &Path, id: Option<&str>) {
+    let mut g = TYPED.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = now_ms();
+    g.retain(|t| now.saturating_sub(t.at) < RESUME_PENDING_MS);
+    g.push(Typed {
+        dir: session_dir.to_path_buf(),
+        id: id.map(str::to_string),
+        at: now,
+    });
+}
+
+/// The session folders a resume line was typed into in the last 20 s, with the conversation.
+fn pending_resumes() -> Vec<(PathBuf, Option<String>)> {
+    let g = TYPED.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = now_ms();
+    g.iter()
+        .filter(|t| now.saturating_sub(t.at) < RESUME_PENDING_MS)
+        .map(|t| (t.dir.clone(), t.id.clone()))
+        .collect()
+}
+
+/// Is the conversation running, being resumed, or waiting for its resume in another live
+/// terminal (`sid` is the asking one; "" for a new one)?
 fn resumed_elsewhere(ctx: &Ctx, sid: &str, id: &str) -> bool {
-    let typed = {
-        let g = RESUMED.lock().unwrap_or_else(PoisonError::into_inner);
-        g.as_ref().is_some_and(|set| set.contains(id))
-    };
+    let live = ctx.reg.live();
+    let elsewhere = |dir: &Path| live.iter().any(|l| l.session_dir == dir && l.sid != sid);
+    let typed = pending_resumes()
+        .into_iter()
+        .any(|(dir, typed_id)| typed_id.as_deref() == Some(id) && elsewhere(&dir));
     typed
-        || ctx.reg.live().iter().any(|l| {
+        || live.iter().any(|l| {
             l.sid != sid
                 && ctx
                     .reg
                     .meta(&l.sid)
                     .and_then(|m| serde_json::to_value(m).ok())
-                    .and_then(|v| dormant_claude(&v))
+                    .and_then(|v| live_claude(&v))
                     .and_then(|c| c.session_id)
                     .is_some_and(|other| other == id)
         })
@@ -1092,6 +1345,8 @@ mod tests {
             source: "hook",
             args: vec![],
             cwd: Some(dir.clone()),
+            config_dir: None,
+            resume_waiting: false,
         };
         assert_eq!(hint(&ResumePlan::Type, &c), None);
         let h = hint(&ResumePlan::Hint, &c).unwrap();
@@ -1128,27 +1383,31 @@ mod tests {
     fn one_resume_per_session_id() {
         let a = Some("0f8fad5b-d9cb-469f-a165-70867728950e".to_string());
         let b = Some("1f8fad5b-d9cb-469f-a165-70867728950e".to_string());
-        let plan = auto_restore_plan(vec![
+        use AllowResume::{No, Type, Wait};
+        let picked: Vec<(u64, String, Option<String>)> = vec![
             (100, "p1".into(), a.clone()),
             (300, "p2".into(), a.clone()),
             (200, "p3".into(), b),
             (50, "p4".into(), None),
             (400, "p5".into(), None),
-        ]);
+        ];
+        let plan = auto_restore_plan(picked.clone(), false);
         // Newest output first; the newest terminal of conversation `a` (p2) resumes it, p1 not.
-        assert_eq!(
-            plan,
+        let want = |p2: AllowResume, p3: AllowResume| {
             vec![
-                ("p5".to_string(), true),
-                ("p2".to_string(), true),
-                ("p3".to_string(), true),
-                ("p1".to_string(), false),
-                ("p4".to_string(), true),
+                ("p5".to_string(), Type),
+                ("p2".to_string(), p2),
+                ("p3".to_string(), p3),
+                ("p1".to_string(), No),
+                ("p4".to_string(), Type),
             ]
-        );
+        };
+        assert_eq!(plan, want(Type, Type));
+        // The Claude gate: the terminals that would resume wait for the `resume` op instead.
+        assert_eq!(auto_restore_plan(picked, true), want(Wait, Wait));
         let many: Vec<(u64, String, Option<String>)> =
             (0..40).map(|i| (i, format!("p{i}"), None)).collect();
-        let plan = auto_restore_plan(many);
+        let plan = auto_restore_plan(many, true);
         assert_eq!(plan.len(), MAX_AUTO_RESTORE);
         assert_eq!(plan.first().map(|p| p.0.as_str()), Some("p39"));
     }
@@ -1168,7 +1427,8 @@ mod tests {
             parse_policy("\u{feff}{\"restoreAfterRestart\":\"ask\",\"historyOnDisk\":false}"),
             Policy {
                 restore_after_restart: RestoreMode::Ask,
-                history_on_disk: false
+                history_on_disk: false,
+                ..Policy::default()
             }
         );
         assert_eq!(
@@ -1180,9 +1440,50 @@ mod tests {
         let p = Policy {
             restore_after_restart: RestoreMode::Ask,
             history_on_disk: true,
+            ..Policy::default()
         };
-        write_policy(&d, p).unwrap();
+        write_policy(&d, &p).unwrap();
         assert_eq!(read_policy(&d), p);
+        // The Claude gate and the launch map (C8.4).
+        let text = r#"{"claudeGate":true,"claudeLaunch":{".claude-a":"claude-a","x":"y","bad":3}}"#;
+        let q = parse_policy(text);
+        assert!(q.claude_gate && q.history_on_disk);
+        let want: BTreeMap<String, String> =
+            BTreeMap::from([(".claude-a".to_string(), "claude-a".to_string())]);
+        assert_eq!(q.claude_launch, want);
+        write_policy(&d, &q).unwrap();
+        assert_eq!(read_policy(&d), q);
+        let stored = std::fs::read_to_string(policy_file(&d)).unwrap();
+        let shown = stored.contains(r#""claudeLaunch":{".claude-a":"claude-a"}"#);
+        assert!(shown, "{stored}");
+        let none = parse_policy(r#"{"claudeGate":"yes","claudeLaunch":[".claude-a"]}"#);
+        assert!(!none.claude_gate && none.claude_launch.is_empty());
+        let mut many = serde_json::Map::new();
+        for i in 0..40 {
+            many.insert(format!(".claude-{i:02}"), json!("c"));
+        }
+        let kept = launch_map(Some(&Value::Object(many))).unwrap();
+        assert_eq!(kept.len(), LAUNCH_MAX);
+        assert_eq!(launch_map(Some(&json!("x"))), None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn live_claude_is_fresh_or_waiting() {
+        const ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let meta = |running: bool, waiting: bool, seen: u64| {
+            let mut c = json!({"running": running, "sessionId": ID, "resumeWaiting": waiting});
+            c["seenAt"] = json!(seen);
+            json!({"startedAt": 1000, "claude": c})
+        };
+        // Seen since the shell started; seen before a restore (stale); waiting for its resume.
+        assert!(live_claude(&meta(true, false, 1500)).is_some());
+        assert!(live_claude(&meta(true, false, 500)).is_none());
+        assert!(live_claude(&meta(false, true, 500)).is_some());
+        assert!(live_claude(&meta(false, false, 1500)).is_none());
+        // A dormant terminal that waited for its resume is still a Claude terminal.
+        assert!(dormant_claude(&meta(false, true, 0)).is_some());
+        assert!(dormant_claude(&meta(true, false, 0)).is_some());
+        assert!(dormant_claude(&meta(false, false, 0)).is_none());
     }
 }

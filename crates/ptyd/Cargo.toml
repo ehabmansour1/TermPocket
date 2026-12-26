@@ -7,8 +7,10 @@ description = "TermPocket terminal host: ConPTY / openpty sessions that outlive 
 # (tools/check-ptyd-version.mjs). 2.1.0: the bundled ConPTY (conpty.dll + OpenConsole.exe).
 # 2.1.1: a new session's first meta.json is written before the spawn is answered; checkpoint
 # answers only once the store finished. 2.1.2: no change in behaviour (a test waits for its
-# fake shell instead of a fixed 150 ms).
-version = "2.1.2"
+# fake shell instead of a fixed 150 ms). 2.2.0: meta.claude configDir and resumeWaiting, policy
+# claudeGate and claudeLaunch, restore {resume}, the resume op, spawn seed (sanitized) and
+# claudeResume (handoff, TermPocket 2.4).
+version = "2.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

@@ -10,9 +10,9 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::{json, Value};
@@ -56,6 +56,11 @@ pub(crate) struct ClaudeState {
     /// Carried flags (§4.8), as tokens: a flag, followed by its value when it takes one.
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
+    /// The Claude config folder of the conversation (C8.1): where its pid file is, else from the
+    /// hook's transcript path, else the process's `CLAUDE_CONFIG_DIR`.
+    pub config_dir: Option<PathBuf>,
+    /// Restored with the Claude gate on: no resume was typed, the `resume` op is awaited (C8.4).
+    pub resume_waiting: bool,
 }
 
 /// Flags re-passed on a resume; `true` = takes a value.
@@ -319,44 +324,67 @@ pub(crate) fn detect(t: &ProcTable, shell_pid: u32, session_dir: &Path) -> Optio
     None
 }
 
-/// The session id and folder of a running Claude: hook → pid file → argv.
+/// The session id and folder of a running Claude (hook → pid file → argv), and its config folder
+/// (pid file → the hook's transcript path → the process's `CLAUDE_CONFIG_DIR`, C8.1).
 fn identify(k: &ProcInfo, args: &[String], session_dir: &Path) -> Option<ClaudeState> {
     let start_ms = procs::start_ms(&k.start).unwrap_or(0);
-    let flags = carried_flags(args);
-    let own_cwd = || crate::cwd::process_cwd(k.pid);
-    match read_hook(session_dir, start_ms) {
+    let hook = match read_hook(session_dir, start_ms) {
         Some(Hook::End) => return None,
-        Some(Hook::Start { id, cwd }) => {
-            return Some(ClaudeState {
-                running: true,
-                session_id: Some(id),
-                source: "hook",
-                args: flags,
-                cwd: cwd.or_else(own_cwd),
-            });
-        }
-        None => {}
-    }
-    if let Some((id, cwd)) = read_pid_file(k) {
-        return Some(ClaudeState {
-            running: true,
-            session_id: Some(id),
-            source: "pidfile",
-            args: flags,
-            cwd: cwd.or_else(own_cwd),
+        Some(Hook::Start {
+            id,
+            cwd,
+            transcript,
+        }) => Some((id, cwd, transcript)),
+        None => None,
+    };
+    let pid_file = read_pid_file(k);
+    let from_transcript = hook
+        .as_ref()
+        .and_then(|(_, _, t)| t.as_deref())
+        .and_then(config_dir_of_transcript);
+    let config_dir = pid_file
+        .as_ref()
+        .map(|p| p.dir.clone())
+        .or(from_transcript)
+        .or_else(|| {
+            procs::env_var(k.pid, "CLAUDE_CONFIG_DIR")
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from)
         });
-    }
+    let (session_id, source, cwd) = match (hook, pid_file) {
+        (Some((id, cwd, _)), _) => (Some(id), "hook", cwd),
+        (None, Some(p)) => (Some(p.id), "pidfile", p.cwd),
+        (None, None) => (argv_session_id(args), "argv", None),
+    };
     Some(ClaudeState {
         running: true,
-        session_id: argv_session_id(args),
-        source: "argv",
-        args: flags,
-        cwd: own_cwd(),
+        session_id,
+        source,
+        args: carried_flags(args),
+        cwd: cwd.or_else(|| crate::cwd::process_cwd(k.pid)),
+        config_dir,
+        resume_waiting: false,
     })
 }
 
+/// `<cfg>/projects/<project>/<id>.jsonl` → `<cfg>`.
+fn config_dir_of_transcript(t: &Path) -> Option<PathBuf> {
+    if !t.is_absolute() {
+        return None;
+    }
+    let projects = t.parent()?.parent()?;
+    if projects.file_name()? != "projects" {
+        return None;
+    }
+    projects.parent().map(Path::to_path_buf)
+}
+
 enum Hook {
-    Start { id: String, cwd: Option<PathBuf> },
+    Start {
+        id: String,
+        cwd: Option<PathBuf>,
+        transcript: Option<PathBuf>,
+    },
     End,
 }
 
@@ -378,16 +406,28 @@ fn parse_hook(text: &str, start_ms: u64) -> Option<Hook> {
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .and_then(valid_uuid)?;
-            let cwd = v.get("cwd").and_then(Value::as_str).map(PathBuf::from);
-            Some(Hook::Start { id, cwd })
+            let path = |k: &str| v.get(k).and_then(Value::as_str).map(PathBuf::from);
+            Some(Hook::Start {
+                id,
+                cwd: path("cwd"),
+                transcript: path("transcriptPath"),
+            })
         }
         "SessionEnd" => Some(Hook::End),
         _ => None,
     }
 }
 
+/// Claude's pid file, read.
+struct PidFile {
+    id: String,
+    cwd: Option<PathBuf>,
+    /// The config folder it was found in.
+    dir: PathBuf,
+}
+
 /// Claude's own `<cfg>/sessions/<pid>.json` (internal format, checked on 2.1.357).
-fn read_pid_file(k: &ProcInfo) -> Option<(String, Option<PathBuf>)> {
+fn read_pid_file(k: &ProcInfo) -> Option<PidFile> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = procs::env_var(k.pid, "CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         dirs.push(PathBuf::from(d));
@@ -396,10 +436,20 @@ fn read_pid_file(k: &ProcInfo) -> Option<(String, Option<PathBuf>)> {
         dirs.push(PathBuf::from(d));
     }
     dirs.push(crate::cwd::home_dir().join(".claude"));
+    pid_file_in(&dirs, k)
+}
+
+/// The first of `dirs` that holds a pid file of `k`.
+fn pid_file_in(dirs: &[PathBuf], k: &ProcInfo) -> Option<PidFile> {
     dirs.iter().find_map(|d| {
         let text =
             std::fs::read_to_string(d.join("sessions").join(format!("{}.json", k.pid))).ok()?;
-        parse_pid_file(&text, k)
+        let (id, cwd) = parse_pid_file(&text, k)?;
+        Some(PidFile {
+            id,
+            cwd,
+            dir: d.clone(),
+        })
     })
 }
 
@@ -434,14 +484,18 @@ fn parse_pid_file(text: &str, k: &ProcInfo) -> Option<(String, Option<PathBuf>)>
 // meta.json form (`meta.claude`)
 // ---------------------------------------------------------------------------------------------
 
-/// `meta.claude` as stored: `{running, sessionId, source, args, cwd, seenAt}`.
+/// `meta.claude` as stored: `{running, sessionId, source, args, cwd, configDir, resumeWaiting,
+/// seenAt}`.
 pub(crate) fn to_json(st: &ClaudeState, seen_at: u64) -> Value {
+    let text = |p: &Option<PathBuf>| p.as_ref().map(|c| c.to_string_lossy().into_owned());
     json!({
         "running": st.running,
         "sessionId": st.session_id,
         "source": st.source,
         "args": st.args,
-        "cwd": st.cwd.as_ref().map(|c| c.to_string_lossy().into_owned()),
+        "cwd": text(&st.cwd),
+        "configDir": text(&st.config_dir),
+        "resumeWaiting": st.resume_waiting,
         "seenAt": seen_at,
     })
 }
@@ -462,6 +516,7 @@ pub(crate) fn from_json(v: &Value) -> Option<ClaudeState> {
                 .collect()
         })
         .unwrap_or_default();
+    let path = |k: &str| v.get(k).and_then(Value::as_str).map(PathBuf::from);
     Some(ClaudeState {
         running: v.get("running").and_then(Value::as_bool)?,
         session_id: v
@@ -470,7 +525,106 @@ pub(crate) fn from_json(v: &Value) -> Option<ClaudeState> {
             .and_then(valid_uuid),
         source,
         args,
-        cwd: v.get("cwd").and_then(Value::as_str).map(PathBuf::from),
+        cwd: path("cwd"),
+        config_dir: path("configDir").filter(|p| !p.as_os_str().is_empty()),
+        resume_waiting: v.get("resumeWaiting").and_then(Value::as_bool) == Some(true),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Config folders and launchers (C8.3, C8.4)
+// ---------------------------------------------------------------------------------------------
+
+fn name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"._-".contains(&b)
+}
+
+/// A launcher command (`claudeLaunch` values, `claudeResume.cmd`): `^[A-Za-z0-9._-]{1,64}$`.
+pub(crate) fn valid_cmd(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(name_byte)
+}
+
+/// The name of a config folder (`claudeLaunch` keys): `^\.claude[A-Za-z0-9._-]{0,32}$`.
+pub(crate) fn valid_cfg_name(s: &str) -> bool {
+    s.strip_prefix(".claude")
+        .is_some_and(|rest| rest.len() <= 32 && rest.bytes().all(name_byte))
+}
+
+/// The name of a config folder: its last part (e.g. `.claude-a`).
+pub(crate) fn cfg_name(dir: &Path) -> Option<String> {
+    dir.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+/// A path as compared: `/` separators, no trailing one, and lowercase on Windows.
+fn path_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let s = s.trim_end_matches('/');
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Is `dir` the default config folder `<home>/.claude` (compared canonically when both exist)?
+pub(crate) fn is_default_cfg(dir: &Path, home: &Path) -> bool {
+    let default = home.join(".claude");
+    match (std::fs::canonicalize(dir), std::fs::canonicalize(&default)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => path_key(dir) == path_key(&default),
+    }
+}
+
+/// The command and added environment of a resume (C8.3): the launcher of the conversation's
+/// config folder when `launch` names one (it sets its own environment), else `claude`, with
+/// `CLAUDE_CONFIG_DIR` when the folder is not `<home>/.claude`.
+pub(crate) fn launch_of(
+    config_dir: Option<&Path>,
+    launch: &BTreeMap<String, String>,
+    home: &Path,
+) -> (String, Vec<(String, String)>) {
+    let Some(dir) = config_dir else {
+        return ("claude".to_string(), Vec::new());
+    };
+    let named = cfg_name(dir).and_then(|n| launch.get(&n).cloned());
+    if let Some(cmd) = named.filter(|c| valid_cmd(c)) {
+        return (cmd, Vec::new());
+    }
+    if is_default_cfg(dir, home) {
+        return ("claude".to_string(), Vec::new());
+    }
+    let dir_text = dir.to_string_lossy().into_owned();
+    let env = vec![("CLAUDE_CONFIG_DIR".to_string(), dir_text)];
+    ("claude".to_string(), env)
+}
+
+fn plain_component(c: Component) -> bool {
+    matches!(
+        c,
+        Component::Prefix(_) | Component::RootDir | Component::Normal(_)
+    )
+}
+
+/// A `fromPath` (C8.5): an existing absolute `.jsonl` file, with no `.` or `..` parts and no
+/// control characters, under one of `roots` or under `<home>/<config folder>/projects/`.
+pub(crate) fn transcript_ok(path: &Path, home: &Path, roots: &[PathBuf]) -> bool {
+    let text = path.to_string_lossy();
+    let plain = path.is_absolute()
+        && !has_control(&text)
+        && text.to_ascii_lowercase().ends_with(".jsonl")
+        && path.components().all(plain_component);
+    if !plain || !path.is_file() {
+        return false;
+    }
+    let key = path_key(path);
+    let under = |root: &Path| key.starts_with(&format!("{}/", path_key(root)));
+    if roots.iter().any(|r| under(r.as_path())) {
+        return true;
+    }
+    let home_key = format!("{}/", path_key(home));
+    key.strip_prefix(&home_key).is_some_and(|rest| {
+        let mut parts = rest.split('/');
+        parts.next().is_some_and(valid_cfg_name) && parts.next() == Some("projects")
     })
 }
 
@@ -575,19 +729,39 @@ pub(crate) fn profile_line(
     Ok((format!("claude --session-id {id} --settings {file}\r"), id))
 }
 
-/// The resume line (§5.3): `claude --resume <id> [carried flags] --settings <file>\r`.
-/// None when nothing may be typed (unknown shell, no valid id).
+/// How a resume line is typed (C8.3, C8.5).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Resume<'a> {
+    /// `claude`, or the launcher of the conversation's config folder (`claudeLaunch`).
+    pub cmd: &'a str,
+    /// `--fork-session`: a new conversation from the old one.
+    pub fork: bool,
+    /// A transcript file, typed in place of the session id.
+    pub from_path: Option<&'a Path>,
+}
+
+/// The resume line (§5.3): `<cmd> --resume <id or file> [--fork-session] [carried flags]
+/// --settings <file>\r`. None when nothing may be typed (unknown shell, no valid id, a command
+/// or file that cannot be typed).
 pub(crate) fn resume_line(
     kind: ShellKind,
     st: &ClaudeState,
+    how: &Resume,
     session_dir: &Path,
     exe: &Path,
 ) -> Option<String> {
-    if kind == ShellKind::Other {
+    if kind == ShellKind::Other || !valid_cmd(how.cmd) {
         return None;
     }
     let id = st.session_id.as_deref().and_then(valid_uuid)?;
-    let mut line = format!("claude --resume {id}");
+    let target = match how.from_path {
+        Some(p) => quote(kind, &p.to_string_lossy())?,
+        None => id,
+    };
+    let mut line = format!("{} --resume {target}", how.cmd);
+    if how.fork {
+        line.push_str(" --fork-session");
+    }
     for t in quoted_flags(kind, &st.args) {
         line.push(' ');
         line.push_str(&t);
@@ -843,24 +1017,31 @@ mod tests {
                 "--dangerously-skip-permissions",
             ]),
             cwd: None,
+            config_dir: None,
+            resume_waiting: false,
         };
-        let line = resume_line(ShellKind::Cmd, &st, &d, &exe).unwrap();
+        let plain = Resume {
+            cmd: "claude",
+            fork: false,
+            from_path: None,
+        };
+        let line = resume_line(ShellKind::Cmd, &st, &plain, &d, &exe).unwrap();
         let settings = d.join(SETTINGS_FILE).to_string_lossy().into_owned();
         assert_eq!(
             line,
             format!("claude --resume {ID} --model \"opus\" --dangerously-skip-permissions --settings \"{settings}\"\r")
         );
-        let line = resume_line(ShellKind::PowerShell, &st, &d, &exe).unwrap();
+        let line = resume_line(ShellKind::PowerShell, &st, &plain, &d, &exe).unwrap();
         assert!(line.starts_with(&format!("claude --resume {ID} --model 'opus' --add-dir '%TEMP%' --dangerously-skip-permissions --settings '")));
         assert!(
-            resume_line(ShellKind::Other, &st, &d, &exe).is_none(),
+            resume_line(ShellKind::Other, &st, &plain, &d, &exe).is_none(),
             "unknown shell: nothing typed"
         );
         let bad = ClaudeState {
             session_id: Some("../etc".into()),
             ..st.clone()
         };
-        assert!(resume_line(ShellKind::Posix, &bad, &d, &exe).is_none());
+        assert!(resume_line(ShellKind::Posix, &bad, &plain, &d, &exe).is_none());
         let (line, id) = profile_line(ShellKind::Posix, &d, &exe).unwrap();
         assert!(valid_uuid(&id).is_some());
         assert!(
@@ -1059,6 +1240,8 @@ mod tests {
             source: "argv",
             args: vec![],
             cwd: None,
+            config_dir: None,
+            resume_waiting: false,
         };
         remember(&d, &st);
         let now = tp_ipc::util::now_ms();
@@ -1116,6 +1299,184 @@ mod tests {
         let disk = to_json(&st, 7);
         assert_eq!(disk["seenAt"], 7);
         assert_eq!(from_json(&disk), Some(st));
+    }
+
+    #[test]
+    fn meta_json_config_dir_and_waiting() {
+        let st = ClaudeState {
+            running: false,
+            session_id: Some(ID.into()),
+            source: "hook",
+            args: strings(&["--model", "opus"]),
+            cwd: Some(PathBuf::from("/w")),
+            config_dir: Some(PathBuf::from("/u/.claude-a")),
+            resume_waiting: true,
+        };
+        let v = to_json(&st, 9);
+        assert_eq!(v["configDir"], "/u/.claude-a");
+        assert_eq!(v["resumeWaiting"], true);
+        assert_eq!(from_json(&v), Some(st));
+        // As ptyd 2.1.2 wrote it: no config folder, not waiting.
+        let old = json!({"running": false, "sessionId": ID, "source": "argv", "seenAt": 1});
+        let c = from_json(&old).unwrap();
+        assert_eq!(c.session_id.as_deref(), Some(ID));
+        assert_eq!((c.config_dir, c.resume_waiting), (None, false));
+        let empty = from_json(&json!({"running": true, "configDir": ""})).unwrap();
+        assert_eq!(empty.config_dir, None);
+    }
+
+    /// `root` joined with the `/`-separated parts of `rel`.
+    fn at(root: &Path, rel: &str) -> PathBuf {
+        rel.split('/').fold(root.to_path_buf(), |p, s| p.join(s))
+    }
+
+    #[test]
+    fn config_dir_from_transcript_and_pid_file() {
+        let root = if cfg!(windows) {
+            r"C:\Users\u\.claude-a"
+        } else {
+            "/home/u/.claude-a"
+        };
+        let t = at(Path::new(root), "projects/p/x.jsonl");
+        assert_eq!(config_dir_of_transcript(&t), Some(PathBuf::from(root)));
+        let rel = Path::new("u/.claude/projects/p/x.jsonl");
+        assert_eq!(config_dir_of_transcript(rel), None, "relative");
+        let other = at(Path::new(root), "todos/p/x.jsonl");
+        assert_eq!(config_dir_of_transcript(&other), None, "todos");
+        let hook = format!(
+            r#"{{"event":"SessionStart","sessionId":"{ID}","transcriptPath":"{}","at":5}}"#,
+            t.to_string_lossy().replace('\\', "\\\\")
+        );
+        let Some(Hook::Start { transcript, .. }) = parse_hook(&hook, 0) else {
+            panic!("no SessionStart");
+        };
+        assert_eq!(transcript, Some(t));
+
+        // The pid file: the config folder it was found in comes with it.
+        let me = std::process::id();
+        let start = tp_ipc::util::process_start(me).unwrap();
+        let ms = procs::start_ms(&start).unwrap();
+        let k = proc_(me, 0, "claude", &start);
+        let base = temp("pidfile");
+        let (a, b) = (base.join("cfg-a"), base.join("cfg-b"));
+        std::fs::create_dir_all(b.join("sessions")).unwrap();
+        let f =
+            format!(r#"{{"pid":{me},"sessionId":"{ID}","procStart":"{start}","startedAt":{ms}}}"#);
+        std::fs::write(b.join("sessions").join(format!("{me}.json")), f).unwrap();
+        let p = pid_file_in(&[a.clone(), b.clone()], &k).unwrap();
+        assert_eq!((p.id.as_str(), p.dir), (ID, b));
+        assert!(pid_file_in(&[a], &k).is_none());
+    }
+
+    #[test]
+    fn resume_line_with_launcher_fork_and_file() {
+        let d = temp("launcher");
+        let exe = PathBuf::from("/x/ptyd");
+        let st = ClaudeState {
+            running: false,
+            session_id: Some(ID.into()),
+            source: "argv",
+            args: strings(&["--model", "opus"]),
+            cwd: None,
+            config_dir: Some(PathBuf::from("/u/.claude-b")),
+            resume_waiting: true,
+        };
+        let how = Resume {
+            cmd: "claude-b",
+            fork: true,
+            from_path: None,
+        };
+        let line = resume_line(ShellKind::Posix, &st, &how, &d, &exe).unwrap();
+        let head = format!("claude-b --resume {ID} --fork-session --model 'opus' --settings '");
+        assert!(line.starts_with(&head), "{line}");
+        let file = PathBuf::from("/d/sync/claude/x/s.jsonl");
+        let how = Resume {
+            cmd: "claude",
+            fork: false,
+            from_path: Some(&file),
+        };
+        let line = resume_line(ShellKind::Posix, &st, &how, &d, &exe).unwrap();
+        let head = "claude --resume '/d/sync/claude/x/s.jsonl' --model 'opus' --settings '";
+        assert!(line.starts_with(head), "{line}");
+        let long = "c".repeat(65);
+        for cmd in ["", "a b", "x;rm", "a/b", long.as_str()] {
+            let how = Resume {
+                cmd,
+                fork: false,
+                from_path: None,
+            };
+            let none = resume_line(ShellKind::Posix, &st, &how, &d, &exe).is_none();
+            assert!(none, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn launch_map_and_names() {
+        assert!(valid_cmd("claude-a") && valid_cmd("c.1_x") && valid_cmd(&"a".repeat(64)));
+        let long = "a".repeat(65);
+        for bad in ["", "a b", "a;b", "a\\b", "\u{e4}", "$x", long.as_str()] {
+            assert!(!valid_cmd(bad), "{bad}");
+        }
+        assert!(valid_cfg_name(".claude") && valid_cfg_name(".claude-a.2_x"));
+        let long = format!(".claude{}", "x".repeat(33));
+        for bad in ["claude", ".claud", ".claude/x", ".claude a", long.as_str()] {
+            assert!(!valid_cfg_name(bad), "{bad}");
+        }
+        let home = temp("launch-home");
+        for dir in [".claude", ".claude-a", "x"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let mut launch = BTreeMap::new();
+        launch.insert(".claude-b".to_string(), "claude-b".to_string());
+        launch.insert(".claude-c".to_string(), "a b".to_string());
+        let none: Vec<(String, String)> = Vec::new();
+        let plain = ("claude".to_string(), none.clone());
+        assert_eq!(launch_of(None, &launch, &home), plain);
+        let default = home.join(".claude");
+        assert_eq!(launch_of(Some(&default), &launch, &home), plain);
+        let same = home.join("x").join("..").join(".claude");
+        assert_eq!(launch_of(Some(&same), &launch, &home), plain, "canonical");
+        let b = home.join(".claude-b");
+        let want = ("claude-b".to_string(), none);
+        assert_eq!(launch_of(Some(&b), &launch, &home), want, "launcher");
+        for dir in [home.join(".claude-a"), home.join(".claude-c")] {
+            let text = dir.to_string_lossy().into_owned();
+            let env = vec![("CLAUDE_CONFIG_DIR".to_string(), text)];
+            let want = ("claude".to_string(), env);
+            assert_eq!(launch_of(Some(&dir), &launch, &home), want);
+        }
+        assert_eq!(cfg_name(&b).as_deref(), Some(".claude-b"));
+    }
+
+    #[test]
+    fn transcript_paths() {
+        let base = temp("transcripts");
+        let (home, data) = (base.join("home"), base.join("data"));
+        let synced_root = data.join("sync").join("claude");
+        let file = |p: PathBuf| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "{}\n").unwrap();
+            p
+        };
+        let synced = file(at(&synced_root, &format!("{ID}/s.jsonl")));
+        let own = file(at(&home, ".claude-a/projects/p/x.jsonl"));
+        let other = file(at(&base, "cfg/projects/p/x.jsonl"));
+        let work = file(at(&home, "work/projects/p/x.jsonl"));
+        let text = file(at(&synced_root, "n.txt"));
+        let roots = vec![synced_root.clone()];
+        assert!(transcript_ok(&synced, &home, &roots));
+        assert!(transcript_ok(&own, &home, &roots));
+        assert!(!transcript_ok(&other, &home, &roots), "unknown folder");
+        let cfg = vec![base.join("cfg").join("projects")];
+        assert!(transcript_ok(&other, &home, &cfg), "configDir");
+        assert!(!transcript_ok(&work, &home, &roots), "work");
+        assert!(!transcript_ok(&text, &home, &roots), "not .jsonl");
+        let missing = synced_root.join("missing.jsonl");
+        assert!(!transcript_ok(&missing, &home, &roots), "no such file");
+        let dots = at(&synced_root, &format!("../claude/{ID}/s.jsonl"));
+        assert!(!transcript_ok(&dots, &home, &roots), "a .. part");
+        let rel = Path::new("s.jsonl");
+        assert!(!transcript_ok(rel, &home, &roots), "relative");
     }
 
     #[test]

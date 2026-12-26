@@ -7,7 +7,8 @@
 //! - [`registry`] / [`session`]: sessions and their output pipeline; [`ring`], [`store`]: the
 //!   in-memory ring and the on-disk log, snapshot and meta.
 //! - `pty_win` / `pty_unix`: the PTY layer; [`shell`]: shells, arguments and environment.
-//! - [`vt`], [`snapshot`], [`sniff`]: the terminal model (WP3).
+//! - [`vt`], [`snapshot`], [`sniff`]: the terminal model (WP3); [`seed`]: the sanitized `seed`
+//!   of a spawn (handoff).
 //! - [`adopt`], [`legacy`], [`dormant`], [`boot`], [`procs`], [`cwd`], [`claude`]: WP2.
 
 #![cfg_attr(
@@ -32,6 +33,7 @@ mod pty_win;
 mod registry;
 mod replygate;
 mod ring;
+mod seed;
 mod server;
 mod session;
 mod shell;
