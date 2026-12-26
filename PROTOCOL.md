@@ -1129,9 +1129,12 @@ email}`), `E_GH_NONE`, `E_GH_AUTH`, `E_GH_EXISTS` (`data {login, name}`), `E_GH_
 `auth {token, client, device?}`: `device` (≤ 64 chars) is the name other devices see ("Unsaved changes from
 LAPTOP-A"). The result adds `clientId` ("c12", per engine process; also on a re-auth). `features` adds
 `fs git workspace state buffer` while the file services are connected, and those of the services' own features
-they advertise (`sync syncAuto gitClone pty2 ptyTitle wsFocus`, §10.12); `features.changed {features}` is
-broadcast when that changes. Forwarded calls fail with `E_NOSVC` while they are not connected, `E_BUSY` above
-16 in flight per socket, `E_TIMEOUT` after 30 s (70 s for `git.*`).
+they advertise (`sync syncAuto gitClone pty2 ptyTitle wsFocus syncMirror syncShelf syncWeb handoff`, §10.12);
+`features.changed {features}` is broadcast when that changes. Forwarded calls fail with `E_NOSVC` while they are
+not connected, `E_BUSY` above 16 in flight per socket, `E_TIMEOUT` after 30 s (70 s for `git.*`; 150 s for
+`sync.upload`, `sync.apply`, `sync.undo`, `sync.export`, `sync.import`, `sync.auto` and the three long handoff
+calls `sync.handoff.continue`, `sync.handoff.takeBack` and `sync.handoff.flush`, which wait for a catch-up, a
+conversation download or a flush).
 
 ### 10.7 Workspaces
 
@@ -1277,6 +1280,12 @@ git run at most 45 s); the network calls end with `git.changed`.
   without an upstream), then `git.push`.
 - `git.commit` also takes `amend?=false`: `git commit --amend` (a new message needs no staged changes;
   `E_NOCHANGES` before the first commit).
+- `git.worktrees {ws, root?}` (2.4) → `{repo:{top, main}, list:[{path, name, branch?, head, detached, locked,
+  prunable, main, current, changes, ahead, ws?}]}`: the worktrees of the repository (`git worktree list`; bare
+  entries are not listed). `repo.top` is the asked checkout's top folder, `repo.main` the main checkout's;
+  `path` is absolute and `name` its last part; `current`: the asked checkout; `changes`: its changed files
+  (stops at 999); `ahead`: its commits on no remote; `ws`: when the folder is a known workspace. A prunable
+  worktree (its folder is gone) has `changes` and `ahead` 0.
 
 Event `git.changed {ws, available, repos:[{root, branch, ahead, behind, changes}]}`.
 
@@ -1319,7 +1328,8 @@ auth, the pipe's DACL, and the M6 door parts of `ready` (§10.19).
 
 The services' `ready` (`{"t":"ready","protocol":1,"version","features"}`) lists their own features (`fs git
 workspace state buffer sync syncAuto gitClone`; M5: `pty2` while termpocket-ptyd is connected, `ptyTitle` while
-it sends program titles; then `wsFocus`, the machine's focus of §10.7, always last; an optional
+it sends program titles; then, always last, `wsFocus` (the machine's focus of §10.7), `syncMirror`, `syncShelf`,
+`syncWeb` and `handoff` (2.4, §10.15.3); an optional
 `pty: {mode:"ptyd"|"node"|"none", pid, version, startedAt}` names the terminal host, for `/status`). Later changes
 come as `{"t":"features","features":[…]}` (same optional `pty`): the front door updates its features and sends
 `features.changed` to the clients, as on connect. After that:
@@ -1509,14 +1519,48 @@ entry's tags, else the copy it made before), else clones `remote` into `parent/<
 is taken) with the saved GitHub token and checks out the entry's branch (the remote's default when it has no such
 branch); then it opens the copy's folder and links it with the peer (`peer.ws` = the entry's `ws`). `needs-token`:
 git could not sign in (save a token; the next pass tries again); `skipped`: no remote, a remote that cannot be cloned
-from here, or a copy linked to a third computer (one link per repository); `error`: anything else (`error`).
-Passes run on `sync.mirror.set`, every 10 minutes, and when the relay announces a new catalogue of a mirrored
-computer: the engine passes `{t:"vault", tag, ver, dev}` to the services as `{"op":"sync.vault","tag","ver","dev"}`.
-State: `<data>/sync/mirror.json`.
+from here, or a copy linked to a third computer (one link per repository), and (2.4) `skipped` with `error:"not
+copied yet"`: the download policy below left it out (the Sync problems row "<name>: not copied yet." with [Copy]);
+`error`: anything else (`error`). Passes run on `sync.mirror.set`, every 10 minutes, and when the relay announces a
+new catalogue of a mirrored computer: the engine passes `{t:"vault", tag, ver, dev}` to the services as
+`{"op":"sync.vault","tag","ver","dev"}`. State: `<data>/sync/mirror.json`.
+
+**2.4 additions (feature `handoff`): worktrees and the download policy.** A 2.3 reader reads only `repos` and
+their 2.3 fields.
+
+```text
+Catalogue: repos:[{…, wt?, lastUp?, at?, active?}]   wt: the main checkout's worktree id; at: its last use,
+                                                 rounded to the day; active: a terminal or window has it now
+           wts?:[{wt, origin:{machine, wt}, wtTag, mainWt, name, top, rel?, branch?, head?, detached, base?,
+                  unpushed, changes, ws?, at, lastUp?, active?}]
+                                                 its linked worktrees: at most 8 per repository, 64 in all
+           gone?:[{wt, origin, at}]              worktrees removed there, kept 7 days (at most 128)
+```
+
+- A linked worktree's stream has `tags:[wtTag]` only, `wtTag` = the tag of the label `"wt\n" + origin.machine +
+  "\n" + origin.wt` (the computer and worktree where it was first published; its copies keep that origin), so both
+  sides' streams of one worktree share the tag; a 2.3 computer never matches them. `rel`: the folder relative to the
+  main checkout when nested (`/`-separated, no `..`; an unsafe one is skipped with a problem row); `base`: the merge
+  base with the upstream, else `origin/HEAD`, when there are unpushed commits. Sealing drops the oldest worktrees
+  first, then repositories, never `gone`.
+- Download policy: unless `copyAll` (§10.15.3), a pass copies only the entries that are active, used in the last 14
+  days, asked for with [Copy] (`sync.handoff.fix`), or have no `at` (a 2.3 catalogue). Clones and fetches wait 60 s
+  after each other; https ones go through the local download proxy (127.0.0.1, port 443 only), so the download
+  speed limit applies.
+- A worktree of a mirrored computer is made inside the main copy at `rel`, else beside it (`name`, `name (2)`, …),
+  on its branch (the local one, else a tracking branch after a quiet fetch, else a new branch at `base`, else
+  detached at `head`), then linked with `peer_wt`. One that was first made on this computer is linked to its
+  checkout here. A copy is removed only when the peer lists it in `gone` and it has nothing that would be lost (no
+  changes, only empty ignored files, no commits the peer lacks), never with `--force` and never its branch;
+  otherwise it is kept with a Sync problems row ([Remove here]). A worktree missing from the catalogue is never
+  removed.
+- The worktrees of a mirrored computer are not listed in `sync.mirror.get` `repos`: they appear only as Sync
+  problems rows (§10.15.3) when something needs the user.
 
 Vault refs: the tag of a label is `hex(HMAC-SHA256(K_index, label))[..32]` (labels: `"catalog\n" + machineId`,
 `"shelfidx\n" + machineId`, `"shelf\n" + machineId + "\n" + sessionId`; the server copy's `"webidx\n" + machineId`,
-`"tree\n" + machineId + "\n" + repoKey`, `"webedits\n" + webMachineId + "\n" + treeTag`, §10.15.2); the body is sealed as `"TPV1"`, codec
+`"tree\n" + machineId + "\n" + repoKey`, `"webedits\n" + webMachineId + "\n" + treeTag`, §10.15.2; 2.4's
+`"claude\n" + sid` and `"leasereq\n" + sid`, §10.15.4); the body is sealed as `"TPV1"`, codec
 (0 raw, 1 deflate), three zero bytes, kid (8), salt (16), then AES-256-GCM with key and nonce from HKDF-SHA256(K,
 salt, "termpocket-sync v1 vault") and AAD = the 32 header bytes + `"tp-vault-v1\n"` + tag; at most 65 536 bytes
 sealed. `E_RELAY_OLD`: the relay has no `/sync/v1/vault` (older than 1.3).
@@ -1638,50 +1682,8 @@ sync.shelf.status {} → {state:"on"|"off"|"consent"|"nokey"|"noserver"|"old"|"n
   untrusted copy.
 - `conv`: a Claude terminal's conversation lease `{holder, name, live, beat, at}` (when a computer holds it).
 
-**Continue, Take back and hand-over (2.4).** Local callers only (`E_LOCAL_ONLY`).
-
-```
-sync.handoff.continue {machineId, id, cols?, rows?, ws?, anyway?, fork?}
-  → {id, ws|null, cwd, claude:"resumed"|"fork"|"none"|"shell", note?, notes:[{code, text}], dropped:[flag]}
-      a new local terminal from the shelf copy: its output as the seed, in this computer's copy of
-      the folder (else the home folder, note NO_COPY), after waiting ≤ 120 s for that copy to catch
-      up (events sync.handoff.progress {id, phase:"catchup", done, total, waited}; then note
-      MAYBE_STALE). A Claude terminal (claude handoff on) is seeded with its last 200 lines and
-      resumes its conversation: fetched, the lease taken (fork: none), installed, then typed by the
-      host. Errors: E_UNTRUSTED, E_MAYBE_RUNNING {name, machineId} (running there; anyway or fork
-      goes on), E_TX_LOCAL {term, title} (a terminal here has it: take it back there), E_TX_BUSY,
-      E_LEASE; when both computers changed it, a shell with claude:"none" and note DIVERGED.
-sync.handoff.takeBack {id, fork?, keepLocal?, fromSaved?} → {id, claude:"resumed"|"fork", note?, notes}
-      local terminal id's conversation back from where it continued: fetched and installed first,
-      then the lease taken and the resume typed. Errors: E_UNTRUSTED, E_HOLDER_LIVE {name,
-      machineId}, E_CLAUDE_RUNNING (exit Claude here first), E_TX_BUSY, E_TX_DIVERGED {saved}
-      (nothing taken; fromSaved:true resumes the other computer's version as a new conversation,
-      keepLocal:true takes and resumes this one). "Continue here" while the lease is unknown resumes
-      at once and takes the lease when the relay answers.
-sync.handoff.leases {keepBoth?:id} → {terms:[{id, sid, state:"mine"|"elsewhere"|"unknown"|"waiting"|"held",
-                                              holder?, name?, at?, live?, kept?}]}
-      the lease of each local Claude terminal; keepBoth: a held terminal's checkout uploads again
-      (its conversation stays on this computer only)
-sync.handoff.ask {machineId, sid} → {asked:true}     ask the holder to hand the conversation over
-sync.handoff.handOver {sid, give} → {answer:"give"|"keep"}
-      on the holder: give types /exit once its Claude is idle for 3 s, waits ≤ 30 s, flushes the
-      transcript and answers (in the background)
-Event sync.handoff.changed {terms} | {id, sid, state} | {sid, handOver:"give"|"keep"|"stopped"}
-```
-
-Note codes and texts: `NO_COPY` "There is no copy of this folder on this PC. The terminal starts in your home
-folder.", `NO_CFG` "The Claude settings folder .claude-a is not on this PC. Using ~/.claude.", `MAYBE_STALE` "This
-copy may be missing the last changes.", `TAIL_SAVED` "The last 12 lines here never reached your server. They are
-saved as a copy.", `WENT_OFF` "MACBOOK went off while Claude was running there. Its last messages may be missing.",
-`DIVERGED` "This conversation changed on both computers." ("this Mac" on macOS).
-
-Restore gating: with Claude handoff and its consent on, the services send the host `policy {historyOnDisk,
-claudeGate:true, claudeLaunch}` (on connect and on every change; `claudeGate:false` otherwise), so a Claude terminal
-restored after a reboot waits (`claude.resumeWaiting`). The services then resume it when no other computer holds its
-conversation (taking this computer's lease again first), mark it `elsewhere` when one does, and `unknown` when the
-relay does not answer within 20 s. A conversation that moves away from a Claude running here makes it `elsewhere`; a
-busy one (output in the last 10 s) gets one Esc and its checkout's uploads are held (`held`) until Take back or Keep
-both.
+Continuing a copy as a live terminal (`sync.handoff.continue`), Take back, the hand-over and the restore gate of
+Claude terminals are in §10.15.4.
 
 #### 10.15.2 Server copy for the website (feature `syncWeb`)
 
@@ -1844,8 +1846,8 @@ sync.handoff.get {} → {configured, on, terminals, claude, consentAt|null, kid|
                        relay:{state, short}, speed:{kibps, dlKibps, busyMs},
                        server:{used, quota, vaultUsed, vaultQuota, ttlDays, full, at}|null,
                        budget:{claude:{used, day}, fullvt:{used, day}},
-                       publish:{checkouts, linked, watching, seeding:{name, done, total}|null, unseeded,
-                                pending, bytesLeft, lastUp, over},
+                       publish:{checkouts, linked, watching, active, seeding:{name, done, total}|null,
+                                unseeded, pending, bytesLeft, lastUp, over},
                        catchUp:{done, total}, peers:[{machineId, name, online, lastSeen, lastChange, mirror}],
                        problems:[Problem], shelf, claudeStatus, claudeLaunch, claudeDirs:[{cfgName, cmd?}],
                        copyAll}
@@ -1859,32 +1861,86 @@ sync.handoff.flush {budgetMs?} → {done, left}   local; budget ≤ 15000 ms, de
                                                  scrollback and the server copy when ≥ 3 s are left
 sync.handoff.map {machineId, path} → {ws, path, top, wt, how, caughtUp}
                                                  local and paired; how exact | repo | worktree | none (then
-                                                 ws, path, top and wt are null)
+                                                 ws, path, top and wt are null, caughtUp false)
 sync.handoff.away {clear?} → {since|null, until|null, peers:[{machineId, name, projects:[{name, ws, files,
                              commits, branch?, fromBranch?}], conversations:[{sid, title, holder, name, live}],
                              problems:[Problem]}]}
                                                  local; clear empties the journal first
 sync.handoff.prompt {machineId?, name?} → {ok}  paired computers: event sync.handoff.prompt {from:{machineId,
-                                                 name}} (name: the caller's device without one); only this
-                                                 computer's windows act on it
-Event sync.handoff.changed {}                    the settings, the published checkouts or the journal changed
-Problem = {kind, project?:{name, ws, top}, text, action?, at}
+                                                 name}} (name: the caller's device without one)
+sync.handoff.fix {action:"copy"|"retry"|"remove", machineId, entry} → {ok:true}
+                                                 local; a Sync problems action on the mirror row of
+                                                 computer machineId and its catalogue entry
+Problem = {kind, project?:{name, ws?, top?}, text, action?, machineId?, entry?, at}
                                                  kind paused | conflict | error | clone | token | noremote |
                                                  worktree | full | old | nokey | shelf | claude | secret |
                                                  frombranch | budget | notcopied; action open | signin |
                                                  details | retry | follow | copy | remove
+Event sync.handoff.changed {} | {terms:[…]} | {id, sid, state} | {sid, handOver:"give"|"keep"|"stopped", holder?}
+                                                 something to show changed; clients reload on any of them
+Event sync.handoff.progress {id, phase:"catchup", done, total, waited} | {sid, phase:"conversation", done, total}
+                                                 a continue or take back is waiting for its copy to catch
+                                                 up, or a conversation is downloading
+Event sync.handoff.prompt {from:{machineId, name}}   to this computer's own clients only
 ```
+
+`publish.active`: the published checkouts the other computer copies by default (a live terminal or an open window
+now, or used in the last 14 days, as the mirror's download policy, §10.15); the setup's download plan counts them.
+`claudeStatus` is §10.15.4's status `{state, offline, sessions, bytes, problems, cfgNames, asks:[{sid, machineId,
+at, answer:"give"|"keep"|null}], requests:[{sid, machineId, name, at}], error}`; `claude` is the boolean setting.
+`catchUp`: `total` counts the pair links (not the publish links), `done` those whose folder has caught up with the
+other computer's newest upload (the measure of `sync.handoff.map` `caughtUp`; `sync.links` has none). Every change is
+here when `total > 0 && done >= total` (the status bar's "All changes received."). `busyMs` is the time uploads
+waited for the speed limit in the last 60 s; `bytesLeft` is null when the size of what is left is not known (no time
+estimate then).
 
 `set`: `on:true` without the key → `E_SYNC_NOKEY` "Set up the sync key first."; `terminals` or `claude` true without
 `consent:true` in the call or a stored `consentAt` → `E_CONSENT`; a speed outside 16..10240, a bad `claudeLaunch` or
 a non-boolean flag → `E_BADPARAM`. `consent:false` clears `consentAt` and turns terminals and Claude off. A paired
 computer may send only `{on:true}`, and only when `consentAt` is stored here (else `E_CONSENT`), or `{on:false}`;
-anything else from it → `E_LOCAL_ONLY` (as `flush` and `away` from it). Turning handoff off (from anyone) also turns
-terminals and Claude off, writes the shelf off and removes the publish links (pair links stay); the setup's first
-call (`on:false` while off) only stores the decision. `relay.state` is ok, old (relay older than 1.3), noserver,
-nokey or full; `short` is relay 1.5's `short:1` of `GET /vault`. `budget.*.day` is the class's allowance today (null
-while the usage is not known). `claudeDirs` are the config dir names of the local terminals and of the cached
+anything else from it → `E_LOCAL_ONLY` (as `flush`, `away` and `fix` from it). Turning handoff off (from anyone)
+also turns terminals and Claude off, writes the shelf off and removes the publish links (pair links stay); the setup's
+first call (`on:false` while off) only stores the decision. Turning `copyAll` on starts a mirror pass at once, so
+[Copy all] starts copying now. `relay.state` is ok, old (relay older than 1.3), noserver, nokey or full; `short` is
+relay 1.5's `short:1` of `GET /vault`. `budget.*.day` is the class's allowance today (null while the usage is not
+known). `claudeDirs` are the config dir names of the local terminals and of the cached
 conversation refs, with their `claudeLaunch` command.
+
+`prompt`: the door delivers the event `sync.handoff.prompt` only to this computer's own clients (as
+`devices.changed`), never to paired devices; one local window opens the setup.
+
+**Sync problems.** `problems` is one list, in this order: the links' rows, the mirror's rows (repositories, then
+worktrees), the from-branch rows, then the server, budget, shelf and Claude rows. `machineId` is the computer a link
+or mirror row is about (the link's peer, the mirrored computer). `entry`, on mirror rows only, is the catalogue entry
+that computer names: a repository's top folder there, or a worktree's id (§10.15). The actions:
+
+| Row | `action` | Label | What the client does |
+|---|---|---|---|
+| paused: the peer is on another branch | `follow` | Follow <name of the `peers[]` entry with that `machineId`> | `sync.auto {ws: project.ws, root: project.top, follow:true}` (150 s); [Open] too |
+| paused (held, conflict), `conflict`, `frombranch`, worktree "Made worktree …" | `open` | Open | opens `project.ws` |
+| `token` | `signin` | Sign in | saves a GitHub token; the next pass tries again |
+| `error` | `details` | Details | shows `text` |
+| `notcopied` ("<name>: not copied yet.") | `copy` | Copy (and one Copy all above two or more) | `sync.handoff.fix {action:"copy", machineId, entry}`; Copy all = `sync.handoff.set {copyAll:true}` |
+| `worktree` "MACBOOK has a copy of worktree <name>, which is gone here." | `copy` | Make it again | `sync.handoff.fix {action:"copy", machineId, entry}` |
+| `clone` ("<name>: not copied: <message>") | `retry` | Try again | `sync.handoff.fix {action:"retry", machineId, entry}` |
+| `worktree` "WINDOWS-PC removed worktree <name>. The copy here has files that are not on WINDOWS-PC, so it was kept." | `remove` | Remove here | asks first ("Remove the copy of worktree <name> here?"), then `sync.handoff.fix {action:"remove", machineId, entry}` |
+| `noremote`, `secret`, `budget`, `full`, `old`, `nokey`, `shelf`, `claude`, worktree "Waiting: branch …" or "not safe" | none | | |
+
+`fix` (local callers only, else `E_LOCAL_ONLY` "Only this computer's own windows can change this."; door timeout
+30 s): `copy` and `retry` note the entry as wanted and start a mirror pass now, which makes that clone or worktree
+(`sync.mirror.changed` follows as it goes); `remove` deletes this computer's copy of a worktree that the other
+computer removed, with `git worktree remove --force` from the main copy, forgets it and drops its link and row; its
+branch stays and nothing on the other computer is touched. Errors: `E_BADPARAM` (an unknown `action`, a bad
+`machineId`, an empty `entry` or one over 4096 bytes), `E_NOTFOUND` "that copy is not here any more", `E_GIT`. Then
+`sync.handoff.changed {}`.
+
+Events. `sync.handoff.changed` is `{}` (the settings, the published checkouts, the journal, a fix, or a conversation
+or hand-over request of §10.15.4), `{terms}` (the leases of the local Claude terminals changed), `{id, sid, state}` (a
+continue or take back took a conversation) or `{sid, handOver, holder?}` (§10.15.4: `give` or `keep` on the holder
+once it answered, `stopped` on the asker once the conversation stopped on its holder). Clients reload what they show
+on any of them. `sync.handoff.progress` is `{id, phase:"catchup", done, total, waited}` while a continue (`id`: the
+shelf id) or a take back (`id`: the local terminal) waits ≤ 120 s for its copy, or `{sid, phase:"conversation", done,
+total}` while a conversation downloads (transcript bytes).
 
 Publishing (one checkout = `repoKey` + worktree id): the folders of live and dormant terminals (`cwdNow`, `cwd`,
 Claude's `cwd` and `lastCwd`), the open windows, the mirror's copies, Claude's last folders, the folders of Claude's
@@ -1895,11 +1951,21 @@ window: the home folder, a drive or file system root, a parent of the data folde
 live terminal folder > open window > mirror copy > Claude's last folder > Recent > worktree, newest first within
 one; at most 1 main checkout and 8 worktrees per repository and 96 in all (`publish.over` counts the rest). Each
 checkout gets a hidden workspace (`meta.json` with `hidden:true`, not in Recent), its `repos.json` and
-`checkouts.json` entries and a publish link; at most 64 of them get a file watcher (terminal folders, windows and
-mirror copies first), the others keep the link tick. Discovery runs on key load, on `set {on:true}`, every 10
-minutes, and when the terminal folders, Claude's last folders or the open windows change (compared every 60 s). A
+`checkouts.json` entries and a publish link (an upload-only link with no peer: it never Gets, `sync.links` does not
+list it, and a mirror link of the same checkout replaces it); at most 64 of them get a file watcher (terminal
+folders, windows and mirror copies first), the others keep the link tick. Discovery runs on key load, on
+`set {on:true}`, every 10 minutes, and when the terminal folders, Claude's last folders or the open windows change (compared every 60 s). A
 publish link goes when its folder has been gone for 24 h, or when its checkout left every source 7 days ago with
 no changes and nothing unpushed. At most one unseeded checkout uploads at a time.
+
+Speed limits and flushes: every upload to the relay (objects, records, vault refs, pin sets) passes one bucket at
+`kibps`, every download (objects, vault refs, and git's https clones and fetches through a local proxy on 127.0.0.1
+that tunnels only to port 443) one at `dlKibps`, each with a 256 KiB burst; git over ssh is not limited. The first
+upload of a checkout (seeding) runs on its own thread at the lowest class and yields to edits. A flush is not limited
+while its window lasts (at most 8 s): Quit 8 s, the app's exit 3 s, a Windows shutdown or log-off 5 s (it holds the
+shutdown with the reason "TermPocket is saving your work to your server"), a Windows sleep 2 s, a macOS sleep or
+power-off 5 s. It sends the newest changes of the most active links (at most 8), the shelf (`closed`) and the
+conversations at once, then, at Quit and exit with ≥ 3 s left, the full scrollback and the server copy.
 
 Peers are the mirror's peers, with `online`/`lastSeen` from `GET /vault` machines. The away journal opens at a
 start or a wake after a gap of 10 minutes or more (`since` = the last `lastRun`); for 30 minutes the links' Gets
@@ -1923,10 +1989,6 @@ is off. A conversation's transcript and its lease are one sealed ref; the termin
                       files:[{rel, size, sha256, chunks:[[o, len]…]}], skipped:[{rel, why}],
                       prev?:{machine, at}}
 "leasereq\n" + sid   {v:1, kind:"leasereq", sid, from:{machine, name}, at, answer?:"give"|"keep", answeredAt?}
-Event sync.handoff.progress {sid, phase:"conversation", done, total}
-                                                 a download, in transcript bytes
-Event sync.handoff.changed {}                    a conversation went on on another computer, or a
-                                                 hand-over request came, was answered or went
 ```
 
 `sid` is Claude's session id (36 characters of `[0-9a-f-]`); both bodies are sealed like every vault ref (§10.16), a
@@ -1987,9 +2049,68 @@ that is not live and that no live, dormant or shelved terminal on any computer c
 is not carried ("Too many conversations are kept on your server. Close old Claude terminals."). It creates
 conversation and leasereq refs only while it counts fewer than 208: the ones it created or asked with, and the ones its
 device wrote last. The holder deletes a conversation ref 24 h after no terminal on any computer carries it. What a
-computer created, uploaded and installed is kept in `<data>/sync/syncclaude.json` (0600). Its state (the `claude` part
-of `sync.handoff.get`, §10.15.3): `on` | `off` | `consent` | `nokey` | `old` | `full` | `budget`, with `sessions`,
+computer created, uploaded and installed is kept in `<data>/sync/syncclaude.json` (0600). Its state (the
+`claudeStatus` part of `sync.handoff.get`, §10.15.3): `on` | `off` | `consent` | `nokey` | `old` | `full` | `budget`, with `sessions`,
 `bytes`, `problems`, the hand-over requests made (`asks`) and received (`requests`).
+
+**Continue, Take back and hand-over.** Local callers only (`E_LOCAL_ONLY`); the door waits 150 s for `continue`
+and `takeBack` (§10.6). Progress and change events: §10.15.3.
+
+```
+sync.handoff.continue {machineId, id, cols?, rows?, ws?, anyway?, fork?, keepLocal?}
+  → {id, ws|null, cwd, claude:"resumed"|"fork"|"none"|"shell", notes:[{code, text}], note?, dropped:[flag]}
+      a new local terminal from that computer's shelf copy id (§10.15.1): its output as the seed, then
+      the marker "── Continued from WINDOWS-PC at 14:05 ──", in this computer's copy of the folder
+      (else the home folder, note NO_COPY), after waiting ≤ 120 s for that copy to catch up (then
+      note MAYBE_STALE). A Claude terminal (Claude handoff on) is seeded with its last 200 lines and
+      resumes its conversation: fetched, the lease taken (fork: none), installed, then the resume
+      typed by the host with this computer's claudeLaunch command. Errors: E_UNTRUSTED, E_MAYBE_RUNNING
+      {name, machineId} (running there; anyway or fork goes on), E_TX_LOCAL {term, title} (a terminal
+      here has it: take it back there), E_TX_BUSY, E_LEASE {holder, name, at}, E_TX_DIVERGED {saved,
+      name, machineId} (it changed on both computers: the lease is given back and nothing is started;
+      fork:true continues the other computer's version as a new conversation, keepLocal:true takes
+      the lease and resumes this computer's version)
+sync.handoff.takeBack {id, fork?, keepLocal?, fromSaved?} → {id, claude:"resumed"|"fork", notes, note?}
+      local terminal id's conversation back from where it continued: fetched and installed first,
+      then the lease taken and the resume typed. Errors: E_NOTFOUND (no Claude conversation), E_PTY
+      (the terminal has exited), E_UNTRUSTED, E_HOLDER_LIVE {name, machineId}, E_CLAUDE_RUNNING (exit
+      Claude here first), E_TX_BUSY, E_LEASE, E_TX_DIVERGED {saved} (nothing taken; fromSaved:true
+      resumes the other computer's version as a new conversation, keepLocal:true takes and resumes
+      this one). "Continue here" while the lease is unknown is takeBack {id}: it resumes at once and
+      takes the lease when the relay answers.
+sync.handoff.leases {keepBoth?:id} → {terms:[{id, sid, state:"mine"|"elsewhere"|"unknown"|"waiting"|"held",
+                                              holder?, name?, at?, live?, kept?}]}
+      the lease of each local Claude terminal (holder, name, at and live when not mine); keepBoth: a
+      held or elsewhere terminal's checkout uploads again and its conversation stays on this computer
+      only (kept:true); another terminal → E_NOTFOUND, an empty id → E_BADPARAM
+sync.handoff.ask {machineId, sid} → {asked:true}     ask the holder to hand the conversation over
+sync.handoff.handOver {sid, give} → {answer:"give"|"keep"}
+      on the holder, at once; give then works in the background: /exit once its Claude is idle for
+      3 s, ≤ 30 s for it to stop, then the transcript flushed with live:false
+```
+
+Notes: `notes` lists `{code, text}` and `note` is the first one's text. Clients show each `text` as given (it has this
+computer's word, "this PC" or "this Mac", and the real config dir name) and use `code` only to decide what to do.
+`NO_COPY` "There is no copy of this folder on this PC. The terminal starts in your home folder.", `NO_CFG` "The Claude
+settings folder .claude-a is not on this PC. Using ~/.claude.", `MAYBE_STALE` "This copy may be missing the last
+changes.", `TAIL_SAVED` "The last 12 lines here never reached your server. They are saved as a copy." (one line: "The
+last line here never reached your server. It is saved as a copy."; rule c′), `WENT_OFF` "MACBOOK went off while
+Claude was running there. Its last messages may be missing." Neither call returns the code `DIVERGED`: a conversation
+that changed on both computers fails with `E_TX_DIVERGED` "This conversation changed on both computers."
+
+Hand-over: the asker's `ask` creates the leasereq ref; the holder sees it in its `claudeStatus.requests` (unanswered
+requests) and answers with `handOver`; it emits `sync.handoff.changed {sid, handOver:"give"|"keep"}` once done. The
+asker sees the answer in `claudeStatus.asks[].answer` (kept 10 minutes after an answer; gone when given up) and gets
+`sync.handoff.changed {sid, handOver:"stopped", holder}` once the conversation stopped on the holder (`live:false`,
+closed, or now held here); a waiting Take back then goes on.
+
+Restore gating: with Claude handoff and its consent on, the services send the host `policy {historyOnDisk,
+claudeGate:true, claudeLaunch}` (on connect and on every change; `claudeGate:false` otherwise), so a Claude terminal
+restored after a reboot waits (`claude.resumeWaiting`). The services then resume it when no other computer holds its
+conversation (taking this computer's lease again first), mark it `elsewhere` when one does, and `unknown` when the
+relay does not answer within 20 s. A conversation that moves away from a Claude running here makes it `elsewhere`; a
+busy one (output in the last 10 s) gets one Esc and its checkout's uploads are held (`held`) until Take back or Keep
+both.
 
 ### 10.16 Relay 1.2: /sync/v1
 
@@ -2019,12 +2140,13 @@ relay. `DELETE /sync/v1/vault/:tag {expect}` (or `?expect=`) → `{ok:true}`; re
 `expect` 0 succeeds. `ver` is a number above every earlier `ver` of the relay (milliseconds or more), never reused.
 `PUT /sync/v1/pins/:id` (Content-Length, any content type): a pin set, the sorted unique object ids, each 64
 lowercase hex + `"\n"`, at most 65,536; `id` = sha256 (hex) of the body → `{stored}`; every listed object must be on
-the relay (409 `E_MISSING {missing (the first 1,024, sorted), count}`), and a PUT renews them (one within the TTL of
-the set's last proof changes nothing: they cannot have expired since). Errors add 404
-`E_NOREF`, 409 `E_STALE {ver}` (the current `ver`, 0 when there is no ref), 409 `E_MISSING {missing}` (objects or pin
-sets not on the relay; a pin set is accepted when the current version lists it already or it was PUT within the TTL,
-else PUT it again), 409 `E_TOOMANY` (256 refs made by one device), 413 `E_TOOBIG`, 507 `E_FULL {vault:true, used,
-quota}` (`VAULT_QUOTA_MB`, default 256, a share of `SYNC_QUOTA_MB`). Retention: the objects and pin sets listed by a
+the relay (409 `E_MISSING {missing (the first 1,024, sorted), count}`), and a PUT renews them (one within 12 hours
+of the set's last proof changes nothing: they cannot have expired since; relay 1.3 and 1.4: within the TTL). Errors
+add 404 `E_NOREF`, 409 `E_STALE {ver}` (the current `ver`, 0 when there is no ref), 409 `E_MISSING {missing}`
+(objects or pin sets not on the relay; a pin set is accepted when the current version lists it already or it was
+proven within 1 day (relay 1.3 and 1.4: PUT within the TTL), else PUT it again), 409 `E_TOOMANY` (256 refs made by
+one device), 413 `E_TOOBIG`, 507 `E_FULL {vault:true, used, quota}` (`VAULT_QUOTA_MB`, default 256, a share of
+`SYNC_QUOTA_MB`). Retention: the objects and pin sets listed by a
 ref's current version and its 9 previous ones, and the objects of those pin sets, never expire; everything else
 expires as Upload/Get objects do. After a change the relay sends `{t:"vault", tag, ver, dev}` (`ver` 0: removed) to
 the other PCs' control sockets, once per tag per second (the newest change); `hello.sync` gains `vault` (the current
@@ -2053,6 +2175,27 @@ unless a row says so.
 `GET /sync/v1/vault` gains `web:1` and `machines[].dev` (the computer's device id); `hello.sync` gains `web:1`;
 `/healthz` answers relay `1.4.0`. Settings `WEB_DEVICE_MB` (32), `WEB_UPLOAD_MB` (128, counted in memory) and
 `SYNC_MAX_BROWSERS` (8). Clients of 1.2 and 1.3 see no change.
+
+**Relay 1.5: short-lived refs** (TermPocket 2.4 marks its conversation, hand-over and terminal refs short; a client
+marks only refs whose objects no log record lists). `PUT /sync/v1/vault/:tag` takes `short?`: `true` is stored in
+that version's line; `false`, `null` or no value means not short; any other type → 400 `E_BADREQ`; a browser
+device's `short:true` → 400 (what its dropped versions listed could be any computer's pieces).
+`GET /sync/v1/vault/:tag` answers `short:true` for a version marked short (nothing for the others);
+`GET /sync/v1/vault` and `hello.sync` add `short:1`; `/healthz` answers relay `1.5.0`.
+
+- When a version marked short leaves the 10 kept ones, or a short ref is deleted, the object and pin set ids it
+  listed that no kept version of the ref lists go on the **short list** (`vault/short.ids`, one id per line, at most
+  262,144; more follow the normal rule and the relay logs a WARN). It is written lazily, after each sweep, and at
+  once when a log record takes an id off it; it survives restarts, and a reset empties it.
+- The sweep removes a short-listed object or pin set that no kept version lists once nothing has refreshed it for
+  **1 day** (instead of the TTL + 1 day); removing such a pin set puts the objects only it kept on the list.
+- An id leaves the list when a ref PUT or a `POST /log` record lists it again, when a sweep finds a kept version
+  listing it, when it is no longer stored, or at a reset.
+- So that a ref never lists an incomplete pin set, a pin set counts as proven for 1 day after its last proof (not
+  the TTL), and `PUT /pins` proves it again once it is 12 hours old (above). A client that gets `E_MISSING` naming a
+  pin set PUTs that set again before it retries the ref.
+
+Clients of 1.4 send no `short` and see the same answers; a 1.4 relay ignores the flag.
 
 ### 10.17 Terminals v2 (feature `pty2`)
 
@@ -2180,7 +2323,7 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
    "host":{"kind":"ptyd","bootId":"w1766390000","primary":true,"draining":false,
            "upstreams":[{"kind":"node","pid":13080,"live":3},{"kind":"ptyd","version":"1.9.0","pid":5120,"live":1}],
            "legacy":{"pipe":"\\\\.\\pipe\\termpocket-ptyhost-…","on":true},
-           "features":["seq","snapshot","dormant","claude","procs","adopt","ptyTitle"]}}
+           "features":["seq","snapshot","dormant","claude","procs","adopt","ptyTitle","claudeResume"]}}
   ```
 - **Data events:** on a v2 connection, `data` events are sent **only for sessions the connection subscribed to** (`sub`). Every other event (`exit`, `pid`, `meta`, `removed`) still goes to all connections.
 
@@ -2271,7 +2414,7 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
 | `<data>/ptyd/ptyd-<V>.lock` | ptyd V | single-instance lock: Windows `CreateFileW` share mode 0, macOS `flock(LOCK_EX\|LOCK_NB)`; empty |
 | `<data>/ptyd/s-<V>.sock` | ptyd V (macOS) | socket, 0600; `$TMPDIR/tp-ptyd-<V>-<h16>.sock` if the path exceeds 100 bytes |
 | `<data>/ptyd/state.json` | primary ptyd | `{"v":1,"nextId":N}` |
-| `<data>/ptyd/policy.json` | ptyd on `policy` op | `{"v":1,"restoreAfterRestart":"all"}` (`"all"` \| `"ask"`; absent → `"all"`) |
+| `<data>/ptyd/policy.json` | ptyd on `policy` op | `{"v":1,"restoreAfterRestart":"all","historyOnDisk":true,"claudeGate":false,"claudeLaunch":{}}`: `restoreAfterRestart` `"all"` \| `"ask"` (absent → `"all"`); `historyOnDisk` (absent → true); ptyd 2.2.0: `claudeGate` (absent → false) and `claudeLaunch` (config folder name → command, at most 32; absent → `{}`), §10.18.3 `policy` |
 | `<data>/ptyd/alive.json` | primary ptyd, every 30 s | `{"pid","version","bootId","at"}` |
 | `<data>/logs/ptyd-<V>.log` (+ `.1`) | ptyd V | `ISO LEVEL [ptyd <pid>] msg`, rotated at 1 MB; DEBUG with `--debug` |
 | `<data>/sessions/<uid>/meta.json`, `log.0`, `log.1`, `snapshot.json` | holder ptyd | session state |

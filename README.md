@@ -155,6 +155,12 @@ encrypted through your own relay. Details: [user guide](docs/user-guide.md#conti
 
 ### The same work on every screen, even when the PC is off
 
+- **New in 2.4: turn one computer off and keep working on the other.** After a one-time setup (Welcome ›
+  *Keep working when a computer is off*), your PC and your Mac keep their projects and worktrees, their
+  terminals with the output and their Claude conversations on your relay, end-to-end encrypted. Press
+  Enter on a terminal of the computer that is off to continue it, and a Claude conversation resumes
+  where it was; **Take back** brings it home later. Both computers need 2.4. Details:
+  [user guide](docs/user-guide.md#keep-working-when-a-computer-is-off).
 - **Mirror:** the PC app, the Mac app and the website (the phone and browser app) show the same folder
   and the same open files. Open a folder or a file on one, and the others follow. They never jump while
   you type, and each keeps its own layout.

@@ -147,7 +147,9 @@ terminal shows *Restarted after restart at 09:14* under its name.
   started it with) in Claude's own folder, so the conversation continues. Claude waits for you at its
   prompt; it does not continue a task by itself. A flag such as `--dangerously-skip-permissions` comes
   back with it, because you had chosen it; choose **Ask me first** below if you'd rather start those
-  terminals yourself.
+  terminals yourself. With Claude conversations kept on your server (2.4, [Keep working when a computer is
+  off](#keep-working-when-a-computer-is-off)), the terminal first checks whether your other computer
+  continued the conversation meanwhile, and resumes it only if not.
 - **After a restart: Ask me first.** In the terminal list's menu (**⋯** next to *PC terminals* on the phone)
   or the terminal panel's **…** menu on a laptop (**After a Restart: Ask First**), choose whether terminals
   restart by themselves (the default) or wait. Waiting terminals show **Ended by restart 09:12** with
@@ -518,7 +520,8 @@ An older relay says *"your server does not keep copies for your other computers 
   *Terminals on WINDOWS-PC* (*WINDOWS-PC (offline) · last output 14:02*). Each opens read only with its
   last output (up to 200 lines). Each computer keeps that copy on your relay, end-to-end encrypted, and
   updates it while the output changes. It needs the sync code and relay 1.3;
-  `"terminalHistoryOnDisk": false` in `config.json` turns it off.
+  `"terminalHistoryOnDisk": false` in `config.json` turns it off. With 2.4 on both computers you can also
+  continue them: see [Continue a terminal on your other computer](#continue-a-terminal-on-your-other-computer).
 - **On the website.** Menu › **Computers** lists every computer this browser is paired with, online or
   offline: switch there, or **Add a computer…** without leaving the current one. When the PC is off, the
   website waits for it (no more retries every few seconds) and offers **Use MACBOOK**. In the Code tab,
@@ -570,9 +573,10 @@ Good to know:
 ### Keep working when a computer is off
 
 New in 2.4. Your PC and your Mac keep each other's work on your server, encrypted, so you can turn
-one off and go on with the other: the projects, the terminal output and the Claude conversations.
-It needs your own relay (version 1.3 or newer for terminals and Claude; 1.5 keeps the most) and the
-same sync code on both computers. The setup below sets that up for you.
+one off and go on with the other: the projects and their worktrees, the terminals with their output,
+and the Claude conversations. Both computers need TermPocket 2.4, your own relay (version 1.3 or newer
+for terminals and Claude; 1.5 keeps the most) and the same sync code. The setup below does the sync
+code for you.
 
 **Set it up on the PC (the first computer).** Welcome shows "Continue your work on your other computers
 when this PC is off" with **Set up** and **Not now** (Not now hides it for 7 days). The card **Keep
@@ -583,8 +587,8 @@ working when a computer is off** always has **Set up** while it is off.
    keep terminal output and conversations off your server.
 2. The PC shows its sync code (7 groups of 4) with **Copy** and **Done**. Type it on your other
    computer when it asks. It never goes through your server.
-3. Below the code a line says how far the PC is: "Still copying to your server: 3 of 14 projects, about
-   20 min. Keep this PC on until it says done." and later "Everything is on your server".
+3. Below the code a line says how far the PC is: "Still copying to your server: 3 of 14 projects. Keep
+   this PC on until it says done.", and later "Everything is on your server".
 
 **Set it up on the Mac (the second computer).** Both computers must be on. Every Mac window shows "Your
 work on WINDOWS-PC is not kept on this Mac yet" with **Set up**.
@@ -595,7 +599,7 @@ work on WINDOWS-PC is not kept on this Mac yet" with **Set up**.
 3. Type the sync code the PC shows (the 38-character code from This PC › Pair a computer… works too),
    then **Turn on** or **Files only**.
 4. The Mac checks the code, joins your server and shows a plan, for example "14 projects. 5 are active
-   (about 300 MB) and are copied now. The other 9 are listed with [Copy]." Press **Copy now**.
+   and are copied now. The other 9 are listed with [Copy]." Press **Copy now**.
 5. The copies are turned on on both computers. The dialog shows the first copy pass until it is done.
 
 A PC with TermPocket 2.3 cannot keep terminals and Claude: the dialog offers **Copy its projects only**
@@ -604,14 +608,19 @@ after the pairing.
 
 **What is kept.**
 
-- Every project with Git that you worked on, its worktrees too, at most 96 ("96 projects are copied.
-  Older ones are not."). Folders without Git are not copied.
-- Files whose names look like keys (`id_*`, `.env*`, `*.pem`, `*.key`) are never uploaded, and a
-  project with more than 2000 changed files is not copied until you add its build folders to `.gitignore`.
-- With Turn on: the last output of each terminal and your Claude conversations, so the other computer
-  can continue them (see the next section).
-- The Mac copies the active projects first (a terminal or window open there, or a change in the last
-  14 days). The others show "not copied yet" with **Copy**, and **Copy all** copies the rest.
+- Every project with Git that you work in (where a terminal or Claude works, an open window, a copy,
+  Recent), its worktrees too, at most 96 ("96 projects are copied. Older ones are not."). This happens
+  whether or not the other computer is on. Folders without Git are not copied.
+- Files Git ignores (`.env`, `node_modules`, build output) are not copied. Files whose names look like
+  keys (`id_*`, `.env*`, `*.pem`, `*.key`) are never uploaded; each one shows a row in Sync problems. A
+  project with more than 2000 changed files is not copied until you add its build folders to
+  `.gitignore`.
+- With Turn on: the output of each terminal (its last 200 lines, and up to 3000 lines of history) and
+  your Claude conversations, so the other computer can continue them (see the next section).
+- The Mac copies the active projects first (a terminal or window open there, or used in the last 14
+  days). The others show "not copied yet" with **Copy**, and **Copy all** copies the rest.
+- Worktrees (for example one Claude made with `git worktree add`) are made next to the copy, on their
+  branch, with the commits that are not pushed yet.
 
 **Speed limits.** Uploads and downloads are slowed so your connection stays usable: Upload speed limit
 150 KB/s and Download speed limit 300 KB/s by default (16 to 10240, on the card). "Uploading slowly
@@ -620,84 +629,125 @@ limited; https clones and fetches are.
 
 **The safe line.** The card, the end of the setup and the tray tooltip say whether everything is on
 your server ("Everything is on your server · last upload 12 s ago") or what is still being copied. Keep
-the PC on until it says done before you take it away. Quit warns when something is not uploaded yet.
+the PC on until it says done before you take it away. Quit warns first when something is not uploaded
+yet ("Not everything is on your server yet (3 projects)." with **Quit anyway** and **Wait**). When you
+shut down, log off or put the computer to sleep, TermPocket sends what is left first: Windows waits up
+to 5 seconds and says "TermPocket is saving your work to your server".
 
 **Your server.** The card shows its space: "Your server: 412 MB of 1,800 MB used." When it is full,
 new changes wait ("Free space on the server or raise SYNC_QUOTA_MB"). A relay older than 1.3 keeps
-files only; relay 1.4 keeps fewer conversations than 1.5 ([relay.md](relay.md)).
+files only; relay 1.4 keeps fewer conversations than 1.5 ([relay.md](relay.md#keeping-work-when-a-computer-is-off-relay-15)).
+Run your relay on a host that only you use. On a shared host, keep Welcome › **Server copy for the
+website** off ([why](security.md#terminals-and-claude-conversations-on-your-server-termpocket-24)).
 
-**Sync problems.** One list on Welcome, each row with what to do: a paused project (**Follow
-WINDOWS-PC**, **Open**), files changed on both computers (**Open**), a private repository that needs a
-GitHub sign-in on this computer (**Sign in**), a project with no remote, a worktree that was removed on
-the other computer but has files here (**Remove here**), commits put on a branch like
-`main-from-macbook` because both computers committed on `main`, and a server that is nearly full.
+**Sync problems.** One list on Welcome. Each row says what happened, with the button that fixes it:
+
+- A project is paused because WINDOWS-PC switched to another branch and this copy has its own changes:
+  **Follow WINDOWS-PC** switches this copy to that branch too (it never overwrites your changes), and
+  **Open** opens the project.
+- Files changed on both computers, or WINDOWS-PC's commits put on a branch like `main-from-macbook`
+  because both computers committed on `main`: **Open**, then resolve or merge them.
+- A private repository that needs a GitHub sign-in on this computer: **Sign in**. The next pass tries
+  again.
+- Something went wrong: **Details** shows what.
+- "<project>: not copied yet.": **Copy** copies that project now. **Copy all** (above two or more of
+  these rows) copies every project from now on.
+- "<project>: not copied: …": **Try again**.
+- "MACBOOK has a copy of worktree <name>, which is gone here.": **Make it again** makes the worktree
+  here again.
+- "WINDOWS-PC removed worktree <name>. The copy here has files that are not on WINDOWS-PC, so it was
+  kept.": **Remove here** asks first ("Remove the copy of worktree <name> here?"), then deletes this
+  copy and its files. The branch stays, and nothing changes on WINDOWS-PC.
+- Rows with nothing to press: a project with no remote, a file kept back because its name looks like a
+  key, a conversation too large to keep, and a server that is nearly full.
 
 **While you were away.** When a computer comes back, Welcome says what happened, for example "While
 you were away (WINDOWS-PC was off from 14:00 to 18:30) · MACBOOK changed 12 files in 3 projects · 2
 commits on fix-login · Claude continued "fix login" on MACBOOK". **Take back** brings a conversation
-back here; **Take back all** does it for every conversation whose computer is off or done with it.
-**Dismiss** hides the card.
+back here (see the next section); **Take back all** does it for every conversation whose computer is
+off or done with it. **Dismiss** hides the card.
 
 **When the PC is off.** A window of the PC says "WINDOWS-PC is off since 12:40." The status bar says
-"WINDOWS-PC was last seen at 14:05. Last change received at 14:02." and "All changes received." once
-the Mac has everything the PC uploaded. A folder of the PC opens the copy on this Mac (**Open the copy
-on this Mac**); without a copy it says "Its work was not copied to this Mac." with **Set up for next
-time**. Continue on Welcome lists every copied project of the PC ("<name> · copy on this Mac · from
-14:02"). "Move to this computer when WINDOWS-PC goes offline" needs the copies: while they are off it
-says "Turn on copies first."
+"WINDOWS-PC was last seen at 14:05. Last change received at 14:02.", and "All changes received." once
+this Mac has caught up with everything the PC uploaded. A folder of the PC opens the copy on this Mac
+(**Open the copy on this Mac**); without a copy it says "Its work was not copied to this Mac." with
+**Set up for next time**. Continue on Welcome lists every copied project of the PC ("<name> · copy on
+this Mac · from 14:02"). A window that shows the PC moves to the copy after 30 seconds (also after a
+reload), and waits up to a minute while the copy catches up ("Catching up from your server…").
+"Move to this computer when WINDOWS-PC goes offline" needs the copies: while they are off it says
+"Turn on copies first."
 
 **The Claude command.** If you start Claude through your own command for a settings folder (for
 example `claudeglm` for `.claude-glm`), the card asks once: "Which command starts Claude for .claude-glm
 on this computer?" Type the command, or leave it empty for `claude`. Only this computer's answer is
 used; the other computer never chooses what runs here.
 
-**The terminal panel.** With a folder open, the TERMINAL panel shows only that folder's terminals,
-and the other computer's ones too: "Terminals on WINDOWS-PC (off)" lists the terminals that were in
-this folder there. The other computer's other terminals stay hidden until you turn on **Show Other
-Terminals on This PC** in the panel's menu; they then show in their own group "Other terminals on
-WINDOWS-PC (off)", where you can read them and still continue them. A window without a folder lists
-all of them.
-
 To turn it off: the card's **Turn off**. Terminal output and conversations stop being uploaded at once;
 the copies of your projects stay on both computers.
 
 ### Continue a terminal on your other computer
 
-New in 2.4, in the desktop app. Your computers keep the last output of their terminals on your server
-(Welcome › Keep working when a computer is off). When one of them is off, you can go on with its terminals
-and its Claude conversations on the computer in front of you.
+New in 2.4, in the desktop app, once the setup above is done with **Turn on** on both computers. When
+one computer is off, you go on with its terminals and its Claude conversations on the computer in front
+of you.
 
 In the TERMINAL panel:
 
-- **Terminals on WINDOWS-PC (off)** lists that computer's terminals of the folder you have open: the ones
-  started in it, and the ones whose folder (or Claude's last folder) is in your copy of it or in one of its
-  worktrees here. A window without a folder lists all of them.
+- With a folder open, the panel shows that folder's terminals, and **Terminals on WINDOWS-PC (off)**
+  lists the other computer's terminals of the same folder: the ones started in it, and the ones whose
+  folder (or Claude's last folder) is in your copy of it or in one of its worktrees here. A window
+  without a folder lists all of them.
 - To see that computer's other terminals too, turn on **Show Other Terminals on This PC** (in the panel's
-  **…** menu). They come in a collapsed group, **Other terminals on WINDOWS-PC (off)**, and you can
-  continue them as well.
+  **…** menu). They come in a collapsed group, **Other terminals on WINDOWS-PC (off)**, read only, and
+  you can continue them as well.
 - Open a row: the tab *"build · from WINDOWS-PC"* shows its last output, read only. Press **Enter** (or
-  **Continue here**) to continue it here. A new terminal starts in the same folder of your copy, with that
-  output above it. A Claude terminal resumes the same conversation; the banner shows the command it runs
-  and the settings that are not carried, such as `--mcp-config`.
+  **Continue here**) to continue it here. A new terminal starts in the same folder of your copy, with
+  that output above the line "── Continued from WINDOWS-PC at 14:05 ──". It waits up to two minutes
+  while your copy of the project catches up ("Catching up from your server…").
+- A Claude terminal resumes the same conversation ("Getting the conversation (3 of 12 MB)…") with this
+  computer's Claude command. The banner shows the command it runs and the settings that are not carried,
+  such as `--mcp-config`; Claude may ask you to trust the folder the first time.
 - **Continue all** continues every terminal of that section, one after another.
 - **Show earlier output** shows all the output that was kept, not only the last part.
 - Short notes tell you what to know afterwards, for example *"There is no copy of this folder on this Mac.
-  The terminal starts in your home folder."* or *"This copy may be missing the last changes."*
+  The terminal starts in your home folder."*, *"This copy may be missing the last changes."* or *"The
+  last 12 lines here never reached your server. They are saved as a copy."*
+- Programs that were running there do not move: the continued terminal is a new shell, so start your
+  dev server or build again.
+
+When Continue asks first:
+
+- *"Claude may still be running on WINDOWS-PC."* (it went off less than 12 minutes ago without saying
+  so): **Start a copy** continues it as a new conversation, **Continue anyway** takes it over.
+- *"This conversation changed on both computers."*: **Continue WINDOWS-PC's version as a new
+  conversation**, or **Keep this computer's version**. The other version is kept as a copy either way.
+- A row whose conversation already runs in a terminal here says *"Continue in your terminal build"*.
 
 When the other computer is on:
 
 - Its section is **Running on MACBOOK**, read only. A Claude row has **Ask MACBOOK to hand it over**.
   MACBOOK then shows *"WINDOWS-PC asks to continue this conversation."* with **Hand over** and **Keep
-  here**. Once it is handed over, the conversation continues here.
-- A row whose conversation already runs in a terminal here says *"Continue in your terminal build"*.
+  here**. Hand over waits until Claude there is idle, exits it and sends its last messages; then the
+  conversation continues here. Keep here answers *"MACBOOK keeps this conversation."*, with **Start a
+  copy**.
 
 Back on the first computer:
 
+- After a restart, a Claude terminal waits until TermPocket has checked your server, and resumes its
+  conversation by itself only when no other computer continued it. When your server cannot be reached
+  it says *"Could not check if this conversation continued on another computer."* with **Continue
+  here**.
 - A Claude terminal whose conversation went on elsewhere shows *"Continued on MACBOOK at 14:05"* and
-  **Take back**. Take back gets the newer conversation and resumes it here. If MACBOOK still runs it, you
-  can ask MACBOOK to hand it over, or start a copy.
+  **Take back**. Take back gets the newer conversation and resumes it here. If MACBOOK still runs it
+  (*"MACBOOK is still running this conversation."*), choose **Ask MACBOOK to hand it over**, **Start a
+  copy** or **Cancel**.
 - If Claude still runs here, exit it first (type `/exit`), then press **Take back**: typing in both places
-  makes two versions. If the conversation changed on both computers, you choose which version to keep.
+  makes two versions. If the conversation changed on both computers, you choose the version as for
+  Continue.
+- A computer that slept while its Claude was working gets one Esc when the conversation went on
+  elsewhere: *"This conversation continued on MACBOOK at 14:05. Claude here was stopped mid-step."* with
+  **Take back** and **Keep both**. Keep both keeps this computer's version too (*"This copy's
+  conversation stays on this computer only."*) and lets its project upload again.
 - When WINDOWS-PC comes back while you work in the copy with terminals you continued there, the window
   does not move: choose **Stay here**, or **Open WINDOWS-PC in a new window**. The continued terminals keep
   running either way.
@@ -715,6 +765,7 @@ Good to know:
 - Terminal output is kept only while that setting is on. When it is off, the empty panel says so.
 - A row from a device that is not one of your TermPocket computers says *"Not from WINDOWS-PC's
   TermPocket"* and cannot be continued.
+- Only one computer writes a conversation at a time. Details: [security](security.md#terminals-and-claude-conversations-on-your-server-termpocket-24).
 
 ## Screen and Remote Desktop mode
 
