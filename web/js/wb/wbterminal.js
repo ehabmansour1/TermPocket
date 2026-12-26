@@ -177,6 +177,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   let worktreesAt = 0;
   let worktreesP = null;   // the git.worktrees on its way
   const busy = new Map();  // shelf tid → its Continue on the way
+  const confirmed = new Set();  // shelf tids whose unchecked copy the person chose to continue
   let continuingAll = false;
   let progressTid = null;  // the shelf tab whose Continue shows sync.handoff.progress
   let progressTerm = null; // the terminal whose Take back shows it
@@ -1086,7 +1087,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     busy.set(t.tid, p);
     return p;
   }
-  async function runContinue(t, { anyway = false, fork = false, keepLocal = false, all = false } = {}) {
+  async function runContinue(t, { anyway = false, fork = false, keepLocal = false, all = false, confirm = false } = {}) {
     const p = { machineId: t.pc.engineId, id: t.id };
     const size = paneSize();
     if (size) { p.cols = size.cols; p.rows = size.rows; }
@@ -1094,6 +1095,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     if (anyway) p.anyway = true;
     if (fork) p.fork = true;
     if (keepLocal) p.keepLocal = true;
+    if (confirm) confirmed.add(t.tid);
+    if (confirmed.has(t.tid)) p.confirm = true;
     progressTid = t.tid;
     const v = views.get(t.tid);
     if (v) setShelfBanner(t, { ...shelfBannerOf(t, { ...v, banner: null }), actions: [] });
@@ -1131,6 +1134,11 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       case 'E_TX_BUSY': b = { note: continueText('busy'), tone: 'warn', actions: [] }; break;
       case 'E_LEASE': b = { note: continueText('lease', { name: d.name || 'another computer', at: d.at }), tone: 'info', actions: [] }; break;
       case 'E_UNTRUSTED': b = { note: continueText('untrusted', { name: t.pc.name }), tone: 'warn', actions: [] }; break;
+      // A relay 1.3 cannot say who wrote the copy: its Claude conversation is resumed once confirmed.
+      case 'E_CONFIRM':
+        b = { note: errText(err), tone: 'warn', actions: [
+          { label: CONTINUE_HERE_TEXT, primary: true, run: () => continueShelf(t, { confirm: true }) }] };
+        break;
       // Both computers changed the conversation (data {saved, name, machineId}); nothing was started.
       case 'E_TX_DIVERGED':
         b = { note: continueText('diverged'), tone: 'warn', actions: [
