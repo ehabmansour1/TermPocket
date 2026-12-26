@@ -980,7 +980,10 @@ fn give_back(env: &dyn Env, sid: &str, back_to: &Conv) {
 
 fn note_tail(env: &dyn Env, done: &Installed, notes: &mut Vec<Note>) {
     if let Installed::ReplacedTail { lines, saved } = done {
-        env.log(&format!("handoff: {lines} lines kept as a copy: {}", display(saved)));
+        env.log(&format!(
+            "handoff: {lines} lines kept as a copy: {}",
+            display(saved)
+        ));
         notes.push(tail_saved(*lines));
     }
 }
@@ -2979,5 +2982,59 @@ mod tests {
         // A wake.
         assert!(s.begin(NOW + 90_000).recheck);
         assert!(!s.begin(NOW + 95_000).recheck);
+    }
+
+    #[test]
+    fn a_links_peer_top_maps_where_the_terminal_continues() {
+        // Wiring (§7 "Integration"): a link that knows the other computer's top, map_path, then
+        // the pty.create parameters of continue_plan.
+        let Some(dir) = crate::syncgit::test_repo("handoff-wire-map", &["a.txt"]) else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("handoff-wire-map-core");
+        crate::syncstore::test_set_key(&core);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let info = crate::workspace::open_folder(&core, &dir).unwrap();
+        let ws = info["ws"].as_str().unwrap().to_string();
+        let w = core.workspace_by_id(&ws).unwrap();
+        let root = display(&w.roots[0]);
+        let extra = crate::syncauto::LinkExtra {
+            peer_wt: Some("f".repeat(16)),
+            peer_top: Some("C:\\src\\app".to_string()),
+            ..crate::syncauto::LinkExtra::default()
+        };
+        let peer = (PEER, "WINDOWS-PC");
+        crate::syncauto::link_for_mirror_ex(&core, &w, &root, peer, None, extra).unwrap();
+        // A folder below the other computer's top: the deepest one that is here too.
+        let m = syncpub::map_path(&core, PEER, "C:\\src\\app\\src\\gone").unwrap();
+        assert_eq!(m.ws, ws);
+        assert_eq!(m.how, "repo");
+        assert!(m.top.join("a.txt").is_file(), "{}", display(&m.top));
+        assert_eq!(m.path, m.top.join("src"));
+        let exact = syncpub::map_path(&core, PEER, "C:\\src\\app").unwrap();
+        assert_eq!((exact.how, exact.path), ("exact", m.top.clone()));
+        let elsewhere = syncpub::map_path(&core, ME, "C:\\src\\app");
+        assert!(elsewhere.is_none(), "another computer");
+        assert!(syncpub::map_path(&core, PEER, "D:\\other").is_none());
+        // The terminal starts in that folder, in its window.
+        let item = json!({"vt": "line 1\r\n", "cols": 100, "rows": 30});
+        let plan = Plan {
+            item: &item,
+            name: "WINDOWS-PC",
+            at: NOW,
+            cwd: &m.path,
+            ws: Some(&m.ws),
+            cols: None,
+            rows: None,
+            resume: None,
+        };
+        let out = continue_plan(&plan);
+        assert_eq!(out["cwd"], json!(display(&m.path)));
+        assert_eq!(out["ws"], json!(ws));
+        assert_eq!(out["cols"], json!(100));
+        assert!(out["seedMarker"].is_string());
+        assert!(!out.contains_key("claudeResume"), "a shell");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

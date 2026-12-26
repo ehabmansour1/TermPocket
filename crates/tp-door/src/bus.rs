@@ -915,7 +915,10 @@ mod tests {
             bus.handle_line(&line.to_string());
             let want = json!({"t": "evt", "ev": "sync.handoff.prompt", "p": p});
             assert_eq!(frames_of(&mut e1), std::slice::from_ref(&want));
-            assert!(frames_of(&mut e2).is_empty(), "a paired device does not get it");
+            assert!(
+                frames_of(&mut e2).is_empty(),
+                "a paired device does not get it"
+            );
             // Every other event still reaches every client.
             let line = json!({"t": "evt", "ev": "sync.handoff.changed", "p": {}});
             bus.handle_line(&line.to_string());

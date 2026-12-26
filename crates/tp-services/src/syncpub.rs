@@ -362,6 +362,13 @@ pub(crate) fn keep_watching(core: &Core, ws: &str) -> bool {
     lock(&pub_of(core).st).watched.contains(ws)
 }
 
+/// Relay 1.5 keeps short refs: its `GET /vault` (read for `sync.handoff.get`) said `short: 1`.
+pub(crate) fn relay_short(core: &Core) -> bool {
+    let p = pub_of(core);
+    let st = lock(&p.st);
+    st.listing.as_ref().and_then(short_of) == Some(true)
+}
+
 /// Asks for a discovery now (handoff turned on, a room join, a worktree trigger; C3).
 pub(crate) fn kick(core: &Core) {
     let p = pub_of(core);
@@ -3736,12 +3743,13 @@ mod tests {
     fn a_problem_rows_button_fixes_it() {
         let (core, base) = test_core("pub-fix");
         let me = Caller::test(1, "c1");
-        let row = |action: &str, entry: &str| {
-            json!({"action": action, "machineId": PEER, "entry": entry})
-        };
+        let row = |action: &str, entry: &str| json!({"action": action, "machineId": PEER, "entry": entry});
         let code = |p: &Value, c: &Caller| fix(&core, p, c).unwrap_err().code;
         assert_eq!(code(&row("open", "C:\\src\\app"), &me), "E_BADPARAM");
-        assert_eq!(code(&row("copy", "C:\\src\\app"), &remote()), "E_LOCAL_ONLY");
+        assert_eq!(
+            code(&row("copy", "C:\\src\\app"), &remote()),
+            "E_LOCAL_ONLY"
+        );
         assert_eq!(code(&row("copy", ""), &me), "E_BADPARAM");
         assert_eq!(code(&row("copy", &"x".repeat(4097)), &me), "E_BADPARAM");
         let bad = json!({"action": "copy", "machineId": "x y", "entry": "C:\\src\\app"});
@@ -3756,7 +3764,11 @@ mod tests {
         let wanted = crate::syncmirror::wanted_of(&core, PEER);
         assert_eq!(wanted, vec!["C:\\src\\app".to_string()]);
         fix(&core, &row("retry", "C:\\src\\app"), &me).unwrap();
-        assert_eq!(crate::syncmirror::wanted_of(&core, PEER).len(), 1, "noted once");
+        assert_eq!(
+            crate::syncmirror::wanted_of(&core, PEER).len(),
+            1,
+            "noted once"
+        );
         // [Remove here] of a copy that is not here.
         let gone = fix(&core, &row("remove", &"e".repeat(16)), &me).unwrap_err();
         assert_eq!(gone.code, "E_NOTFOUND");

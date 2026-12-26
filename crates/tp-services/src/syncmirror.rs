@@ -1614,8 +1614,9 @@ fn link_in(
             Err(_) => {}
         }
     }
-    let info = crate::workspace::open_folder(core, top)?;
-    let w = core.workspace_by_id(str_of(&info, "ws"))?;
+    // A copy's folder stays out of Recent and the switcher until it is opened (C3).
+    let ws = crate::workspace::open_hidden(core, top)?;
+    let w = core.workspace_by_id(&ws)?;
     let (key, new) = link_for_mirror_ex(core, &w, &root, them, peer_ws, extra)?;
     Ok((w.ws.clone(), key, new))
 }
@@ -2038,7 +2039,10 @@ fn remove_forced(core: &Core, ck: &CheckoutEntry) -> Result<(), SvcError> {
     };
     gitclone::worktree_remove_force(&main.path, top)?;
     syncwt::forget(core, &ck.wt);
-    core.log(&format!("sync-mirror: removed a worktree copy here: {}", ck.top));
+    core.log(&format!(
+        "sync-mirror: removed a worktree copy here: {}",
+        ck.top
+    ));
     Ok(())
 }
 
@@ -2598,7 +2602,10 @@ mod tests {
         // [Remove here] (C6.6): a kept copy goes with its own files; its branch stays.
         let kept = parent.join("kept");
         let kept_s = display(&kept);
-        tgit(&copy, &["worktree", "add", "-q", "-b", "kept", kept_s.as_str()]);
+        tgit(
+            &copy,
+            &["worktree", "add", "-q", "-b", "kept", kept_s.as_str()],
+        );
         twrite(&kept, "untracked.txt", b"only here\n");
         syncwt::discover(&core, &kept).unwrap();
         let is_kept = |c: &CheckoutEntry| c.branch.as_deref() == Some("kept");

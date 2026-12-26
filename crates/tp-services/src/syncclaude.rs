@@ -1216,8 +1216,8 @@ fn better_term(a: &Term, b: &Term) -> bool {
 
 /// The tracks back into the state after a pass (`done` ones are dropped).
 fn put_back(cx: &Ctx, tracks: Vec<Track>) {
-    let mut st = lock(&cx.cl.st);
-    let st = &mut *st;
+    let mut st_guard = lock(&cx.cl.st);
+    let st = &mut *st_guard;
     let mut cwds = Vec::new();
     for t in tracks {
         if t.done {
@@ -1235,7 +1235,13 @@ fn put_back(cx: &Ctx, tracks: Vec<Track>) {
     cwds.sort();
     cwds.dedup();
     st.sessions = st.tracks.values().filter(|t| !t.gone).count();
+    let is_new = |c: &&PathBuf| !st.cwds.contains(c);
+    let fresh: Vec<PathBuf> = cwds.iter().filter(is_new).cloned().collect();
     st.cwds = cwds;
+    drop(st_guard);
+    for cwd in &fresh {
+        cx.env.new_cwd(cwd);
+    }
 }
 
 /// After a pass: the deletions (every 10 minutes), the requests and the answers.
@@ -3484,6 +3490,8 @@ trait Env {
     /// The conversations computer `machine`'s shelf lists (None: it could not be read).
     fn shelf_sids(&self, machine: &str) -> Option<Vec<String>>;
     fn emit(&self, ev: &str, payload: Value);
+    /// Claude works in a folder it did not work in before (C6.1: a new worktree is looked at).
+    fn new_cwd(&self, cwd: &Path);
 }
 
 /// The relay's vault and objects as the conversations use them (a fake one in the tests).
@@ -3532,6 +3540,10 @@ impl Env for Live<'_> {
     fn emit(&self, ev: &str, payload: Value) {
         self.0.emit_all(ev, payload);
     }
+
+    fn new_cwd(&self, cwd: &Path) {
+        crate::syncwt::trigger(self.0, cwd, true);
+    }
 }
 
 /// The relay through the engine, with the sync key.
@@ -3573,7 +3585,8 @@ impl Vault for Relay<'_> {
     }
 
     fn put(&self, tag: &str, expect: u64, body: &[u8], objs: &[String], pins: &[String]) -> Put {
-        syncnet::vault_put(self.core, tag, expect, body, objs, pins)
+        // Conversation and hand-over refs are short refs (relay 1.5, C13).
+        syncnet::vault_put_short(self.core, tag, expect, body, objs, pins)
     }
 
     fn delete(&self, tag: &str, expect: u64) -> Result<(), SvcError> {
@@ -3935,6 +3948,11 @@ mod tests {
         fn emit(&self, ev: &str, payload: Value) {
             self.events.borrow_mut().push((ev.to_string(), payload));
         }
+
+        fn new_cwd(&self, cwd: &Path) {
+            let p = json!({"cwd": display(cwd)});
+            self.events.borrow_mut().push(("new_cwd".to_string(), p));
+        }
     }
 
     /// One computer: a Core on a temp folder, its conversations and its terminals.
@@ -4220,6 +4238,7 @@ mod tests {
             ver = answer.unwrap();
         }
         assert_eq!(last_cwds(&me.core), [PathBuf::from(worktree)]);
+        assert!(me.heard("new_cwd"), "a new folder is looked at (C6.1)");
         // the other computer's download is the same transcript
         let target = me.base.join("other").join(format!("{SID}.jsonl"));
         let f = fetch_in(&cx, SID, &target, at(base, 3601)).unwrap();

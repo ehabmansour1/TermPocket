@@ -68,8 +68,7 @@ const KEY_DAMAGED: &str =
     "the sync key on this computer is damaged: enter the sync code from your other PC";
 /// Back after the relay was unreachable this long (a wake): the links Get first (2.4, C5.5).
 const AWAY_GET_FIRST: Duration = Duration::from_secs(30);
-/// A stream's record-level `got` (C5.1c), and the persisted link maps, at most.
-const STREAM_GOT_MAX: usize = 2000;
+/// The persisted link maps, at most.
 const LINK_MAPS_MAX: usize = 512;
 
 // ---- the shared state -----------------------------------------------------------------------
@@ -248,9 +247,6 @@ struct InboxFile {
     #[serde(rename = "pendingSets")]
     pending_sets: BTreeMap<String, PendingSet>,
     dismissed: BTreeMap<String, Dismissed>,
-    /// Per stream id: the record-level `got` of its records (path → oid; 2.4, C5.1c).
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    got: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// What this worktree uploaded for one path (`uploads.json`). `seen_by` is filled by
@@ -854,25 +850,12 @@ pub(crate) fn save_link_maps(core: &Core, list: Vec<(String, LinkMaps)>) {
     let _ = save_uploads(core, st);
 }
 
-/// The record-level `got` of stream `id` (path → oid; C5.1c).
+/// The record-level `got` of stream `id` (path → oid; C5.1c): the stream's own
+/// ([`StreamState::got`]: a bundle replaces it, puts and sets add to it).
 pub(crate) fn stream_got(core: &Core, id: &str) -> BTreeMap<String, String> {
     let s = store(core);
-    s.inbox.got.get(id).cloned().unwrap_or_default()
-}
-
-/// Keeps a record's `got` for its stream (the newer entries win; at most 2000 per stream), and
-/// drops those of streams that are gone.
-fn keep_got(inbox: &mut InboxFile, id: &str, got: BTreeMap<String, String>) {
-    let streams = &inbox.streams;
-    inbox.got.retain(|k, _| streams.contains_key(k));
-    if got.is_empty() || !streams.contains_key(id) {
-        return;
-    }
-    let mine = inbox.got.entry(id.to_string()).or_default();
-    if mine.len() + got.len() > STREAM_GOT_MAX {
-        mine.clear();
-    }
-    mine.extend(got.into_iter().take(STREAM_GOT_MAX));
+    let stream = s.inbox.streams.get(id);
+    stream.map(|st| st.got.clone()).unwrap_or_default()
 }
 
 /// The newest stream of computer `machine` (only worktree `wt` when given) for a repository
@@ -1634,7 +1617,6 @@ fn apply_page(
             let name = body.stream.name.clone();
             st.state.names.insert(line.dev.clone(), name);
         }
-        let got = body.got.clone();
         let rec = Incoming {
             dev: line.dev,
             dseq: line.dseq,
@@ -1645,7 +1627,6 @@ fn apply_page(
         let changed = apply_record(streams, pending, rec, "server", now);
         done.records += 1;
         if let Some(id) = changed {
-            keep_got(&mut st.inbox, &id, got);
             if dropped > 0 {
                 if let Some(stream) = st.inbox.streams.get_mut(&id) {
                     let text = "some uploaded files were not valid and were skipped";
@@ -2405,18 +2386,19 @@ mod tests {
         assert_eq!(link_maps(&core, "wt1"), maps);
         let old: UploadsFile = serde_json::from_value(json!({"v": 1, "wt": {}})).unwrap();
         assert!(old.maps.is_empty());
-        // The record-level got of a stream; a stream that is gone loses it.
-        let mut inbox = InboxFile::default();
-        let fresh = StreamState::default();
-        inbox.streams.insert("s1".to_string(), fresh);
+        // The record-level got of a stream is the stream's own; a stream that is gone has none.
         let got = BTreeMap::from([("a.txt".to_string(), "o1".to_string())]);
-        keep_got(&mut inbox, "s1", got.clone());
-        keep_got(&mut inbox, "s9", got.clone());
-        assert_eq!(inbox.got.get("s1"), Some(&got));
-        assert!(!inbox.got.contains_key("s9"));
-        inbox.streams.clear();
-        keep_got(&mut inbox, "s1", BTreeMap::new());
-        assert!(inbox.got.is_empty());
+        let stream = StreamState {
+            got: got.clone(),
+            ..StreamState::default()
+        };
+        let id = "s1".to_string();
+        store(&core).inbox.streams.insert(id, stream);
+        assert_eq!(stream_got(&core, "s1"), got);
+        assert!(stream_got(&core, "s9").is_empty());
+        // A 2.4 beta inbox with its own `got` still reads.
+        let old: InboxFile = serde_json::from_value(json!({"v": 1, "got": {"s1": {}}})).unwrap();
+        assert!(old.streams.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 

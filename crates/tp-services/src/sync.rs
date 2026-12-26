@@ -396,7 +396,12 @@ pub(crate) fn status(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult
         }
         let repo_key = syncgit::repo_key(&loc.common);
         if busy.is_null() {
-            if let Some((op, root)) = lock(&BUSY).get(&repo_key) {
+            // The repository's lock, or a second worktree's upload (`<repoKey>\n<root>`).
+            let held = lock(&BUSY);
+            let sub = format!("{repo_key}\n");
+            let ours = |k: &str| k == repo_key || k.starts_with(&sub);
+            let first = held.iter().find(|(k, _)| ours(k.as_str()));
+            if let Some((_, (op, root))) = first {
                 busy = json!({"op": op, "root": root});
             }
         }
@@ -464,7 +469,8 @@ pub(crate) fn upload(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult
         force,
         prev: HashMap::new(),
         listed: None,
-        store_blobs: false,
+        // As in 2.3: what an Upload sends goes into the object store too.
+        store_blobs: true,
     };
     let cx = UploadCtx {
         key: &key,
@@ -535,9 +541,7 @@ fn keyed<'a>(p: &'a Value, name: &str) -> Result<Vec<(&'a str, &'a Value)>, SvcE
     }
 }
 
-/// The parameters of `sync.apply` as top-relative paths.
-// Every field is set; `..Default::default()` keeps the literal building when ApplyReq grows.
-#[allow(clippy::needless_update)]
+/// The parameters of `sync.apply` as top-relative paths (`mine`: the caller's).
 fn apply_req(
     w: &Workspace,
     repo: &RepoRef,
@@ -578,7 +582,7 @@ fn apply_req(
         choices,
         expect,
         group: group.map(str::to_string),
-        ..Default::default()
+        mine: HashMap::new(),
     })
 }
 
@@ -589,7 +593,9 @@ pub(crate) fn apply(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult 
     let id = req_str(p, "stream")?;
     let key = syncstore::key(core)?;
     let (repo, stream) = find_stream(&w, core, &key, id)?;
-    let req = apply_req(&w, &repo, &stream, p)?;
+    let mut req = apply_req(&w, &repo, &stream, p)?;
+    // What this computer uploaded on the folder's link (a Get by hand is ff-prep's too, C5.6).
+    req.mine = crate::syncauto::mine_of(core, &w.ws, &repo.repo_key);
     let guard = lock_repo(&repo.repo_key, "get", &repo.top)?;
     syncgit::clean_tmp(&repo.common);
     let result = syncget::apply(core, &w, &repo, &key, &stream, &req);

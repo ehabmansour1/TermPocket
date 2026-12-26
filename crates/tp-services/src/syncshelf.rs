@@ -2176,7 +2176,8 @@ impl Vault for Relay<'_> {
     }
 
     fn put_objs(&self, tag: &str, expect: u64, sealed: &[u8], objs: &[String]) -> Put {
-        syncnet::vault_put(self.core, tag, expect, sealed, objs, &[])
+        // The terminal shelf's refs are short refs (relay 1.5, C13).
+        syncnet::vault_put_short(self.core, tag, expect, sealed, objs, &[])
     }
 
     fn delete(&self, tag: &str, expect: u64) -> Result<(), SvcError> {
