@@ -389,7 +389,10 @@ mod tests {
             "not a url",
         ];
         for announced in bad {
-            assert!(server_download_url(origin, announced).is_err(), "{announced}");
+            assert!(
+                server_download_url(origin, announced).is_err(),
+                "{announced}"
+            );
         }
     }
 
@@ -399,7 +402,11 @@ mod tests {
         assert_eq!(read_prefs(&dir), Prefs::default());
         assert!(Prefs::default().auto && !Prefs::default().install);
         let file = dir.join(PREFS_FILE);
-        fs::write(&file, r#"{"auto": false, "extra": {"x": 1}, "shown": "2.4.1"}"#).unwrap();
+        fs::write(
+            &file,
+            r#"{"auto": false, "extra": {"x": 1}, "shown": "2.4.1"}"#,
+        )
+        .unwrap();
         let prefs = read_prefs(&dir);
         assert!(!prefs.auto);
         assert_eq!(prefs.shown.as_deref(), Some("2.4.1"));
@@ -456,7 +463,10 @@ mod tests {
         assert!(!dir.join(ATTEMPT_FILE).exists(), "taken");
         fs::write(dir.join(ATTEMPT_FILE), "nope").unwrap();
         assert_eq!(take_attempt(&dir), None);
-        assert!(!dir.join(ATTEMPT_FILE).exists(), "a malformed file is removed too");
+        assert!(
+            !dir.join(ATTEMPT_FILE).exists(),
+            "a malformed file is removed too"
+        );
 
         let installed = resolve_attempt(attempt.clone(), "2.4.1");
         assert_eq!(installed, AttemptResult::Installed("2.4.1".into()));
@@ -478,7 +488,12 @@ mod tests {
             ..Prefs::default()
         };
         assert!(may_install_by_itself(&on, "2.4.1", true, false));
-        assert!(!may_install_by_itself(&Prefs::default(), "2.4.1", true, false));
+        assert!(!may_install_by_itself(
+            &Prefs::default(),
+            "2.4.1",
+            true,
+            false
+        ));
         assert!(!may_install_by_itself(&on, "2.4.1", false, false));
         assert!(!may_install_by_itself(&on, "2.4.1", true, true), "busy");
         let failed = Prefs {
@@ -493,19 +508,39 @@ mod tests {
     fn relay_pushes_start_a_check_once() {
         let now = 10_000_000_000;
         let min = 60_000;
-        assert!(should_check_on_push(true, "2.4.0", "2.4.1", None, None, now));
-        assert!(!should_check_on_push(false, "2.4.0", "2.4.1", None, None, now), "auto off");
-        assert!(!should_check_on_push(true, "2.4.1", "2.4.1", None, None, now), "not newer");
-        assert!(!should_check_on_push(true, "2.4.2", "2.4.1", None, None, now), "older");
+        assert!(should_check_on_push(
+            true, "2.4.0", "2.4.1", None, None, now
+        ));
+        assert!(
+            !should_check_on_push(false, "2.4.0", "2.4.1", None, None, now),
+            "auto off"
+        );
+        assert!(
+            !should_check_on_push(true, "2.4.1", "2.4.1", None, None, now),
+            "not newer"
+        );
+        assert!(
+            !should_check_on_push(true, "2.4.2", "2.4.1", None, None, now),
+            "older"
+        );
         let ready = Some("2.4.1");
-        assert!(!should_check_on_push(true, "2.4.0", "2.4.1", ready, None, now), "ready");
-        assert!(should_check_on_push(true, "2.4.0", "2.4.2", ready, None, now));
+        assert!(
+            !should_check_on_push(true, "2.4.0", "2.4.1", ready, None, now),
+            "ready"
+        );
+        assert!(should_check_on_push(
+            true, "2.4.0", "2.4.2", ready, None, now
+        ));
         let recent = Some(("2.4.1", now - 29 * min));
-        assert!(!should_check_on_push(true, "2.4.0", "2.4.1", None, recent, now));
+        assert!(!should_check_on_push(
+            true, "2.4.0", "2.4.1", None, recent, now
+        ));
         let old = Some(("2.4.1", now - 31 * min));
         assert!(should_check_on_push(true, "2.4.0", "2.4.1", None, old, now));
         let other = Some(("2.4.1", now - min));
-        assert!(should_check_on_push(true, "2.4.0", "2.4.2", None, other, now));
+        assert!(should_check_on_push(
+            true, "2.4.0", "2.4.2", None, other, now
+        ));
         for t in [0, 1, 24_999, 25_000, now, u64::MAX] {
             let delay = push_delay_ms(t);
             assert!((5_000..30_000).contains(&delay), "{t}: {delay}");
@@ -519,14 +554,26 @@ mod tests {
             ("Signature verification failed", SIGNATURE),
             ("minisign error: bad key", SIGNATURE),
             ("The update was signed for version 2.3.1 but ...", SIGNATURE),
-            ("There is not enough space on the disk. (os error 112)", DISK),
+            (
+                "There is not enough space on the disk. (os error 112)",
+                DISK,
+            ),
             ("No space left on device (os error 28)", DISK),
-            ("error sending request for url (https://pc.example.com/x)", NETWORK),
+            (
+                "error sending request for url (https://pc.example.com/x)",
+                NETWORK,
+            ),
             ("dns error: failed to lookup address", NETWORK),
             ("tcp connect error", NETWORK),
             ("operation timed out", NETWORK),
-            ("Could not fetch a valid release JSON from the remote", NO_UPDATE),
-            ("`Download request failed with status: 404 Not Found`", NO_UPDATE),
+            (
+                "Could not fetch a valid release JSON from the remote",
+                NO_UPDATE,
+            ),
+            (
+                "`Download request failed with status: 404 Not Found`",
+                NO_UPDATE,
+            ),
         ];
         for (raw, want) in cases {
             assert_eq!(plain_error(raw), want, "{raw}");

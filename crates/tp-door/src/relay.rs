@@ -1124,7 +1124,13 @@ mod tests {
 
     #[test]
     fn update_pushes_are_checked() {
-        for good in ["2.4.1", "2.4.1-preview", "2.4.1+b1", "0.0.0", "10.20.30-rc.1+x-y"] {
+        for good in [
+            "2.4.1",
+            "2.4.1-preview",
+            "2.4.1+b1",
+            "0.0.0",
+            "10.20.30-rc.1+x-y",
+        ] {
             let m = json!({"t": "update", "version": good});
             assert_eq!(parse_update_push(&m).as_deref(), Some(good), "{good}");
         }

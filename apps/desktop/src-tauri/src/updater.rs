@@ -365,7 +365,10 @@ fn after_attempt(app: &AppHandle, state: &Updates, result: AttemptResult, runnin
                 return;
             }
             let forget = |p: &mut updplan::Prefs| {
-                if p.failed.as_deref().is_some_and(|f| !updplan::newer(f, running)) {
+                if p.failed
+                    .as_deref()
+                    .is_some_and(|f| !updplan::newer(f, running))
+                {
                     p.failed = None;
                 }
             };
@@ -375,7 +378,10 @@ fn after_attempt(app: &AppHandle, state: &Updates, result: AttemptResult, runnin
         }
         AttemptResult::Failed(attempt) => {
             let version = attempt.version;
-            log(app, &format!("update: {version} did not install; still on {running}"));
+            log(
+                app,
+                &format!("update: {version} did not install; still on {running}"),
+            );
             let failed = version.clone();
             let saved = updplan::update_prefs(&state.data_dir, move |p| p.failed = Some(failed));
             if let Err(e) = saved {
@@ -435,7 +441,10 @@ fn install_when_idle(app: &AppHandle) {
     if !updplan::may_install_by_itself(&prefs, &version, idle, busy) {
         return;
     }
-    log(app, &format!("update: installing {version} by itself (idle 2 min)"));
+    log(
+        app,
+        &format!("update: installing {version} by itself (idle 2 min)"),
+    );
     if let Err(e) = start_install(app, true) {
         log(app, &format!("update: {e}"));
     }
@@ -531,7 +540,10 @@ pub fn set_auto(app: &AppHandle, enabled: bool) -> Result<(), String> {
         return Err(NOT_RUNNING.into());
     };
     updplan::update_prefs(&state.data_dir, |p| p.auto = enabled)?;
-    log(app, &format!("update: automatic checks {}", on_off(enabled)));
+    log(
+        app,
+        &format!("update: automatic checks {}", on_off(enabled)),
+    );
     changed(app);
     Ok(())
 }
@@ -542,7 +554,10 @@ pub fn set_install(app: &AppHandle, enabled: bool) -> Result<(), String> {
         return Err(NOT_RUNNING.into());
     };
     updplan::update_prefs(&state.data_dir, |p| p.install = enabled)?;
-    log(app, &format!("update: update by itself {}", on_off(enabled)));
+    log(
+        app,
+        &format!("update: update by itself {}", on_off(enabled)),
+    );
     changed(app);
     Ok(())
 }
@@ -585,7 +600,13 @@ pub fn on_engine_status(app: &AppHandle, pushed: Option<&str>) {
         *last = Some((pushed.to_string(), now));
     }
     let delay = updplan::push_delay_ms(now);
-    log(app, &format!("update: the server has {pushed}: checking in {} s", delay / 1000));
+    log(
+        app,
+        &format!(
+            "update: the server has {pushed}: checking in {} s",
+            delay / 1000
+        ),
+    );
     let handle = app.clone();
     let spawned = thread::Builder::new()
         .name("update-push".into())
@@ -594,7 +615,10 @@ pub fn on_engine_status(app: &AppHandle, pushed: Option<&str>) {
             check_in_background(&handle, Origin::Server);
         });
     if let Err(e) = spawned {
-        log(app, &format!("update: cannot check after the server's news: {e}"));
+        log(
+            app,
+            &format!("update: cannot check after the server's news: {e}"),
+        );
     }
 }
 
@@ -635,7 +659,10 @@ fn run_check(app: &AppHandle, origin: Origin) -> Outcome {
     let result = tauri::async_runtime::block_on(fetch(app, &state));
     *lock(&state.checked_at) = Some(now_ms());
     if let Err(e) = &result {
-        log(app, &format!("update: check failed: {}", tp_door::redact(e)));
+        log(
+            app,
+            &format!("update: check failed: {}", tp_door::redact(e)),
+        );
     }
     let outcome = {
         let mut phase = lock(&state.phase);
@@ -716,7 +743,8 @@ async fn check_server(
     // The relay names a download address; only its path is used, on relay.json's origin, so the
     // key (sent with the download) never goes to another host.
     let announced = update.download_url.as_str();
-    let moved = updplan::server_download_url(&server.origin, announced).map_err(CheckError::other)?;
+    let moved =
+        updplan::server_download_url(&server.origin, announced).map_err(CheckError::other)?;
     update.download_url = Url::parse(&moved).map_err(CheckError::other)?;
     Ok(Some(update))
 }
@@ -742,7 +770,10 @@ fn server_failed(app: &AppHandle, state: &Updates, e: &CheckError) {
         return;
     }
     if !state.no_server_logged.swap(true, Ordering::SeqCst) {
-        log(app, "update: the server has no updates (an older relay, or UPDATES=0 there)");
+        log(
+            app,
+            "update: the server has no updates (an older relay, or UPDATES=0 there)",
+        );
     }
 }
 
@@ -803,7 +834,10 @@ async fn get(
     let downloaded = match (first, spare) {
         (Err(e), Some(mut github)) => {
             let e = tp_door::redact(&e);
-            log(app, &format!("update: the server's download failed ({e}): trying GitHub"));
+            log(
+                app,
+                &format!("update: the server's download failed ({e}): trying GitHub"),
+            );
             let again = download(app, state, &mut github, Source::Github).await;
             update = github;
             source = Source::Github;
@@ -823,7 +857,10 @@ async fn get(
             return Err(e);
         }
     };
-    log(app, &format!("update: {version} is ready (from {})", source.name()));
+    log(
+        app,
+        &format!("update: {version} is ready (from {})", source.name()),
+    );
     let ready = Ready {
         update,
         file,
@@ -844,7 +881,10 @@ async fn download(
     let version = update.version.clone();
     state.set_phase(Phase::Downloading(version.clone(), source));
     changed(app);
-    log(app, &format!("update: downloading {version} (from {})", source.name()));
+    log(
+        app,
+        &format!("update: downloading {version} (from {})", source.name()),
+    );
     update.timeout = Some(DOWNLOAD_TIMEOUT);
     update.download(|_, _| {}, || {}).await.map_err(text)
 }
@@ -915,7 +955,10 @@ fn install(app: &AppHandle, ready: Ready, auto: bool) {
         auto,
     };
     if let Err(e) = updplan::write_attempt(&state.data_dir, &attempt) {
-        log(app, &format!("update: cannot write update-attempt.json: {e}"));
+        log(
+            app,
+            &format!("update: cannot write update-attempt.json: {e}"),
+        );
     }
     let installed = fs::read(&ready.file)
         .map_err(text)
@@ -928,7 +971,10 @@ fn install(app: &AppHandle, ready: Ready, auto: bool) {
         }
         Err(e) => {
             let shown = tp_door::redact(&e);
-            log(app, &format!("update: {version} could not be installed: {shown}"));
+            log(
+                app,
+                &format!("update: {version} could not be installed: {shown}"),
+            );
             let failed = version.clone();
             let saved = updplan::update_prefs(&state.data_dir, move |p| p.failed = Some(failed));
             if let Err(e) = saved {
