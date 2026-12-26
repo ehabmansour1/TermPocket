@@ -19,7 +19,7 @@ use termpocket_desktop_core::machines::{
 use termpocket_desktop_core::synckey::{self, KeyStatus};
 
 use crate::updater::{self, UpdateStatus};
-use crate::Host;
+use crate::{updatewin, Host};
 
 type HostState<'a> = State<'a, Host>;
 
@@ -363,7 +363,8 @@ pub async fn app_quit(app: AppHandle, end_terminals: bool) -> Result<(), String>
 // In-app updates (updater.rs); changes also arrive as `tp-update` events
 // ------------------------------------------------------------------------------------------------
 
-/// `{state, current, version?, notes?, error?, checkedAt?, manual, auto}`.
+/// `{state, current, version?, notes?, error?, checkedAt?, manual, auto, install, source?,
+/// failedBefore}`.
 #[tauri::command]
 pub async fn update_status(app: AppHandle) -> Result<UpdateStatus, String> {
     Ok(updater::status(&app))
@@ -377,7 +378,7 @@ pub async fn update_check(app: AppHandle) -> Result<UpdateStatus, String> {
     Ok(updater::status(&app))
 }
 
-/// "Restart to Update": quits (terminals keep running), installs and starts the new version.
+/// [Update now]: quits (terminals keep running), installs and starts the new version.
 #[tauri::command]
 pub async fn update_install(app: AppHandle) -> Result<(), String> {
     updater::install_in_background(&app)
@@ -388,6 +389,27 @@ pub async fn update_install(app: AppHandle) -> Result<(), String> {
 pub async fn update_auto_set(app: AppHandle, enabled: bool) -> Result<UpdateStatus, String> {
     updater::set_auto(&app, enabled)?;
     Ok(updater::status(&app))
+}
+
+/// Opens the update window (status bar item, notice, palette).
+#[tauri::command]
+pub async fn update_window_open(app: AppHandle) -> Result<(), String> {
+    updatewin::open(&app, true);
+    Ok(())
+}
+
+/// "Update by itself from now on".
+#[tauri::command]
+pub async fn update_self_set(app: AppHandle, enabled: bool) -> Result<UpdateStatus, String> {
+    updater::set_install(&app, enabled)?;
+    Ok(updater::status(&app))
+}
+
+/// A key or pointer press in a window (pages send it at most every 15 s).
+#[tauri::command]
+pub async fn update_activity(app: AppHandle) -> Result<(), String> {
+    updater::activity(&app);
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------------

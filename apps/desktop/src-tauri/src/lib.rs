@@ -3,8 +3,8 @@
 //! Folders, saved PCs, the front door (tp-door Serve, in-process: supervision, status lines,
 //! the `engine` subcommand's flags, the gc of the old Node engine copies), the terminal host's
 //! staging (ptyd), start at login, the legacy-agent migration, the Upload/Get sync key and the
-//! GitHub token in the keychain, and the command line. Kept apart from main.rs so `cargo test`
-//! never links the webview.
+//! GitHub token in the keychain, the updater's decisions (updplan) and the command line. Kept
+//! apart from main.rs so `cargo test` never links the webview.
 
 pub mod autostart;
 pub mod frontdoor;
@@ -16,6 +16,7 @@ pub mod paths;
 pub mod power;
 pub mod ptyd;
 pub mod synckey;
+pub mod updplan;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

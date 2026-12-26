@@ -1,0 +1,157 @@
+/* TermPocket desktop: the update window (update.html, 440 x 320, not resizable). */
+
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #1f1f1f;
+  --muted: #5f6368;
+  --line: #d0d4d9;
+  --notes-bg: #f4f5f7;
+  --warn: #9a4b00;
+  --primary: #0b63ce;
+  --primary-hover: #0a56b3;
+  --primary-fg: #ffffff;
+  --button-bg: #eceef1;
+  --button-hover: #e0e3e7;
+  --focus: #4d90fe;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1e1f22;
+    --fg: #e6e6e6;
+    --muted: #a0a4a9;
+    --line: #3b3e44;
+    --notes-bg: #2a2c30;
+    --warn: #f0b264;
+    --primary: #3a8ee6;
+    --primary-hover: #4c9bf0;
+    --primary-fg: #ffffff;
+    --button-bg: #34373c;
+    --button-hover: #3e4147;
+    --focus: #7fb2ff;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
+  overflow: hidden;
+  user-select: none;
+}
+
+main {
+  height: 100%;
+  padding: 20px;
+}
+
+.view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.view[hidden] {
+  display: none;
+}
+
+p {
+  margin: 0 0 6px;
+}
+
+.lead {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+h2 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 8px 0 4px;
+}
+
+.warn {
+  color: var(--warn);
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.notes {
+  flex: 1 1 auto;
+  min-height: 36px;
+  max-height: 120px;
+  overflow: auto;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--notes-bg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  cursor: pointer;
+}
+
+.check input {
+  margin: 0;
+}
+
+.buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 8px;
+}
+
+button {
+  min-width: 84px;
+  padding: 5px 14px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--button-bg);
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--button-hover);
+}
+
+button.primary {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--primary-fg);
+}
+
+button.primary:hover {
+  background: var(--primary-hover);
+}
+
+button:focus-visible,
+.check input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}

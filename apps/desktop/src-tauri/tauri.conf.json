@@ -53,7 +53,7 @@
         "https://github.com/ehabmansour1/TermPocket/releases/download/desktop-updates/latest.json"
       ],
       "windows": {
-        "installMode": "passive"
+        "installMode": "quiet"
       }
     }
   }
