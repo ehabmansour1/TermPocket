@@ -1532,13 +1532,15 @@ mod tests {
             env: &env,
         };
         let head = |kind: ShellKind| resume_line(kind, &st, &how, &d, &exe).unwrap();
-        let tail = format!("claude --resume {ID} --settings ");
-        let posix = format!("CLAUDE_CONFIG_DIR='{dir}' {tail}'");
+        let tail = format!("claude --resume {ID}");
+        let posix = format!("CLAUDE_CONFIG_DIR='{dir}' {tail} --settings '");
         assert!(head(ShellKind::Posix).starts_with(&posix));
-        assert!(head(ShellKind::Fish).starts_with(&posix));
-        let ps = format!("$env:CLAUDE_CONFIG_DIR='{dir}'; {tail}'");
+        // fish takes no backslash: on Windows its line has no settings file.
+        let fish = format!("CLAUDE_CONFIG_DIR='{dir}' {tail}");
+        assert!(head(ShellKind::Fish).starts_with(&fish));
+        let ps = format!("$env:CLAUDE_CONFIG_DIR='{dir}'; {tail} --settings '");
         assert!(head(ShellKind::PowerShell).starts_with(&ps));
-        let cmd = format!("set \"CLAUDE_CONFIG_DIR={dir}\" && {tail}\"");
+        let cmd = format!("set \"CLAUDE_CONFIG_DIR={dir}\" && {tail} --settings \"");
         assert!(head(ShellKind::Cmd).starts_with(&cmd));
         // A variable that cannot be typed: no line at all (not one without it).
         let percent = vec![("CLAUDE_CONFIG_DIR".to_string(), "C:\\a%b".to_string())];
