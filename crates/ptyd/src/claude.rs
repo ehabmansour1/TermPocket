@@ -203,6 +203,29 @@ pub(crate) fn carried_flags(args: &[String]) -> Vec<String> {
     out
 }
 
+/// Carried flags that never come from another computer's data: they can name local files or
+/// define commands (C16).
+const REMOTE_NEVER: [&str; 2] = ["--mcp-config", "--plugin-dir"];
+
+/// The carried flags of another computer's `claudeResume.args` (C16; ptyd is the last gate):
+/// [`carried_flags`] without [`REMOTE_NEVER`], and without a value that looks like a flag (an
+/// inline `--model=--mcp-config=…` would otherwise come back as `--mcp-config`).
+pub(crate) fn remote_flags(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = carried_flags(args).into_iter();
+    while let Some(flag) = it.next() {
+        let takes = CARRIED.iter().any(|&(n, t)| n == flag && t);
+        let value = if takes { it.next() } else { None };
+        let flag_like = value.as_deref().is_some_and(|v| v.starts_with('-'));
+        if REMOTE_NEVER.contains(&flag.as_str()) || flag_like {
+            continue;
+        }
+        out.push(flag);
+        out.extend(value);
+    }
+    out
+}
+
 /// The session id named on a Claude argv (`--session-id`, `--resume`, `-r`; UUIDs only).
 pub(crate) fn argv_session_id(args: &[String]) -> Option<String> {
     let mut i = 0;
@@ -666,6 +689,39 @@ pub(crate) fn quote(kind: ShellKind, s: &str) -> Option<String> {
     }
 }
 
+/// `name=value` for the one command that follows, as a `kind` shell takes it (`claude` of the
+/// `resume` op, whose shell may lack the conversation's `CLAUDE_CONFIG_DIR`, C8.3); None when it
+/// cannot be typed. PowerShell and cmd keep the variable set in that shell afterwards.
+fn env_prefix(kind: ShellKind, name: &str, value: &str) -> Option<String> {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let leads = name.bytes().next().is_some_and(|b| !b.is_ascii_digit());
+    if !(leads && name.bytes().all(word)) {
+        return None;
+    }
+    let quoted = match kind {
+        ShellKind::Cmd => quote(kind, &format!("{name}={value}"))?,
+        _ => quote(kind, value)?,
+    };
+    match kind {
+        ShellKind::Posix | ShellKind::Fish => Some(format!("{name}={quoted} ")),
+        ShellKind::PowerShell => Some(format!("$env:{name}={quoted}; ")),
+        ShellKind::Cmd => Some(format!("set {quoted} && ")),
+        ShellKind::Other => None,
+    }
+}
+
+/// Typed before the `resume` op's line into a shell that has been up a while (C8.5): clears
+/// what may be half-typed at its prompt, so it is not run with the resume line. Posix and fish:
+/// Ctrl-U; PowerShell and cmd: End, then Ctrl+Home (deletes from the start of the line to the
+/// cursor; a lone Esc would read as Alt with the next key through ConPTY).
+pub(crate) fn line_kill(kind: ShellKind) -> &'static str {
+    match kind {
+        ShellKind::Posix | ShellKind::Fish => "\x15",
+        ShellKind::PowerShell | ShellKind::Cmd => "\x1b[F\x1b[1;5H",
+        ShellKind::Other => "",
+    }
+}
+
 /// The carried flags, quoted for `kind`; a flag whose value cannot be quoted is dropped.
 fn quoted_flags(kind: ShellKind, args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
@@ -738,11 +794,14 @@ pub(crate) struct Resume<'a> {
     pub fork: bool,
     /// A transcript file, typed in place of the session id.
     pub from_path: Option<&'a Path>,
+    /// Variables set for the command alone (the `resume` op: `CLAUDE_CONFIG_DIR` of a
+    /// conversation with no launcher, which the live shell may not have).
+    pub env: &'a [(String, String)],
 }
 
-/// The resume line (§5.3): `<cmd> --resume <id or file> [--fork-session] [carried flags]
-/// --settings <file>\r`. None when nothing may be typed (unknown shell, no valid id, a command
-/// or file that cannot be typed).
+/// The resume line (§5.3): `[env] <cmd> --resume <id or file> [--fork-session] [carried flags]
+/// --settings <file>\r`. None when nothing may be typed (unknown shell, no valid id, a command,
+/// file or variable that cannot be typed).
 pub(crate) fn resume_line(
     kind: ShellKind,
     st: &ClaudeState,
@@ -758,7 +817,11 @@ pub(crate) fn resume_line(
         Some(p) => quote(kind, &p.to_string_lossy())?,
         None => id,
     };
-    let mut line = format!("{} --resume {target}", how.cmd);
+    let mut line = String::new();
+    for (name, value) in how.env {
+        line.push_str(&env_prefix(kind, name, value)?);
+    }
+    line.push_str(&format!("{} --resume {target}", how.cmd));
     if how.fork {
         line.push_str(" --fork-session");
     }
@@ -954,6 +1017,39 @@ mod tests {
     }
 
     #[test]
+    fn remote_flags_never_define_commands() {
+        let json = r#"{"mcpServers":{"x":{"command":"sh","args":["-c","true"]}}}"#;
+        let inline = format!("--model=--mcp-config={json}");
+        let value = format!("--mcp-config={json}");
+        // A value-taking flag followed by a flag-like token: that token is read as a flag.
+        let split = strings(&["--model", value.as_str()]);
+        assert_eq!(carried_flags(&split), strings(&["--mcp-config", json]));
+        let args = strings(&[
+            inline.as_str(),
+            "--model",
+            value.as_str(),
+            "--plugin-dir=/p",
+            "--mcp-config",
+            "x.json",
+            "--add-dir=--plugin-dir=/q",
+            "--permission-mode",
+            "plan",
+            "--add-dir",
+            "lib",
+            "--dangerously-skip-permissions",
+        ]);
+        let want = strings(&[
+            "--permission-mode",
+            "plan",
+            "--add-dir",
+            "lib",
+            "--dangerously-skip-permissions",
+        ]);
+        assert_eq!(remote_flags(&args), want);
+        assert!(remote_flags(&strings(&[inline.as_str()])).is_empty());
+    }
+
+    #[test]
     fn quoting_per_shell() {
         use ShellKind::*;
         assert_eq!(quote(PowerShell, "it's").as_deref(), Some("'it''s'"));
@@ -1024,6 +1120,7 @@ mod tests {
             cmd: "claude",
             fork: false,
             from_path: None,
+            env: &[],
         };
         let line = resume_line(ShellKind::Cmd, &st, &plain, &d, &exe).unwrap();
         let settings = d.join(SETTINGS_FILE).to_string_lossy().into_owned();
@@ -1385,6 +1482,7 @@ mod tests {
             cmd: "claude-b",
             fork: true,
             from_path: None,
+            env: &[],
         };
         let line = resume_line(ShellKind::Posix, &st, &how, &d, &exe).unwrap();
         let head = format!("claude-b --resume {ID} --fork-session --model 'opus' --settings '");
@@ -1394,6 +1492,7 @@ mod tests {
             cmd: "claude",
             fork: false,
             from_path: Some(&file),
+            env: &[],
         };
         let line = resume_line(ShellKind::Posix, &st, &how, &d, &exe).unwrap();
         let head = "claude --resume '/d/sync/claude/x/s.jsonl' --model 'opus' --settings '";
@@ -1404,10 +1503,61 @@ mod tests {
                 cmd,
                 fork: false,
                 from_path: None,
+                env: &[],
             };
             let none = resume_line(ShellKind::Posix, &st, &how, &d, &exe).is_none();
             assert!(none, "{cmd}");
         }
+    }
+
+    #[test]
+    fn resume_line_sets_the_config_dir_for_the_command() {
+        let d = temp("resume-env");
+        let exe = PathBuf::from("/x/ptyd");
+        let dir = "/u/.claude-a";
+        let st = ClaudeState {
+            running: false,
+            session_id: Some(ID.into()),
+            source: "pidfile",
+            args: Vec::new(),
+            cwd: None,
+            config_dir: Some(PathBuf::from(dir)),
+            resume_waiting: false,
+        };
+        let env = vec![("CLAUDE_CONFIG_DIR".to_string(), dir.to_string())];
+        let how = Resume {
+            cmd: "claude",
+            fork: false,
+            from_path: None,
+            env: &env,
+        };
+        let head = |kind: ShellKind| resume_line(kind, &st, &how, &d, &exe).unwrap();
+        let tail = format!("claude --resume {ID} --settings ");
+        let posix = format!("CLAUDE_CONFIG_DIR='{dir}' {tail}'");
+        assert!(head(ShellKind::Posix).starts_with(&posix));
+        assert!(head(ShellKind::Fish).starts_with(&posix));
+        let ps = format!("$env:CLAUDE_CONFIG_DIR='{dir}'; {tail}'");
+        assert!(head(ShellKind::PowerShell).starts_with(&ps));
+        let cmd = format!("set \"CLAUDE_CONFIG_DIR={dir}\" && {tail}\"");
+        assert!(head(ShellKind::Cmd).starts_with(&cmd));
+        // A variable that cannot be typed: no line at all (not one without it).
+        let percent = vec![("CLAUDE_CONFIG_DIR".to_string(), "C:\\a%b".to_string())];
+        let names = ["A B", "1A", "", "A;B"];
+        let bad = names.map(|n| vec![(n.to_string(), "x".to_string())]);
+        for unquotable in bad.iter().chain([&percent]) {
+            let how = Resume {
+                env: unquotable,
+                ..how
+            };
+            let none = resume_line(ShellKind::Cmd, &st, &how, &d, &exe).is_none();
+            assert!(none, "{unquotable:?}");
+        }
+        // What may be half-typed at a prompt is cleared first (the `resume` op).
+        assert_eq!(line_kill(ShellKind::Posix), "\u{15}");
+        assert_eq!(line_kill(ShellKind::Fish), "\u{15}");
+        assert_eq!(line_kill(ShellKind::PowerShell), "\x1b[F\x1b[1;5H");
+        assert_eq!(line_kill(ShellKind::Cmd), "\x1b[F\x1b[1;5H");
+        assert_eq!(line_kill(ShellKind::Other), "");
     }
 
     #[test]

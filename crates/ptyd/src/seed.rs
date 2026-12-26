@@ -17,6 +17,11 @@ pub(crate) const SEED_MAX: usize = 1024 * 1024;
 const MARKER_MAX: usize = 200;
 /// Closes a synchronized-output block (DEC 2026) the seed may have left open.
 const SYNC_END: &str = "\x1b[?2026l";
+/// After the restore preamble: the modes a seed may leave on that it does not reset (ptyd's own
+/// snapshot can end with some of them). SI and G0/G1 ASCII, insert and LNM off, autowrap on,
+/// origin mode off, the X10, UTF-8 and urxvt mouse off, alternate scroll on (its reset state).
+const SEED_RESET: &str =
+    "\x0f\x1b(B\x1b)B\x1b[4l\x1b[20l\x1b[?7h\x1b[?6l\x1b[?9l\x1b[?1005l\x1b[?1015l\x1b[?1007h";
 
 const ESC: char = '\x1b';
 const BEL: char = '\x07';
@@ -210,6 +215,7 @@ pub(crate) fn seed_text(seed: &str, marker: &str, pad: u16) -> String {
     let mut out = sanitize(seed);
     out.push_str(SYNC_END);
     out.push_str(crate::snapshot::reset_preamble());
+    out.push_str(SEED_RESET);
     out.push_str("\r\n");
     if !marker.is_empty() {
         out.push_str("\x1b[2m");
@@ -292,7 +298,7 @@ mod tests {
     #[test]
     fn seed_text_order_and_marker() {
         assert_eq!(seed_text("", "", 30), "");
-        let pre = crate::snapshot::reset_preamble();
+        let pre = format!("{}{SEED_RESET}", crate::snapshot::reset_preamble());
         let marker = "\u{2500}\u{2500} Continued from PC at 14:05 \u{2500}\u{2500}";
         let t = seed_text("old\x1b[c\r\n", marker, 2);
         let want = format!("old\r\n\x1b[?2026l{pre}\r\n\x1b[2m{marker}\x1b[22m\r\n\r\n\r\n");
@@ -300,5 +306,29 @@ mod tests {
         assert_eq!(seed_text("x", "", 0), format!("x\x1b[?2026l{pre}\r\n"));
         assert_eq!(clean_marker("a\x1b[2Jb\r\nc"), "a[2Jbc");
         assert_eq!(clean_marker(&"m".repeat(300)).chars().count(), MARKER_MAX);
+    }
+
+    #[test]
+    fn modes_of_the_seed_stop_at_the_marker() {
+        // A seed ending in line drawing, insert mode, LNM, no autowrap, no alternate scroll and
+        // the UTF-8 mouse (ptyd's own snapshot writes these); then the new shell's prompt.
+        let modes = [
+            "\x1b(0",
+            "\x1b[4h",
+            "\x1b[20h",
+            "\x1b[?7l",
+            "\x1b[?1007l",
+            "\x1b[?1005h",
+        ];
+        let seed = format!("old{}", modes.concat());
+        let mut vt = crate::vt::Vt::new(80, 24, 100);
+        vt.feed(seed_text(&seed, "-- marker --", 0).as_bytes());
+        vt.feed(b"query");
+        let snap = vt.snapshot(100, 1 << 20).unwrap();
+        assert!(snap.vt.contains("-- marker --"), "{:?}", snap.vt);
+        assert!(snap.vt.contains("query"), "{:?}", snap.vt);
+        for mode in modes {
+            assert!(!snap.vt.contains(mode), "{mode:?} in {:?}", snap.vt);
+        }
     }
 }
