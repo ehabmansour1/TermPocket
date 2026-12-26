@@ -10,7 +10,8 @@ name: Desktop update check
 #     window or dialog.
 # A last step (informational, allowed to fail) holds a file of the install folder open while the
 # update runs, so the install fails, and reports whether TermPocket runs again afterwards
-# (nsis/hooks.nsh .onInstFailed).
+# (nsis/hooks.nsh .onInstFailed). Tauri installs the bundled resources (web\, helper\, ...) right
+# in the install folder: the held file is one of those, never an .exe.
 #
 # Manual (workflow_dispatch): run_id = a Desktop workflow run (its termpocket-windows-x64
 # artifact). Everything here runs on the throwaway runner, never on a user's PC.
@@ -82,6 +83,7 @@ jobs:
           New-ItemProperty -Path $env:APPS_KEY -Name TpUpdateCheck -Value 'kept' -PropertyType String -Force | Out-Null
           $running = @(Get-Process TermPocket -ErrorAction SilentlyContinue).Count
           Write-Host "installed $env:VERSION in $env:INSTDIR (TermPocket processes running: $running)"
+          Get-ChildItem $env:INSTDIR | ForEach-Object { Write-Host "  $($_.Name)" }
 
       - name: Update as the in-app updater does (/S /UPDATE /R /ARGS --background)
         run: |
@@ -121,8 +123,10 @@ jobs:
           $exe = Join-Path $env:INSTDIR 'TermPocket.exe'
           Start-Process -FilePath $exe -ArgumentList '--background'
           Start-Sleep -Seconds 10
-          $file = Get-ChildItem (Join-Path $env:INSTDIR 'resources') -Recurse -File | Select-Object -First 1
-          if (-not $file) { throw 'no file under resources\ to hold open' }
+          $file = Get-ChildItem $env:INSTDIR -Recurse -File |
+            Where-Object { $_.DirectoryName -ne $env:INSTDIR -and $_.Extension -ne '.exe' } |
+            Select-Object -First 1
+          if (-not $file) { throw 'no file in a folder of the install folder to hold open' }
           Write-Host "holding open: $($file.FullName)"
           $lock = [System.IO.File]::Open($file.FullName, 'Open', 'Read', 'None')
           try {
