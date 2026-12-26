@@ -343,9 +343,12 @@ function launchRow(cfg, o) {
 
 /* ------------------------------------------------------------------ problems */
 
-/** "Sync problems" (one list, D11) → section | null. onAction(problem, action), onCopyAll(). */
-export function problemsCard({ problems, pcName = '', onAction, onCopyAll, busy = false } = {}) {
-  const { rows, copyAll } = problemRows(problems, { pcName });
+/**
+ * "Sync problems" (one list, D11) → section | null. peers: sync.handoff.get peers (the name in [Follow
+ * <PC>]); pcName: the only peer's name. onAction(problem, action), onCopyAll().
+ */
+export function problemsCard({ problems, pcName = '', peers = [], onAction, onCopyAll, busy = false } = {}) {
+  const { rows, copyAll } = problemRows(problems, { pcName, peers });
   if (!rows.length) return null;
   ensureHandoffCss();
   const items = [];

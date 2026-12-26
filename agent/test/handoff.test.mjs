@@ -17,6 +17,7 @@ const {
   cardStateText, overCapText, problemText, problemRows, awayText, offSinceText, offlineFolderText, openCopyLabel,
   claudeQuestionText, claudeAsks, launchValue, speedValue, codeCountText, codeGroups, syncPartOf, bannerState,
   isSnoozed, snooze, writeSetupFlag, takeSetupFlag, findCopy, createSetup, clockText, secondsAgo, mbNumber, etaText,
+  problemPcName, removeHereDialog, catchUpState,
 } = H;
 
 const MiB = 1048576;
@@ -94,15 +95,30 @@ test('handoff: the card, the safe line, speed and server usage', () => {
   assert.equal(cardStateText({ on: true, terminals: false, claude: false }), 'On · Terminal output: off · Claude conversations: off');
   assert.equal(cardStateText({ on: false }), null);
   assert.equal(TEXTS.turnOff, 'Turn off');
-  // safe line
+  // safe line: the tray's rule (power.rs safe_line): left = pending (it counts the unseeded ones too)
   assert.equal(safeText({ checkouts: 14, unseeded: 0, pending: 0, lastUp: NOW - 12000 }, { kibps: 150 }, NOW), 'Everything is on your server · last upload 12 s ago');
   assert.equal(safeText({ checkouts: 14, lastUp: NOW - 5 * 60000 }, null, NOW), 'Everything is on your server · last upload 5 min ago');
+  assert.equal(safeText({ checkouts: 14, lastUp: NOW - 2 * 3600000 - 59000 }, null, NOW), 'Everything is on your server · last upload 2 h ago');
+  assert.equal(safeText({ checkouts: 14, lastUp: NOW - 30 * 3600000 }, null, NOW), 'Everything is on your server · last upload 1 day ago');
+  assert.equal(safeText({ checkouts: 14, lastUp: NOW - 3 * 86400000 - 5000 }, null, NOW), 'Everything is on your server · last upload 3 days ago');
+  assert.equal(safeText({ checkouts: 14, lastUp: 0 }, null, NOW), 'Everything is on your server');
   assert.equal(safeText({}, null, NOW), 'Everything is on your server');
   const left = 20 * 60 * 150 * 1024; // 20 min at 150 KB/s
-  assert.equal(safeText({ checkouts: 14, seeding: { name: 'api', done: 3, total: 14 }, bytesLeft: left }, { kibps: 150 }, NOW),
-    'Still copying to your server: 3 of 14 projects, about 20 min. Keep this PC on until it says done.');
-  assert.equal(safeText({ checkouts: 14, unseeded: 2, pending: 1 }, { kibps: 150 }, NOW),
-    'Still copying to your server: 11 of 14 projects. Keep this PC on until it says done.');
+  assert.equal(safeText({ checkouts: 14, unseeded: 4, pending: 11, bytesLeft: left, seeding: { name: 'api', done: 9, total: 14 } }, { kibps: 150 }, NOW),
+    'Still copying to your server: 3 of 14 projects, about 20 min. Keep this PC on until it says done.', 'no seeding special case');
+  assert.equal(safeText({ checkouts: 14, unseeded: 2, pending: 3 }, { kibps: 150 }, NOW),
+    'Still copying to your server: 11 of 14 projects. Keep this PC on until it says done.', 'pending already counts the unseeded ones');
+  assert.equal(safeText({ checkouts: 14, unseeded: 2 }, { kibps: 150 }, NOW),
+    'Still copying to your server: 12 of 14 projects. Keep this PC on until it says done.', 'pending missing: the unseeded ones');
+  assert.equal(safeText({ checkouts: 1, pending: 3 }, null, NOW),
+    'Still copying to your server: 0 of 3 projects. Keep this PC on until it says done.', 'total = max(checkouts, left)');
+  assert.equal(safeText({ checkouts: 1, pending: 1 }, null, NOW), 'Still copying to your server: 0 of 1 project. Keep this PC on until it says done.');
+  assert.equal(safeText({ checkouts: 14, pending: 1, bytesLeft: 3 * 3600 * 150 * 1024 }, {}, NOW),
+    'Still copying to your server: 13 of 14 projects, about 3 h. Keep this PC on until it says done.', 'kibps 150 when not known');
+  assert.equal(safeText({ checkouts: 14, pending: 1, bytesLeft: left }, { kibps: 300 }, NOW),
+    'Still copying to your server: 13 of 14 projects, about 10 min. Keep this PC on until it says done.');
+  assert.equal(safeText({ checkouts: 14, pending: 1, bytesLeft: left }, { kibps: 0 }, NOW),
+    'Still copying to your server: 13 of 14 projects. Keep this PC on until it says done.', 'no speed, no time');
   assert.equal(seedingText({ seeding: { name: 'api', done: 3, total: 14 } }), 'Copying your projects to your server: 3 of 14 (one at a time).');
   assert.equal(seedingText({ seeding: null }), '');
   assert.equal(TEXTS.uploadLimit, 'Upload speed limit:');
@@ -127,9 +143,23 @@ test('handoff: the card, the safe line, speed and server usage', () => {
   assert.equal(overCapText({ checkouts: 120, linked: 96 }), '96 projects are copied. Older ones are not.');
   assert.equal(overCapText({ checkouts: 20, linked: 20 }), '');
   assert.equal(mbNumber(1234567 * MiB), '1,234,567');
-  assert.equal(etaText(30), 'less than a minute');
-  assert.equal(etaText(3 * 3600), 'about 3 h');
+  // the time left (power.rs eta_text): at least 1 min, whole hours (rounded up) from 120 min on
+  assert.equal(etaText(1, 150), ', about 1 min');
+  assert.equal(etaText(150 * 1024 * 61, 150), ', about 2 min');
+  assert.equal(etaText(150 * 1024 * 60 * 119, 150), ', about 119 min');
+  assert.equal(etaText(150 * 1024 * 60 * 120, 150), ', about 2 h');
+  assert.equal(etaText(150 * 1024 * 60 * 121, 150), ', about 3 h');
+  assert.equal(etaText(0, 150), '');
+  assert.equal(etaText(5000, 0), '');
+  assert.equal(etaText(null), '');
   assert.equal(secondsAgo(NOW - 1000, NOW), '1 s ago');
+  assert.equal(secondsAgo(NOW - 59999, NOW), '59 s ago');
+  assert.equal(secondsAgo(NOW - 3599000, NOW), '59 min ago');
+  assert.equal(secondsAgo(NOW - 86399000, NOW), '23 h ago');
+  assert.equal(secondsAgo(NOW - 2 * 86400000 + 1000, NOW), '1 day ago');
+  assert.equal(secondsAgo(NOW - 2 * 86400000, NOW), '2 days ago');
+  assert.equal(secondsAgo(NOW + 5000, NOW), '0 s ago', 'a clock ahead');
+  assert.equal(secondsAgo(0, NOW), '');
 });
 
 test('handoff: the Claude command question', () => {
@@ -162,6 +192,17 @@ test('handoff: the download plan and the first copy pass', () => {
   ] };
   assert.deepEqual(planFrom(peer, { now: NOW }), { total: 4, active: 2, bytes: 300 * MiB });
   assert.deepEqual(planFrom(null, { now: NOW, pcGet: { publish: { checkouts: 14 } } }), { total: 14, active: null, bytes: 0 });
+  // The services' mirror rows say nothing of activity ({name, remote, state, ws?, top?}): the PC's own
+  // sync.handoff.get publish.checkouts / publish.active (contract §15); no sizes in 2.4.
+  const services = { machineId: PC_ENGINE, on: false, repos: [{ name: 'api', remote: 'https://git.example.com/a.git', state: 'skipped', error: 'not copied yet' }] };
+  const pcGet = { publish: { checkouts: 14, active: 5, linked: 14 } };
+  const plan = planFrom(services, { now: NOW, pcGet });
+  assert.deepEqual(plan, { total: 14, active: 5, bytes: 0 });
+  assert.equal(downloadPlanText(plan), '14 projects. 5 are active and are copied now. The other 9 are listed with [Copy].');
+  assert.deepEqual(planFrom({ repos: [] }, { now: NOW, pcGet }), { total: 14, active: 5, bytes: 0 });
+  assert.deepEqual(planFrom(services, { now: NOW, pcGet: { publish: { checkouts: 14, active: null } } }), { total: 14, active: null, bytes: 0 }, 'an older PC: the generic sentence');
+  assert.equal(downloadPlanText(planFrom(null, { pcGet: { publish: { checkouts: 14 } } })), 'The active projects are copied now. The others are listed with [Copy].');
+  assert.deepEqual(planFrom(null, { now: NOW }), { total: 0, active: null, bytes: 0 });
   assert.deepEqual(copyProgress({ on: true, repos: [{ state: 'copied' }, { state: 'cloning' }, { state: 'waiting' }, { state: 'skipped' }] }), { done: 1, total: 3, finished: false });
   assert.deepEqual(copyProgress({ on: true, repos: [{ state: 'copied' }, { state: 'error' }] }), { done: 1, total: 2, finished: true });
   assert.equal(copyProgress(null).finished, false);
@@ -177,8 +218,28 @@ test('handoff: Sync problems rows and their actions', () => {
   assert.equal(problemText({ kind: 'noremote', project: proj }).text, 'api: not copied, it has no remote.');
   assert.equal(problemText({ kind: 'notcopied', project: proj, action: 'copy' }).text, 'api: not copied yet.');
   assert.deepEqual(problemText({ kind: 'notcopied', project: proj, action: 'copy' }).actions.map((a) => a.label), ['Copy']);
-  assert.deepEqual(problemText({ kind: 'worktree', text: 'MACBOOK has a copy of worktree x, which is gone here.', action: 'retry' }).actions.map((a) => a.label), ['Make it again']);
+  // [Make it again] is copy on a worktree row; retry is "Try again" for every kind (contract §7.2.3)
+  assert.deepEqual(problemText({ kind: 'worktree', text: 'MACBOOK has a copy of worktree x, which is gone here.', action: 'copy', machineId: 'macEngine001', entry: 'wt-x' }).actions, [{ action: 'copy', label: 'Make it again' }]);
+  assert.deepEqual(problemText({ kind: 'worktree', text: 'x', action: 'retry' }).actions.map((a) => a.label), ['Try again']);
+  assert.deepEqual(problemText({ kind: 'clone', project: proj, text: 'api: could not be copied.', action: 'retry' }).actions.map((a) => a.label), ['Try again']);
   assert.deepEqual(problemText({ kind: 'worktree', text: 'WINDOWS-PC removed worktree x.', action: 'remove' }).actions.map((a) => a.label), ['Remove here']);
+  // [Follow <PC>]: the peer of the row's machineId, else the only peer, else "the other computer"
+  const peers = [{ machineId: 'macEngine001', name: 'MACBOOK' }, { machineId: PC_ENGINE, name: 'WINDOWS-PC' }];
+  const follow = { kind: 'paused', project: proj, action: 'follow', machineId: PC_ENGINE };
+  assert.deepEqual(problemText(follow, { peers }).actions.map((a) => a.label), ['Follow WINDOWS-PC', 'Open']);
+  assert.equal(problemPcName(follow, { peers, pcName: 'OTHER' }), 'WINDOWS-PC');
+  assert.equal(problemPcName({ ...follow, machineId: 'gone' }, { peers, pcName: 'ONLY-PC' }), 'ONLY-PC');
+  assert.equal(problemPcName({ ...follow, machineId: 'gone' }, { peers }), 'the other computer');
+  assert.deepEqual(problemRows([follow], { peers }).rows[0].actions.map((a) => a.label), ['Follow WINDOWS-PC', 'Open']);
+  // [Remove here] asks first (C14)
+  assert.deepEqual(removeHereDialog({ kind: 'worktree', project: { name: 'app-fix' }, action: 'remove', machineId: PC_ENGINE, entry: 'wt1' }, { peers }), {
+    message: 'Remove the copy of worktree app-fix here?',
+    detail: 'Its files that are not on WINDOWS-PC are deleted. The branch stays.',
+    buttons: ['Remove here', 'Cancel'],
+    type: 'warning',
+    cancelId: 1,
+  });
+  assert.equal(removeHereDialog({ project: { name: 'app-fix' }, machineId: 'gone' }, { peers }).detail, 'Its files that are not on the other computer are deleted. The branch stays.');
   assert.deepEqual(problemText({ kind: 'conflict', project: proj, text: 'api: 2 files changed on both computers.', action: 'open' }).actions.map((a) => a.action), ['open']);
   assert.equal(problemText({ kind: 'budget' }).text, 'Your server is nearly full for conversations: some changes were not kept today.');
   assert.equal(problemText({ kind: 'secret', text: '<b>api</b>: id_utils.py was not copied (its name looks like a key file).' }).text,
@@ -239,10 +300,17 @@ test('handoff: a PC that is off (Welcome, status bar, folder)', () => {
   const link = { ws: 'w1', root: '/Users/me/api', lastGet: at(14, 2) };
   assert.equal(offlineStatusText({ name: 'WINDOWS-PC', lastSeen: at(14, 5) }, link, { now: NOW, here: 'This Mac' }),
     'WINDOWS-PC was last seen at 14:05. Last change received at 14:02.');
-  assert.equal(offlineStatusText({ name: 'WINDOWS-PC', lastSeen: at(14, 5), lastChange: at(14, 2), lastUp: at(14, 1) }, link, { now: NOW }),
+  // "All changes received." = this computer's catch-up is complete (sync.handoff.get catchUp; no peers[].lastUp)
+  assert.equal(offlineStatusText({ name: 'WINDOWS-PC', lastSeen: at(14, 5), lastChange: at(14, 2), ...catchUpState({ catchUp: { done: 5, total: 5 } }) }, link, { now: NOW }),
     'WINDOWS-PC was last seen at 14:05. Last change received at 14:02. All changes received.');
-  assert.equal(offlineStatusText({ name: 'WINDOWS-PC', lastSeen: at(14, 5), lastChange: at(14, 2), lastUp: at(14, 4) }, link, { now: NOW }),
-    'WINDOWS-PC was last seen at 14:05. Last change received at 14:02.', 'the PC uploaded more than this Mac got');
+  assert.equal(offlineStatusText({ name: 'WINDOWS-PC', lastSeen: at(14, 5), lastChange: at(14, 2), lastUp: at(14, 1) }, link, { now: NOW }),
+    'WINDOWS-PC was last seen at 14:05. Last change received at 14:02.', 'a lastUp alone says nothing');
+  assert.equal(offlineStatusText({ name: 'WINDOWS-PC', lastSeen: at(14, 5), ...catchUpState({ catchUp: { done: 2, total: 5 } }) }, link, { now: NOW }),
+    'WINDOWS-PC was last seen at 14:05. Last change received at 14:02. (catching up…)');
+  assert.deepEqual(catchUpState({ catchUp: { done: 0, total: 0 } }), { catchingUp: false, allIn: false }, 'nothing to catch up: not known');
+  assert.deepEqual(catchUpState({ catchUp: { done: 3, total: 3 } }), { catchingUp: false, allIn: true });
+  assert.deepEqual(catchUpState({ catchUp: { done: 1, total: 3 } }), { catchingUp: true, allIn: false });
+  assert.deepEqual(catchUpState(null), { catchingUp: false, allIn: false });
   assert.equal(offlineStatusText({ name: 'WINDOWS-PC', lastSeen: at(14, 5), catchingUp: true }, link, { now: NOW }),
     'WINDOWS-PC was last seen at 14:05. Last change received at 14:02. (catching up…)');
   assert.equal(offlineStatusText({ name: 'WINDOWS-PC', lastSeen: at(14, 5) }, null, { now: NOW, here: 'This Mac' }),
