@@ -38,10 +38,29 @@ const AUTH_SIGNS: [&str; 7] = [
     "invalid username or password",
 ];
 
-/// Test hook: `file://` addresses (a local bare repository) are allowed.
+/// `git worktree add` may take this long (a large checkout).
+const WT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The safety flags of every git run that may reach a remote (no `ext::` helpers, no `file://`).
+const SAFE: [&str; 4] = [
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+];
+/// The same in the tests (`file://` remotes are local bare repositories there).
+const SAFE_TEST: [&str; 4] = [
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "protocol.file.allow=always",
+];
+
+/// Test hook: `file://` addresses (a local bare repository) are allowed. `proxy`: the port of
+/// the local download proxy for https remotes (C4.1).
 #[derive(Debug, Default, Clone, Copy)]
 struct Opts {
     allow_file: bool,
+    proxy: Option<u16>,
 }
 
 /// `git.clone {parent, url, name?, branch?}` → `{ws, path, name, branch, branchMissing?}`.
@@ -94,17 +113,20 @@ fn clone_with(core: &Arc<Core>, p: &Value, opts: Opts) -> SvcResult {
 
 /// The mirror's clone (`sync.mirror`): `url` into a new folder `<parent>/<name>` (`<name> (2)`,
 /// … when that is taken; `parent` is made when it is missing), on `branch` when the remote has
-/// it, with the saved GitHub token (once more without it when it is refused). Returns the new
-/// folder; `E_GIT_AUTH` when git could not sign in.
+/// it, with the saved GitHub token (once more without it when it is refused). An https clone
+/// goes through the download proxy at `proxy` (C4.1). Returns the new folder; `E_GIT_AUTH` when
+/// git could not sign in.
 pub(crate) fn clone_for_mirror(
     core: &Core,
     parent: &Path,
     name: &str,
     url: &str,
     branch: Option<&str>,
+    proxy: Option<u16>,
 ) -> Result<PathBuf, SvcError> {
     let opts = Opts {
         allow_file: cfg!(test),
+        proxy,
     };
     check_url(url, opts.allow_file)?;
     let branch = branch.filter(|b| check_branch(b).is_ok());
@@ -323,13 +345,12 @@ fn clone_once(
     opts: Opts,
     auth: Option<&TokenAuth>,
 ) -> Result<(), SvcError> {
-    let file_rule = if opts.allow_file {
-        "protocol.file.allow=always"
-    } else {
-        "protocol.file.allow=never"
-    };
     let target_s = display(target);
-    let mut args: Vec<&str> = vec!["-c", "protocol.ext.allow=never", "-c", file_rule];
+    let proxy = proxy_flag(url, opts.proxy);
+    let mut args: Vec<&str> = safe_flags(opts.allow_file).to_vec();
+    if let Some(flag) = proxy.as_deref() {
+        args.extend(["-c", flag]);
+    }
     args.extend(["clone", "-q", "--origin", "origin"]);
     if let Some(b) = branch {
         args.extend(["--branch", b]);
@@ -393,6 +414,162 @@ fn current_branch(target: &Path) -> Option<String> {
     (out.code == 0 && !name.is_empty()).then_some(name)
 }
 
+/// [`SAFE`], or [`SAFE_TEST`] where `file://` remotes are allowed.
+fn safe_flags(allow_file: bool) -> [&'static str; 4] {
+    if allow_file {
+        SAFE_TEST
+    } else {
+        SAFE
+    }
+}
+
+/// `http.proxy=http://127.0.0.1:<port>` for an https remote on port 443: the download proxy
+/// tunnels only there (C4.1). Other remotes (ssh, another port) are not capped.
+fn proxy_flag(url: &str, port: Option<u16>) -> Option<String> {
+    let port = port?;
+    let scheme = url.get(..8)?;
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = url.get(8..)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let given = match host.strip_prefix('[') {
+        Some(v6) => v6.split_once("]:").map(|(_, p)| p),
+        None => host.split_once(':').map(|(_, p)| p),
+    };
+    if host.is_empty() || given.is_some_and(|p| p != "443") {
+        return None;
+    }
+    Some(format!("http.proxy=http://127.0.0.1:{port}"))
+}
+
+/// git in `cwd` with the token's environment when there is one.
+fn run_auth(cwd: &Path, args: &[&str], auth: Option<&TokenAuth>) -> Result<GitOut, SvcError> {
+    match auth {
+        Some(token) => clone_with_token(cwd, args, token),
+        None => run_git_env(cwd, args, None, CLONE_TIMEOUT, OnTimeout::Kill, &[]),
+    }
+}
+
+// ---- worktrees (C6.6) ------------------------------------------------------------------------
+
+/// How [`worktree_add`] makes a worktree like the peer's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WtSpec {
+    /// `git worktree add <path> <branch>`: the branch is here already.
+    Local(String),
+    /// `git worktree add --track -b <branch> <path> origin/<branch>`.
+    Track(String),
+    /// `git worktree add -b <branch> <path> <base>`: a branch on no remote (Get brings its
+    /// commits).
+    FromBase { branch: String, base: String },
+    /// `git worktree add --detach <path> <commit>`.
+    Detached(String),
+}
+
+/// A quiet fetch of `branch` from `origin` into `refs/remotes/origin/<branch>`, with the saved
+/// GitHub token and, for an https remote, the download proxy at `proxy`. False when the remote
+/// has no such branch.
+pub(crate) fn fetch_quiet(
+    core: &Core,
+    top: &Path,
+    branch: &str,
+    proxy: Option<u16>,
+) -> Result<bool, SvcError> {
+    check_branch(branch)?;
+    let got = git::git_op(top, &["remote", "get-url", "origin"])?;
+    let url = String::from_utf8_lossy(&got.stdout).trim().to_string();
+    if got.code != 0 || url.is_empty() {
+        return Err(SvcError::new("E_GIT_NOREMOTE", "the copy has no remote"));
+    }
+    check_url(&url, cfg!(test))?;
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let proxy = proxy_flag(&url, proxy);
+    let mut args: Vec<&str> = safe_flags(cfg!(test)).to_vec();
+    if let Some(flag) = proxy.as_deref() {
+        args.extend(["-c", flag]);
+    }
+    args.extend(["fetch", "-q", "--no-tags", "--no-recurse-submodules"]);
+    args.extend(["origin", refspec.as_str()]);
+    let auth = crate::github::token_auth(core, &url);
+    let mut out = run_auth(top, &args, auth.as_ref())?;
+    let lower = out.stderr.to_lowercase();
+    let refused = AUTH_SIGNS.iter().any(|sign| lower.contains(sign));
+    if out.code != 0 && auth.is_some() && refused {
+        out = run_auth(top, &args, None)?;
+    }
+    if out.code == 0 {
+        return Ok(true);
+    }
+    let lower = out.stderr.to_lowercase();
+    if lower.contains("couldn't find remote ref") {
+        return Ok(false);
+    }
+    let last = last_line(&out.stderr);
+    if AUTH_SIGNS.iter().any(|sign| lower.contains(sign)) {
+        let msg = format!("git could not sign in to the remote: {last}");
+        return Err(SvcError::new("E_GIT_AUTH", msg));
+    }
+    Err(git::git_err(format!("git fetch failed: {last}")))
+}
+
+/// `git worktree add` in the repository of `main_top`, with the safety flags of a clone. The
+/// parent folders of `path` are made.
+pub(crate) fn worktree_add(main_top: &Path, path: &Path, spec: &WtSpec) -> Result<(), SvcError> {
+    let oid = crate::syncgit::valid_oid;
+    let names_ok = match spec {
+        WtSpec::Local(b) | WtSpec::Track(b) => check_branch(b).is_ok(),
+        WtSpec::FromBase { branch, base } => check_branch(branch).is_ok() && oid(base),
+        WtSpec::Detached(head) => oid(head),
+    };
+    if !names_ok || !path.is_absolute() {
+        return Err(SvcError::bad_param("worktree"));
+    }
+    let parent = path.parent().unwrap_or(main_top);
+    if let Err(e) = std::fs::create_dir_all(parent) {
+        return Err(SvcError::io("create", &display(parent), &e));
+    }
+    let shown = display(path);
+    let path_s = shown.as_str();
+    let tracked = match spec {
+        WtSpec::Track(b) => format!("origin/{b}"),
+        _ => String::new(),
+    };
+    let mut args: Vec<&str> = SAFE.to_vec();
+    args.extend(["worktree", "add", "-q"]);
+    match spec {
+        WtSpec::Local(b) => args.extend(["--", path_s, b.as_str()]),
+        WtSpec::Track(b) => {
+            args.extend(["--track", "-b", b.as_str(), "--", path_s]);
+            args.push(tracked.as_str());
+        }
+        WtSpec::FromBase { branch, base } => {
+            args.extend(["-b", branch.as_str(), "--", path_s, base.as_str()]);
+        }
+        WtSpec::Detached(head) => args.extend(["--detach", "--", path_s, head.as_str()]),
+    }
+    let out = run_git_env(main_top, &args, None, WT_TIMEOUT, OnTimeout::Kill, &[])?;
+    if out.code != 0 {
+        let last = last_line(&out.stderr);
+        return Err(git::git_err(format!("git worktree add failed: {last}")));
+    }
+    Ok(())
+}
+
+/// `git worktree remove <path>` from the repository of `main_top`: never `--force` (git keeps a
+/// worktree with changes or untracked files). The branch is kept.
+pub(crate) fn worktree_remove(main_top: &Path, path: &Path) -> Result<(), SvcError> {
+    let path_s = display(path);
+    let args = ["worktree", "remove", "--", path_s.as_str()];
+    let out = git::git_op(main_top, &args)?;
+    if out.code != 0 {
+        let last = last_line(&out.stderr);
+        return Err(git::git_err(format!("git worktree remove failed: {last}")));
+    }
+    Ok(())
+}
+
 /// A local HTTP server that answers every request with 401 (a remote that wants a sign-in);
 /// returns a repository address on it.
 #[cfg(test)]
@@ -419,7 +596,7 @@ pub(crate) fn refusing_server() -> String {
 mod tests {
     use super::*;
     use crate::svccore::test_core;
-    use crate::syncgit::{test_pushed, tgit};
+    use crate::syncgit::{test_pushed, tgit, twrite};
 
     fn code(r: SvcResult) -> &'static str {
         match r {
@@ -521,7 +698,10 @@ mod tests {
         let work = base.join("work");
         std::fs::create_dir_all(&work).unwrap();
         let url = file_url(&bare);
-        let allow = Opts { allow_file: true };
+        let allow = Opts {
+            allow_file: true,
+            proxy: None,
+        };
         let caller = Caller::test(1, "c1");
         // file:// is refused outside the tests' allowance.
         let p = json!({"parent": display(&work), "url": url});
@@ -566,20 +746,107 @@ mod tests {
         let parent = base.join("TermPocket Projects").join("WINDOWS-PC");
         std::fs::create_dir_all(parent.join("proj")).unwrap();
         let url = file_url(&bare);
-        let made = clone_for_mirror(&core, &parent, "proj", &url, Some("main")).unwrap();
+        let made = clone_for_mirror(&core, &parent, "proj", &url, Some("main"), None).unwrap();
         assert!(made.ends_with("proj (2)"), "{}", display(&made));
         assert!(made.join("a.txt").is_file());
         assert_eq!(current_branch(&made).as_deref(), Some("main"));
-        let next = clone_for_mirror(&core, &parent, "proj", &url, Some("gone")).unwrap();
+        let next = clone_for_mirror(&core, &parent, "proj", &url, Some("gone"), None).unwrap();
         assert!(next.ends_with("proj (3)"));
         assert_eq!(current_branch(&next).as_deref(), Some("main"));
         // A remote that wants a sign-in: E_GIT_AUTH, and nothing is left behind.
         let url = refusing_server();
-        let e = clone_for_mirror(&core, &parent, "private", &url, None).unwrap_err();
+        let e = clone_for_mirror(&core, &parent, "private", &url, None, None).unwrap_err();
         assert_eq!(e.code, "E_GIT_AUTH", "{}", e.message);
         assert!(!parent.join("private").exists());
-        let e = clone_for_mirror(&core, &parent, "x", "ext::sh", None).unwrap_err();
+        let e = clone_for_mirror(&core, &parent, "x", "ext::sh", None, None).unwrap_err();
         assert_eq!(e.code, "E_BADPARAM");
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn https_remotes_on_443_go_through_the_proxy() {
+        let flag = Some("http.proxy=http://127.0.0.1:9000".to_string());
+        for url in [
+            "https://github.com/o/r.git",
+            "HTTPS://github.com/o/r",
+            "https://user@github.com:443/o/r",
+            "https://[::1]/r",
+        ] {
+            assert_eq!(proxy_flag(url, Some(9000)), flag, "{url}");
+        }
+        for url in [
+            "http://host/r",
+            "ssh://git@host/r",
+            "git@github.com:o/r.git",
+            "https://host:8443/r",
+            "https://[::1]:8443/r",
+            "https:///r",
+        ] {
+            assert_eq!(proxy_flag(url, Some(9000)), None, "{url}");
+        }
+        assert_eq!(proxy_flag("https://github.com/o/r", None), None);
+    }
+
+    #[test]
+    fn worktrees_are_made_like_the_peers_and_removed() {
+        let Some((bare, src)) = test_pushed("gitclone-wt") else {
+            return;
+        };
+        let (core, base) = test_core("gitclone-wt-core");
+        let parent = base.join("copies");
+        let url = file_url(&bare);
+        let copy = clone_for_mirror(&core, &parent, "proj", &url, None, None).unwrap();
+        // The peer pushes branch "feat"; "solo" stays on the peer only.
+        tgit(&src, &["checkout", "-q", "-b", "feat"]);
+        twrite(&src, "f.txt", b"f\n");
+        tgit(&src, &["add", "-A"]);
+        tgit(&src, &["commit", "-q", "-m", "feat"]);
+        tgit(&src, &["push", "-q", "origin", "feat"]);
+        let base_oid = tgit(&copy, &["rev-parse", "HEAD"]);
+        assert!(fetch_quiet(&core, &copy, "feat", None).unwrap());
+        assert!(!fetch_quiet(&core, &copy, "solo", None).unwrap());
+        assert!(fetch_quiet(&core, &copy, "-x", None).is_err());
+        let feat_oid = tgit(&copy, &["rev-parse", "refs/remotes/origin/feat"]);
+        // On the remote: a tracking branch.
+        let tracked = copy.join(".claude").join("worktrees").join("feat");
+        let spec = WtSpec::Track("feat".to_string());
+        worktree_add(&copy, &tracked, &spec).unwrap();
+        assert_eq!(current_branch(&tracked).as_deref(), Some("feat"));
+        assert!(tracked.join("f.txt").is_file());
+        let up = tgit(&tracked, &["rev-parse", "--abbrev-ref", "@{u}"]);
+        assert_eq!(up, "origin/feat");
+        // On no remote: a new branch at the base.
+        let solo = parent.join("solo");
+        let spec = WtSpec::FromBase {
+            branch: "solo".to_string(),
+            base: base_oid.clone(),
+        };
+        worktree_add(&copy, &solo, &spec).unwrap();
+        assert_eq!(current_branch(&solo).as_deref(), Some("solo"));
+        assert_eq!(tgit(&solo, &["rev-parse", "HEAD"]), base_oid);
+        // Detached, and a branch that is here already.
+        let detached = parent.join("detached");
+        worktree_add(&copy, &detached, &WtSpec::Detached(feat_oid)).unwrap();
+        assert_eq!(current_branch(&detached), None);
+        tgit(&copy, &["branch", "-q", "local", base_oid.as_str()]);
+        let local = parent.join("local");
+        worktree_add(&copy, &local, &WtSpec::Local("local".to_string())).unwrap();
+        assert_eq!(current_branch(&local).as_deref(), Some("local"));
+        // Checks before git.
+        let bad = WtSpec::Local("-x".to_string());
+        assert!(worktree_add(&copy, &parent.join("bad"), &bad).is_err());
+        let bad = WtSpec::Detached("xyz".to_string());
+        assert!(worktree_add(&copy, &parent.join("bad"), &bad).is_err());
+        // A worktree with changes is kept; a clean one goes, its branch stays.
+        twrite(&solo, "new.txt", b"n\n");
+        assert!(worktree_remove(&copy, &solo).is_err());
+        assert!(solo.join("new.txt").is_file());
+        worktree_remove(&copy, &local).unwrap();
+        assert!(!local.exists());
+        let branches = tgit(&copy, &["branch", "--list", "local"]);
+        assert!(branches.contains("local"));
         let _ = std::fs::remove_dir_all(&bare);
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&base);
