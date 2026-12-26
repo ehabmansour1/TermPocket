@@ -78,6 +78,15 @@ pub(crate) struct CheckoutEntry {
     /// copy of a worktree the peer makes again with that id; it goes with Remove here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_from: Option<u64>,
+    /// The peer's copy this worktree was made again from ([Make it again]; its worktree id on
+    /// that computer): the catalogue's `from`, so that computer takes its kept copy back (R3B1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_from: Option<String>,
+    /// A copy: the `remadeAt` of the peer's worktree when it was copied or linked (0: never made
+    /// again). Another one later: the worktree was made again, this copy is of the removed one
+    /// (R3B4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_remade: Option<u64>,
 }
 
 /// A checkout as `checkouts.json` keeps it: published (the main one, or a linked worktree that
@@ -326,6 +335,12 @@ fn note(core: &Core, mut ck: CheckoutEntry, active: bool, at: u64) {
         if ck.kept_from.is_none() {
             ck.kept_from = prev.as_ref().and_then(|p| p.ck.kept_from);
         }
+        if ck.made_from.is_none() {
+            ck.made_from = prev.as_ref().and_then(|p| p.ck.made_from.clone());
+        }
+        if ck.peer_remade.is_none() {
+            ck.peer_remade = prev.as_ref().and_then(|p| p.ck.peer_remade);
+        }
         let kept = prev.as_ref().filter(|p| p.active == active);
         let same = !back && kept.is_some_and(|p| same_entry(&p.ck, &ck));
         s.cks.insert(ck.wt.clone(), Rec { ck, active, at });
@@ -409,6 +424,51 @@ pub(crate) fn mark_kept(core: &Core, wt: &str, at: u64) {
     }
 }
 
+/// Changes checkout `wt` as `f` does (true: it changed): saved, and the catalogue is due.
+fn update(core: &Core, wt: &str, f: impl FnOnce(&mut CheckoutEntry) -> bool) {
+    let changed = with_store(core, |s, path| {
+        let Some(rec) = s.cks.get_mut(wt) else {
+            return false;
+        };
+        if !f(&mut rec.ck) {
+            return false;
+        }
+        save(core, path, s);
+        true
+    });
+    if changed {
+        crate::syncmirror::catalog_dirty(core);
+    }
+}
+
+/// The copy `wt` is of the peer's worktree as made at `made` (its `remadeAt`, 0: never made
+/// again, R3B4). `unkeep`: the peer made its worktree again from this kept copy, which is that
+/// worktree's copy again (R3B1).
+pub(crate) fn note_generation(core: &Core, wt: &str, made: u64, unkeep: bool) {
+    update(core, wt, |ck| {
+        let kept = unkeep && ck.kept_from.is_some();
+        if ck.peer_remade == Some(made) && !kept {
+            return false;
+        }
+        ck.peer_remade = Some(made);
+        if unkeep {
+            ck.kept_from = None;
+        }
+        true
+    });
+}
+
+/// Worktree `wt` was made again here from the peer's copy `from` (R3B1).
+pub(crate) fn note_made_from(core: &Core, wt: &str, from: &str) {
+    update(core, wt, |ck| {
+        if ck.made_from.as_deref() == Some(from) {
+            return false;
+        }
+        ck.made_from = Some(from.to_string());
+        true
+    });
+}
+
 /// Forgets checkout `wt` (a copy that was removed here), without a tombstone.
 pub(crate) fn forget(core: &Core, wt: &str) {
     let removed = with_store(core, |s, path| {
@@ -464,6 +524,8 @@ pub(crate) fn note_ref(core: &Core, repo: &RepoRef, ws: &str) {
         unpushed,
         remade_at: None,
         kept_from: None,
+        made_from: None,
+        peer_remade: None,
     };
     note_checkout(core, ck);
 }
@@ -655,6 +717,8 @@ fn look_at(
         unpushed: look.unpushed,
         remade_at: None,
         kept_from: None,
+        made_from: None,
+        peer_remade: None,
     };
     if !main {
         ck.tags = Vec::new();

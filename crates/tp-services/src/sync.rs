@@ -584,6 +584,7 @@ fn apply_req(
         group: group.map(str::to_string),
         mine: HashMap::new(),
         received: HashMap::new(),
+        auto: false,
     })
 }
 

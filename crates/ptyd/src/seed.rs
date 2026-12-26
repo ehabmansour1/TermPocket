@@ -30,11 +30,14 @@ const PEN_RESET: &str = "\x0f\x1b(B\x1b)B\x1b[0m\x1b]8;;\x1b\\";
 
 /// The reset after a seed or after a restored session's output: out of the alternate screen,
 /// then the restore preamble and [`SEED_RESET`] between ESC 7 and ESC 8, so that the cursor stays
-/// after the old output (`ESC[r` and `ESC[?6l` move it to the top), then [`PEN_RESET`].
+/// after the old output (`ESC[r` and `ESC[?6l` move it to the top), then [`PEN_RESET`]. An ESC 7
+/// comes before leaving the alternate screen too: xterm.js brings back the saved cursor at
+/// `ESC[?1049l` also on the main screen, and a view filled from a snapshot saved none (R3D1).
+/// The saved cursor is each screen's own, so inside the alternate screen nothing changes.
 pub(crate) fn restore_reset() -> String {
     let pre = crate::snapshot::reset_preamble();
     let rest = pre.strip_prefix(ALT_END).unwrap_or(pre);
-    format!("{ALT_END}\x1b7{rest}{SEED_RESET}\x1b8{PEN_RESET}")
+    format!("\x1b7{ALT_END}\x1b7{rest}{SEED_RESET}\x1b8{PEN_RESET}")
 }
 
 const ESC: char = '\x1b';
@@ -218,15 +221,104 @@ pub(crate) fn clean_marker(s: &str) -> String {
         .collect()
 }
 
-/// What a v2 spawn pushes before the shell's first output: the sanitized seed, a reset of the
-/// modes it may have left on, the marker on its own dim line (when there is one), then `pad`
-/// blank lines (they push the seed into the scrollback before a first `ESC[2J` of the shell or
-/// ConPTY, as the restore marker does). Empty when there is neither a seed nor a marker.
+/// The end (the index after it) of the escape sequence at `i` (an ESC) of a sanitized seed, with
+/// its parameters and final character when it is a CSI.
+fn seq_at(chars: &[char], i: usize) -> (usize, Option<(String, char)>) {
+    match chars.get(i + 1) {
+        Some('[') => {
+            let mut j = i + 2;
+            let mut params = String::new();
+            while let Some(&c) = chars.get(j).filter(|&&c| is_param(c) || is_intermediate(c)) {
+                params.push(c);
+                j += 1;
+            }
+            match chars.get(j) {
+                Some(&f) => (j + 1, Some((params, f))),
+                None => (j, None),
+            }
+        }
+        Some(']') => {
+            let mut j = i + 2;
+            while let Some(&c) = chars.get(j) {
+                if c == BEL {
+                    return (j + 1, None);
+                }
+                if c == ESC && chars.get(j + 1) == Some(&'\\') {
+                    return (j + 2, None);
+                }
+                j += 1;
+            }
+            (j, None)
+        }
+        Some(&c) if is_intermediate(c) => {
+            let mut j = i + 1;
+            while chars.get(j).is_some_and(|&c| is_intermediate(c)) {
+                j += 1;
+            }
+            match chars.get(j) {
+                Some(_) => (j + 1, None),
+                None => (j, None),
+            }
+        }
+        Some(_) => (i + 2, None),
+        None => (i + 1, None),
+    }
+}
+
+/// A sanitized seed without its tail when that tail places the cursor (R3D2). ptyd's snapshot
+/// ends with the blank rows under the prompt and a CUP to the cursor there: in a terminal of
+/// another height that row is wrong, and the marker and the new shell would be drawn over the
+/// seed's last lines. Cut after the last character drawn on the main screen, the cursor stays at
+/// the end of the seed's last written row. What the seed draws on the alternate screen goes too,
+/// with the pen and modes after it: the reset after the seed leaves that screen and resets them.
+fn cut_cursor_tail(s: &str) -> &str {
+    let chars: Vec<char> = s.chars().collect();
+    let (mut at, mut drawn) = (0usize, 0usize);
+    let (mut placed, mut alt) = (false, false);
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        if c == ESC {
+            let (end, csi) = seq_at(&chars, i);
+            if let Some((params, f)) = csi {
+                match (params.as_str(), f) {
+                    ("?1049" | "?1047" | "?47", 'h') => {
+                        alt = true;
+                        placed = true;
+                    }
+                    ("?1049" | "?1047" | "?47", 'l') => alt = false,
+                    (p, 'H' | 'f' | 'd') if !p.starts_with('?') => placed = true,
+                    _ => {}
+                }
+            }
+            let seq = chars.get(i..end).unwrap_or_default();
+            at += seq.iter().map(|c| c.len_utf8()).sum::<usize>();
+            i = end;
+            continue;
+        }
+        at += c.len_utf8();
+        if !alt && !c.is_control() {
+            drawn = at;
+            placed = false;
+        }
+        i += 1;
+    }
+    if placed || alt {
+        return s.get(..drawn).unwrap_or(s);
+    }
+    s
+}
+
+/// What a v2 spawn pushes before the shell's first output: the sanitized seed (without a tail
+/// that places the cursor, [`cut_cursor_tail`]), a reset of the modes it may have left on, the
+/// marker on its own dim line (when there is one), then `pad` blank lines (they push the seed
+/// into the scrollback before a first `ESC[2J` of the shell or ConPTY, as the restore marker
+/// does). Empty when there is neither a seed nor a marker.
 pub(crate) fn seed_text(seed: &str, marker: &str, pad: u16) -> String {
     if seed.is_empty() && marker.is_empty() {
         return String::new();
     }
-    let mut out = sanitize(seed);
+    let clean = sanitize(seed);
+    let mut out = cut_cursor_tail(&clean).to_string();
     out.push_str(SYNC_END);
     out.push_str(&restore_reset());
     out.push_str("\r\n");
@@ -314,7 +406,7 @@ mod tests {
         let pre = restore_reset();
         let full = crate::snapshot::reset_preamble();
         let rest = full.replace("\x1b[?1049l", "");
-        let modes = format!("\x1b[?1049l\x1b7{rest}{SEED_RESET}\x1b8");
+        let modes = format!("\x1b7\x1b[?1049l\x1b7{rest}{SEED_RESET}\x1b8");
         assert_eq!(pre, format!("{modes}\x0f\x1b(B\x1b)B\x1b[0m\x1b]8;;\x1b\\"));
         let marker = "\u{2500}\u{2500} Continued from PC at 14:05 \u{2500}\u{2500}";
         let t = seed_text("old\x1b[c\r\n", marker, 2);
@@ -367,6 +459,43 @@ mod tests {
         let b = snap.vt.find("-- marker --").unwrap();
         assert!(a < b, "{:?}", snap.vt);
         let between = &snap.vt[a + last.len()..b];
+        assert!(!between.contains("line"), "{between:?}");
+        assert_eq!(between.matches("\r\n").count(), 1, "{between:?}");
+    }
+
+    /// R3D2: a seed's tail that places the cursor goes; text after a cursor move, or a tail
+    /// without one, stays; what is drawn on the alternate screen goes with it.
+    #[test]
+    fn a_tail_that_places_the_cursor_is_cut() {
+        assert_eq!(cut_cursor_tail("a\r\nb\r\n\r\n\x1b[2;2H\x1b[?25h"), "a\r\nb");
+        assert_eq!(cut_cursor_tail("a\x1b[5;1Hb\x1b[0m"), "a\x1b[5;1Hb\x1b[0m");
+        assert_eq!(cut_cursor_tail("a\r\n\r\n\x1b[0m"), "a\r\n\r\n\x1b[0m");
+        let alt = "a\r\nb\x1b[2;2H\x1b[?1049h\x1b[1;1Hvim\x1b[1;4H";
+        assert_eq!(cut_cursor_tail(alt), "a\r\nb");
+        let title = "\x1b]2;t\u{e9}\x07x\u{2500}\x1b[1;1H";
+        assert_eq!(cut_cursor_tail(title), "\x1b]2;t\u{e9}\x07x\u{2500}");
+        assert_eq!(cut_cursor_tail(""), "");
+    }
+
+    /// R3D2: a snapshot taken at 30 rows seeds a taller terminal: the marker comes right after
+    /// the seed's last line, and no line of the seed is drawn over.
+    #[test]
+    fn a_seed_from_a_smaller_screen_keeps_its_last_lines() {
+        let mut source = crate::vt::Vt::new(80, 30, 1000);
+        let lines: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
+        source.feed(lines.join("\r\n").as_bytes());
+        let seed = source.snapshot(1000, 1 << 20).unwrap().vt;
+        let mut vt = crate::vt::Vt::new(80, 45, 1000);
+        vt.feed(seed_text(&seed, "-- marker --", 0).as_bytes());
+        let snap = vt.snapshot(1000, 1 << 20).unwrap();
+        for i in [0, 29, 30, 39] {
+            let line = format!("line {i}");
+            assert!(snap.vt.contains(&line), "{line} in {:?}", snap.vt);
+        }
+        let a = snap.vt.find("line 39").unwrap();
+        let b = snap.vt.find("-- marker --").unwrap();
+        assert!(a < b, "{:?}", snap.vt);
+        let between = &snap.vt[a + "line 39".len()..b];
         assert!(!between.contains("line"), "{between:?}");
         assert_eq!(between.matches("\r\n").count(), 1, "{between:?}");
     }

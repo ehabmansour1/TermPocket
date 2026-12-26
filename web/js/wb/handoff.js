@@ -13,7 +13,7 @@
 // turns the copies on on both computers and handoff on on both. A window that shows another PC never
 // takes a code: it writes the flag handoff.setup and opens a window of this computer (window_open).
 
-import { normalizeAnyCode, syncCodeKid, kidText, SYNC_LEN, COMPUTER_LEN } from './sync.js';
+import { normalizeAnyCode, syncCodeKid, kidText, SYNC_LEN, COMPUTER_LEN, stillWorking } from './sync.js';
 
 export const HANDOFF_FEATURE = 'handoff';
 /** ui.js store keys (saved as termpocket.<key> in this app's storage). */
@@ -566,6 +566,21 @@ export function awayText(away, { here = 'This computer', now = Date.now() } = {}
 export function leaseIsMine(leases, id) {
   const terms = leases && typeof leases === 'object' && Array.isArray(leases.terms) ? leases.terms : [];
   return id != null && terms.some((l) => !!l && typeof l === 'object' && String(l.id) === String(id) && l.state === 'mine');
+}
+
+/**
+ * sync.handoff.takeBack of terminal `id` (C11.3) through `call(method, params, opts)`, and its answer:
+ * out of time (sync.js stillWorking), the same call again with retry waits for the first one and gets its
+ * answer or its error, so nothing is downloaded twice. The answer's notes say what the install did (a
+ * copy that was saved, R3C3): the caller shows them.
+ */
+export async function takeBackAnswer(call, id, timeout = 150000) {
+  try {
+    return await call('sync.handoff.takeBack', { id }, { timeout });
+  } catch (err) {
+    if (!stillWorking(err)) throw err;
+    return call('sync.handoff.takeBack', { id, retry: true }, { timeout });
+  }
 }
 
 /* ------------------------------------------------------------------ a PC that is off */

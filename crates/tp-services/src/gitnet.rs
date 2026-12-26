@@ -250,7 +250,7 @@ impl<'a> Net<'a> {
         let capped = flag.is_some();
         let mut all: Vec<&str> = Vec::new();
         if let Some(flag) = flag.as_deref() {
-            all.extend(["-c", flag]);
+            all.extend(crate::gitclone::proxy_args(flag));
         }
         all.extend_from_slice(args);
         let args = all.as_slice();

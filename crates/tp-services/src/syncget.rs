@@ -593,7 +593,7 @@ fn commits_state(
     let fits = |at: Option<String>| -> Result<bool, SvcError> {
         match at {
             None => Ok(!here),
-            Some(at) => Ok(at == c.base || syncgit::is_ancestor(top, &at, &c.base)?),
+            Some(at) => ff_from(top, &at, c),
         }
     };
     if here {
@@ -608,6 +608,23 @@ fn commits_state(
         return Ok(("ff", Some(b)));
     }
     Ok(("branch", Some(from)))
+}
+
+/// Branch tip `at` can fast-forward to the commits: it is their base or behind it, or it is
+/// ahead of the base on the way to the tip (R3A1): an earlier upload's commits got here, and
+/// each bundle starts at the uploader's upstream. While the tip is not here that is taken to be
+/// so; the auto Get then gets the bundle and moves nothing when it is not ([`ApplyReq::auto`]).
+fn ff_from(top: &Path, at: &str, c: &Commits) -> Result<bool, SvcError> {
+    if at == c.base || syncgit::is_ancestor(top, at, &c.base)? {
+        return Ok(true);
+    }
+    if !syncgit::is_ancestor(top, &c.base, at)? {
+        return Ok(false);
+    }
+    match syncgit::rev_parse(top, &format!("{}^{{commit}}", c.tip))? {
+        Some(_) => syncgit::is_ancestor(top, at, &c.tip),
+        None => Ok(true),
+    }
 }
 
 // ---- objects (§6.2) -----------------------------------------------------------------------------
@@ -1087,6 +1104,9 @@ pub(crate) struct ApplyReq {
     /// What the Get step received from the uploader per path (2.4, `Runtime.got` and `echo`;
     /// `None`: a delete): ff-prep's rule 2b, the uploader's own older version (C5.6).
     pub received: HashMap<String, Option<String>>,
+    /// The auto Get (R3A1): commits that cannot fast-forward the checked-out branch go nowhere
+    /// ("how": "branch"), never to a `<b>-from-<slug>` branch.
+    pub auto: bool,
 }
 
 /// The working file as read once for a write decision (RV12).
@@ -1203,6 +1223,8 @@ struct Cx<'a> {
     mine: &'a HashMap<String, Vec<Option<String>>>,
     /// [`ApplyReq::received`].
     received: &'a HashMap<String, Option<String>>,
+    /// [`ApplyReq::auto`].
+    auto: bool,
 }
 
 impl Cx<'_> {
@@ -1312,6 +1334,7 @@ pub(crate) fn apply(
         single,
         mine: &req.mine,
         received: &req.received,
+        auto: req.auto,
     };
     let mut out = Out::default();
     let targets = targets(&cx, req, &mut out)?;
@@ -1992,6 +2015,8 @@ fn apply_commits(
             Some(h) if syncgit::is_ancestor(top, h, tip)? => {
                 return fast_forward(cx, c, batch, out, h);
             }
+            // The auto Get leaves commits that went another way where they are (R3A1).
+            _ if cx.auto => return Ok(result("branch", b)),
             _ => {}
         }
     } else {
@@ -2491,6 +2516,37 @@ pub(crate) struct FollowCx<'a> {
     /// What the Get step received from the peer ([`ApplyReq::received`]).
     pub received: &'a HashMap<String, Option<String>>,
     pub peer_name: &'a str,
+    /// [`follow_fetch`] ran before the repository lock: no other fetch under it (R3A4).
+    pub fetched: bool,
+}
+
+/// The quiet fetch [`follow_branch`] would make, made before the repository lock is taken: at
+/// the download proxy's pace it may take long (R3A4). `follow_branch` then runs with `fetched`.
+pub(crate) fn follow_fetch(cx: &FollowCx<'_>) -> Result<(), SvcError> {
+    let (repo, stream) = (cx.repo, cx.stream);
+    let top = &repo.top;
+    let b = stream.branch.as_str();
+    let full = format!("refs/heads/{b}");
+    let named = !b.is_empty() && b != "(detached)" && !b.starts_with('-');
+    if !named || repo.branch.as_deref() == Some(b) || !syncgit::ref_format_ok(top, &full)? {
+        return Ok(());
+    }
+    if stream.commits.as_ref().is_some_and(|c| c.git_ref == full) {
+        return Ok(());
+    }
+    // As follow_head and origin_tip: the peer's HEAD missing here, or for a peer without a
+    // commit on it neither the branch nor `origin/<b>`.
+    let remote = format!("refs/remotes/origin/{b}");
+    let wanted = if stream.head.is_some() {
+        peer_head(repo, stream, cx.peer_name).is_err()
+    } else {
+        let local = syncgit::rev_parse(top, &full)?;
+        local.is_none() && syncgit::rev_parse(top, &remote)?.is_none()
+    };
+    if wanted {
+        fetch_origin(cx, b)?;
+    }
+    Ok(())
 }
 
 /// The branch a followed peer is on now: `how` is "switched", "created", "fetched" or
@@ -2718,12 +2774,15 @@ fn origin_tip(cx: &FollowCx<'_>, b: &str) -> Result<Option<String>, SvcError> {
 /// A quiet fetch of origin's `b` into `origin/<b>`, an https remote through the download proxy
 /// (C4.1). False when it failed.
 fn fetch_origin(cx: &FollowCx<'_>, b: &str) -> Result<bool, SvcError> {
+    if cx.fetched {
+        return Ok(false);
+    }
     let top = &cx.repo.top;
     let spec = format!("+refs/heads/{b}:refs/remotes/origin/{b}");
     let proxy = origin_proxy(cx.core, top);
     let mut args: Vec<&str> = Vec::new();
     if let Some(flag) = proxy.as_deref() {
-        args.extend(["-c", flag]);
+        args.extend(crate::gitclone::proxy_args(flag));
     }
     args.extend(["fetch", "--quiet", "--no-tags", "origin", spec.as_str()]);
     // At the download proxy's pace a fetch gets a clone's time.
@@ -3553,6 +3612,59 @@ mod tests {
         }
     }
 
+    /// R3A1: each upload's bundle starts at the uploader's upstream, so after a first
+    /// fast-forward the next bundle's base is behind HEAD here: it still fast-forwards. Commits
+    /// that went another way are left where they are by the auto Get (no `-from-` branch).
+    #[test]
+    fn a_second_bundle_from_the_same_base_fast_forwards() {
+        let Some((bare, src)) = syncgit::test_pushed("get-commits-two") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-commits-two-core");
+        let key = crate::synckey::test_key();
+        let dir = clone_of(&bare, "get-commits-two-b");
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        let mut auto = commits_req();
+        auto.auto = true;
+        let commit = |text: &str| {
+            twrite(&src, "a.txt", text.as_bytes());
+            tgit(&src, &["commit", "-q", "-am", text.trim()]);
+            commits_stream(&src)
+        };
+        let s1 = commit("v1\n");
+        let out = apply(&core, &w, &test_ref(&dir), &key, &s1, &auto).unwrap();
+        assert_eq!(out["commits"]["how"], "ff", "{out}");
+        let s2 = commit("v2\n");
+        let c2 = s2.commits.clone().unwrap();
+        assert_eq!(Some(&c2.base), s1.commits.as_ref().map(|c| &c.base), "the same base");
+        let state = commits_state(&test_ref(&dir), &s2, &c2).unwrap();
+        assert_eq!(state, ("ff", Some("main".to_string())));
+        let out = apply(&core, &w, &test_ref(&dir), &key, &s2, &auto).unwrap();
+        assert_eq!(out["commits"]["how"], "ff", "{out}");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), c2.tip);
+        assert_eq!(read(&dir, "a.txt"), b"v2\n");
+        // A commit here, then the next upload: the auto Get moves nothing.
+        twrite(&dir, "b.txt", b"local commit\n");
+        tgit(&dir, &["add", "b.txt"]);
+        tgit(&dir, &["commit", "-q", "-m", "local"]);
+        let here = tgit(&dir, &["rev-parse", "HEAD"]);
+        let s3 = commit("v3\n");
+        let c3 = s3.commits.clone().unwrap();
+        let out = apply(&core, &w, &test_ref(&dir), &key, &s3, &auto).unwrap();
+        assert_eq!(out["commits"]["how"], "branch", "{out}");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), here);
+        let from = syncgit::rev_parse(&dir, "refs/heads/main-from-laptop-a").unwrap();
+        assert_eq!(from, None, "no -from- branch");
+        let state = commits_state(&test_ref(&dir), &s3, &c3).unwrap();
+        assert_eq!(state, ("branch", Some("main-from-laptop-a".to_string())));
+        // A Get by hand puts them on the `-from-` branch.
+        let out = apply(&core, &w, &test_ref(&dir), &key, &s3, &commits_req()).unwrap();
+        assert_eq!(out["commits"]["how"], "created", "{out}");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     #[test]
     fn commits_into_a_branch_checked_out_elsewhere() {
         let Some((bare, src)) = syncgit::test_pushed("get-wt") else {
@@ -4124,6 +4236,7 @@ mod tests {
             mine,
             received: &HashMap::new(),
             peer_name: "WINDOWS-PC",
+            fetched: false,
         };
         follow_branch(&cx)
     }
@@ -4565,6 +4678,56 @@ mod tests {
         assert_eq!(on_branch(&dir), "main");
         assert_eq!(tgit(&dir, &["rev-parse", "mine"]), ours);
         assert_eq!(tgit(&dir, &["rev-parse", "mine-from-laptop-a"]), f1);
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// R3A4: the quiet fetch runs before the repository lock ([`follow_fetch`]); under the lock
+    /// `follow_branch` fetches no more.
+    #[test]
+    fn follow_fetches_before_the_lock() {
+        let Some((bare, src)) = syncgit::test_pushed("get-follow-pre") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-follow-pre-core");
+        let dir = clone_of(&bare, "get-follow-pre-b");
+        tgit(&src, &["checkout", "-q", "-b", "feature"]);
+        twrite(&src, "a.txt", b"a, F1\n");
+        tgit(&src, &["commit", "-q", "-am", "F1"]);
+        tgit(&src, &["push", "-q", "origin", "feature"]);
+        let f1 = tgit(&src, &["rev-parse", "HEAD"]);
+        let mut s = stream(Vec::new());
+        s.branch = "feature".to_string();
+        s.head = Some(f1.clone());
+        let key = crate::synckey::test_key();
+        let repo = test_ref(&dir);
+        let none = HashMap::new();
+        let mine: &dyn Fn(&str, &str) -> bool = &nobody;
+        let mut cx = FollowCx {
+            core: &core,
+            key: &key,
+            repo: &repo,
+            stream: &s,
+            echo: &none,
+            got: &s.got,
+            mine,
+            received: &none,
+            peer_name: "WINDOWS-PC",
+            fetched: true,
+        };
+        // The fetch ran already (and found nothing): none under the lock.
+        let e = follow_branch(&cx).err().unwrap();
+        assert_eq!(e.code, "E_SYNC_NEEDS_BASE", "{}", e.message);
+        assert!(syncgit::rev_parse(&dir, "refs/remotes/origin/feature").unwrap().is_none());
+        cx.fetched = false;
+        follow_fetch(&cx).unwrap();
+        assert_eq!(tgit(&dir, &["rev-parse", "origin/feature"]), f1);
+        cx.fetched = true;
+        let f = follow_branch(&cx).unwrap();
+        assert_eq!((f.branch.as_str(), f.how), ("feature", "fetched"));
+        assert_eq!(on_branch(&dir), "feature");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), f1);
         for d in [&dir, &src, &bare, &base] {
             let _ = std::fs::remove_dir_all(d);
         }

@@ -46,6 +46,8 @@ const MIB: u64 = 1024 * 1024;
 const TX_CHUNK: u64 = 262_144;
 /// A sub-chunk of the transcript's last partial chunk.
 const TX_SUB: u64 = 32_768;
+/// Over a budget, a hand-over's inline tail must leave this much room for the lines `/exit` adds.
+const GIVE_ROOM: u64 = 4_096;
 /// A bigger transcript is not carried.
 const TX_MAX: u64 = 64 * MIB;
 /// What this computer's conversations may pin on the relay.
@@ -854,6 +856,18 @@ pub(crate) fn answer(core: &Arc<Core>, sid: &str, give: bool) -> Result<(), SvcE
     with_live(core, true, |cx| answer_in(cx, sid, give, look))
 }
 
+/// Before a hand-over types `/exit` (R3C1): whether every line of conversation `sid` would go up
+/// now, so that `give` hands all of it over. Over a budget the growth must fit the inline tail,
+/// with room left for the lines `/exit` adds. Writes nothing; true when it cannot tell (the
+/// answer looks again after `/exit`).
+pub(crate) fn can_give(core: &Arc<Core>, sid: &str) -> bool {
+    if check_sid(sid).is_err() {
+        return true;
+    }
+    let look = Look::at_now(Some("give"));
+    with_live(core, true, |cx| Ok(can_give_in(cx, sid, look))).unwrap_or(true)
+}
+
 /// Whether conversation `c` counts as running on its holder (C9): live, not closed, and its
 /// last put less than 12 minutes before `now` (this computer's clock, as `c.beat`).
 pub(crate) fn running_elsewhere(c: &Conv, now: u64) -> bool {
@@ -1622,7 +1636,11 @@ fn plan_put(
         return Ok(Some(plan));
     }
     note_budget(cx, look.ms);
-    if let Some(plan) = gated_plan(cx, t, path, base, plan.body)? {
+    // A hand-over goes only with every line: live:false on a cut inline tail would hand over a
+    // stale copy (R3C1).
+    let give = look.flush == Some("give");
+    let gated = gated_plan(cx, t, path, base, plan.body)?;
+    if let Some(plan) = gated.filter(|p| !give || reaches_end(path, &p.body)) {
         return Ok(Some(plan));
     }
     lease_plan(cx, t, base, look)
@@ -2618,8 +2636,9 @@ fn give_up(cx: &Ctx, sid: &str, look: Look) -> Result<(), SvcError> {
         ..look
     };
     let result = sync_one(cx, &mut t, last);
-    // The last lines did not go up (over the budget): it is not handed over.
-    let short = !t.elsewhere && t.path.is_some() && t.snap_size.is_none_or(|s| s < t.size);
+    // The last lines did not go up (over the budget): it is not handed over. A put that carried
+    // them in its inline tail counts, though it leaves the snapshot size as it was (R3C2).
+    let short = !t.elsewhere && t.path.is_some() && !all_up(&t);
     let kept = result.is_ok() && short;
     let mut st = lock(&cx.cl.st);
     if kept {
@@ -2633,6 +2652,73 @@ fn give_up(cx: &Ctx, sid: &str, look: Look) -> Result<(), SvcError> {
         return Err(SvcError::new("E_BUDGET", BUDGET));
     }
     result
+}
+
+/// Every line of the transcript is on the relay: the last snapshot read all of the file, or the
+/// body put last reaches its last line end.
+fn all_up(t: &Track) -> bool {
+    if t.snap_size.is_some_and(|s| s >= t.size) {
+        return true;
+    }
+    let (Some(path), Some(body)) = (t.path.as_deref(), t.body.as_ref()) else {
+        return false;
+    };
+    reaches_end(path, body)
+}
+
+/// `body`'s transcript reaches the file's last line end (false when the file cannot be read).
+fn reaches_end(path: &Path, body: &Body) -> bool {
+    line_end(path).is_ok_and(|end| body.tx.size >= end)
+}
+
+/// The position after the transcript's last line end (0: no complete line yet).
+fn line_end(path: &Path) -> std::io::Result<u64> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    Ok(last_line_end(&mut file, 0, size)?.unwrap_or(0))
+}
+
+/// [`can_give`] under the gate: the track is looked at and put back as it was found (its
+/// hashed chunks may have grown).
+fn can_give_in(cx: &Ctx, sid: &str, look: Look) -> bool {
+    let Some(mut t) = lock(&cx.cl.st).tracks.remove(sid) else {
+        return true;
+    };
+    let can = goes_whole(cx, &mut t, look).unwrap_or(true);
+    lock(&cx.cl.st).tracks.insert(sid.to_string(), t);
+    can
+}
+
+/// [`can_give_in`] for one track: every line is up already, there is room for the growth, or it
+/// fits the inline tail with [`GIVE_ROOM`] to spare.
+fn goes_whole(cx: &Ctx, t: &mut Track, look: Look) -> Result<bool, SvcError> {
+    let Some(path) = t.path.clone().filter(|_| !t.elsewhere) else {
+        return Ok(true);
+    };
+    let Some(base) = t.body.clone() else {
+        return Ok(true);
+    };
+    let end = line_end(&path).map_err(io_err("read", &path))?;
+    if base.tx.size >= end {
+        return Ok(true);
+    }
+    let Some((mut fresh, _)) = upload_body(t, &path, look.ms)? else {
+        return Ok(true);
+    };
+    fill_header(&mut fresh, cx, t, Some(&base), look.ms);
+    fresh.live = live_of(t, look.flush);
+    fresh.closed = closed_for(look.flush).map(|why| closed_at(look.ms, why));
+    let plan = make_plan(cx, t, fresh, None)?;
+    let new = plan.new_bytes();
+    if new == 0 || room(cx, &t.sid, &plan.body, new) {
+        return Ok(true);
+    }
+    let done = pieces_len(&base.tx.chunks);
+    if base.tx.chunks != plan.body.tx.chunks || t.inc.done != done {
+        return Ok(false);
+    }
+    let start = t.inc.done + pieces_len(&base.tx.subs);
+    Ok(end.saturating_sub(start) + GIVE_ROOM < TX_SUB)
 }
 
 // ---- fetch, take, release --------------------------------------------------------------------
@@ -4887,6 +4973,66 @@ mod tests {
         let body = vault.body(SID);
         assert!(!body.live);
         assert_eq!(body.tx.size, len_of(&path));
+    }
+
+    /// R3C1: over the budget, growth within the chunk but past the inline tail is not handed
+    /// over in part (no live:false on a cut tail), and the look before `/exit` says so.
+    #[test]
+    fn over_the_budget_a_hand_over_needs_every_line_in_the_tail() {
+        let me = Side::new("claude-budget-cut", TEST_MACHINE, "PC-1", DEV_ME);
+        let vault = Fake::new();
+        let cx = me.cx(&vault);
+        let path = tx_path(&me.cfg(), SID);
+        append(&path, &lines(0, 300, 1000));
+        me.set_terms(vec![me.runs("t1", SID, true)]);
+        let base = Instant::now();
+        run_pass(&cx, at(base, 0)).unwrap();
+        me.env.budget.set(false);
+        // a few lines: they fit the inline tail with room for `/exit`
+        append(&path, &lines(300, 305, 1000));
+        assert!(can_give_in(&cx, SID, flushed(base, 20, "give")));
+        // past the inline tail
+        append(&path, &lines(305, 330, 1000));
+        assert!(!can_give_in(&cx, SID, flushed(base, 30, "give")));
+        assert!(lock(&me.cl.st).tracks.contains_key(SID), "the track is put back");
+        let err = give_up(&cx, SID, at(base, 40)).unwrap_err();
+        assert_eq!(err.code, "E_BUDGET");
+        let body = vault.body(SID);
+        assert!(body.live, "no live:false for a cut tail");
+        assert_eq!(body.tx.size, 300_000);
+        // the budget allows it again: all of it can go
+        me.env.budget.set(true);
+        assert!(can_give_in(&cx, SID, flushed(base, 50, "give")));
+    }
+
+    /// R3C2: over the budget, a hand-over whose growth the inline tail carries is handed over,
+    /// though the new session file stays back (the snapshot size is not the file's).
+    #[test]
+    fn over_the_budget_a_hand_over_goes_in_the_inline_tail() {
+        let me = Side::new("claude-budget-tail", TEST_MACHINE, "PC-1", DEV_ME);
+        let vault = Fake::new();
+        let cx = me.cx(&vault);
+        let path = tx_path(&me.cfg(), SID);
+        append(&path, &lines(0, 300, 1000));
+        me.set_terms(vec![me.runs("t1", SID, true)]);
+        let base = Instant::now();
+        run_pass(&cx, at(base, 0)).unwrap();
+        me.env.budget.set(false);
+        append(&path, &lines(300, 310, 1000));
+        // a settled session file: a new object, which the budget does not allow
+        let extra = session_dir(&path, SID).join("subagents").join("agent-1.jsonl");
+        write_file(&extra, b"{\"n\":1}\n");
+        let old = std::time::UNIX_EPOCH + Duration::from_millis(T0 - 120_000);
+        let f = OpenOptions::new().write(true).open(&extra).unwrap();
+        f.set_modified(old).unwrap();
+        drop(f);
+        assert!(can_give_in(&cx, SID, flushed(base, 30, "give")));
+        give_up(&cx, SID, at(base, 40)).unwrap();
+        let body = vault.body(SID);
+        assert!(!body.live);
+        assert_eq!(body.tx.size, len_of(&path));
+        assert!(body.files.is_empty());
+        assert!(held(&cx, SID, at(base, 41).now));
     }
 
     /// R2C2: a flush sends no first upload (there is no time for it): it waits for the next pass.

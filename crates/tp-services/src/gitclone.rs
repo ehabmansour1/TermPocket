@@ -424,6 +424,14 @@ fn safe_flags(allow_file: bool) -> [&'static str; 4] {
     }
 }
 
+/// The `-c` options of a background fetch through the download proxy (`flag`, [`proxy_flag`]):
+/// it gets a clone's time, so a stalled transfer (under 1 KB/s for a minute) ends it instead
+/// (R3A4).
+pub(crate) fn proxy_args(flag: &str) -> [&str; 6] {
+    let slow = ["http.lowSpeedLimit=1000", "http.lowSpeedTime=60"];
+    ["-c", flag, "-c", slow[0], "-c", slow[1]]
+}
+
 /// `http.proxy=http://127.0.0.1:<port>` for an https remote on port 443: the download proxy
 /// tunnels only there (C4.1). Other remotes (ssh, another port) are not capped.
 pub(crate) fn proxy_flag(url: &str, port: Option<u16>) -> Option<String> {
@@ -801,6 +809,17 @@ mod tests {
             assert_eq!(proxy_flag(url, Some(9000)), None, "{url}");
         }
         assert_eq!(proxy_flag("https://github.com/o/r", None), None);
+    }
+
+    /// R3A4: a fetch through the download proxy ends on a stalled transfer.
+    #[test]
+    fn a_proxied_fetch_ends_on_a_stall() {
+        let flag = "http.proxy=http://127.0.0.1:9000";
+        let args = proxy_args(flag);
+        assert_eq!(args[..2], ["-c", flag]);
+        assert!(args.contains(&"http.lowSpeedLimit=1000"));
+        assert!(args.contains(&"http.lowSpeedTime=60"));
+        assert_eq!(args.iter().filter(|a| **a == "-c").count(), 3);
     }
 
     #[test]

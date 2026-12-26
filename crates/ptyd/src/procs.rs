@@ -145,22 +145,33 @@ pub(crate) fn busy(live: &LiveRef) -> (bool, Vec<String>) {
 
 /// `busy` of a session's shell `shell`. Git Bash on Windows (`Git\bin\bash.exe`) only runs
 /// `usr\bin\bash.exe`, the real shell, as its child: busy is measured from that child (the newest
-/// `bash` child started after the shell), so a Git Bash at its prompt is not busy.
+/// `bash` child started after the shell), so a Git Bash at its prompt is not busy. Likewise a
+/// launcher with the shell's own name on Windows (scoop's `shims\pwsh.exe` runs the real
+/// `pwsh.exe` and waits for it): when that is the shell's only child, busy is measured from it
+/// (R3D4). A child with another name is a program, also another shell the user started.
 pub(crate) fn busy_of(t: &ProcTable, shell_pid: u32, shell: &str) -> (bool, Vec<String>) {
-    if !crate::shell::is_git_bash(shell) {
-        return busy_in(t, shell_pid);
-    }
     let start = t.get(shell_pid).and_then(|p| start_key(&p.start));
     let after = |p: &ProcInfo| match (start, start_key(&p.start)) {
         (Some(a), Some(b)) => b >= a,
         _ => true,
     };
-    let inner = |p: &&ProcInfo| {
-        p.ppid == shell_pid && p.pid != shell_pid && base_name(&p.name) == "bash" && after(p)
-    };
-    match t.procs.iter().find(inner) {
-        Some(p) => busy_in(t, p.pid),
-        None => busy_in(t, shell_pid),
+    let child = |p: &&ProcInfo| p.ppid == shell_pid && p.pid != shell_pid && after(p);
+    if crate::shell::is_git_bash(shell) {
+        let inner = |p: &&ProcInfo| child(p) && base_name(&p.name) == "bash";
+        return match t.procs.iter().find(inner) {
+            Some(p) => busy_in(t, p.pid),
+            None => busy_in(t, shell_pid),
+        };
+    }
+    if !cfg!(windows) {
+        return busy_in(t, shell_pid);
+    }
+    let own = base_name(shell);
+    let console = |p: &&ProcInfo| CONSOLE_HOSTS.contains(&p.name.to_lowercase().as_str());
+    let kids: Vec<&ProcInfo> = t.procs.iter().filter(|p| child(p) && !console(p)).collect();
+    match kids.as_slice() {
+        [only] if !own.is_empty() && base_name(&only.name) == own => busy_in(t, only.pid),
+        _ => busy_in(t, shell_pid),
     }
 }
 
@@ -818,6 +829,47 @@ mod tests {
         }
         // Another shell keeps the plain rule.
         assert_eq!(busy_of(&idle, 20, "pwsh"), busy_in(&idle, 20));
+    }
+
+    /// R3D4: a launcher with the shell's name (scoop's pwsh shim) counts from the shell it runs;
+    /// a program under that shell, or another shell under the session's, keeps it busy.
+    #[test]
+    fn a_shell_launcher_counts_from_its_shell() {
+        let shim = r"C:\Users\me\scoop\shims\pwsh.exe";
+        let idle = ProcTable::from_vec(vec![
+            p(30, 1, "pwsh.exe", "100"),
+            p(31, 30, "pwsh.exe", "110"),
+            p(32, 30, "conhost.exe", "105"),
+        ]);
+        let busy = ProcTable::from_vec(vec![
+            p(30, 1, "pwsh.exe", "100"),
+            p(31, 30, "pwsh.exe", "110"),
+            p(33, 31, "vim.exe", "130"),
+        ]);
+        let nested = ProcTable::from_vec(vec![
+            p(30, 1, "pwsh.exe", "100"),
+            p(34, 30, "bash.exe", "140"),
+        ]);
+        let two = ProcTable::from_vec(vec![
+            p(30, 1, "pwsh.exe", "100"),
+            p(31, 30, "pwsh.exe", "110"),
+            p(35, 30, "ping.exe", "150"),
+        ]);
+        if cfg!(windows) {
+            assert_eq!(busy_of(&idle, 30, shim), (false, Vec::new()));
+            let (yes, programs) = busy_of(&busy, 30, shim);
+            assert!(yes);
+            assert_eq!(programs, vec!["vim".to_string()]);
+        } else {
+            assert_eq!(busy_of(&idle, 30, shim), busy_in(&idle, 30));
+            assert_eq!(busy_of(&busy, 30, shim), busy_in(&busy, 30));
+        }
+        assert_eq!(busy_of(&nested, 30, shim), busy_in(&nested, 30));
+        assert_eq!(busy_of(&two, 30, shim), busy_in(&two, 30));
+        if cfg!(windows) {
+            assert!(busy_of(&nested, 30, shim).0, "a shell the user started");
+            assert!(busy_of(&two, 30, shim).0);
+        }
     }
 
     #[test]

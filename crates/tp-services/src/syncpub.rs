@@ -2752,6 +2752,8 @@ fn publish(
         unpushed: unpushed(&whole.top),
         remade_at: None,
         kept_from: None,
+        made_from: None,
+        peer_remade: None,
     };
     crate::syncwt::note_checkout(core, ck.clone());
     crate::syncauto::ensure_publish(core, &ck)?;

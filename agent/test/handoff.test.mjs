@@ -17,8 +17,9 @@ const {
   cardStateText, overCapText, problemText, problemRows, awayText, offSinceText, offlineFolderText, openCopyLabel,
   claudeQuestionText, claudeAsks, launchValue, speedValue, codeCountText, codeGroups, syncPartOf, bannerState,
   isSnoozed, snooze, writeSetupFlag, takeSetupFlag, findCopy, createSetup, clockText, secondsAgo, mbNumber, etaText,
-  problemPcName, removeHereDialog, catchUpState, leaseIsMine,
+  problemPcName, removeHereDialog, catchUpState, leaseIsMine, takeBackAnswer,
 } = H;
+const { noteTexts, notesOf } = await import('../../web/js/wb/alwayson.js');
 
 const MiB = 1048576;
 const KID = 'bdf301efdecf499b';
@@ -307,6 +308,32 @@ test('handoff: a Take back from the away card that ran out of time counts when i
   assert.equal(leaseIsMine(leases, null), false);
   assert.equal(leaseIsMine({ terms: 'x' }, 'a'), false);
   assert.equal(leaseIsMine(null, 'a'), false);
+});
+
+test('handoff: a Take back from the away card shows the notes of its answer (R3C3)', async () => {
+  const saved = { code: 'SAVED', text: 'The copy on this computer was saved as a separate conversation.' };
+  const calls = [];
+  // out of time once: the retry gets the first call's answer, with its notes
+  let late = true;
+  const call = async (method, params, opts) => {
+    calls.push([method, params, opts.timeout]);
+    if (late) { late = false; throw Object.assign(new Error('timed out'), { code: 'E_TIMEOUT' }); }
+    return { state: 'resumed', notes: [saved] };
+  };
+  const r = await takeBackAnswer(call, 't1');
+  assert.deepEqual(calls, [
+    ['sync.handoff.takeBack', { id: 't1' }, 150000],
+    ['sync.handoff.takeBack', { id: 't1', retry: true }, 150000],
+  ]);
+  assert.deepEqual(noteTexts(notesOf(r)), [saved.text]);
+  // another error is not retried
+  const refused = Object.assign(new Error('MACBOOK is still running this conversation.'), { code: 'E_BUSY' });
+  let n = 0;
+  await assert.rejects(takeBackAnswer(async () => { n++; throw refused; }, 't2'), refused);
+  assert.equal(n, 1);
+  // welcome.js shows the notes of an answer, not only those of an error
+  const src = fs.readFileSync(new URL('../../web/js/wb/welcome.js', import.meta.url), 'utf8');
+  assert.match(src, /const r = await takeBackAnswer\(hoCall, t\.id\);\s*\r?\n(?:\s*\/\/.*\r?\n)*\s*for \(const n of noteTexts\(notesOf\(r\)\)\)/);
 });
 
 test('handoff: a PC that is off (Welcome, status bar, folder)', () => {

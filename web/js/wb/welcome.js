@@ -55,7 +55,7 @@ import {
 import {
   TEXTS as HANDOFF_TEXTS, HANDOFF_FEATURE, ASKED_KEY, createSetup, bannerState, isSnoozed, snooze, takeSetupFlag, safeText,
   offSinceText, offlineStatusText, offlineFolderText, openCopyLabel, findCopy, inSentence, catchUpState, removeHereDialog,
-  leaseIsMine,
+  leaseIsMine, takeBackAnswer,
 } from './handoff.js';
 import {
   createStrip, bannerNode, handoffCard, problemsCard, awayCard, showMacSetup, runPcSetup, handoffAsk,
@@ -588,14 +588,10 @@ export function installWelcome(wb, bridge) {
         const t = want ? terms.find((x) => sidOf(x) === want) : null;
         if (!t) { missing++; continue; }
         try {
-          try {
-            await hoCall('sync.handoff.takeBack', { id: t.id }, { timeout: 150000 });
-          } catch (err) {
-            // Out of time: the services go on. The same call again waits for the first one and gets
-            // its answer or its error (retry), so nothing is downloaded twice.
-            if (!stillWorking(err)) throw err;
-            await hoCall('sync.handoff.takeBack', { id: t.id, retry: true }, { timeout: 150000 });
-          }
+          // Out of time, the same call again with retry gets the first one's answer (handoff.js).
+          const r = await takeBackAnswer(hoCall, t.id);
+          // The answer's notes: what the install did (a copy that was saved), as on the TERMINAL panel.
+          for (const n of noteTexts(notesOf(r))) wb.notify(n, { severity: 'info' });
         } catch (err) {
           // Out of time again: it may be back here already (its lease is this computer's).
           if (!(stillWorking(err) && await leaseMineNow(t.id))) wb.notify(errText(err), { severity: 'warning' });

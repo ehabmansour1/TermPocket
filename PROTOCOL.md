@@ -1475,8 +1475,13 @@ machineId). Every Get is logged and can be undone as in Source Control.
 When the peer's stream needs commits that are not here (the peer pushed its branch and that HEAD is missing, or the
 original version of a file or the commits' base is missing: `needs-base`), the link runs one quiet `git pull
 --ff-only` of the branch (only `git fetch` while an editor has unsaved changes in the repository; with the saved
-GitHub token), once per version of the peer's stream, and compares again. When the sync key is loaded for the first
-time after the start and the relay is reachable, the services fetch once (a cold start misses no push).
+GitHub token), once per version of the peer's stream, and compares again. The fast-forward goes to the peer's HEAD
+when that commit is here, else to the branch's upstream; a branch with no upstream gets `origin/<b>` as its upstream
+when that is at or behind the peer's HEAD. A branch that is behind a peer HEAD that is here is fast-forwarded on the
+next pass too (as with a Get: never while a file of the repository is held, never over changes here). While the
+peer's HEAD is not here, or after a fetch that failed, the link does not note that version of the stream as taken:
+the next pass compares again. When the sync key is loaded for the first time after the start and the relay is
+reachable, the services fetch once (a cold start misses no push).
 
 **Unsaved buffers (record kind `buffers`).** While linked, each side also uploads the unsaved buffers its own
 editors hold for files of the repository, as one record of kind `buffers` per stream (it replaces the stream's
@@ -1532,7 +1537,7 @@ their 2.3 fields.
 Catalogue: repos:[{…, wt?, lastUp?, at?, active?}]   wt: the main checkout's worktree id; at: its last use,
                                                  rounded to the day; active: a terminal or window has it now
            wts?:[{wt, origin:{machine, wt}, wtTag, mainWt, name, top, rel?, branch?, head?, detached, base?,
-                  unpushed, changes, ws?, at, lastUp?, active?}]
+                  unpushed, changes, ws?, at, lastUp?, active?, from?, kept?, remadeAt?}]
                                                  its linked worktrees: at most 8 per repository, 64 in all
            gone?:[{wt, origin, at}]              worktrees removed there, kept 7 days (at most 128)
 ```
@@ -1541,12 +1546,14 @@ Catalogue: repos:[{…, wt?, lastUp?, at?, active?}]   wt: the main checkout's w
   "\n" + origin.wt` (the computer and worktree where it was first published; its copies keep that origin), so both
   sides' streams of one worktree share the tag; a 2.3 computer never matches them. `rel`: the folder relative to the
   main checkout when nested (`/`-separated, no `..`; an unsafe one is skipped with a problem row); `base`: the merge
-  base with the upstream, else `origin/HEAD`, when there are unpushed commits. Sealing drops the oldest worktrees
-  first, then repositories, never `gone`.
+  base with the upstream, else `origin/HEAD`, when there are unpushed commits. `kept`: a copy kept after the
+  worktree it copies was removed; `remadeAt`: when the worktree was made again with the id of a removed one; `from`:
+  the reader's worktree id of the kept copy this worktree was made again from ([Make it again]). Sealing drops the
+  oldest worktrees first, then repositories, never `gone`.
 - Download policy: unless `copyAll` (§10.15.3), a pass copies only the entries that are active, used in the last 14
   days, asked for with [Copy] (`sync.handoff.fix`), or have no `at` (a 2.3 catalogue). Clones and fetches wait 60 s
   after each other; https ones go through the local download proxy (127.0.0.1, port 443 only), so the download
-  speed limit applies.
+  speed limit applies. A fetch through the proxy ends when it gets less than 1000 bytes/s for 60 s.
 - A worktree of a mirrored computer is made inside the main copy at `rel`, else beside it (`name`, `name (2)`, …),
   on its branch (the local one, else a tracking branch after a quiet fetch, else a new branch at `base`, else, with
   no commits of its own (`unpushed` 0), a new branch at `head`, else detached at `head`), then linked with
@@ -1558,6 +1565,13 @@ Catalogue: repos:[{…, wt?, lastUp?, at?, active?}]   wt: the main checkout's w
   `--force` and never its branch; otherwise it is kept with a Sync problems row ([Remove here]): its links go, and it
   is never the copy of a worktree the peer makes again with that id (that one gets a copy of its own; the kept row
   stays, and Remove here then removes only the kept copy). A worktree missing from the catalogue is never removed.
+- A copy the peer kept is linked to a worktree made here again only when that worktree was made from it or the
+  user asked for it with [Make it again]; otherwise its link goes. A worktree the peer made again from this
+  computer's kept copy (`from`) takes that copy back: it is no longer kept. A copy made before the peer made its
+  worktree again (another `remadeAt`: the tombstone was missed) goes as a removed worktree's copy does (removed when
+  nothing would be lost, else kept), and the new worktree gets a copy of its own. When a kept copy is in the folder a
+  nested worktree needs, its row says "<name>: not copied: the kept copy of the removed worktree is in its folder."
+  ([Remove here], which removes that kept copy). A kept copy whose folder was deleted by hand is forgotten.
 - The worktrees of a mirrored computer are not listed in `sync.mirror.get` `repos`: they appear only as Sync
   problems rows (§10.15.3) when something needs the user.
 
@@ -1606,12 +1620,17 @@ the new fields and apply restore entries with their own rule).
   line per path (the old bytes backed up, the index entry it had, the sha256 after) before anything changes, and
   `staged` on its `done` line. Undo puts the bytes and index entries back once the fast-forward is undone; a merge
   that fails puts them back at once.
+- Commits for the checked-out branch: Get fast-forwards (`ff`) when the tip is ahead of HEAD and HEAD is the
+  bundle's base, behind it, or between it and the tip (a second bundle from the same base after the first one). When
+  HEAD has commits of its own, the auto-sync's Get leaves the commits (`commits.how:"branch"`, no branch is made); a
+  Get the user runs puts them on `<b>-from-<slug>` as before.
 - Branch follow, when the peer switched to branch b (a detached peer is never followed): refused with `E_SYNC_LOCAL
   {paths}` ("<name> switched to <b>. This copy has its own changes on <a>.") when a changed path here is neither the
   peer's version nor this computer's upload that the peer got, and with `E_SYNC_BRANCH_BUSY` ("<name> is on <b>, which
   another folder here uses."). Otherwise the stream's commits are added, and b is fast-forwarded (`switched`), created
   at the commits or the peer's HEAD (`created`) or from `origin/<b>` after a quiet fetch (`fetched`); with none of
-  these, `E_SYNC_NEEDS_BASE`. A peer HEAD that is not here yet is fetched first: a new b is never made at an older
+  these, `E_SYNC_NEEDS_BASE`. A peer HEAD that is not here yet is fetched first (before the repository is locked, so
+  a slow fetch holds up nothing else): a new b is never made at an older
   `origin/<b>`. A local b with commits the peer never got is not switched to: the peer's commits go to
   `<b>-from-<slug>` (`frombranch`). Then ff-prep and `git switch b` (never forced), as apply-log batch kind `follow`
   (its ref lines, then a `HEAD` ref line `switch` from the old branch); Undo switches back and restores the refs and
@@ -1933,7 +1952,7 @@ that computer names: a repository's top folder there, or a worktree's id (§10.1
 | `notcopied` ("<name>: not copied yet.") | `copy` | Copy (and one Copy all above two or more) | `sync.handoff.fix {action:"copy", machineId, entry}`; Copy all = `sync.handoff.set {copyAll:true}` |
 | `worktree` "MACBOOK has a copy of worktree <name>, which is gone here." | `copy` | Make it again | `sync.handoff.fix {action:"copy", machineId, entry}` |
 | `clone` ("<name>: not copied: <message>") | `retry` | Try again | `sync.handoff.fix {action:"retry", machineId, entry}` |
-| `worktree` "WINDOWS-PC removed worktree <name>. The copy here has files that are not on WINDOWS-PC, so it was kept." | `remove` | Remove here | asks first ("Remove the copy of worktree <name> here?"), then `sync.handoff.fix {action:"remove", machineId, entry}` |
+| `worktree` "WINDOWS-PC removed worktree <name>. The copy here has files that are not on WINDOWS-PC, so it was kept." or "<name>: not copied: the kept copy of the removed worktree is in its folder." | `remove` | Remove here | asks first ("Remove the copy of worktree <name> here?"), then `sync.handoff.fix {action:"remove", machineId, entry}` |
 | `noremote`, `secret`, `budget`, `full`, `old`, `nokey`, `shelf`, `claude`, worktree "Waiting: branch …", "not safe" or "MACBOOK has an older copy of worktree <name>, on branch <b>." | none | | |
 
 `fix` (local callers only, else `E_LOCAL_ONLY` "Only this computer's own windows can change this."; door timeout
@@ -2110,7 +2129,9 @@ sync.handoff.handOver {sid, give} → {answer:"give"|"keep"}
       on the holder, at once; give then works in the background: /exit once its Claude is idle for
       3 s, ≤ 30 s for it to stop, then its last lines put with live:false (a Claude that still runs
       then keeps the conversation: the answer is keep; so do last lines that do not fit the server's
-      daily budget: no live:false is written for a copy without them)
+      daily budget: no live:false is written for a copy without them; over the budget the last lines
+      go only in the small tail of the copy, and when they would not fit there, Claude is not stopped
+      at all and the answer is keep)
 ```
 
 `continue` and `takeBack` answer within 140 s (the door waits 150 s), and their downloads are not held to the
@@ -2120,7 +2141,8 @@ call, such as a retry after the client gave up, waits for the first. A `continue
 `retry:true` (the same call again after the client gave up on it), `continue` or `takeBack` with the same options
 gets the first call's answer, or its error once. Clients that ran out of time send the same call once more with
 `retry:true`; when that runs out of time too, they look for the result: the conversation's terminal in `pty.list`
-(`continue`, by its sessionId only), or this computer's lease in `leases` (`takeBack`).
+(`continue`, by its sessionId only), or this computer's lease in `leases` (`takeBack`). Every Take back (the
+terminal's and the welcome page's away card) shows the answer's `notes`.
 
 Notes: `notes` lists `{code, text}` and `note` is the first one's text. Clients show each `text` as given (it has this
 computer's word, "this PC" or "this Mac", and the real config dir name) and use `code` only to decide what to do.
@@ -2394,14 +2416,14 @@ Clients never compute a ptyd pipe name: they read it from the info file (§10.18
 | `unsub` | `{sid}` | `true` | |
 | `snapshot` | `{sid, lines?}` | `AttachR` with mode `snapshot` (or `raw` when the VT is poisoned) | no subscription |
 | `restore` | `{sid, cols?, rows?, resume?:bool}` | Meta2 | restarts a dormant terminal (§10.17). The shell starts with `CLAUDE_CONFIG_DIR=<configDir>` added when the conversation's `configDir` is not `<home>/.claude` and has no `claudeLaunch` command; the resume line starts with that command, else `claude`. `resume:false` (ptyd 2.2.0): no resume line, the hint line instead; with `claudeGate` on, `claude.resumeWaiting:true` (and `running:false`) instead, no hint, in Claude's folder. Errors: `no such session: <sid>`, `terminal is not dormant`, `terminal cannot be restarted: <reason>` |
-| `resume` | `{sid, fork?:bool, fromPath?:string}` | `true` | ptyd 2.2.0 (feature `claudeResume`). A live terminal whose `claude` has a `sessionId` and does not run gets `<cmd> --resume <id> [--fork-session] [carried flags] --settings <file>` typed once its prompt is ready (`<cmd>`: the `claudeLaunch` command of its `configDir`, else `claude`); clears `resumeWaiting`. The line starts with a line-kill (Ctrl-U for POSIX shells and fish; End then Ctrl+Home for PowerShell and cmd; End then Ctrl-U for PowerShell outside Windows), and, for a conversation whose shell would be started with `CLAUDE_CONFIG_DIR` (see `restore`), with that variable set for the command (`NAME='v' cmd`, `$env:NAME='v'; cmd`, `set "NAME=v" && cmd`; nothing is typed when it cannot be). `fork`: `--fork-session` (a new conversation from the old one). `fromPath`: an existing absolute `.jsonl` file, without `.`/`..` parts, under `<data>/sync/claude/`, `<configDir>/projects/`, `$CLAUDE_CONFIG_DIR/projects/` or `<home>/.claude*/projects/`, typed in place of the id. For 20 s after the line is typed, the terminal counts as running that conversation. Errors: `no such session: <sid>`, `session has exited`, `no conversation` (no valid `sessionId`, or a `fromPath` that is not allowed), `claude is running` (seen since the shell started, typed in the last 20 s, or found by a fresh scan), `shell not supported` (only PowerShell, cmd, POSIX shells and fish are typed into), `shell is busy` (another program runs in front of the shell; for Git Bash, counted from its real shell, the `bash` it starts), `resumed elsewhere` (another live terminal runs it, is resuming it or waits for it; not checked with `fork`) |
+| `resume` | `{sid, fork?:bool, fromPath?:string}` | `true` | ptyd 2.2.0 (feature `claudeResume`). A live terminal whose `claude` has a `sessionId` and does not run gets `<cmd> --resume <id> [--fork-session] [carried flags] --settings <file>` typed once its prompt is ready (`<cmd>`: the `claudeLaunch` command of its `configDir`, else `claude`); clears `resumeWaiting`. The line starts with a line-kill (Ctrl-U for POSIX shells and fish; End then Ctrl+Home for PowerShell and cmd; End then Ctrl-U for PowerShell outside Windows), and, for a conversation whose shell would be started with `CLAUDE_CONFIG_DIR` (see `restore`), with that variable set for the command (`NAME='v' cmd`, `$env:NAME='v'; cmd`, `set "NAME=v" && cmd`; nothing is typed when it cannot be). `fork`: `--fork-session` (a new conversation from the old one). `fromPath`: an existing absolute `.jsonl` file, without `.`/`..` parts, under `<data>/sync/claude/`, `<configDir>/projects/`, `$CLAUDE_CONFIG_DIR/projects/` or `<home>/.claude*/projects/`, typed in place of the id. For 20 s after the line is typed, the terminal counts as running that conversation. Errors: `no such session: <sid>`, `session has exited`, `no conversation` (no valid `sessionId`, or a `fromPath` that is not allowed), `claude is running` (seen since the shell started, typed in the last 20 s, or found by a fresh scan), `shell not supported` (only PowerShell, cmd, POSIX shells and fish are typed into), `shell is busy` (another program runs in front of the shell; for Git Bash, counted from its real shell, the `bash` it starts; on Windows, for a launcher that runs one shell of its own name, such as a scoop shim, counted from that shell), `resumed elsewhere` (another live terminal runs it, is resuming it or waits for it; not checked with `fork`) |
 | `procs` | `{sid}` | `{busy:bool, programs:[string≤5], claude:{running, sessionId}\|null}` | fresh scan, ≤ 300 ms |
 | `policy` | `{restoreAfterRestart?:"all"\|"ask", historyOnDisk?:bool, claudeGate?:bool, claudeLaunch?:{name:cmd}}` | `true` | writes `policy.json` (`historyOnDisk` absent → true). ptyd 2.2.0: `claudeGate` and `claudeLaunch` absent → the stored value (default false and `{}`). `claudeGate:true`: an automatic restore, and `restore {resume:false}`, type no resume line; the first terminal of each conversation gets `claude.resumeWaiting` and waits for `resume`. `claudeLaunch`: a config folder name (`^\.claude[A-Za-z0-9._-]{0,32}$`) → the command that starts Claude with it (`^[A-Za-z0-9._-]{1,64}$`, a wrapper that sets its own environment); at most 32, invalid entries dropped |
 | `checkpoint` | `{}` | `true` | flushes logs and meta (fsync) and writes snapshots, answering once they are on disk (an error after 10 s: `checkpoint: the store did not finish in 10 s`); ptyd 2.1.1. Used by tests (ptyd saves on its own at the end of a Windows session and when it stops) |
 | `adoptedBy` | `{pid, version}` | `{released:[sid…]}` | the receiver enters **drain** (a newer ptyd took its sessions over) and unloads its dormant and exited sessions, whose sids it returns |
 | `shutdown` | `{keepStore?:bool, ifIdle?:bool}` | `true` | v1 semantics: kills every live session. Without `keepStore`, it also deletes every session directory (`end all terminals`). With `keepStore`, used for a drained upstream, the directories stay. With `ifIdle`, the check and the shutdown are atomic: if any session is live or another client is connected, it fails with `pty host is busy` and nothing happens. |
 | `meta` (v2 extras) | `{…v1 args, resetTitle?:true}` | `true` | `resetTitle`: `title` = the shell's name, `titleSet` false (written to `meta.json`); `meta` follows |
-| `spawn` (v2 extras) | `{…v1 args, profile?:"shell"\|"claude", envAdd?:{K:V}, userTitle?:bool, seed?:string, seedMarker?:string, claudeResume?:{sessionId, args?:[string], fork?:bool, cmd?:string, fromPath?:string}}` | Meta2 | **No `env` on v2** (ptyd builds each shell's environment): `env` is ignored on a v2 connection. `envAdd` overlays at most 32 entries, and keys matching `^TERMPOCKET_` are refused. ptyd 2.2.0 (feature `claudeResume`): `seed` (at most 1 MiB, else `seed too large`; not a string: `seed must be a string`) is output shown before the shell's first output, **sanitized** first: DCS, SOS, PM and APC strings, every OSC but 0, 2 and 8, CSI queries and reports (DA `c`, DSR `n`, CPR `R`, window reports `t`, DECRQM `$p`, DECRPM `$y`, XTVERSION `>q`, …), DECID (`ESC Z`), a lone BEL, the C1 controls (an 8-bit CSI or OSC is kept as `ESC [` / `ESC ]`) and any unterminated or broken sequence are removed, so no emulator answers into the new shell and OSC 52 never reaches a clipboard. Then `ESC[?2026l` and a mode reset (the reset preamble, then SI, ASCII in G0 and G1, insert and LNM off, autowrap on, origin mode off, the X10, UTF-8 and urxvt mouse encodings off, alternate scroll on), and `seedMarker` (at most 200 characters, control characters removed) on its own dim line; on Windows, `rows` blank lines follow. A title in the seed is not the terminal's `programTitle`. `claudeResume`: `sessionId` a UUID, `args` at most 32 strings (normalized to the carried flags, without `--mcp-config`, `--plugin-dir` and any flag whose value looks like a flag), `cmd` `^[A-Za-z0-9._-]{1,64}$` (default `claude`), `fork` and `fromPath` as in `resume`. `claude` becomes `{running:true, sessionId, source:"profile", args, configDir}` (`configDir`: `envAdd.CLAUDE_CONFIG_DIR`, else `<home>/<name>` of the `claudeLaunch` entry whose command is `cmd`), and the resume line is typed once the prompt is ready (instead of the Claude profile's start line). Errors: `claudeResume must be an object`, `claudeResume: invalid sessionId`, `claudeResume: invalid cmd`, `claudeResume: at most 32 args`, `claudeResume: args must be strings`, `shell not supported`, `resumed elsewhere` (not with `fork`), `no conversation` (a `fromPath` that is not allowed); then nothing is started |
+| `spawn` (v2 extras) | `{…v1 args, profile?:"shell"\|"claude", envAdd?:{K:V}, userTitle?:bool, seed?:string, seedMarker?:string, claudeResume?:{sessionId, args?:[string], fork?:bool, cmd?:string, fromPath?:string}}` | Meta2 | **No `env` on v2** (ptyd builds each shell's environment): `env` is ignored on a v2 connection. `envAdd` overlays at most 32 entries, and keys matching `^TERMPOCKET_` are refused. ptyd 2.2.0 (feature `claudeResume`): `seed` (at most 1 MiB, else `seed too large`; not a string: `seed must be a string`) is output shown before the shell's first output, **sanitized** first: DCS, SOS, PM and APC strings, every OSC but 0, 2 and 8, CSI queries and reports (DA `c`, DSR `n`, CPR `R`, window reports `t`, DECRQM `$p`, DECRPM `$y`, XTVERSION `>q`, …), DECID (`ESC Z`), a lone BEL, the C1 controls (an 8-bit CSI or OSC is kept as `ESC [` / `ESC ]`) and any unterminated or broken sequence are removed, so no emulator answers into the new shell and OSC 52 never reaches a clipboard. Then `ESC[?2026l` and a mode reset (the reset preamble, then SI, ASCII in G0 and G1, insert and LNM off, autowrap on, origin mode off, the X10, UTF-8 and urxvt mouse encodings off, alternate scroll on), and `seedMarker` (at most 200 characters, control characters removed) on its own dim line; on Windows, `rows` blank lines follow. A tail of the seed that only moves the cursor after its last text (such as a snapshot's last cursor position) is cut, so the marker comes right after the last line; and the cursor is saved (`ESC 7`) before the alternate screen is left, as xterm.js puts the saved cursor back there even on the main screen. A title in the seed is not the terminal's `programTitle`. `claudeResume`: `sessionId` a UUID, `args` at most 32 strings (normalized to the carried flags, without `--mcp-config`, `--plugin-dir` and any flag whose value looks like a flag), `cmd` `^[A-Za-z0-9._-]{1,64}$` (default `claude`), `fork` and `fromPath` as in `resume`. `claude` becomes `{running:true, sessionId, source:"profile", args, configDir}` (`configDir`: `envAdd.CLAUDE_CONFIG_DIR`, else `<home>/<name>` of the `claudeLaunch` entry whose command is `cmd`), and the resume line is typed once the prompt is ready (instead of the Claude profile's start line). Errors: `claudeResume must be an object`, `claudeResume: invalid sessionId`, `claudeResume: invalid cmd`, `claudeResume: at most 32 args`, `claudeResume: args must be strings`, `shell not supported`, `resumed elsewhere` (not with `fork`), `no conversation` (a `fromPath` that is not allowed); then nothing is started |
 | `status` (v2 extras) | | v1 fields + `primary, draining, dormant:<count>, upstreams, legacy, vt:{poisoned:<count>}` | |
 
 **`AttachR`** (the same shape for `sub`, `snapshot` and `restore`-then-`sub`):

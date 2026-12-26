@@ -322,6 +322,8 @@ trait Env {
     fn busy(&self, cfgs: &[PathBuf], sid: &str) -> bool;
     fn project_dir(&self, path: &str) -> Option<String>;
     fn answer(&self, sid: &str, give: bool) -> Result<(), SvcError>;
+    /// Every line of conversation `sid` would go up now (a budget may hold them back).
+    fn can_give(&self, sid: &str) -> bool;
     /// Holds (or releases) the uploads of checkout `top`; "While you were away"; an event.
     fn hold(&self, top: &Path, on: bool);
     fn away(&self, item: AwayItem);
@@ -483,6 +485,10 @@ impl Env for Live<'_> {
 
     fn answer(&self, sid: &str, give: bool) -> Result<(), SvcError> {
         syncclaude::answer(self.core, sid, give)
+    }
+
+    fn can_give(&self, sid: &str) -> bool {
+        syncclaude::can_give(self.core, sid)
     }
 
     fn hold(&self, top: &Path, on: bool) {
@@ -1512,6 +1518,13 @@ fn give_over(env: &dyn Env, sid: &str) {
         give_answer(env, sid, false);
         return;
     }
+    // Over a budget its last lines may not go up: then Claude is not stopped for an answer that
+    // would be keep (R3C1).
+    if !env.can_give(sid) {
+        env.log("handoff: the last lines cannot go up now; the conversation stays here");
+        give_answer(env, sid, false);
+        return;
+    }
     if let Err(e) = env.input(&id, EXIT_LINE) {
         let line = format!("handoff: /exit could not be typed: {}", e.message);
         env.log(&line);
@@ -2253,6 +2266,8 @@ mod tests {
         resume_err: Option<SvcError>,
         /// A program runs in front of the shell (`pty.procs` busy).
         shell_busy: Cell<bool>,
+        /// The last lines of the conversation would go up (`can_give`).
+        gives: Cell<bool>,
         policy: RefCell<Map<String, Value>>,
     }
 
@@ -2454,6 +2469,11 @@ mod tests {
             Ok(())
         }
 
+        fn can_give(&self, _sid: &str) -> bool {
+            self.note("can_give".to_string());
+            self.gives.get()
+        }
+
         fn hold(&self, _top: &Path, on: bool) {
             self.note(format!("hold {on}"));
         }
@@ -2522,6 +2542,7 @@ mod tests {
             installed: Ok(Installed::Written),
             busy: false,
             shell_busy: Cell::new(false),
+            gives: Cell::new(true),
             pdn: Some("C--work-app".to_string()),
             spawned: RefCell::default(),
             spawn_err: None,
@@ -3428,6 +3449,28 @@ mod tests {
         assert_eq!(f.now(), NOW + IDLE_MAX_MS);
         let changed = f.events_of(CHANGED);
         assert_eq!(changed[0]["handOver"], json!("keep"));
+    }
+
+    /// R3C1: when the last lines cannot go up (a budget), Claude is not stopped: no `/exit`, and
+    /// the answer is keep.
+    #[test]
+    fn hand_over_keeps_claude_running_when_its_lines_cannot_go() {
+        let f = fake("keep-budget");
+        f.terms.borrow_mut().push(term(TERM, true, false));
+        f.gives.set(false);
+        give_over(&f, SID);
+        assert_eq!(f.count("can_give"), 1);
+        assert_eq!(f.count("input"), 0);
+        assert_eq!(f.count("answer false"), 1);
+        assert!(running_with(&f, SID).is_some());
+        let changed = f.events_of(CHANGED);
+        assert_eq!(changed[0]["handOver"], json!("keep"));
+        // with room for them, `/exit` comes after the look
+        let f = fake("give-budget");
+        f.terms.borrow_mut().push(term(TERM, true, false));
+        give_over(&f, SID);
+        assert!(f.at("can_give") < f.at("input t1"));
+        assert_eq!(f.count("answer true"), 1);
     }
 
     #[test]

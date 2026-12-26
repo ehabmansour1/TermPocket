@@ -172,3 +172,24 @@ test('ptycore buffer op: a wrapped ring replays with the cursor the program hid'
     core.dispose();
   }
 });
+
+test('restore marker: a live view keeps its cursor after the old output (R3D1)', async () => {
+  // ptyd's restore marker as crates/ptyd/src/seed.rs restore_reset and dormant.rs marker write it:
+  // an ESC 7 before ESC[?1049l, as xterm.js brings back the saved cursor there on the main screen
+  // too, and a view filled from a snapshot saved none (it would draw the marker at the top).
+  const pre = '\x1b[?1l\x1b>\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[r\x1b[0m\x1b[?25h';
+  const modes = '\x0f\x1b(B\x1b)B\x1b[4l\x1b[20l\x1b[?7h\x1b[?6l\x1b[?9l\x1b[?1005l\x1b[?1015l\x1b[?1007h';
+  const pen = '\x0f\x1b(B\x1b)B\x1b[0m\x1b]8;;\x1b\\';
+  const reset = `\x1b7\x1b[?1049l\x1b7${pre}${modes}\x1b8${pen}`;
+  const rows = 12;
+  const old = Array.from({ length: 30 }, (_, i) => `line ${i}`).join('\r\n');
+  const marker = `${reset}\r\n\x1b[2m-- restarted --\x1b[22m\r\n${'\r\n'.repeat(rows)}`;
+  // ConPTY's first ESC[2J after the restart: the old screen is in the scrollback by then.
+  const t = await render([old, marker, '\x1b[2J'], 80, rows);
+  const b = t.buffer.active;
+  const all = Array.from({ length: b.length }, (_, y) => b.getLine(y).translateToString(true));
+  const last = all.indexOf('line 29');
+  assert.ok(last >= 0, `the old last line is kept\n${all.join('\n')}`);
+  assert.equal(all[last + 1], '-- restarted --');
+  for (const i of [0, 18, 19, 28]) assert.ok(all.includes(`line ${i}`), `line ${i}`);
+});
