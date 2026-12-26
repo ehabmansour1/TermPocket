@@ -544,6 +544,64 @@ export function offlineText(name, lastSeen, now = Date.now()) {
   return `${who} is offline since ${MONTHS[d.getMonth()]} ${d.getDate()}`;
 }
 
+/* ------------------------------------------------------------------ Continue: the copies of an offline PC (2.4) */
+
+/** A time in a row: "14:02" today, "Mon 14:02" this week, else "Dec 3". */
+function shortWhen(ms, now) {
+  const d = new Date(ms);
+  const n = new Date(now);
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const sameDay = d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate();
+  if (sameDay || ms > now) return hm;
+  const startOfToday = new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
+  if (ms >= startOfToday - 6 * 86400000) return `${DAYS[d.getDay()]} ${hm}`;
+  return `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+}
+
+/**
+ * The Continue rows of an offline PC's projects that have a copy on this computer (2.4, D11): every
+ * mirrored project, not the 3 cached folders of mergeContinue.
+ *   machines  the saved PCs [{id, name, machineId (its engine), offline}]; only offline ones are listed
+ *   mirror    this computer's sync.mirror.get ({peers: [{machineId, repos: [{name, ws?}]}]}) or null
+ *   links     this computer's sync.links (an array or {links}): the copies, peer = that PC
+ *   here      this computer's label ("This Mac")
+ * → [{pc: {id, name, engineId}, name, ws, root, peerWs, at, text}], per PC newest first; text =
+ *   "<name> · copy on this Mac · from 14:02".
+ */
+export function continueRows(machines, mirror, links, { here = 'This Mac', now = Date.now() } = {}) {
+  const list = Array.isArray(links) ? links : (links && Array.isArray(links.links) ? links.links : []);
+  const peers = mirror && typeof mirror === 'object' && Array.isArray(mirror.peers) ? mirror.peers : [];
+  const label = String(here || '').trim() || 'this computer';
+  const where = /^This /.test(label) ? `t${label.slice(1)}` : label;
+  const base = (p) => String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+  const out = [];
+  for (const m of Array.isArray(machines) ? machines : []) {
+    if (!m || typeof m !== 'object' || !m.offline || typeof m.machineId !== 'string' || !MACHINE_RE.test(m.machineId)) continue;
+    const peer = peers.find((p) => p && p.machineId === m.machineId) || null;
+    const repos = peer && Array.isArray(peer.repos) ? peer.repos.filter((r) => r && typeof r === 'object') : [];
+    const pc = { id: String(m.id || ''), name: String(m.name || '').trim().slice(0, 64) || 'The PC', engineId: m.machineId };
+    const rows = new Map(); // ws here → row
+    for (const l of list) {
+      if (!l || typeof l !== 'object' || typeof l.ws !== 'string' || !l.ws || !l.peer || l.peer.machineId !== m.machineId) continue;
+      if (rows.has(l.ws)) continue;
+      const repo = repos.find((r) => r.ws === l.ws);
+      const at = Math.max(num(l.lastGet), num(l.lastUp)) || null;
+      rows.set(l.ws, {
+        pc, ws: l.ws, root: typeof l.root === 'string' ? l.root : '', peerWs: typeof l.peer.ws === 'string' ? l.peer.ws : null, at,
+        name: str(repo && repo.name, 128) || base(l.root) || l.ws,
+      });
+    }
+    // Copies the mirror lists that have no link yet (just cloned): listed, without a time.
+    for (const r of repos) {
+      if (typeof r.ws !== 'string' || !r.ws || rows.has(r.ws) || r.state !== 'copied') continue;
+      rows.set(r.ws, { pc, ws: r.ws, root: typeof r.top === 'string' ? r.top : '', peerWs: null, at: null, name: str(r.name, 128) || base(r.top) || r.ws });
+    }
+    const sorted = [...rows.values()].sort((a, b) => (num(b.at) - num(a.at)) || a.name.localeCompare(b.name));
+    for (const r of sorted) out.push({ ...r, text: `${r.name} · copy on ${where}${r.at ? ` · from ${shortWhen(r.at, now)}` : ''}` });
+  }
+  return out;
+}
+
 /** "relay" | "Tailscale" | "" — how a route is named in titles and status texts. */
 export function routeLabel(kind) {
   if (kind === 'relay') return 'relay';

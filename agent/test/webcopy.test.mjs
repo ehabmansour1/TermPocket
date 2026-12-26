@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 globalThis.window = globalThis.window || { addEventListener() {}, removeEventListener() {} };
 
 const {
-  WEB_FEATURE, STATE_TEXT, REMOVED_TEXT, SWITCH_TEXT, TITLE_TEXT,
+  WEB_FEATURE, STATE_TEXT, REMOVED_TEXT, SWITCH_TEXT, TITLE_TEXT, WARN_TEXT,
   webStatusText, budgetText, mbText, browserRowText, browserRowParts, pendingText, waitingFiles, whyText,
   unreadableText, appliedNotes, peersToSet, offPendingText, rotatePendingText, enrolledText, isBrowserDevice,
   joinNames, switchNote, retryNote, setPeer, applySwitch, retryPeers, loadWeb, webPending, removeWebBrowser, hasFeature,
@@ -65,6 +65,8 @@ test('webcopy: texts of the card', () => {
   assert.equal(TITLE_TEXT, 'Server copy for the website');
   assert.equal(SWITCH_TEXT, 'Let the website edit my projects when my computers are off');
   assert.equal(REMOVED_TEXT, 'It still knows your sync code. To lock it out for good, rotate the sync key.');
+  // D9 (2.4): who serves the website's page
+  assert.equal(WARN_TEXT, 'The website copy is served by your server. Anyone who controls your server can change that page and read what you open there. On a shared host, keep this off.');
   assert.equal(enrolledText('Chrome on LAPTOP'), 'Chrome on LAPTOP can now open the server copy.');
   assert.equal(enrolledText('  \u0007'), 'A browser can now open the server copy.');
   assert.equal(offPendingText(3), 'The website has 3 changes waiting for this computer. Turn this off anyway?');

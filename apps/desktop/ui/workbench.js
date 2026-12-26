@@ -76,6 +76,7 @@ import { installWindowFrame } from './winframe.js';
 import { installSwitcher } from './switcher.js';
 import { installUpdates } from './updates.js';
 // handoff: U1 imports begin
+import { notifyOfflineFolder } from './js/wb/welcome.js';
 // handoff: U1 imports end
 // handoff: U2 imports begin
 // handoff: U2 imports end
@@ -1205,7 +1206,21 @@ async function boot() {
   }
 
   // handoff: U1 begin
-  if (folderError) wb.notify(`This folder could not be opened: ${folderError}`, { severity: 'error' });
+  // 2.4: Welcome opens a This Mac window for the setup (the handoff.setup flag + window_open, which
+  // focuses, switches in place or opens one).
+  bridge.windowOpen = (id, ws) => invoke('window_open', { machineId: String(id || 'local'), ws: typeof ws === 'string' && ws ? ws : null });
+  if (folderError && !machine.local && bootWs && sourceKind === 'workspace' && !conn.online) {
+    // The PC is off (D11): "WINDOWS-PC is off, so this folder cannot open. [Open the copy on this Mac]",
+    // or "… Its work was not copied to this Mac. [Set up for next time]". The folder's path on the PC
+    // (for sync.handoff.map) from the cached Continue rows or the switcher's places.
+    const cached = (cacheGet(machineId) || {}).recent;
+    const hit = (Array.isArray(cached) ? cached : []).find((e) => e && e.ws === bootWs);
+    const places = store.get(PLACES_KEY, []);
+    const place = (Array.isArray(places) ? places : []).find((x) => x && x.machineId === machineId && x.ws === bootWs);
+    const path = (hit && Array.isArray(hit.roots) && typeof hit.roots[0] === 'string' && hit.roots[0]) || (place && typeof place.path === 'string' && place.path) || null;
+    notifyOfflineFolder({ wb, app, bridge, engineId: aoPcEngine(), ws: bootWs, path })
+      .catch(() => wb.notify(`This folder could not be opened: ${folderError}`, { severity: 'error' }));
+  } else if (folderError) wb.notify(`This folder could not be opened: ${folderError}`, { severity: 'error' });
   else if (info && info.missing) {
     wb.notify(`The folder ${(Array.isArray(info.roots) && info.roots[0]) || info.name || ''} no longer exists on ${app.machineName()}.`, { severity: 'warning' });
   }
