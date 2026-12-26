@@ -1474,13 +1474,15 @@ machineId). Every Get is logged and can be undone as in Source Control.
 
 When the peer's stream needs commits that are not here (the peer pushed its branch and that HEAD is missing, or the
 original version of a file or the commits' base is missing: `needs-base`), the link runs one quiet `git pull
---ff-only` of the branch (only `git fetch` while an editor has unsaved changes in the repository; with the saved
-GitHub token), once per version of the peer's stream, and compares again. The fast-forward goes to the peer's HEAD
-when that commit is here, else to the branch's upstream; a branch with no upstream gets `origin/<b>` as its upstream
-when that is at or behind the peer's HEAD. A branch that is behind a peer HEAD that is here is fast-forwarded on the
-next pass too (as with a Get: never while a file of the repository is held, never over changes here). While the
-peer's HEAD is not here, or after a fetch that failed, the link does not note that version of the stream as taken:
-the next pass compares again. When the sync key is loaded for the first time after the start and the relay is
+--ff-only` of the branch (only `git fetch` while an editor has unsaved changes to a file the fast-forward changes;
+with the saved GitHub token), once per version of the peer's stream, and compares again. The fast-forward goes to
+the peer's HEAD when that commit is here, else to the branch's upstream; a branch with no upstream gets `origin/<b>`
+as its upstream when that is at or behind the peer's HEAD. A branch that is behind a peer HEAD that is here is
+fast-forwarded on the next pass too (as with a Get: never while a file it changes is held, never over changes
+here). A fast-forward that waits pauses the link: `held` with the unsaved files it changes (it goes on once they
+are saved or reverted), `conflict` with the files changed here that are in its way. While the peer's HEAD is not
+here, or after a fetch that failed, the link does not note that version of the stream as taken: the next pass
+compares again. When the sync key is loaded for the first time after the start and the relay is
 reachable, the services fetch once (a cold start misses no push).
 
 **Unsaved buffers (record kind `buffers`).** While linked, each side also uploads the unsaved buffers its own
@@ -1528,7 +1530,9 @@ from here, or a copy linked to a third computer (one link per repository), and (
 copied yet"`: the download policy below left it out (the Sync problems row "<name>: not copied yet." with [Copy]);
 `error`: anything else (`error`). Passes run on `sync.mirror.set`, every 10 minutes, and when the relay announces a
 new catalogue of a mirrored computer: the engine passes `{t:"vault", tag, ver, dev}` to the services as
-`{"op":"sync.vault","tag","ver","dev"}`. State: `<data>/sync/mirror.json`.
+`{"op":"sync.vault","tag","ver","dev"}`. 2.4: also when the engine's hello brings a new vault generation
+(`{"op":"sync.vault","gen"}`: the pushes sent while this computer was away or asleep never came), and after a wake
+from more than 10 minutes away. State: `<data>/sync/mirror.json`.
 
 **2.4 additions (feature `handoff`): worktrees and the download policy.** A 2.3 reader reads only `repos` and
 their 2.3 fields.
@@ -1568,10 +1572,12 @@ Catalogue: repos:[{…, wt?, lastUp?, at?, active?}]   wt: the main checkout's w
 - A copy the peer kept is linked to a worktree made here again only when that worktree was made from it or the
   user asked for it with [Make it again]; otherwise its link goes. A worktree the peer made again from this
   computer's kept copy (`from`) takes that copy back: it is no longer kept. A copy made before the peer made its
-  worktree again (another `remadeAt`: the tombstone was missed) goes as a removed worktree's copy does (removed when
-  nothing would be lost, else kept), and the new worktree gets a copy of its own. When a kept copy is in the folder a
-  nested worktree needs, its row says "<name>: not copied: the kept copy of the removed worktree is in its folder."
-  ([Remove here], which removes that kept copy). A kept copy whose folder was deleted by hand is forgotten.
+  worktree again (another `remadeAt`: the tombstone was missed) goes as a removed worktree's copy does (its links go
+  at once; removed when nothing would be lost, else kept), and the new worktree gets a copy of its own, with a new
+  link. When a kept copy is in the folder a nested worktree needs, the copy is made beside it (`<rel> (2)`, `<rel>
+  (3)`, …; its link names the peer's folder, so a terminal there goes on in the new copy); only when none of those
+  is free, its row says "<name>: not copied: the kept copy of the removed worktree is in its folder." ([Remove
+  here], which removes that kept copy). A kept copy whose folder was deleted by hand is forgotten.
 - The worktrees of a mirrored computer are not listed in `sync.mirror.get` `repos`: they appear only as Sync
   problems rows (§10.15.3) when something needs the user.
 
@@ -1984,6 +1990,9 @@ checkout gets a hidden workspace (`meta.json` with `hidden:true`, not in Recent)
 list it, and a mirror link of the same checkout replaces it); at most 64 of them get a file watcher (terminal
 folders, windows and mirror copies first), the others keep the link tick. Discovery runs on key load, on
 `set {on:true}`, every 10 minutes, and when the terminal folders, Claude's last folders or the open windows change (compared every 60 s). A
+new linked worktree is looked at 2 s after it appears; a locked one is skipped (`git worktree add` keeps a new
+worktree locked while it checks out its files), and while its lock is younger than 10 minutes its repository is
+looked at again every 5 s. A
 publish link goes when its folder has been gone for 24 h, or when its checkout left every source 7 days ago with
 no changes and nothing unpushed. At most one unseeded checkout uploads at a time.
 

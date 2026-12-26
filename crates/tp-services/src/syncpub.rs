@@ -2621,7 +2621,7 @@ fn activity(top: &Path) -> u64 {
 }
 
 /// A linked worktree's git folder: `gitdir: <path>` in its `.git` file.
-fn gitdir_of(top: &Path) -> Option<PathBuf> {
+pub(crate) fn gitdir_of(top: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(top.join(".git")).ok()?;
     let dir = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?;
     let dir = PathBuf::from(dir.trim());
@@ -2980,6 +2980,9 @@ fn look(core: &Arc<Core>, p: &Pub, w: &mut Worker) {
             Ok(())
         });
         core.emit_all("sync.handoff.changed", json!({}));
+        // Back from a sleep: the other computer's new worktrees are copied now, not within
+        // 10 minutes of awake time (R4S1).
+        crate::syncmirror::pass_soon(core);
     }
     if due(w.last_run, LAST_RUN_EVERY) {
         w.last_run = Some(Instant::now());

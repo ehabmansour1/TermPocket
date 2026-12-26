@@ -1077,6 +1077,24 @@ pub(crate) fn link_keys_of(core: &Core, machine: &str, peer_wt: &str) -> Vec<Str
     st.links.iter().filter(to).map(LinkRec::key).collect()
 }
 
+/// Tests: link `key` as a Get leaves it once it took the peer's stream `version`.
+#[cfg(test)]
+pub(crate) fn test_took(core: &Core, key: &str, version: (String, u64)) {
+    note_stream(core, key, Some(&version), true);
+    if let Some(rt) = lock(&core.auto).runtime.get_mut(key) {
+        rt.get_first = None;
+    }
+}
+
+/// Tests: (link `key` took no stream yet, its first Get is still to come).
+#[cfg(test)]
+pub(crate) fn test_fresh(core: &Core, key: &str) -> Option<(bool, bool)> {
+    let st = state(core);
+    let link = st.links.iter().find(|l| l.key() == key)?;
+    let first = st.runtime.get(key).is_some_and(|r| r.get_first.is_some());
+    Some((link.last_stream.is_none(), first))
+}
+
 /// Removes the links of checkout `wt` here, publish and pair: its worktree left `git worktree
 /// list` (C6.1), so a link of it could only show "the folder is gone" and keep its place.
 pub(crate) fn drop_checkout_links(core: &Core, wt: &str) {
@@ -2362,13 +2380,31 @@ fn get_from(
     };
     let mut files = stream_files(value);
     let fetch = may_fetch && needs_fetch(repo, &stream, value, &files.branch);
-    if fetch && quiet_fetch(core, rec, o, &stream) {
+    let mut ff = if fetch {
+        quiet_fetch(core, rec, o, &stream)
+    } else {
+        None
+    };
+    if matches!(ff, Some(Ff::Moved | Ff::Nothing)) {
         let again = open_link(core, rec)?;
         return get_from(core, rec, &again, true, false);
     }
-    if may_fetch && catch_up(core, rec, o, &stream) {
-        let again = open_link(core, rec)?;
-        return get_from(core, rec, &again, true, false);
+    if ff.is_none() && may_fetch {
+        ff = Some(catch_up(core, rec, o, &stream));
+        if ff == Some(Ff::Moved) {
+            let again = open_link(core, rec)?;
+            return get_from(core, rec, &again, true, false);
+        }
+    }
+    let pause = |state: State, detail: Option<String>, paths: Vec<String>| {
+        Err(Stop::Pause(Pause::new(state, detail, paths)))
+    };
+    // A fast-forward to the peer's HEAD that waits for an unsaved editor of a file it changes, or
+    // for a file here in its way, pauses the link with those files (R4A1).
+    match ff {
+        Some(Ff::Held(paths)) => return pause(State::Held, None, paths),
+        Some(Ff::InWay(paths)) => return pause(State::Conflict, None, paths),
+        _ => {}
     }
     let pending = waits_for_commits(core, &key, repo, &stream, fetch);
     absolute_origs(&mut files, repo);
@@ -2377,9 +2413,6 @@ fn get_from(
         let st = lock(&core.auto);
         drop_stale(&mut files, st.runtime.get(&key), &marks);
         (held_paths(&st.holds), held_in(&st.holds, &repo.top))
-    };
-    let pause = |state: State, detail: Option<String>, paths: Vec<String>| {
-        Err(Stop::Pause(Pause::new(state, detail, paths)))
     };
     match decide(&files, &holds, repo.branch.as_deref()) {
         Decision::Skip => {
@@ -2437,11 +2470,24 @@ fn needs_fetch(repo: &RepoRef, stream: &StreamState, value: &Value, branch: &str
     base_commits || base_files || missing
 }
 
+/// What the fast-forward to the peer's HEAD did ([`ff_now`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ff {
+    /// HEAD moved.
+    Moved,
+    /// It waits for the unsaved editors of these files (absolute paths), which it changes.
+    Held(Vec<String>),
+    /// These files here are in its way (absolute paths, C5.6).
+    InWay(Vec<String>),
+    /// There is none, or another step holds the repository.
+    Nothing,
+}
+
 /// A quiet `git fetch` and a fast-forward of the branch, once per version of the peer's stream.
-/// True when it ran. Only the fetch while an editor of the repository has unsaved changes, or
-/// while a file here is in the way of the fast-forward (C5.6: `ff_prep` stages what is the same
-/// and lists the rest).
-fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState) -> bool {
+/// `None` when no fetch ran (or it failed), else what the fast-forward did: it waits while an
+/// editor has unsaved changes to a file it changes, or while a file here is in its way (C5.6:
+/// `ff_prep` stages what is the same and lists the rest).
+fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState) -> Option<Ff> {
     let version = format!("{}\n{}", stream.id, stream.at);
     let repo = &o.repo;
     {
@@ -2451,7 +2497,7 @@ fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState
         let failed = rt.fetch_failed.map(|t| t.elapsed());
         let retry = failed.is_some_and(|d| d >= FETCH_RETRY);
         if rt.fetched_for.as_deref() == Some(version.as_str()) && !retry {
-            return false;
+            return None;
         }
         rt.fetched_for = Some(version);
         rt.fetch_failed = None;
@@ -2466,12 +2512,12 @@ fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState
         if let Some(rt) = st.runtime.get_mut(&rec.key()) {
             rt.fetch_failed = Some(Instant::now());
         }
-        return false;
+        return None;
     }
     track_origin(core, &o.repo, stream);
-    let pulled = ff_now(core, rec, o, stream);
+    let ff = ff_now(core, rec, o, stream);
     git::on_activity_now(core, &o.w);
-    let how = if pulled {
+    let how = if ff == Ff::Moved {
         "fetched and fast-forwarded"
     } else {
         "fetched"
@@ -2480,25 +2526,25 @@ fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState
         "sync-auto: {how} {} for {}",
         rec.top, rec.peer_name
     ));
-    true
+    Some(ff)
 }
 
 /// The peer's HEAD got here another way (a fetch by hand, an earlier fetch whose fast-forward
 /// waited for a file in its way): the branch catches up to it on any pass, without a download
-/// (R3A2). True when it moved.
-fn catch_up(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState) -> bool {
+/// (R3A2). What the fast-forward did ([`Ff::Nothing`] when none is to come).
+fn catch_up(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState) -> Ff {
     if !head_ahead(&o.repo, stream) {
-        return false;
+        return Ff::Nothing;
     }
-    let pulled = ff_now(core, rec, o, stream);
-    if pulled {
+    let ff = ff_now(core, rec, o, stream);
+    if ff == Ff::Moved {
         git::on_activity_now(core, &o.w);
         let (top, peer) = (&rec.top, &rec.peer_name);
         core.log(&format!(
             "sync-auto: {top} fast-forwarded to the HEAD of {peer}"
         ));
     }
-    pulled
+    ff
 }
 
 /// The peer's HEAD is here, on the branch here, and ahead of HEAD: a fast-forward is to come.
@@ -2572,16 +2618,19 @@ fn track_origin(core: &Core, repo: &RepoRef, stream: &StreamState) {
 }
 
 /// The fast-forward to the peer's HEAD (else the upstream just fetched), here and under the
-/// repository lock: never while an editor of the repository has unsaved changes, nor while a
-/// file here is in its way (C5.6: `ff_prep` stages what is the same and lists the rest). True
-/// when HEAD moved.
-fn ff_now(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState) -> bool {
+/// repository lock: never while an editor has unsaved changes to a file it changes, nor while a
+/// file here is in its way (C5.6: `ff_prep` stages what is the same and lists the rest).
+fn ff_now(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState) -> Ff {
     let repo = &o.repo;
-    if !held_in(&lock(&core.auto).holds, &repo.top).is_empty() {
-        return false;
+    let Ok(Some((from, target))) = ff_target(repo, stream) else {
+        return Ff::Nothing;
+    };
+    let held = held_for_ff(core, repo, &from, &target);
+    if !held.is_empty() {
+        return Ff::Held(held);
     }
     let Ok(guard) = crate::sync::lock_repo(&repo.repo_key, "get", &repo.top) else {
-        return false;
+        return Ff::Nothing;
     };
     let ready = ff_ready(core, rec, o, stream);
     let mut pulled = match &ready {
@@ -2607,17 +2656,43 @@ fn ff_now(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState) -> 
         }
     }
     drop(guard);
-    let in_way = match &ready {
-        Ok(Some((_, prep))) => prep.conflicts.len(),
-        _ => 0,
-    };
-    if in_way > 0 {
-        let top = &rec.top;
-        core.log(&format!(
-            "sync-auto: {in_way} files here are in the way of the fast-forward of {top}"
-        ));
+    if pulled {
+        return Ff::Moved;
     }
-    pulled
+    let conflicts: &[String] = match &ready {
+        Ok(Some((_, prep))) => &prep.conflicts,
+        _ => &[],
+    };
+    let in_way: Vec<String> = conflicts.iter().map(|r| display(&repo.abs(r))).collect();
+    if in_way.is_empty() {
+        return Ff::Nothing;
+    }
+    let (n, top) = (in_way.len(), &rec.top);
+    core.log(&format!(
+        "sync-auto: {n} files here are in the way of the fast-forward of {top}"
+    ));
+    Ff::InWay(in_way)
+}
+
+/// The held paths of the files the fast-forward from `from` to `to` changes: `merge --ff-only`
+/// rewrites only those (R4A1). Every held path of the repository when git cannot tell.
+fn held_for_ff(core: &Core, repo: &RepoRef, from: &str, to: &str) -> Vec<String> {
+    let held = held_in(&lock(&core.auto).holds, &repo.top);
+    if held.is_empty() {
+        return held;
+    }
+    let mut args = vec!["diff-tree", "-r", "-z", "--name-only"];
+    args.extend(["--no-renames", from, to]);
+    let Ok(raw) = syncgit::sgit_ok(&repo.top, "diff-tree", &args, None, syncgit::LONG) else {
+        return held;
+    };
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    for rel in raw.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let rel = String::from_utf8_lossy(rel);
+        changed.insert(norm_path(&display(&repo.abs(&rel))));
+    }
+    let hit = |p: &String| changed.contains(&norm_path(p));
+    held.into_iter().filter(hit).collect()
 }
 
 /// `merge --ff-only <to>` (the pull's merge without its download): the repository's own
@@ -4001,7 +4076,7 @@ mod tests {
         let head = || syncgit::tgit(&dir, &["rev-parse", "HEAD"]);
         let o = open_link(&core, &rec).unwrap();
         assert!(!head_ahead(&o.repo, &stream), "not here yet");
-        assert!(quiet_fetch(&core, &rec, &o, &stream));
+        assert_eq!(quiet_fetch(&core, &rec, &o, &stream), Some(Ff::Moved));
         assert_eq!(head(), h1, "the peer's HEAD, not origin's newer commit");
         let up = syncgit::rev_parse(&dir, "@{u}").unwrap();
         assert_eq!(up, None, "origin/main is past the peer's HEAD");
@@ -4010,11 +4085,11 @@ mod tests {
         stream.at = 2;
         let o = open_link(&core, &rec).unwrap();
         assert!(waits_for_commits(&core, &key, &o.repo, &stream, false));
-        assert!(catch_up(&core, &rec, &o, &stream));
+        assert_eq!(catch_up(&core, &rec, &o, &stream), Ff::Moved);
         assert_eq!(head(), h2);
         let o = open_link(&core, &rec).unwrap();
         assert!(!waits_for_commits(&core, &key, &o.repo, &stream, false));
-        assert!(!catch_up(&core, &rec, &o, &stream));
+        assert_eq!(catch_up(&core, &rec, &o, &stream), Ff::Nothing);
         // origin/main is the peer's HEAD now: the branch tracks it.
         track_origin(&core, &o.repo, &stream);
         let up = syncgit::tgit(&dir, &["rev-parse", "--abbrev-ref", "main@{upstream}"]);
@@ -4024,9 +4099,97 @@ mod tests {
         syncgit::tgit(&dir, &["remote", "set-url", "origin", gone.as_str()]);
         stream.head = Some("c".repeat(40));
         stream.at = 3;
-        assert!(!quiet_fetch(&core, &rec, &o, &stream));
+        assert_eq!(quiet_fetch(&core, &rec, &o, &stream), None);
         assert!(waits_for_commits(&core, &key, &o.repo, &stream, true));
         assert!(!waits_for_commits(&core, &key, &o.repo, &stream, false));
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// R4A1: a fast-forward to the peer's pushed HEAD that has to wait pauses the link: `held`
+    /// with an unsaved editor of a file it changes (one of another file is not in its way),
+    /// `conflict` with a file changed here in its way. Once that is gone, the next Get
+    /// fast-forwards.
+    #[test]
+    fn a_fast_forward_that_waits_pauses_the_link() {
+        let Some((bare, src)) = syncgit::test_pushed("auto-ff-wait") else {
+            return;
+        };
+        let (core, base) = test_core("auto-ff-wait-core");
+        syncstore::test_set_key(&core);
+        let dir = bare.with_file_name(format!("tp-svc-auto-ff-wait-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (bare_s, dir_s) = (display(&bare), display(&dir));
+        let parent = bare.parent().unwrap();
+        syncgit::tgit(parent, &["clone", "-q", bare_s.as_str(), dir_s.as_str()]);
+        let push = |text: &str| {
+            syncgit::twrite(&src, "a.txt", text.as_bytes());
+            syncgit::tgit(&src, &["commit", "-q", "-am", text.trim()]);
+            syncgit::tgit(&src, &["push", "-q", "origin", "main"]);
+            syncgit::tgit(&src, &["rev-parse", "HEAD"])
+        };
+        let loc = syncgit::test_loc(&dir);
+        let rec = LinkRec {
+            ws: crate::workspace::open_hidden(&core, &dir).unwrap(),
+            top: display(&dir),
+            repo_key: syncgit::repo_key(&loc.common),
+            ..rec(KEY)
+        };
+        let first = open_link(&core, &rec).unwrap();
+        let (tags, hash) = (first.repo.tags.clone(), first.repo.hash.clone());
+        let a = first.repo.abs("a.txt");
+        // The peer's newest upload: no files, its HEAD pushed.
+        let put = |head: &str, at: u64| {
+            let s = StreamState {
+                id: "0123456789abcdef".to_string(),
+                machine: PEER.to_string(),
+                branch: "main".to_string(),
+                head: Some(head.to_string()),
+                pushed: true,
+                at,
+                tags: tags.clone(),
+                hash: hash.clone(),
+                ..StreamState::default()
+            };
+            syncstore::put_streams(&core, BTreeMap::from([(s.id.clone(), s)]));
+        };
+        let hold = |path: Option<PathBuf>| {
+            let mut st = lock(&core.auto);
+            st.holds.clear();
+            if let Some(p) = path {
+                let key = (1, "c1".to_string(), rec.ws.clone());
+                st.holds.insert(key, BTreeSet::from([display(&p)]));
+            }
+        };
+        let get = || {
+            let o = open_link(&core, &rec).unwrap();
+            get_step(&core, &rec, &o, true)
+        };
+        let head = || syncgit::tgit(&dir, &["rev-parse", "HEAD"]);
+        let h0 = head();
+        // The peer pushed a change of a.txt, which has unsaved changes here: fetched, and held.
+        let h1 = push("v1\n");
+        put(&h1, 1);
+        hold(Some(a.clone()));
+        let held = Pause::new(State::Held, None, vec![display(&a)]);
+        assert_eq!(get(), Err(Stop::Pause(held)));
+        assert_eq!(head(), h0);
+        // An unsaved editor of another file is not in its way.
+        hold(Some(first.repo.abs("b.txt")));
+        assert_eq!(get(), Ok(GetDone::Clear));
+        assert_eq!(head(), h1);
+        // A file changed here is in its way: a conflict until it is put back.
+        hold(None);
+        let h2 = push("v2\n");
+        put(&h2, 2);
+        syncgit::twrite(&dir, "a.txt", b"mine\n");
+        let in_way = Pause::new(State::Conflict, None, vec![display(&a)]);
+        assert_eq!(get(), Err(Stop::Pause(in_way)));
+        assert_eq!(head(), h1);
+        syncgit::tgit(&dir, &["checkout", "--", "a.txt"]);
+        assert_eq!(get(), Ok(GetDone::Clear));
+        assert_eq!(head(), h2);
         for d in [&dir, &src, &bare, &base] {
             let _ = std::fs::remove_dir_all(d);
         }

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -43,6 +43,10 @@ const TRIGGER_DELAY: Duration = Duration::from_secs(2);
 /// inside a nested worktree).
 const SOON_GAP_MS: u64 = 10_000;
 const LATE_GAP_MS: u64 = 10 * 60 * 1000;
+/// A linked worktree locked this recently may still be in `git worktree add` (its checkout has
+/// the same limit): its folder is looked at again every 5 s meanwhile (R4S2).
+const LOCK_YOUNG: Duration = Duration::from_secs(10 * 60);
+const RELOOK_EVERY: Duration = Duration::from_secs(5);
 const LOOKED_MAX: usize = 1024;
 const REL_MAX: usize = 1024;
 /// Sibling folder names tried: `name`, `name (2)`, … `name (99)`.
@@ -740,9 +744,15 @@ fn look_at(
 /// a mirror's new copy as made here). Returns the published checkouts, the main one first. One
 /// look at a time.
 pub(crate) fn discover(core: &Core, path: &Path) -> Result<Vec<CheckoutEntry>, SvcError> {
+    discover_ex(core, path).map(|(found, _)| found)
+}
+
+/// [`discover`], and whether it skipped a locked worktree that `git worktree add` may still be
+/// making ([`young_lock`]): the folder is to be looked at again soon (R4S2).
+fn discover_ex(core: &Core, path: &Path) -> Result<(Vec<CheckoutEntry>, bool), SvcError> {
     let _one = lock(&ONE_LOOK);
     let RepoProbe::Repo(loc) = git::repo_loc(path) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     let listed = syncgit::worktrees(&loc.top)?;
     let machine = core.machine_id()?;
@@ -752,10 +762,13 @@ pub(crate) fn discover(core: &Core, path: &Path) -> Result<Vec<CheckoutEntry>, S
     let main_wt = synckey::worktree_id(&machine, &loc.common);
     let usable = |w: &&Wt| !w.bare && !w.prunable && !w.locked;
     let linked: Vec<&Wt> = listed.iter().filter(|w| !w.main).filter(usable).collect();
+    let making = |w: &&Wt| w.locked && !w.main && !w.bare && !w.prunable;
+    let fresh = |w: &Wt| young_lock(&loc.common, w, now);
+    let young = listed.iter().filter(making).any(fresh);
     // Without linked worktrees a known repository costs one git run: sync's own looks note its
     // main checkout.
     if linked.is_empty() && checkout(core, &main_wt).is_some() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), young));
     }
     let (used, windows) = folders_in_use(core);
     let ctx = Ctx {
@@ -795,7 +808,20 @@ pub(crate) fn discover(core: &Core, path: &Path) -> Result<Vec<CheckoutEntry>, S
             out.push(ck.clone());
         }
     }
-    Ok(out)
+    Ok((out, young))
+}
+
+/// The lock of the linked worktree `w` is younger than [`LOCK_YOUNG`] (`now`, ms): `git worktree
+/// add` keeps a new worktree locked until its files are checked out, which can take minutes
+/// (R4S2). Its git folder is the one its `.git` file names, else `<common>/worktrees/<name>`.
+fn young_lock(common: &Path, w: &Wt, now: u64) -> bool {
+    let name = w.path.file_name().unwrap_or_default();
+    let listed = common.join("worktrees").join(name);
+    let admin = crate::syncpub::gitdir_of(&w.path).unwrap_or(listed);
+    let Ok(meta) = std::fs::metadata(admin.join("locked")) else {
+        return false;
+    };
+    Duration::from_millis(now.saturating_sub(mtime_ms(&meta))) < LOCK_YOUNG
 }
 
 /// The known linked worktrees of repository `repo_key` that left `git worktree list` become
@@ -837,7 +863,8 @@ fn bury_gone(core: &Core, repo_key: &str, listed: &[Wt], machine: &str, now: u64
 /// Discovery "at once" (C6.1, C6.8): a watcher event under `<common>/worktrees/` (`soon`), or
 /// in a nested folder holding its own `.git` file. The look runs 2 s later on its own thread; a
 /// folder is not looked at again for 10 s (`soon`) or 10 minutes. The linked worktrees found
-/// are published when handoff is on.
+/// are published when handoff is on. While a worktree there may still be in `git worktree add`
+/// (locked, its lock younger than 10 minutes), the folder is looked at again every 5 s (R4S2).
 pub(crate) fn trigger(core: &Arc<Core>, path: &Path, soon: bool) {
     let now = now_ms();
     let gap = if soon { SOON_GAP_MS } else { LATE_GAP_MS };
@@ -861,25 +888,41 @@ pub(crate) fn trigger(core: &Arc<Core>, path: &Path, soon: bool) {
 
 fn look_soon(weak: &Weak<Core>, folder: &Path) {
     std::thread::sleep(TRIGGER_DELAY);
-    lock(&PENDING).remove(folder);
-    {
-        let mut looked = lock(&LOOKED);
-        if looked.len() >= LOOKED_MAX {
-            looked.clear();
+    let started = Instant::now();
+    loop {
+        {
+            let mut looked = lock(&LOOKED);
+            if looked.len() >= LOOKED_MAX {
+                looked.clear();
+            }
+            looked.insert(folder.to_path_buf(), now_ms());
         }
-        looked.insert(folder.to_path_buf(), now_ms());
+        if !look_once(weak, folder) || started.elapsed() >= LOCK_YOUNG {
+            break;
+        }
+        std::thread::sleep(RELOOK_EVERY);
     }
+    lock(&PENDING).remove(folder);
+}
+
+/// One look of [`look_soon`]: true when it skipped a worktree that may still be in `git worktree
+/// add`.
+fn look_once(weak: &Weak<Core>, folder: &Path) -> bool {
     let Some(core) = weak.upgrade() else {
-        return;
+        return false;
     };
     if core.is_stopping() {
-        return;
+        return false;
     }
-    match discover(&core, folder) {
-        Ok(found) => publish(&core, &found),
+    match discover_ex(&core, folder) {
+        Ok((found, young)) => {
+            publish(&core, &found);
+            young
+        }
         Err(e) => {
             let shown = display(folder);
             core.log(&format!("sync: worktrees of {shown}: {}", e.message));
+            false
         }
     }
 }
@@ -915,8 +958,11 @@ fn sweep(weak: &Weak<Core>) {
         if !seen.insert(e.common.clone()) || !top.is_dir() {
             continue;
         }
-        if let Ok(found) = discover(&core, top) {
+        if let Ok((found, young)) = discover_ex(&core, top) {
             publish(&core, &found);
+            if young {
+                trigger(&core, top, true);
+            }
         }
     }
 }
@@ -1056,6 +1102,29 @@ pub(crate) fn plan_path(
         match slot(&path) {
             Slot::Free => return Some((path, false)),
             Slot::Ours => return Some((path, true)),
+            Slot::Taken => {}
+        }
+    }
+    None
+}
+
+/// The nested folder for a copy beside `<main top>/<rel>` when that one is taken: `<rel> (2)`,
+/// `<rel> (3)`, … (the first free one, or one that already holds this worktree, R4B1). (folder,
+/// reused, its `rel`); `None`: no place for it.
+pub(crate) fn plan_beside(
+    main_top: &Path,
+    rel: &str,
+    slot: &dyn Fn(&Path) -> Slot,
+) -> Option<(PathBuf, bool, String)> {
+    for n in 2..=NAMES_MAX {
+        let beside = format!("{rel} ({n})");
+        if !valid_rel(&beside) {
+            return None;
+        }
+        let path = join_rel(main_top, &beside);
+        match slot(&path) {
+            Slot::Free => return Some((path, false, beside)),
+            Slot::Ours => return Some((path, true, beside)),
             Slot::Taken => {}
         }
     }
@@ -1204,6 +1273,20 @@ mod tests {
         let taken = |_: &Path| Slot::Taken;
         assert_eq!(plan_path(&main, Some("wt"), "wt", &taken), None);
         assert_eq!(plan_path(&main, Some("../x"), "x", &free), None);
+        // Beside a nested folder that is taken (a kept copy is in it, R4B1): the first free one.
+        let two = main.join(".claude").join("worktrees").join("x (2)");
+        let two_taken = |p: &Path| {
+            if same_path(p, &two) {
+                Slot::Taken
+            } else {
+                Slot::Free
+            }
+        };
+        let beside = plan_beside(&main, ".claude/worktrees/x", &two_taken);
+        let three = main.join(".claude").join("worktrees").join("x (3)");
+        let want = (three, false, ".claude/worktrees/x (3)".to_string());
+        assert_eq!(beside, Some(want));
+        assert_eq!(plan_beside(&main, ".claude/worktrees/x", &taken), None);
         // A sibling: the first free name.
         let parent = main.parent().unwrap().to_path_buf();
         let busy = [parent.join("feature"), parent.join("feature (2)")];
@@ -1444,9 +1527,17 @@ mod tests {
         // A locked worktree (`git worktree add` locks one until its files are there) is not
         // touched.
         tgit(&dir, &["worktree", "lock", wt_s.as_str()]);
-        let found = discover(&core, &dir).unwrap();
+        let (found, young) = discover_ex(&core, &dir).unwrap();
         assert!(found.iter().all(|c| c.main), "{found:?}");
         assert!(!known_checkouts(&core).iter().any(is_wt));
+        // A young lock: the folder is looked at again soon (R4S2); an old one is not.
+        assert!(young, "locked just now");
+        let locked = crate::syncpub::gitdir_of(&wt_dir).unwrap().join("locked");
+        let file = std::fs::File::options().write(true).open(&locked);
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(11 * 60);
+        file.unwrap().set_modified(long_ago).unwrap();
+        let (found, young) = discover_ex(&core, &dir).unwrap();
+        assert!(found.iter().all(|c| c.main) && !young, "{found:?}");
         tgit(&dir, &["worktree", "unlock", wt_s.as_str()]);
         let found = discover(&core, &dir).unwrap();
         let w = found.iter().find(|c| is_wt(c)).cloned().unwrap();

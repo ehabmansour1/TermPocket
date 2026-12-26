@@ -238,6 +238,8 @@ pub(crate) struct MirrorState {
     old_until: Option<Instant>,
     /// When the last clone or fetch of a pass ended (they are 60 s apart, C6.6).
     last_download: Option<Instant>,
+    /// The vault generation of the engine's last hello (R4S1).
+    vault_gen: Option<u64>,
 }
 
 /// One repository of a catalogue.
@@ -548,8 +550,21 @@ pub(crate) fn note_head(core: &Core, top: &str, branch: Option<&str>, head: Opti
 }
 
 /// `{"op":"sync.vault","tag","ver","dev"}` from the engine (the relay's `{t:"vault"}`): a new
-/// catalogue of a mirrored computer brings a pass.
+/// catalogue of a mirrored computer brings a pass. `{"op":"sync.vault","gen"}` (the vault
+/// generation of the engine's hello): a new one brings a pass too, as the pushes sent while this
+/// computer was away or asleep never came (R4S1).
 pub(crate) fn on_vault_push(core: &Arc<Core>, msg: &Value) {
+    if let Some(generation) = msg.get("gen").and_then(Value::as_u64) {
+        let mut st = state(core);
+        let mirrored = st.peers.iter().any(|p| p.on);
+        if st.vault_gen != Some(generation) {
+            st.vault_gen = Some(generation);
+            if mirrored {
+                st.pass_due = true;
+            }
+        }
+        return;
+    }
     let tag = str_of(msg, "tag");
     if !syncnet::valid_tag(tag) {
         return;
@@ -1461,8 +1476,7 @@ fn pass_peer(
         return;
     }
     let (mut rows, mut unlinked) = mirror_wts(core, &cx, &catalog, &list);
-    // A link made again in this pass (a new copy in the folder of an old one, R3B4) stays.
-    unlinked.retain(|k| !rows.iter().any(|r| r.link.as_ref() == Some(k)));
+    keep_used(&mut unlinked, &rows);
     let (buried, gone) = bury(core, &cx, &catalog);
     rows.extend(buried);
     for key in gone {
@@ -1491,6 +1505,12 @@ fn pass_peer(
     if !orphans.is_empty() {
         crate::syncauto::unlink_keys(core, &orphans);
     }
+}
+
+/// A link a row of this pass uses stays: one made again (a new copy in the folder of an old one,
+/// R3B4), or one a later row took over (R4B2: it is not new then).
+fn keep_used(unlinked: &mut Vec<String>, rows: &[RepoStatus]) {
+    unlinked.retain(|k| !rows.iter().any(|r| r.key.as_ref() == Some(k)));
 }
 
 fn set_state(p: &mut PeerRec, i: usize, state: &str) {
@@ -1887,7 +1907,11 @@ fn retired(
         }
         Some(was) if was == made => false,
         Some(_) => {
-            for key in crate::syncauto::link_keys_of(core, &cx.peer.machine_id, &w.wt) {
+            // Its links go now, not at the end of the pass: a new copy in its folder gets a link
+            // of its own, with none of this one's state (R4B2).
+            let keys = crate::syncauto::link_keys_of(core, &cx.peer.machine_id, &w.wt);
+            crate::syncauto::unlink_keys(core, &keys);
+            for key in keys {
                 if !unlinked.contains(&key) {
                     unlinked.push(key);
                 }
@@ -1924,6 +1948,36 @@ fn kept_copy(core: &Core, top: &Path) -> bool {
     found
 }
 
+/// Where a new copy goes: (folder, reused, its nested `rel`).
+type Planned = (PathBuf, bool, Option<String>);
+
+/// Where the copy of the peer's worktree `w` goes ([`syncwt::plan_path`]). A nested folder that
+/// holds the copy kept after a removal there (the worktree was made again with that name) gets
+/// the copy beside it, `<rel> (2)`, … (R4B1): its link names the peer's folder, so a terminal
+/// there goes on in the new copy, not in the kept one. `Err(Some(folder))`: the kept copy is in
+/// that folder and no folder beside it is free; `Err(None)`: no free folder.
+fn plan_copy(
+    core: &Core,
+    main_top: &Path,
+    w: &CatWt,
+    slot: &dyn Fn(&Path) -> Slot,
+) -> Result<Planned, Option<PathBuf>> {
+    if let Some((path, reuse)) = syncwt::plan_path(main_top, w.rel.as_deref(), &w.name, slot) {
+        return Ok((path, reuse, w.rel.clone()));
+    }
+    let Some(rel) = w.rel.as_deref().filter(|r| syncwt::valid_rel(r)) else {
+        return Err(None);
+    };
+    let folder = crate::search::join_rel(main_top, rel);
+    if !kept_copy(core, &folder) {
+        return Err(None);
+    }
+    match syncwt::plan_beside(main_top, rel, slot) {
+        Some((path, reuse, beside)) => Ok((path, reuse, Some(beside))),
+        None => Err(Some(folder)),
+    }
+}
+
 /// One of the peer's worktrees (C6.6): its copy here, else a new worktree of the main copy at
 /// `main_top` (nested at `rel`, else beside the main copy), linked to the peer.
 fn mirror_wt(
@@ -1955,12 +2009,12 @@ fn mirror_wt(
             slot_of(&listed, p, branch)
         }
     };
-    let Some((path, reuse)) = syncwt::plan_path(main_top, w.rel.as_deref(), &w.name, &slot) else {
-        // Its folder holds the copy kept after a removal there: told, with [Remove here] (R3B2).
-        // The row has that folder: [Remove here] removes the kept copy there.
-        let rel = w.rel.as_deref().filter(|r| syncwt::valid_rel(r));
-        let folder = rel.map(|r| crate::search::join_rel(main_top, r));
-        if let Some(folder) = folder.filter(|f| kept_copy(core, f)) {
+    let (path, reuse, rel) = match plan_copy(core, main_top, w, &slot) {
+        Ok(planned) => planned,
+        // Its folder holds the copy kept after a removal there and no folder beside it is free:
+        // told, with [Remove here] (R3B2). The row has that folder: [Remove here] removes the
+        // kept copy there.
+        Err(Some(folder)) => {
             let name = &w.name;
             let text = format!(
                 "{name}: not copied: the kept copy of the removed worktree is in its folder."
@@ -1971,8 +2025,10 @@ fn mirror_wt(
             };
             return row.problem("worktree", text, Some("remove"));
         }
-        let e = SvcError::new("E_EXISTS", "no free folder for the worktree here");
-        return out.failed(&e);
+        Err(None) => {
+            let e = SvcError::new("E_EXISTS", "no free folder for the worktree here");
+            return out.failed(&e);
+        }
     };
     // A worktree deleted by hand there is still listed: git forgets it before the new one.
     let old = |l: &Wt| stale(l) && same_path(&l.path, &path);
@@ -2004,7 +2060,7 @@ fn mirror_wt(
             return out.failed(&e);
         }
     }
-    let noted = syncwt::note_copy(core, &path, &w.origin, &w.wt_tag, w.rel.as_deref());
+    let noted = syncwt::note_copy(core, &path, &w.origin, &w.wt_tag, rel.as_deref());
     let ck = match noted {
         Ok(ck) => ck,
         Err(e) => return out.failed(&e),
@@ -2586,6 +2642,14 @@ mod tests {
         state(&core).pass_due = false;
         on_vault_push(&core, &json!({"op": "sync.vault", "tag": tag, "ver": 2}));
         assert!(state(&core).pass_due);
+        // A new vault generation in a hello (back from sleep: the pushes meanwhile never came)
+        // brings a pass; the same one again does not (R4S1).
+        state(&core).pass_due = false;
+        on_vault_push(&core, &json!({"op": "sync.vault", "gen": 5}));
+        assert!(state(&core).pass_due);
+        state(&core).pass_due = false;
+        on_vault_push(&core, &json!({"op": "sync.vault", "gen": 5}));
+        assert!(!state(&core).pass_due, "the same generation");
         // Off: the mirror's links go, the copies stay.
         let off = json!({"peer": peer, "on": false});
         let v = set(&core, &off, &me).unwrap();
@@ -2597,6 +2661,8 @@ mod tests {
         state(&core).pass_due = false;
         on_vault_push(&core, &json!({"op": "sync.vault", "tag": tag, "ver": 3}));
         assert!(!state(&core).pass_due, "not mirrored any more");
+        on_vault_push(&core, &json!({"op": "sync.vault", "gen": 6}));
+        assert!(!state(&core).pass_due, "a new generation, nothing mirrored");
         // Not this computer itself; `on` is required.
         let me_too = json!({"peer": {"machineId": TEST_MACHINE}, "on": true});
         assert_eq!(set(&core, &me_too, &me).unwrap_err().code, "E_BADPARAM");
@@ -3171,21 +3237,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// R3B2: the folder of a nested worktree holds the copy kept after the removal of an older
-    /// worktree there: a row with that folder and [Remove here], which removes the kept copy (the
-    /// worktree stays wanted). A kept copy whose folder was deleted by hand is forgotten.
+    /// R4B1, R3B2: the folder of a nested worktree holds the copy kept after the removal of an
+    /// older worktree there: the new copy is made beside it, `<rel> (2)`, and linked, so the
+    /// peer's folder maps into it (not into the kept copy). With no folder beside it free, a row
+    /// with the kept copy's folder and [Remove here], which removes the kept copy (the worktree
+    /// stays wanted). A kept copy whose folder was deleted by hand is forgotten.
     #[test]
-    fn a_kept_copy_in_the_folder_is_told() {
+    fn a_kept_copy_in_the_folder_gets_the_new_copy_beside_it() {
         let Some(main) = crate::syncgit::test_repo("mirror-kept-row", &["a.txt"]) else {
             return;
         };
         let (core, base) = test_core("mirror-kept-row-core");
-        let (older, theirs) = ("d".repeat(16), "e".repeat(16));
+        syncstore::test_set_key(&core);
+        let key = syncstore::key(&core).unwrap();
+        let (older, theirs, other) = ("d".repeat(16), "e".repeat(16), "f".repeat(16));
         let peer = PeerRec {
             machine_id: PEER.to_string(),
             name: "WINDOWS-PC".to_string(),
             on: true,
-            wanted: vec![theirs.clone()],
+            wanted: vec![other.clone()],
             ..PeerRec::default()
         };
         let none: Vec<LinkView> = Vec::new();
@@ -3199,24 +3269,50 @@ mod tests {
         twrite(&top, "old.txt", b"old\n");
         let ck = noted_copy(&core, &older, &top);
         syncwt::mark_kept(&core, &ck.wt, 5);
-        let w = cat_wt(&theirs, now_ms(), "C:\\src\\app\\feat");
+        let peer_top = "C:\\src\\app\\.claude\\worktrees\\feat";
+        let origin = (PEER.to_string(), theirs.clone());
+        let mut w = cat_wt(&theirs, now_ms(), peer_top);
+        w.wt_tag = syncwt::wt_tag(&key, &origin);
+        w.head = Some(tgit(&main, &["rev-parse", "HEAD"]));
         let row = mirror_wt(&core, &cx, &w, &main, None, &mut Vec::new());
+        assert_eq!(row.state, "copied", "{row:?}");
+        let beside = main.join(".claude").join("worktrees").join("feat (2)");
+        assert!(same_path(Path::new(row.top.as_deref().unwrap()), &beside));
+        assert!(beside.join("a.txt").is_file() && top.join("old.txt").is_file());
+        let ours = |c: &&CheckoutEntry| c.origin.as_ref() == Some(&origin);
+        let made = syncwt::known_checkouts(&core);
+        let made = made.iter().find(ours).unwrap();
+        assert_eq!(made.rel.as_deref(), Some(".claude/worktrees/feat (2)"));
+        // A terminal in the peer's folder goes on in the new copy.
+        let mapped = crate::syncpub::map_path(&core, PEER, peer_top).unwrap();
+        assert!(same_path(&mapped.path, &beside), "{}", display(&mapped.path));
+        // No folder beside it free: told, with the kept copy's folder.
+        let all_taken = |_: &Path| Slot::Taken;
+        let told = plan_copy(&core, &main, &w, &all_taken).err().flatten();
+        assert!(told.is_some_and(|f| same_path(&f, &top)));
+        let free = CatWt {
+            rel: Some(".claude/worktrees/free".to_string()),
+            ..cat_wt(&theirs, now_ms(), peer_top)
+        };
+        assert_eq!(plan_copy(&core, &main, &free, &all_taken), Err(None));
+        let w = cat_wt(&other, now_ms(), "C:\\src\\app\\feat");
         let text = "feat: not copied: the kept copy of the removed worktree is in its folder.";
-        assert_eq!(row.note.as_deref(), Some(text), "{row:?}");
-        assert_eq!(row.action.as_deref(), Some("remove"));
-        assert_eq!(row.peer_wt.as_deref(), Some(theirs.as_str()));
-        assert!(same_path(Path::new(row.top.as_deref().unwrap()), &top));
+        let row = RepoStatus {
+            top: Some(display(&top)),
+            ..wt_status(&w, "waiting")
+        };
+        let row = row.problem("worktree", text.to_string(), Some("remove"));
         state(&core).peers = vec![PeerRec {
             wts: vec![row],
             ..peer.clone()
         }];
-        remove_here(&core, PEER, &theirs).unwrap();
-        assert!(!top.exists());
+        remove_here(&core, PEER, &other).unwrap();
+        assert!(!top.exists() && beside.join("a.txt").is_file());
         assert!(syncwt::checkout(&core, &ck.wt).is_none());
         {
             let st = state(&core);
             assert!(st.peers[0].wts.is_empty(), "its row goes");
-            assert_eq!(st.peers[0].wanted, vec![theirs.clone()], "still wanted");
+            assert_eq!(st.peers[0].wanted, vec![other.clone()], "still wanted");
         }
         // Deleted by hand: forgotten, and the folder is free.
         let ck = noted_copy(&core, &older, &top);
@@ -3225,6 +3321,68 @@ mod tests {
         std::fs::remove_dir_all(&top).unwrap();
         assert!(!kept_copy(&core, &top));
         assert!(syncwt::checkout(&core, &ck.wt).is_none());
+        stop_watchers(&core);
+        let _ = std::fs::remove_dir_all(&main);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R4B2: a clean copy of a worktree the peer made again meanwhile (R3B4) is removed, and the
+    /// new copy made in its folder gets a link of its own: none of the old link's state, its
+    /// first Get to come, and the pass keeps it. A link a row took over stays too.
+    #[test]
+    fn a_new_copy_in_the_folder_of_a_retired_one_gets_a_new_link() {
+        let Some(main) = crate::syncgit::test_repo("mirror-relink", &["a.txt"]) else {
+            return;
+        };
+        let (core, base) = test_core("mirror-relink-core");
+        syncstore::test_set_key(&core);
+        let key = syncstore::key(&core).unwrap();
+        let theirs = "e".repeat(16);
+        let peer = PeerRec {
+            machine_id: PEER.to_string(),
+            name: "WINDOWS-PC".to_string(),
+            on: true,
+            ..PeerRec::default()
+        };
+        let origin = (PEER.to_string(), theirs.clone());
+        let peer_top = "C:\\src\\app\\.claude\\worktrees\\feat";
+        let mut w = cat_wt(&theirs, now_ms(), peer_top);
+        w.wt_tag = syncwt::wt_tag(&key, &origin);
+        w.head = Some(tgit(&main, &["rev-parse", "HEAD"]));
+        w.remade = Some(1);
+        let none: Vec<LinkView> = Vec::new();
+        let cx = pass_ctx(&peer, &[], &none);
+        let first = mirror_wt(&core, &cx, &w, &main, None, &mut Vec::new());
+        assert_eq!(first.state, "copied", "{first:?}");
+        let old = first.link.clone().unwrap();
+        let fresh = |k: &str| crate::syncauto::test_fresh(&core, k);
+        crate::syncauto::test_took(&core, &old, ("0123456789abcdef".to_string(), 7));
+        assert_eq!(fresh(&old), Some((false, false)));
+        // Made again there while this computer slept (no tombstone seen): the old copy goes, and
+        // the new one in its folder is linked anew.
+        w.remade = Some(2);
+        state(&core).last_download = None;
+        let views = crate::syncauto::link_views(&core);
+        let cx = pass_ctx(&peer, &[], &views);
+        let mut unlinked = Vec::new();
+        let row = mirror_wt(&core, &cx, &w, &main, Some(&first), &mut unlinked);
+        assert_eq!(row.state, "copied", "{row:?}");
+        let top = main.join(".claude").join("worktrees").join("feat");
+        assert!(same_path(Path::new(row.top.as_deref().unwrap()), &top));
+        let new = row.link.clone().unwrap();
+        assert_eq!(fresh(&new), Some((true, true)));
+        keep_used(&mut unlinked, &[row]);
+        crate::syncauto::unlink_keys(&core, &unlinked);
+        let keys = crate::syncauto::link_keys_of(&core, PEER, &theirs);
+        assert_eq!(keys, vec![new]);
+        // A row that took a link over (not new) keeps it.
+        let taken = RepoStatus {
+            key: Some("k1".to_string()),
+            ..RepoStatus::default()
+        };
+        let mut gone = vec!["k1".to_string(), "k2".to_string()];
+        keep_used(&mut gone, &[taken]);
+        assert_eq!(gone, vec!["k2".to_string()]);
         stop_watchers(&core);
         let _ = std::fs::remove_dir_all(&main);
         let _ = std::fs::remove_dir_all(&base);
