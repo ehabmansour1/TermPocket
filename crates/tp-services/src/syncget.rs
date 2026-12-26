@@ -1350,6 +1350,23 @@ pub(crate) fn apply(
         (None, true) if req.commits => return Err(SvcError::bad_param("commits")),
         _ => None,
     };
+    // A commits conflict moves nothing and writes nothing (C5.6): the files wait for the commits
+    // too, as their versions are based on them (a merge here would drop what the commits change).
+    let how = commits.as_ref().and_then(|c| c.get("how"));
+    if how.and_then(Value::as_str) == Some("conflict") {
+        let reason = format!("waits for the commits from {}", who(stream));
+        let listed: HashSet<String> = out
+            .conflicts
+            .iter()
+            .filter_map(|c| c.get("path").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        for rel in checked.drain(..) {
+            if !listed.contains(&display(&repo.abs(&rel))) {
+                out.skip(repo, &rel, &reason);
+            }
+        }
+    }
     // `.gitattributes` first: they decide how the other files are written (RV19).
     checked.sort_by_key(|rel| !is_attributes(rel));
     let collide = case_collisions(stream);
@@ -2014,7 +2031,21 @@ fn fast_forward(
     batch.ref_line(&c.git_ref, Some(head), tip, "ff")?;
     let mut args = vec!["merge", "--ff-only", "--no-autostash"];
     args.extend(["--no-stat", "-q", tip]);
-    let merged = syncgit::sgit(&repo.top, &args, None, syncgit::LONG)?;
+    // The repository's own filters run (git-lfs). A merge cut off is done when HEAD got to the
+    // tip (a slow hook); else the prep goes back as after a failed one.
+    let merged = match syncgit::checkout_git(&repo.top, &args) {
+        Ok(out) => out,
+        Err(e) => {
+            if syncgit::rev_parse(&repo.top, "HEAD")?.as_deref() == Some(tip) {
+                return Ok(result("ff"));
+            }
+            batch.unref();
+            if let Some(id) = &prepped {
+                let _ = applylog::roll_back(repo, id);
+            }
+            return Err(e);
+        }
+    };
     if merged.code == 0 {
         return Ok(result("ff"));
     }
@@ -2074,7 +2105,8 @@ pub(crate) struct FfPrep {
 ///    the tip's version is written (the old bytes logged), then staged;
 /// 3. anything else: `conflicts`, and nothing is changed at all.
 ///
-/// `to` must be here (`E_SYNC_NEEDS_BASE`: fetch it first).
+/// `to` must be here (`E_SYNC_NEEDS_BASE`: fetch it first). Nothing is done when `to` is not a
+/// fast-forward of `from`.
 pub(crate) fn ff_prep(
     core: &Arc<Core>,
     repo: &crate::syncgit::RepoRef,
@@ -2096,6 +2128,11 @@ pub(crate) fn ff_prep(
         let msg = "the commits to fast-forward to are not here: fetch them first";
         return Err(SvcError::new("E_SYNC_NEEDS_BASE", msg));
     };
+    // Only a fast-forward is readied: a `to` behind HEAD or beside it would stage and write older
+    // or other versions that no merge then takes.
+    if !syncgit::is_ancestor(top, &from, &to)? {
+        return Ok(FfPrep::default());
+    }
     let span = (from.as_str(), to.as_str());
     let mut batch = Batch::of_kind(&repo.common, &repo.wt, None, "ffprep", span)?;
     let mut prep = prep_into(repo, span, got, mine, &mut batch)?;
@@ -2412,10 +2449,10 @@ pub(crate) struct Followed {
 
 /// Follows the peer's branch switch (C5.8), as the apply-log batch `follow`:
 /// 1. the stream's commits are added here;
-/// 2. the target: the local branch (fast-forwarded to the commits), else a new branch at the
-///    commits, at `origin/<b>` (fetched quietly) or at the peer's HEAD. A local branch with
-///    commits the peer never got is not switched to: the commits go to `<b>-from-<slug>`
-///    ("frombranch");
+/// 2. the target: the local branch (fast-forwarded to the commits, or without them to the
+///    peer's HEAD, fetched when missing), else a new branch at the commits, at `origin/<b>`
+///    (fetched quietly) or at the peer's HEAD. A local branch with commits the peer never got is
+///    not switched to: the commits go to `<b>-from-<slug>` ("frombranch");
 /// 3. ff-prep of the paths the switch carries (logged);
 /// 4. `git switch <b>` (never forced). A failure puts everything back.
 ///
@@ -2469,9 +2506,27 @@ pub(crate) fn follow_branch(cx: &FollowCx<'_>) -> Result<Followed, SvcError> {
             (t.to_string(), "switched")
         }
         (Some(_), Some(t)) => return diverged(cx, &head, t),
-        (Some(l), None) => (l.to_string(), "switched"),
+        // No commits: the peer's HEAD (its files are based on it), fetched when missing. A local
+        // branch behind it is fast-forwarded to it, never switched to as it is.
+        (Some(l), None) => {
+            let h = match peer_head(repo, stream, peer) {
+                Ok(h) => h,
+                // A peer without a commit on it: the branch as it is here.
+                Err(_) if stream.head.is_none() => l.to_string(),
+                Err(e) => {
+                    if !fetch_origin(cx, b)? {
+                        return Err(e);
+                    }
+                    peer_head(repo, stream, peer)?
+                }
+            };
+            if l != h && !syncgit::is_ancestor(top, l, &h)? {
+                return diverged(cx, &head, &h);
+            }
+            (h, "switched")
+        }
         (None, Some(t)) => (t.to_string(), "created"),
-        (None, None) => match origin_tip(repo, b)? {
+        (None, None) => match origin_tip(cx, b)? {
             Some(o) => (o, "fetched"),
             None => (peer_head(repo, stream, peer)?, "created"),
         },
@@ -2503,7 +2558,14 @@ pub(crate) fn follow_branch(cx: &FollowCx<'_>) -> Result<Followed, SvcError> {
         None => head.clone(),
     };
     batch.ref_line("HEAD", Some(&before), &full, "switch")?;
-    let switched = syncgit::sgit(top, &["switch", "-q", b], None, syncgit::LONG)?;
+    // The repository's own filters run (git-lfs); a switch cut off is put back like a failed one.
+    let switched = match syncgit::checkout_git(top, &["switch", "-q", b]) {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = applylog::roll_back(repo, &batch.id);
+            return Err(e);
+        }
+    };
     if switched.code != 0 {
         let _ = applylog::roll_back(repo, &batch.id);
         return Err(crate::git::git_fail("switch", &switched));
@@ -2528,6 +2590,11 @@ fn own_changes(cx: &FollowCx<'_>) -> Result<Vec<String>, SvcError> {
     let scan = syncgit::scan(&repo.top, "")?;
     let mut rels: Vec<String> = Vec::new();
     for e in scan.entries {
+        // What `git switch` carries as it is and S1 never uploads either: a folder that is its
+        // own repository (a nested worktree) and a submodule.
+        if e.path.ends_with('/') || e.sub.starts_with('S') {
+            continue;
+        }
         rels.extend(e.orig);
         rels.push(e.path);
     }
@@ -2561,18 +2628,41 @@ fn diverged(cx: &FollowCx<'_>, head: &str, tip: &str) -> Result<Followed, SvcErr
 }
 
 /// `origin/<b>` here, fetched quietly when missing (a failed fetch: not there).
-fn origin_tip(repo: &RepoRef, b: &str) -> Result<Option<String>, SvcError> {
+fn origin_tip(cx: &FollowCx<'_>, b: &str) -> Result<Option<String>, SvcError> {
+    let top = &cx.repo.top;
     let remote = format!("refs/remotes/origin/{b}");
-    if let Some(oid) = syncgit::rev_parse(&repo.top, &remote)? {
+    if let Some(oid) = syncgit::rev_parse(top, &remote)? {
         return Ok(Some(oid));
     }
-    let spec = format!("+refs/heads/{b}:{remote}");
-    let args = ["fetch", "--quiet", "--no-tags", "origin", spec.as_str()];
-    let out = syncgit::sgit(&repo.top, &args, None, syncgit::LONG)?;
-    if out.code != 0 {
+    if !fetch_origin(cx, b)? {
         return Ok(None);
     }
-    syncgit::rev_parse(&repo.top, &remote)
+    syncgit::rev_parse(top, &remote)
+}
+
+/// A quiet fetch of origin's `b` into `origin/<b>`, an https remote through the download proxy
+/// (C4.1). False when it failed.
+fn fetch_origin(cx: &FollowCx<'_>, b: &str) -> Result<bool, SvcError> {
+    let top = &cx.repo.top;
+    let spec = format!("+refs/heads/{b}:refs/remotes/origin/{b}");
+    let proxy = origin_proxy(cx.core, top);
+    let mut args: Vec<&str> = Vec::new();
+    if let Some(flag) = proxy.as_deref() {
+        args.extend(["-c", flag]);
+    }
+    args.extend(["fetch", "--quiet", "--no-tags", "origin", spec.as_str()]);
+    let out = syncgit::sgit(top, &args, None, syncgit::LONG)?;
+    Ok(out.code == 0)
+}
+
+/// `http.proxy=…` when origin is an https remote: its downloads pass the download proxy (C4.1).
+fn origin_proxy(core: &Arc<Core>, top: &Path) -> Option<String> {
+    let url = syncgit::remote_url(top, None).ok().flatten()?;
+    let scheme = url.get(..8).unwrap_or_default();
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    crate::gitclone::proxy_flag(&url, crate::syncpace::proxy_port(core))
 }
 
 /// The peer's HEAD commit when it is here, else `E_SYNC_NEEDS_BASE`.
@@ -4066,6 +4156,278 @@ mod tests {
         for d in [&dir, &src, &bare, &base] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// A1: the commits are a conflict here, so no file of the upload is written either: their
+    /// versions are based on the commits (a merge here dropped what the commits changed).
+    #[test]
+    fn a_commits_conflict_writes_no_file() {
+        let Some((bare, src)) = syncgit::test_pushed("get-ff-hold") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-ff-hold-core");
+        let key = crate::synckey::test_key();
+        let ten = lines(10, None);
+        twrite(&src, "r.txt", &ten);
+        tgit(&src, &["add", "-A"]);
+        tgit(&src, &["commit", "-q", "-m", "ten"]);
+        tgit(&src, &["push", "-q"]);
+        let dir = clone_of(&bare, "get-ff-hold-b");
+        let w = crate::fs::test_workspace(vec![dir.clone()]);
+        // The source commits line 2 of r.txt (and a.txt), then edits line 9 of r.txt.
+        let committed = edit(2, "committed");
+        twrite(&src, "r.txt", &committed);
+        twrite(&src, "a.txt", b"v1\n");
+        tgit(&src, &["commit", "-q", "-am", "Change"]);
+        let mut s = commits_stream(&src);
+        let text = String::from_utf8(committed.clone()).unwrap();
+        let theirs = text.replace("line 9\n", "theirs\n");
+        let r = put(&dir, "r.txt", Some(committed.as_slice()), theirs.as_bytes());
+        s.files.insert("r.txt".to_string(), r);
+        // a.txt changed here: the commits are a conflict.
+        twrite(&dir, "a.txt", b"local edit\n");
+        let head0 = tgit(&dir, &["rev-parse", "HEAD"]);
+        let mut one = commits_req();
+        one.paths = Some(vec!["r.txt".to_string()]);
+        let out = apply(&core, &w, &test_ref(&dir), &key, &s, &one).unwrap();
+        assert_eq!(out["commits"]["how"], "conflict", "{out}");
+        assert_eq!(out["applied"].as_array().map(Vec::len), Some(0), "{out}");
+        assert_eq!(read(&dir, "r.txt"), ten, "r.txt was merged without the commit");
+        let skipped = out["skipped"].as_array().unwrap();
+        let path = skipped[0]["path"].as_str().unwrap();
+        assert!(path.ends_with("r.txt"), "{out}");
+        assert_eq!(skipped[0]["reason"], "waits for the commits from LAPTOP-A");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), head0);
+        assert_eq!(read(&dir, "a.txt"), b"local edit\n");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A8: the commit's version of a copied file, then the source's newer edit of it, in one Get:
+    /// Undo get puts back what was here before it (it said "edited after Get").
+    #[test]
+    fn undo_after_a_fast_forward_and_a_newer_edit() {
+        let Some(c) = copied_then_committed("get-undo-newer") else {
+            return;
+        };
+        let (dir, key) = (&c.dir, crate::synckey::test_key());
+        let mut s = c.commits.clone();
+        let newer = put(dir, "a.txt", Some(b"a, changed\n"), b"a, changed again\n");
+        s.files.insert("a.txt".to_string(), newer);
+        let mut r = commits_req();
+        r.paths = Some(vec!["a.txt".to_string()]);
+        let out = apply(&c.core, &c.w, &test_ref(dir), &key, &s, &r).unwrap();
+        assert_eq!(out["commits"]["how"], "ff", "{out}");
+        assert_eq!(read(dir, "a.txt"), b"a, changed again\n");
+        let u = match applylog::undo(&c.w, &test_ref(dir), None, false) {
+            Ok(u) => u,
+            Err(e) => panic!("{}: {}", e.code, e.message),
+        };
+        assert_eq!(u["skipped"].as_array().map(Vec::len), Some(0), "{u}");
+        assert_eq!(tgit(dir, &["rev-parse", "HEAD"]), c.head0);
+        assert_eq!(read(dir, "a.txt"), b"a, changed\n");
+        assert_eq!(read(dir, "b.txt"), b"b, new\n");
+        assert_eq!(tgit(dir, &["diff", "--cached", "--name-only"]), "");
+        c.clean_up();
+    }
+
+    /// A3: ff-prep readies a fast-forward only: toward a tip beside HEAD (diverged) or behind it
+    /// nothing is staged or written.
+    #[test]
+    fn ff_prep_only_readies_a_fast_forward() {
+        let Some((bare, src)) = syncgit::test_pushed("get-prep-ff") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-prep-ff-core");
+        let dir = clone_of(&bare, "get-prep-ff-b");
+        let h0 = tgit(&dir, &["rev-parse", "HEAD"]);
+        // The source pushes a.txt v2; this copy has a commit of its own and a.txt v2 unstaged.
+        twrite(&src, "a.txt", b"v2\n");
+        tgit(&src, &["commit", "-q", "-am", "Pushed"]);
+        tgit(&src, &["push", "-q"]);
+        tgit(&dir, &["fetch", "-q"]);
+        twrite(&dir, "here.txt", b"here\n");
+        tgit(&dir, &["add", "here.txt"]);
+        tgit(&dir, &["commit", "-q", "-m", "Here"]);
+        twrite(&dir, "a.txt", b"v2\n");
+        let (repo, got) = (test_ref(&dir), BTreeMap::new());
+        let head = tgit(&dir, &["rev-parse", "HEAD"]);
+        let tip = tgit(&dir, &["rev-parse", "origin/main"]);
+        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody).unwrap();
+        assert_eq!(prep, FfPrep::default());
+        assert_eq!(tgit(&dir, &["diff", "--cached", "--name-only"]), "");
+        let prep = ff_prep(&core, &repo, &head, &h0, &got, &nobody).unwrap();
+        assert_eq!(prep, FfPrep::default());
+        assert!(applylog::kinds(&repo.common, &repo.wt).is_empty());
+        assert_eq!(read(&dir, "a.txt"), b"v2\n");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A3: an ff-prep whose fast-forward did not happen (the pull failed) is put back; after the
+    /// fast-forward it stays.
+    #[test]
+    fn an_ff_prep_without_its_fast_forward_is_put_back() {
+        let Some((bare, src)) = syncgit::test_pushed("get-prep-back") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-prep-back-core");
+        let dir = clone_of(&bare, "get-prep-back-b");
+        for d in [&src, &dir] {
+            twrite(d, "a.txt", b"a, changed\n");
+        }
+        tgit(&src, &["commit", "-q", "-am", "Pushed"]);
+        tgit(&src, &["push", "-q"]);
+        tgit(&dir, &["fetch", "-q"]);
+        let (repo, got) = (test_ref(&dir), BTreeMap::new());
+        let head = tgit(&dir, &["rev-parse", "HEAD"]);
+        let tip = tgit(&dir, &["rev-parse", "origin/main"]);
+        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody).unwrap();
+        assert_eq!(prep.staged, ["a.txt"]);
+        let id = prep.batch.clone().unwrap();
+        assert!(applylog::roll_back_unmoved(&repo, &id).unwrap());
+        assert_eq!(tgit(&dir, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(tgit(&dir, &["diff", "--name-only"]), "a.txt");
+        assert_eq!(read(&dir, "a.txt"), b"a, changed\n");
+        let prep = ff_prep(&core, &repo, &head, &tip, &got, &nobody).unwrap();
+        let id = prep.batch.clone().unwrap();
+        tgit(&dir, &["merge", "-q", "--ff-only", "origin/main"]);
+        assert!(!applylog::roll_back_unmoved(&repo, &id).unwrap());
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(tgit(&dir, &["status", "--porcelain"]), "");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A2: no commits in the upload and a local branch behind the peer's HEAD: the HEAD is
+    /// fetched and the branch fast-forwarded to it before the switch (the Get after a switch to
+    /// the old commit merged against the peer's HEAD and dropped the commits in between).
+    #[test]
+    fn follow_without_commits_goes_to_the_peer_head() {
+        let Some((bare, src)) = syncgit::test_pushed("get-follow-head") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-follow-head-core");
+        let dir = clone_of(&bare, "get-follow-head-b");
+        let echo = HashMap::new();
+        // feature here at the first commit; the peer's feature is one commit further, pushed.
+        tgit(&dir, &["branch", "-q", "feature"]);
+        tgit(&src, &["checkout", "-q", "-b", "feature"]);
+        twrite(&src, "a.txt", b"a, on feature\n");
+        tgit(&src, &["commit", "-q", "-am", "On feature"]);
+        tgit(&src, &["push", "-q", "origin", "feature"]);
+        let f1 = tgit(&src, &["rev-parse", "HEAD"]);
+        let mut s = stream(Vec::new());
+        s.branch = "feature".to_string();
+        s.head = Some(f1.clone());
+        let f = follow_with(&core, &dir, &s, &echo, &nobody).unwrap();
+        assert_eq!((f.branch.as_str(), f.how), ("feature", "switched"));
+        assert_eq!(on_branch(&dir), "feature");
+        assert_eq!(tgit(&dir, &["rev-parse", "HEAD"]), f1);
+        assert_eq!(read(&dir, "a.txt"), b"a, on feature\n");
+        // The peer's HEAD is nowhere: nothing moves.
+        tgit(&dir, &["switch", "-q", "main"]);
+        tgit(&dir, &["branch", "-q", "other"]);
+        s.branch = "other".to_string();
+        s.head = Some("1".repeat(40));
+        let e = follow_with(&core, &dir, &s, &echo, &nobody).err().unwrap();
+        assert_eq!(e.code, "E_SYNC_NEEDS_BASE", "{}", e.message);
+        assert_eq!(on_branch(&dir), "main");
+        // A local branch with a commit of its own: the peer's HEAD goes to `<b>-from-<slug>`.
+        tgit(&dir, &["switch", "-q", "-c", "mine"]);
+        twrite(&dir, "mine.txt", b"mine\n");
+        tgit(&dir, &["add", "-A"]);
+        tgit(&dir, &["commit", "-q", "-m", "Mine"]);
+        let ours = tgit(&dir, &["rev-parse", "HEAD"]);
+        tgit(&dir, &["switch", "-q", "main"]);
+        s.branch = "mine".to_string();
+        s.head = Some(f1.clone());
+        let f = follow_with(&core, &dir, &s, &echo, &nobody).unwrap();
+        assert_eq!((f.branch.as_str(), f.how), ("mine-from-laptop-a", "frombranch"));
+        assert_eq!(on_branch(&dir), "main");
+        assert_eq!(tgit(&dir, &["rev-parse", "mine"]), ours);
+        assert_eq!(tgit(&dir, &["rev-parse", "mine-from-laptop-a"]), f1);
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A5: a folder that is its own repository (a nested worktree) is carried by the switch as it
+    /// is: not a change of this copy's own.
+    #[test]
+    fn follow_carries_a_nested_repository() {
+        let Some((bare, src)) = syncgit::test_pushed("get-follow-nested") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-follow-nested-core");
+        let dir = clone_of(&bare, "get-follow-nested-b");
+        twrite(&dir, ".claude/worktrees/x/inner.txt", b"inner\n");
+        tgit(&dir.join(".claude").join("worktrees").join("x"), &["init", "-q"]);
+        let s = branch_stream(&src, "feature");
+        let f = follow_with(&core, &dir, &s, &HashMap::new(), &nobody).unwrap();
+        assert_eq!((f.branch.as_str(), f.how), ("feature", "created"));
+        assert_eq!(on_branch(&dir), "feature");
+        assert_eq!(read(&dir, ".claude/worktrees/x/inner.txt"), b"inner\n");
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A6: the follow's `git switch` runs the repository's own filters (git-lfs writes its files,
+    /// not their pointers). Here a required filter that cannot start: the switch stops and the
+    /// follow is put back (with the sync flags the switch ran without the filter).
+    #[test]
+    fn follow_switch_runs_the_repository_filters() {
+        let Some((bare, src)) = syncgit::test_pushed("get-follow-lfs") else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("get-follow-lfs-core");
+        let dir = clone_of(&bare, "get-follow-lfs-b");
+        let s = branch_stream(&src, "feature");
+        twrite(&dir, ".git/info/attributes", b"feature.txt filter=lfs\n");
+        tgit(&dir, &["config", "filter.lfs.smudge", "tp-no-such-lfs-filter"]);
+        tgit(&dir, &["config", "filter.lfs.required", "true"]);
+        let res = follow_with(&core, &dir, &s, &HashMap::new(), &nobody);
+        assert!(res.is_err(), "the switch ran without the filter: {res:?}");
+        assert_eq!(on_branch(&dir), "main");
+        assert_eq!(syncgit::rev_parse(&dir, "refs/heads/feature").unwrap(), None);
+        assert!(!dir.join("feature.txt").exists());
+        for d in [&dir, &src, &bare, &base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A7: a checkout cut off (git ran past its time and was stopped) puts back what was
+    /// readied: the fast-forward's staged paths and the follow's new branch.
+    #[test]
+    fn a_cut_off_checkout_is_put_back() {
+        let Some(c) = copied_then_committed("get-cut") else {
+            return;
+        };
+        let (dir, key) = (&c.dir, crate::synckey::test_key());
+        let (src, bare) = (c.dirs[1].clone(), c.dirs[2].clone());
+        let other = clone_of(&bare, "get-cut-f");
+        let s = branch_stream(&src, "feature");
+        *lock(&syncgit::CUT_CHECKOUTS) = Some(dir.clone());
+        let res = apply(&c.core, &c.w, &test_ref(dir), &key, &c.commits, &commits_req());
+        let e = res.err().unwrap();
+        assert_eq!(e.code, "E_TIMEOUT", "{}", e.message);
+        assert_eq!(tgit(dir, &["rev-parse", "HEAD"]), c.head0);
+        assert_eq!(tgit(dir, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(read(dir, "a.txt"), b"a, changed\n");
+        assert_eq!(read(dir, "b.txt"), b"b, new\n");
+        *lock(&syncgit::CUT_CHECKOUTS) = Some(other.clone());
+        let res = follow_with(&c.core, &other, &s, &HashMap::new(), &nobody);
+        *lock(&syncgit::CUT_CHECKOUTS) = None;
+        let e = res.err().unwrap();
+        assert_eq!(e.code, "E_TIMEOUT", "{}", e.message);
+        assert_eq!(on_branch(&other), "main");
+        assert_eq!(syncgit::rev_parse(&other, "refs/heads/feature").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&other);
+        c.clean_up();
     }
 
     #[test]

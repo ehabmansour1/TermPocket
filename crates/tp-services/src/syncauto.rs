@@ -2416,7 +2416,9 @@ fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState
     };
     let auth = |url: &str| crate::github::token_auth(core, url);
     let p = json!({"root": display(&repo.top)});
-    let fetched = crate::gitnet::fetch_in(&o.w, &p, &auth).is_ok();
+    // An https remote is fetched through the download proxy (C4.1).
+    let proxy = syncpace::proxy_port(core);
+    let fetched = crate::gitnet::fetch_capped(&o.w, &p, &auth, proxy).is_ok();
     let ready = if fetched && !held {
         ff_ready(core, rec, o, stream)
     } else {
@@ -2424,7 +2426,25 @@ fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState
     };
     let mut pulled = false;
     if fetched && !held && may_pull(&ready) {
-        pulled = crate::gitnet::pull_in(&o.w, &p, &auth).is_ok();
+        pulled = crate::gitnet::pull_capped(&o.w, &p, &auth, proxy).is_ok();
+    }
+    // A prep whose fast-forward did not happen (the pull failed or did nothing) is put back.
+    let prepped = match &ready {
+        Ok(Some(prep)) => prep.batch.clone(),
+        _ => None,
+    };
+    if let Some(id) = prepped {
+        match crate::applylog::roll_back_unmoved(repo, &id) {
+            Ok(true) => {
+                pulled = false;
+                core.log(&format!("sync-auto: ff-prep {id} put back"));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let line = format!("sync-auto: ff-prep {id} not put back: {}", e.message);
+                core.log(&line);
+            }
+        }
     }
     drop(guard);
     let in_way = match &ready {
