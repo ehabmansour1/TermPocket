@@ -1837,7 +1837,85 @@ are never skipped: a problem row when the 7-day average × (ttlDays + 1) is over
 
 #### 10.15.4 Terminals and Claude conversations
 
-2.4; not advertised yet (written with the feature).
+With handoff on (§10.15.3), the consent given on the computer itself and its Claude switch on, each computer keeps the
+Claude conversations of its live and dormant terminals (`claude.sessionId` in `pty.list`; at most 32, newest transcript
+first) in the relay's vault (relay ≥ 1.3, §10.16), so another computer of the same key can continue one while this one
+is off. A conversation's transcript and its lease are one sealed ref; the terminals' output is the shelf (§10.15.1).
+
+```
+"claude\n" + sid     {v:1, kind:"claude", sid, n, at, holder:{machine, name}, term, live, beat,
+                      closed?:{at, why}, cfgName, cwd, lastCwd?, project,
+                      tx:{size, sha256, lines, mtime, chunks:[[o, len]…], subs:[[o, len]…], tail, tail64?},
+                      files:[{rel, size, sha256, chunks:[[o, len]…]}], skipped:[{rel, why}],
+                      prev?:{machine, at}}
+"leasereq\n" + sid   {v:1, kind:"leasereq", sid, from:{machine, name}, at, answer?:"give"|"keep", answeredAt?}
+Event sync.handoff.progress {sid, phase:"conversation", done, total}
+                                                 a download, in transcript bytes
+Event sync.handoff.changed {}                    a conversation went on on another computer, or a
+                                                 hand-over request came, was answered or went
+```
+
+`sid` is Claude's session id (36 characters of `[0-9a-f-]`); both bodies are sealed like every vault ref (§10.16), a
+conversation body in at most 64 KiB. `holder` is the only computer that writes the ref and uploads the transcript; `n`
+grows with every change of holder and `term` is the terminal id on the holder. **Every write is a compare-and-set** on
+the version this computer last wrote or read: before an upload it uses a read at most 5 s old or the version it wrote,
+and after a start, a wake or a reconnect a fresh read. A stale answer is read again: still this computer's (its own
+write raced) → one retry; another computer's → the uploads of that conversation stop (`sync.handoff.changed`) and the
+ref is read every minute until it is back here.
+
+The transcript is `<cfg>/projects/<project>/<sid>.jsonl` (`cfg` the terminal's Claude config dir, else `~/.claude`;
+`project` Claude's folder name for the terminal's folder: every UTF-16 unit that is not ASCII alphanumeric becomes `-`,
+none when longer than 200), else the first `<cfg>/projects/*/<sid>.jsonl`. A snapshot ends at its last line end:
+`chunks` are its complete 256 KiB pieces, `subs` the complete 32 KiB pieces of the partial chunk after them, and `tail`
+the rest (< 32 KiB) inline as text (`tail64`, base64, when the cut falls inside a character). Each piece is a sealed
+object named `o = "tx:" + sha256hex(piece)` with the id `obj_id(o, len, 0)`; a complete chunk never changes, so each
+transcript byte is uploaded at most twice. Over 60 KiB sealed, the tail goes as one more sub-chunk; still over 64 KiB,
+session files leave the body (`skipped`, why `room`). `files` are the settled files of the session folder
+`<project>/<sid>/` (unchanged for 60 s; at most 128 files and 16 MiB, 4 levels, no `file-history`) in 256 KiB chunks,
+`skipped` the ones left out (why `name`, `many`, `big` or `room`). The ref lists up to 256 object ids itself and the
+first ones beyond that in at most 15 pin sets of 64. Uploads: when the file grew and was quiet for 5 s, or 30 s late
+while it keeps growing, at least 30 s apart; a transcript over 64 MiB is not carried. Over 384 MiB per computer, the
+`claude` daily budget (then only the inline tail grows) or 85% of the vault, nothing new is uploaded.
+
+**Lease.** `live`: Claude runs this conversation on the holder; `beat`: the time of the put, at least every 5 minutes
+while live. `live:false` when that Claude exits or its terminal closes, and with `closed:{at, why}` in the last put of a
+quit, exit or shutdown; a sleep writes only `closed:{why:"sleep"}`. A conversation counts as **running elsewhere** when
+it is live, not closed, and its version is less than 12 minutes old (the relay's time of the version, corrected by the
+reader's offset to the relay). **Take** (Continue, Take back): a compare-and-set put of the version just read with
+`holder` = this computer, `term`, `n + 1`, `live:false` and `prev:{machine, at}` of the old holder; a third computer
+holding it → `E_LEASE {holder, name, at}`. **Release** (the install or start after a take failed): the body from before
+the take is written back, compare-and-set on the version the take wrote. **Reader check** (relay ≥ 1.4): the version's
+`dev` must be the device of `holder.machine` (or of `prev.machine`, a hand-back); otherwise the conversation is
+read-only (no Continue, no Take back).
+
+**Install.** `<target>` = `<cfg>/projects/<project>/<sid>.jsonl` for the mapped `lastCwd` (the `cwd` of the
+transcript's last line that has one) or `cwd`, with `cfg` = `~/<cfgName>` when that folder exists, else `~/.claude`.
+The download goes to `<target>.tp-tmp` (every piece and the sha256 checked; events `sync.handoff.progress`) and the
+session files to `<target>.tp-files`; then, in order:
+
+- (a) Claude runs that conversation here: a TermPocket terminal, or a `<cfg>/sessions/*.json` naming that `sessionId`
+  with a live pid (in `~/.claude*`, the target's config dir and `$CLAUDE_CONFIG_DIR`; only `sessionId` and `pid` are
+  read) → `E_TX_BUSY`;
+- (b) no target: it is written, with the session files;
+- (c) the target is a prefix of the download: the download replaces it; the download is a prefix of the target: the
+  target stays;
+- (c′) the download starts with what this computer last uploaded or installed: the download wins and the local file is
+  kept as `<data>/sync/claude/<sid>/local-<at>.jsonl` (the lines after that point are the note's count);
+- (d) otherwise the target stays and the download is kept as `<data>/sync/claude/<sid>/<machine>-<at>.jsonl` →
+  `E_TX_DIVERGED {saved}`.
+
+**Hand-over request.** The asker creates `"leasereq\n" + sid`. The holder answers with `answer` (compare-and-set);
+`give` first puts the last tail with `live:false`, and no puts follow for 10 minutes. The asker deletes the ref when it
+sees the answer, or after 10 minutes.
+
+**Accounting.** A computer creates at most 32 conversation refs: at the cap it first deletes the oldest one it holds
+that is not live and that no live, dormant or shelved terminal on any computer carries; with none, the new conversation
+is not carried ("Too many conversations are kept on your server. Close old Claude terminals."). It creates
+conversation and leasereq refs only while it counts fewer than 208: the ones it created or asked with, and the ones its
+device wrote last. The holder deletes a conversation ref 24 h after no terminal on any computer carries it. What a
+computer created, uploaded and installed is kept in `<data>/sync/syncclaude.json` (0600). Its state (the `claude` part
+of `sync.handoff.get`, §10.15.3): `on` | `off` | `consent` | `nokey` | `old` | `full` | `budget`, with `sessions`,
+`bytes`, `problems`, the hand-over requests made (`asks`) and received (`requests`).
 
 ### 10.16 Relay 1.2: /sync/v1
 
