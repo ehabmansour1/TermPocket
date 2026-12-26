@@ -229,9 +229,11 @@ impl Filter {
         if rel.starts_with(".git/") {
             return Place::Dropped;
         }
-        // A worktree's `.git` is a file (a nested repository's is a folder).
-        let is_worktree = rel.ends_with("/.git") && !path.is_dir();
-        if let Some(folder) = path.parent().filter(|_| is_worktree) {
+        // A worktree's `.git` is a file (a nested repository's is a folder, and a submodule's
+        // file names a folder under `.git/modules`).
+        let dot_git = rel.ends_with("/.git") && !path.is_dir();
+        let folder = path.parent().filter(|_| dot_git);
+        if let Some(folder) = folder.filter(|f| self.worktree_file(path, f)) {
             return Place::Nested(folder.to_path_buf());
         }
         let nested = self.nested.borrow();
@@ -241,6 +243,26 @@ impl Filter {
             None => Place::Change(path.to_path_buf()),
         }
     }
+
+    /// The `.git` file at `path` makes `folder` a linked worktree: it names a git folder under
+    /// `worktrees`. One that cannot be read (deleted) counts for a worktree known here.
+    fn worktree_file(&self, path: &Path, folder: &Path) -> bool {
+        match std::fs::read_to_string(path) {
+            Ok(text) => names_worktree(&text),
+            Err(_) => self.nested.borrow().iter().any(|n| same_path(n, folder)),
+        }
+    }
+}
+
+/// A `.git` file's text names a linked worktree's git folder (`gitdir: <common>/worktrees/<x>`),
+/// not a submodule's (`gitdir: <common>/modules/<x>`).
+fn names_worktree(text: &str) -> bool {
+    let Some(target) = text.lines().find_map(|l| l.strip_prefix("gitdir:")) else {
+        return false;
+    };
+    let target = Path::new(target.trim());
+    let parent = target.parent().and_then(Path::file_name);
+    parent.is_some_and(|name| name == "worktrees")
 }
 
 /// C6.8: a root whose git dir is outside it (a linked worktree) also has its HEAD, its index and
@@ -350,8 +372,10 @@ fn classify(filter: &Filter, event: &Event) -> Classified {
             Place::Worktrees(root) if structural => out.worktrees.push((root, true)),
             Place::Worktrees(_) => {}
             Place::Nested(folder) => {
+                // Known by the text of its file, on any event (git may write the text just after
+                // the event that made the file).
                 let mut nested = filter.nested.borrow_mut();
-                if structural && nested.len() < NESTED_MAX && !nested.contains(&folder) {
+                if nested.len() < NESTED_MAX && !nested.contains(&folder) {
                     nested.push(folder.clone());
                 }
                 out.worktrees.push((folder, true));
@@ -590,6 +614,10 @@ mod tests {
         assert!(one(&m, kind, git_dir.clone()).worktrees.is_empty());
         assert!(one(&m, made, git_dir.join("index")).worktrees.is_empty());
         let nested = main.join(".claude").join("worktrees").join("x");
+        let _ = std::fs::remove_dir_all(&main);
+        std::fs::create_dir_all(&nested).unwrap();
+        let points = format!("gitdir: {}\n", display(&git_dir.with_file_name("x")));
+        std::fs::write(nested.join(".git"), points).unwrap();
         let added = one(&m, file, nested.join(".git"));
         assert_eq!(added.worktrees, vec![(nested.clone(), true)]);
         assert!(added.changes.is_empty() && !added.main_change);
@@ -608,6 +636,27 @@ mod tests {
         assert!(pending.has_changes() && !pending.main_change);
         pending.add(outside);
         assert!(pending.main_change);
+        // A submodule's `.git` file names a folder under `.git/modules`: it is no worktree, and
+        // its changes stay the main checkout's.
+        let sub = main.join("lib");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        let module = one(&m, file, sub.join(".git"));
+        assert!(module.worktrees.is_empty(), "{:?}", module.worktrees);
+        assert!(module.main_change);
+        let edit = one(&m, kind, sub.join("b.txt"));
+        assert!(edit.worktrees.is_empty() && edit.main_change);
+        assert!(names_worktree("gitdir: ../.git/worktrees/x\n"));
+        assert!(!names_worktree("gitdir: /src/app/.git/modules/lib\n"));
+        assert!(!names_worktree("not a link\n"));
+        // A `.git` file that is gone counts only for a worktree known here.
+        let removed = EventKind::Remove(RemoveKind::File);
+        std::fs::remove_file(nested.join(".git")).unwrap();
+        let gone = one(&m, removed, nested.join(".git"));
+        assert_eq!(gone.worktrees, vec![(nested.clone(), true)]);
+        std::fs::remove_file(sub.join(".git")).unwrap();
+        assert!(one(&m, removed, sub.join(".git")).worktrees.is_empty());
+        let _ = std::fs::remove_dir_all(&main);
     }
 
     fn one(f: &Filter, kind: EventKind, path: PathBuf) -> Classified {
