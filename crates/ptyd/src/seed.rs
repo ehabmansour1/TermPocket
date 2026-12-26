@@ -271,7 +271,13 @@ mod tests {
         assert_eq!(sanitize("\u{9d}2;t\u{9c}"), "\x1b]2;t\x1b\\");
         assert_eq!(sanitize("x\u{85}y"), "xy", "other C1 controls go");
         // Unterminated at the end: dropped.
-        for cut in ["a\x1b[12;3", "a\x1b]52;c;abc", "a\x1bP$q", "a\x1b", "a\x1b("] {
+        for cut in [
+            "a\x1b[12;3",
+            "a\x1b]52;c;abc",
+            "a\x1bP$q",
+            "a\x1b",
+            "a\x1b(",
+        ] {
             assert_eq!(sanitize(cut), "a", "{cut:?}");
         }
         // An OSC aborted by ESC: dropped, the next sequence still read.
