@@ -662,6 +662,112 @@ describe('ptyd v2', { skip: SKIP_PTYD }, () => {
   });
 
   // ---------------------------------------------------------------------------------------------
+  // 8b. Handoff (ptyd 2.2.0): restore {resume}, the resume op, the Claude gate, spawn seed and
+  // claudeResume
+  // ---------------------------------------------------------------------------------------------
+
+  /** A rebooted host B over bootA's folders (policy "ask": every session stays dormant). */
+  async function rebootAsk() {
+    const r = await bootA({ policy: 'ask' });
+    r.A.hardKill();
+    await r.A.waitExit();
+    const B = await startPtyd({ home: r.home, data: r.data, args: ['--test-boot-id', 'b2', '--test-path', r.fake] });
+    const c = await v2(B);
+    await waitMeta(c, r.s2.id, (m) => m.dormant?.claude === true, 30_000, 'dormant with Claude');
+    return { ...r, B, c };
+  }
+
+  test('handoff: restore {resume:false} types no resume; the resume op does, once; its errors', { timeout: 240_000 }, async () => {
+    const r = await rebootAsk();
+    const { c } = r;
+    assert.ok(c.ready.host.features.includes('claudeResume'));
+    const m = await c.request('restore', { sid: r.s2.id, resume: false });
+    assert.equal(m.exited, false);
+    assert.equal(m.claude.sessionId, r.claudeId);
+    assert.equal(m.claude.resumeWaiting, false);
+    await waitScreen(c, r.s2.id, /Claude was running here/);
+    await delay(3000);
+    assert.doesNotMatch(attachText(await c.request('snapshot', { sid: r.s2.id })), /FAKE CLAUDE --resume/);
+    // A terminal without a conversation, an unknown one.
+    await c.request('restore', { sid: r.s1.id });
+    await assert.rejects(c.request('resume', { sid: r.s1.id }), { message: 'no conversation' });
+    await assert.rejects(c.request('resume', { sid: 'p999' }), { message: 'no such session: p999' });
+    assert.equal(await c.request('resume', { sid: r.s2.id }), true);
+    await waitScreen(c, r.s2.id, new RegExp(`FAKE CLAUDE --resume ${r.claudeId}`), 40_000);
+    await assert.rejects(c.request('resume', { sid: r.s2.id }), { message: 'claude is running' });
+    c.close();
+  });
+
+  test('handoff: with claudeGate a restore waits (resumeWaiting, no hint); resume {fromPath, fork}', { timeout: 240_000 }, async () => {
+    const r = await rebootAsk();
+    const { c } = r;
+    assert.equal(await c.request('policy', { restoreAfterRestart: 'ask', historyOnDisk: true, claudeGate: true }), true);
+    const stored = JSON.parse(fs.readFileSync(path.join(r.data, 'ptyd', 'policy.json'), 'utf8'));
+    assert.equal(stored.claudeGate, true);
+    assert.deepEqual(stored.claudeLaunch, {});
+    const m = await c.request('restore', { sid: r.s2.id, resume: false });
+    assert.equal(m.exited, false);
+    assert.equal(m.claude.sessionId, r.claudeId);
+    assert.equal(m.claude.running, false);
+    assert.equal(m.claude.resumeWaiting, true);
+    await delay(3000);
+    assert.doesNotMatch(attachText(await c.request('snapshot', { sid: r.s2.id })), /FAKE CLAUDE --resume|Claude was running here/);
+    assert.equal((await find(c, r.s2.id)).claude.resumeWaiting, true);
+    // A transcript outside the allowed folders is refused; one under <data>/sync/claude/ is typed.
+    const outside = path.join(newDir('elsewhere'), 'x.jsonl');
+    fs.writeFileSync(outside, '{}\n');
+    await assert.rejects(c.request('resume', { sid: r.s2.id, fromPath: outside }), { message: 'no conversation' });
+    const synced = path.join(r.data, 'sync', 'claude', r.claudeId, 'x.jsonl');
+    fs.mkdirSync(path.dirname(synced), { recursive: true });
+    fs.writeFileSync(synced, '{}\n');
+    assert.equal(await c.request('resume', { sid: r.s2.id, fromPath: synced, fork: true }), true);
+    await waitScreen(c, r.s2.id, /FAKE CLAUDE --resume \S*x\.jsonl --fork-session/, 40_000);
+    await waitMeta(c, r.s2.id, (x) => x.claude?.resumeWaiting === false, 30_000, 'resumeWaiting cleared');
+    c.close();
+  });
+
+  test('handoff: spawn with a sanitized seed and its marker, and claudeResume through a launcher', { timeout: 180_000 }, async () => {
+    const fake = fakeClaudeDir();
+    // A launcher, as claudeLaunch names one: it prints a mark, then runs the fake Claude.
+    if (IS_WIN) fs.writeFileSync(path.join(fake, 'claude-x.cmd'), '@ECHO off\r\nECHO LAUNCHER-X\r\nCALL "%~dp0claude.cmd" %*\r\n');
+    else fs.writeFileSync(path.join(fake, 'claude-x'), '#!/bin/sh\necho LAUNCHER-X\nexec "$(dirname "$0")/claude" "$@"\n', { mode: 0o755 });
+    const host = await startPtyd({ args: ['--test-path', fake] });
+    const c = await v2(host);
+    const work = newDir('work');
+    const id = uuid();
+    const seed = 'old screen\x1b[c\x1b]52;c;aGk=\x07\x1bP$qm\x1b\\\x1b[1mbold\x1b[0m\r\n';
+    const marker = '-- from the Mac --';
+    const s = await spawnShell(c, work, {
+      seed,
+      seedMarker: `${marker}\x1b[2J`,
+      claudeResume: { sessionId: id, args: ['--model', 'opus', '--verbose'], cmd: 'claude-x' },
+    });
+    assert.equal(s.claude.running, true);
+    assert.equal(s.claude.sessionId, id);
+    assert.equal(s.claude.source, 'profile');
+    assert.deepEqual(s.claude.args, ['--model', 'opus']);
+    // The seed comes first, sanitized (no query, no clipboard, no DECRQSS; SGR kept), then the marker.
+    const raw = attachText(await c.request('sub', { sid: s.id, raw: true }));
+    const markerAt = raw.indexOf(`\x1b[2m${marker}[2J\x1b[22m`);
+    assert.ok(markerAt > 0, JSON.stringify(raw.slice(0, 600)));
+    const seeded = raw.slice(0, markerAt);
+    assert.ok(seeded.startsWith('old screen'), JSON.stringify(seeded));
+    assert.ok(seeded.includes('\x1b[1mbold\x1b[0m'), JSON.stringify(seeded));
+    for (const gone of ['\x1b[c', ']52;', '\x1bP']) assert.ok(!seeded.includes(gone), JSON.stringify(gone));
+    await waitScreen(c, s.id, /LAUNCHER-X/, 30_000);
+    await waitScreen(c, s.id, new RegExp(`FAKE CLAUDE --resume ${id} --model opus --settings `), 30_000);
+    // The same conversation again: it is being resumed there. Bad parameters start nothing.
+    await assert.rejects(spawnShell(c, work, { claudeResume: { sessionId: id } }), { message: 'resumed elsewhere' });
+    await assert.rejects(spawnShell(c, work, { claudeResume: { sessionId: 'nope' } }), { message: 'claudeResume: invalid sessionId' });
+    await assert.rejects(spawnShell(c, work, { claudeResume: { sessionId: uuid(), cmd: 'a b' } }), { message: 'claudeResume: invalid cmd' });
+    await assert.rejects(spawnShell(c, work, { shell: process.execPath, claudeResume: { sessionId: uuid() } }), { message: 'shell not supported' });
+    await assert.rejects(spawnShell(c, work, { seed: 'x'.repeat(1024 * 1024 + 1) }), { message: 'seed too large' });
+    assert.deepEqual((await listOf(c)).map((x) => x.id), [s.id]);
+    await c.request('kill', { sid: s.id });
+    c.close();
+  });
+
+  // ---------------------------------------------------------------------------------------------
   // 9. Ctrl+C reaches programs
   // ---------------------------------------------------------------------------------------------
   test('Ctrl+C reaches programs (ptyd in its own process group, as the host launches it)', { timeout: 120_000 }, async () => {

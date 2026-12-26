@@ -114,6 +114,15 @@ pub struct ClaudeMeta {
     pub session_id: Option<String>,
     /// `"hook"`, `"pidfile"`, `"argv"` or `"profile"`.
     pub source: String,
+    /// The Claude config folder of the conversation (where its pid file or transcript is), null
+    /// when unknown (ptyd 2.2.0).
+    pub config_dir: Option<String>,
+    /// Restored with the Claude gate on: the resume waits for the `resume` op (ptyd 2.2.0).
+    pub resume_waiting: bool,
+    /// Claude's folder, when known (ptyd 2.2.0).
+    pub cwd: Option<String>,
+    /// The carried flags (PROTOCOL.md §10.18.2), as tokens (ptyd 2.2.0).
+    pub args: Vec<String>,
 }
 
 /// The cursor of a snapshot (0-based, screen coordinates).
@@ -208,6 +217,28 @@ mod tests {
         assert!(text.starts_with(head));
         let tail = r#","uid":"u","startedAt":2,"seq":3,"dormant":null,"restored":null,"profile":"shell","cwdNow":null,"attention":false,"busy":false,"claude":null,"proxied":null,"signal":null,"titleSet":false,"programTitle":null,"conpty":null}"#;
         assert_eq!(text.strip_prefix(head).unwrap(), tail);
+    }
+
+    #[test]
+    fn claude_meta_new_keys_default() {
+        // As ptyd 2.1.2 sends it: the 2.2.0 keys default.
+        let old: ClaudeMeta =
+            serde_json::from_str(r#"{"running":true,"sessionId":"s","source":"argv"}"#).unwrap();
+        assert_eq!(old.config_dir, None);
+        assert!(!old.resume_waiting);
+        assert_eq!(old.cwd, None);
+        assert!(old.args.is_empty());
+        assert!(old.running && old.source == "argv");
+        let new = ClaudeMeta {
+            config_dir: Some("/u/.claude-a".to_string()),
+            resume_waiting: true,
+            args: vec!["--model".to_string(), "opus".to_string()],
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        let want = r#"{"running":true,"sessionId":"s","source":"argv","configDir":"/u/.claude-a","resumeWaiting":true,"cwd":null,"args":["--model","opus"]}"#;
+        assert_eq!(text, want);
+        assert_eq!(serde_json::from_str::<ClaudeMeta>(want).unwrap(), new);
     }
 
     #[test]

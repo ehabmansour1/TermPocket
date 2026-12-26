@@ -7,7 +7,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -218,6 +218,43 @@ pub(crate) struct SpawnReq {
     pub profile: Profile,
     pub integration: bool,
     pub mirror_window_id: Option<String>,
+    /// v2 `seed` (C8.6): output shown before the shell's own, sanitized (seed.rs).
+    pub seed: Option<String>,
+    /// v2 `seedMarker`: a dim line after the seed, control characters removed.
+    pub seed_marker: Option<String>,
+    /// v2 `claudeResume`: a Claude conversation resumed once the prompt is ready.
+    pub claude_resume: Option<ClaudeResume>,
+}
+
+/// v2 `spawn {claudeResume}` (C8.6), checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeResume {
+    /// A UUID, lowercase.
+    pub session_id: String,
+    /// Carried flags, as tokens (claude::carried_flags).
+    pub args: Vec<String>,
+    /// `--fork-session`.
+    pub fork: bool,
+    /// `claude`, or a launcher (`^[A-Za-z0-9._-]{1,64}$`).
+    pub cmd: String,
+    /// A transcript file typed in place of the id.
+    pub from_path: Option<PathBuf>,
+}
+
+/// The config folder of a `claudeResume` (C8.6): `envAdd.CLAUDE_CONFIG_DIR`, else the folder
+/// whose launcher (`claudeLaunch`) is its command.
+fn resume_config_dir(req: &SpawnReq, launch: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let cr = req.claude_resume.as_ref()?;
+    if let EnvSpec::Fresh(pairs) = &req.env {
+        let given = pairs
+            .iter()
+            .find(|(k, v)| k == "CLAUDE_CONFIG_DIR" && !v.is_empty());
+        if let Some((_, dir)) = given {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    let (name, _) = launch.iter().find(|(_, cmd)| **cmd == cr.cmd)?;
+    Some(crate::cwd::home_dir().join(name))
 }
 
 fn new_uid() -> Result<String, String> {
@@ -454,6 +491,15 @@ impl Registry {
         }
         let defaulted = req.shell.is_none();
         let shell = req.shell.clone().unwrap_or_else(shell::default_shell);
+        let resume_dir = match &req.claude_resume {
+            Some(cr) => {
+                let launch = crate::dormant::read_policy(&ctx.opts.data).claude_launch;
+                let dir = resume_config_dir(&req, &launch);
+                crate::dormant::spawn_resume_ok(ctx, &shell, cr, dir.as_deref())?;
+                dir
+            }
+            None => None,
+        };
         let uid = new_uid()?;
         let dir = ctx.sessions_dir().join(&uid);
         std::fs::create_dir_all(&dir).map_err(|e| format!("failed to start {shell}: {e}"))?;
@@ -534,6 +580,23 @@ impl Registry {
         if cfg!(windows) {
             sess.hide_v1_pid(ctx);
         }
+        // The seed and its marker, before the shell's first output (C8.6). On Windows, blank
+        // lines push them into the scrollback before ConPTY's first `ESC[2J`.
+        let seed = crate::seed::seed_text(
+            req.seed.as_deref().unwrap_or(""),
+            req.seed_marker.as_deref().unwrap_or(""),
+            if cfg!(windows) { req.rows } else { 0 },
+        );
+        if !seed.is_empty() {
+            sess.push(ctx, &seed);
+            // A title in the seed is the other terminal's.
+            let mut g = sess.lock();
+            if g.clear_program_title() {
+                sess.meta_event(ctx, &mut g, false);
+            }
+        }
+        // Output counts from here for the typed lines (the seed is no prompt).
+        let spawned_at = SystemTime::now();
         if let Err(e) = sess.attach_pty(ctx, parts) {
             // As before the early write: a session that never ran leaves no record for the next boot.
             let _ = std::fs::remove_file(dir.join(META_FILE));
@@ -552,10 +615,53 @@ impl Registry {
                 .unwrap_or_default(),
             req.cwd
         ));
-        if req.profile == Profile::Claude {
+        if let Some(cr) = &req.claude_resume {
+            let st = crate::claude::ClaudeState {
+                running: true,
+                session_id: Some(cr.session_id.clone()),
+                source: "profile",
+                args: cr.args.clone(),
+                cwd: Some(PathBuf::from(&req.cwd)),
+                config_dir: resume_dir,
+                resume_waiting: false,
+            };
+            self.start_resume(ctx, &sess, &shell, cr, &st, spawned_at);
+        } else if req.profile == Profile::Claude {
             self.start_claude(ctx, &sess, &shell, &req.cwd);
         }
         Ok(sess.meta2())
+    }
+
+    /// `spawn {claudeResume}` (C8.6): `meta.claude` names the conversation, and its resume line
+    /// is typed once the prompt is ready.
+    fn start_resume(
+        &self,
+        ctx: &Arc<Ctx>,
+        sess: &Arc<Session>,
+        shell: &str,
+        cr: &ClaudeResume,
+        st: &crate::claude::ClaudeState,
+        spawned_at: SystemTime,
+    ) {
+        let kind = crate::claude::shell_kind(shell);
+        let how = crate::claude::Resume {
+            cmd: &cr.cmd,
+            fork: cr.fork,
+            from_path: cr.from_path.as_deref(),
+        };
+        let Some(line) = crate::claude::resume_line(kind, st, &how, &sess.dir, &ctx.exe) else {
+            ctx.log
+                .warn(&format!("pty {}: cannot resume Claude here", sess.sid));
+            return;
+        };
+        {
+            let mut g = sess.lock();
+            g.meta.claude = Some(crate::claude::to_json(st, now_ms()));
+            sess.write_meta(ctx, &mut g);
+        }
+        let id = (!cr.fork).then_some(cr.session_id.as_str());
+        crate::dormant::remember_resume(&sess.dir, id);
+        crate::dormant::type_when_ready(ctx, &sess.sid, line, &sess.dir, spawned_at);
     }
 
     /// The Claude profile (§4.8): settings file, start line typed when the prompt is ready.
@@ -570,6 +676,8 @@ impl Registry {
                     source: "profile",
                     args: Vec::new(),
                     cwd: Some(PathBuf::from(cwd)),
+                    config_dir: None,
+                    resume_waiting: false,
                 };
                 let mut g = sess.lock();
                 g.meta.claude = Some(crate::claude::to_json(&st, now_ms()));
@@ -583,12 +691,14 @@ impl Registry {
         }
     }
 
-    /// Starts a dormant session's shell again (§5.3 steps 3–4) in `cwd`.
+    /// Starts a dormant session's shell again (§5.3 steps 3–4) in `cwd`, with `env_add` (the
+    /// `CLAUDE_CONFIG_DIR` of its conversation, C8.3).
     pub(crate) fn respawn(
         &self,
         ctx: &Arc<Ctx>,
         sid: &str,
         cwd: &Path,
+        env_add: Vec<(String, String)>,
     ) -> Result<proto::Meta2, String> {
         if crate::adopt::draining() {
             return Err("pty host is draining".to_string());
@@ -623,7 +733,7 @@ impl Registry {
             args: Argv::List(args),
             cwd: cwd.to_string_lossy().into_owned(),
             env: shell::build_env(
-                &EnvSpec::Fresh(Vec::new()),
+                &EnvSpec::Fresh(env_add),
                 &sess.uid,
                 ctx.opts.test_path.as_deref(),
             ),
@@ -1175,7 +1285,15 @@ impl Registry {
             }
             let prev = st.meta.claude.as_ref().and_then(crate::claude::from_json);
             let next = match (found, prev) {
-                (Some(f), _) => Some(f),
+                (Some(mut f), p) => {
+                    // Found again: the config folder known for its conversation stays.
+                    if f.config_dir.is_none() {
+                        f.config_dir = p
+                            .filter(|p| p.session_id == f.session_id)
+                            .and_then(|p| p.config_dir);
+                    }
+                    Some(f)
+                }
                 (None, Some(p)) if p.running => {
                     let fresh_profile = p.source == "profile"
                         && now.saturating_sub(st.meta.started_at) < PROFILE_GRACE_MS;
@@ -1190,7 +1308,11 @@ impl Registry {
                 let b = b.as_ref().and_then(crate::claude::from_json);
                 match (a, &b) {
                     (Some(x), Some(y)) => {
-                        x.running != y.running || x.session_id != y.session_id || x.cwd != y.cwd
+                        x.running != y.running
+                            || x.session_id != y.session_id
+                            || x.cwd != y.cwd
+                            || x.config_dir != y.config_dir
+                            || x.resume_waiting != y.resume_waiting
                     }
                     (None, None) => false,
                     _ => true,

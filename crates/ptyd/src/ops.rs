@@ -5,13 +5,14 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value;
 use tp_ipc::proto;
 
-use crate::registry::{self, Ctx, SpawnReq};
+use crate::registry::{self, ClaudeResume, Ctx, SpawnReq};
 use crate::server::Conn;
 use crate::session::{js, AttachReq};
 use crate::shell::{self, ArgsSpec, EnvSpec, Profile};
@@ -25,7 +26,12 @@ const LINES_MIN: i64 = 100;
 const LINES_MAX: i64 = 3000;
 /// `envAdd` entries kept.
 const ENV_ADD_MAX: usize = 32;
-const FEATURES: &str = r#"["seq","snapshot","dormant","claude","procs","adopt","ptyTitle"]"#;
+/// `claudeResume.args`: at most this many.
+const CLAUDE_ARGS_MAX: usize = 32;
+/// `claudeResume`: spawn `seed`/`claudeResume`, `restore {resume}`, the `resume` op and the
+/// policy's `claudeGate`/`claudeLaunch` (ptyd 2.2.0).
+const FEATURES: &str =
+    r#"["seq","snapshot","dormant","claude","procs","adopt","ptyTitle","claudeResume"]"#;
 
 /// `{"t":"res","id":X,"ok":true,"r":R}` (`r` is JSON text).
 pub(crate) fn res_ok(id: &Value, r: &str) -> String {
@@ -134,7 +140,64 @@ fn env_pairs(v: Option<&Value>, max: usize) -> Vec<(String, String)> {
         .collect()
 }
 
-fn spawn_req(a: &Value, v2: bool) -> SpawnReq {
+/// v2 `seed`: a string of at most 1 MiB.
+fn seed_of(v: Option<&Value>) -> Result<Option<String>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.len() > crate::seed::SEED_MAX => Err("seed too large".into()),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err("seed must be a string".into()),
+    }
+}
+
+/// `fromPath` (`resume`, `claudeResume`): a path, or absent.
+fn from_path_of(v: Option<&Value>) -> Result<Option<PathBuf>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(PathBuf::from(s))),
+        Some(_) => Err("no conversation".into()),
+    }
+}
+
+/// v2 `claudeResume {sessionId, args, fork?, cmd?, fromPath?}` (C8.6).
+fn claude_resume_of(v: Option<&Value>) -> Result<Option<ClaudeResume>, String> {
+    let c = match v {
+        None | Some(Value::Null) => return Ok(None),
+        Some(c @ Value::Object(_)) => c,
+        Some(_) => return Err("claudeResume must be an object".into()),
+    };
+    let session_id = c
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .and_then(crate::claude::valid_uuid)
+        .ok_or_else(|| "claudeResume: invalid sessionId".to_string())?;
+    let args: Vec<String> = match c.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(list)) if list.len() > CLAUDE_ARGS_MAX => {
+            return Err("claudeResume: at most 32 args".into());
+        }
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(|x| x.as_str().map(str::to_string))
+            .collect::<Option<Vec<String>>>()
+            .ok_or_else(|| "claudeResume: args must be strings".to_string())?,
+        Some(_) => return Err("claudeResume: args must be strings".into()),
+    };
+    let cmd = match c.get("cmd") {
+        None | Some(Value::Null) => "claude".to_string(),
+        Some(Value::String(s)) if crate::claude::valid_cmd(s) => s.clone(),
+        Some(_) => return Err("claudeResume: invalid cmd".into()),
+    };
+    Ok(Some(ClaudeResume {
+        session_id,
+        args: crate::claude::carried_flags(&args),
+        fork: c.get("fork") == Some(&Value::Bool(true)),
+        cmd,
+        from_path: from_path_of(c.get("fromPath"))?,
+    }))
+}
+
+fn spawn_req(a: &Value, v2: bool) -> Result<SpawnReq, String> {
     let profile = match a.get("profile").and_then(Value::as_str) {
         Some("claude") if v2 => Profile::Claude,
         _ => Profile::Shell,
@@ -156,7 +219,19 @@ fn spawn_req(a: &Value, v2: bool) -> SpawnReq {
     } else {
         EnvSpec::Fresh(Vec::new())
     };
-    SpawnReq {
+    // Handoff (C8.6): v2 only.
+    let (seed, seed_marker, claude_resume) = if v2 {
+        let marker = a
+            .get("seedMarker")
+            .and_then(Value::as_str)
+            .map(crate::seed::clean_marker)
+            .filter(|m| !m.is_empty());
+        let resume = claude_resume_of(a.get("claudeResume"))?;
+        (seed_of(a.get("seed"))?, marker, resume)
+    } else {
+        (None, None, None)
+    };
+    Ok(SpawnReq {
         shell,
         args: if profile == Profile::Claude {
             ArgsSpec::Default
@@ -172,7 +247,10 @@ fn spawn_req(a: &Value, v2: bool) -> SpawnReq {
         profile,
         integration: a.get("shellIntegration") != Some(&Value::Bool(false)),
         mirror_window_id: mirror_of(a.get("mirrorWindowId")),
-    }
+        seed,
+        seed_marker,
+        claude_resume,
+    })
 }
 
 fn json_of<T: Serialize>(v: &T) -> String {
@@ -275,6 +353,7 @@ pub(crate) async fn dispatch(ctx: &Arc<Ctx>, conn: &Arc<Conn>, msg: Value) {
             ok_true()
         }
         "kill" | "buffer" => blocking(ctx, conn, &op, msg).await,
+        "resume" if v2 => blocking(ctx, conn, &op, msg).await,
         "sub" | "snapshot" | "procs" | "policy" | "checkpoint" | "adoptedBy" if v2 => {
             blocking(ctx, conn, &op, msg).await
         }
@@ -314,7 +393,7 @@ fn run_blocking(ctx: &Arc<Ctx>, conn: &Arc<Conn>, op: &str, a: &Value) -> OpResu
     let id = a.get("id").filter(|v| !v.is_null());
     match op {
         "spawn" => {
-            let m = ctx.reg.spawn(ctx, spawn_req(a, conn.v2))?;
+            let m = ctx.reg.spawn(ctx, spawn_req(a, conn.v2)?)?;
             if conn.v2 {
                 return Ok(Done::R(json_of(&m)));
             }
@@ -338,8 +417,17 @@ fn run_blocking(ctx: &Arc<Ctx>, conn: &Arc<Conn>, op: &str, a: &Value) -> OpResu
             ) {
                 sess.resize(ctx, c, r);
             }
-            let m = crate::dormant::restore(ctx, &sess.sid)?;
+            // `resume: false`: no resume line (C8.5).
+            let resume = a.get("resume") != Some(&Value::Bool(false));
+            let m = crate::dormant::restore(ctx, &sess.sid, resume)?;
             Ok(Done::R(json_of(&m)))
+        }
+        "resume" => {
+            let sid = shell::js_string(a.get("sid"));
+            let fork = a.get("fork") == Some(&Value::Bool(true));
+            let from_path = from_path_of(a.get("fromPath"))?;
+            crate::dormant::resume(ctx, &sid, fork, from_path.as_deref())?;
+            ok_true()
         }
         "kill" => {
             let sid = shell::js_string(a.get("sid"));
@@ -378,7 +466,14 @@ fn run_blocking(ctx: &Arc<Ctx>, conn: &Arc<Conn>, op: &str, a: &Value) -> OpResu
                 .get("historyOnDisk")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            crate::dormant::write_policy(&ctx.opts.data, p)?;
+            // `claudeGate`, `claudeLaunch`: absent → the stored value (C8.4).
+            if let Some(gate) = a.get("claudeGate").and_then(Value::as_bool) {
+                p.claude_gate = gate;
+            }
+            if let Some(launch) = crate::dormant::launch_map(a.get("claudeLaunch")) {
+                p.claude_launch = launch;
+            }
+            crate::dormant::write_policy(&ctx.opts.data, &p)?;
             let on = p.history_on_disk && !ctx.opts.no_history;
             if ctx.store.history() != on {
                 ctx.store.set_history(on);
@@ -547,9 +642,80 @@ mod tests {
         }
     }
 
+    /// What was typed into sessions of the prompt fake, by their folder (cwd).
+    static TYPED_IN: std::sync::Mutex<Vec<(String, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+    /// `CLAUDE_CONFIG_DIR` of each start of the prompt fake, by its folder.
+    static STARTED_IN: std::sync::Mutex<Vec<(String, Option<String>)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// The prompt fake (a "bash"): `$ ` after 50 ms, then quiet; EOF after 8 s.
+    struct PromptOut(bool);
+
+    impl Read for PromptOut {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.0 {
+                self.0 = true;
+                std::thread::sleep(Duration::from_millis(50));
+                buf[..2].copy_from_slice(b"$ ");
+                return Ok(2);
+            }
+            std::thread::sleep(Duration::from_secs(8));
+            Ok(0)
+        }
+    }
+
+    /// Records what is typed into the prompt fake.
+    struct Keys(String);
+
+    impl std::io::Write for Keys {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            TYPED_IN.lock().unwrap().push((self.0.clone(), b.to_vec()));
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn typed_in(cwd: &str) -> String {
+        let g = TYPED_IN.lock().unwrap();
+        let bytes: Vec<u8> = g
+            .iter()
+            .filter(|(c, _)| c == cwd)
+            .flat_map(|(_, b)| b.clone())
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Waits (at most 8 s) until `needle` was typed in `cwd`; returns all typed there.
+    fn wait_typed(cwd: &str, needle: &str) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let t = typed_in(cwd);
+            if t.contains(needle) || std::time::Instant::now() > deadline {
+                return t;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn fake_spawn(req: &PtyReq) -> Result<PtyParts, String> {
         if req.file == "missing" {
             return Err("not found".to_string());
+        }
+        if crate::procs::base_name(&req.file) == "bash" {
+            let dir = req.env.iter().find(|(k, _)| k == "CLAUDE_CONFIG_DIR");
+            let entry = (req.cwd.clone(), dir.map(|(_, v)| v.clone()));
+            STARTED_IN.lock().unwrap().push(entry);
+            return Ok(PtyParts {
+                proc: Box::new(FakeProc),
+                reader: Box::new(PromptOut(false)),
+                writer: Box::new(Keys(req.cwd.clone())),
+                wait: Box::new(|| {
+                    std::thread::sleep(Duration::from_secs(8));
+                    (Some(0), None)
+                }),
+            });
         }
         if req.file == "titled" {
             return Ok(PtyParts {
@@ -783,7 +949,8 @@ mod tests {
         let r = spawn_req(
             &json!({"shell": "", "args": "-l", "cwd": 0, "rows": 9999, "mirrorWindowId": ""}),
             false,
-        );
+        )
+        .unwrap();
         assert_eq!(r.shell, None);
         assert_eq!(r.args, ArgsSpec::Line("-l".to_string()));
         assert_eq!(r.rows, 500);
@@ -792,9 +959,350 @@ mod tests {
         let r = spawn_req(
             &json!({"profile": "claude", "shell": "bash", "env": {"A": "1"}}),
             true,
-        );
+        )
+        .unwrap();
         assert_eq!(r.profile, Profile::Claude);
         assert_eq!(r.shell, None);
         assert!(matches!(r.env, EnvSpec::Fresh(ref v) if v.is_empty()));
+        assert_eq!((r.seed, r.seed_marker, r.claude_resume), (None, None, None));
+    }
+
+    const ID1: &str = "1f8fad5b-d9cb-469f-a165-70867728950e";
+    const ID2: &str = "2f8fad5b-d9cb-469f-a165-70867728950e";
+    const ID3: &str = "3f8fad5b-d9cb-469f-a165-70867728950e";
+    const ID4: &str = "4f8fad5b-d9cb-469f-a165-70867728950e";
+
+    /// The reply to request `id` among the lines (events of the sessions come between).
+    fn reply_to(out: &[Value], id: u64) -> Value {
+        out.iter()
+            .find(|l| l["t"] == "res" && l["id"] == id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn spawn_handoff_params() {
+        let resume = json!({
+            "sessionId": ID1.to_uppercase(),
+            "args": ["--model=opus", "--verbose", "--add-dir", "a"],
+            "fork": true,
+            "cmd": "claude-a",
+            "fromPath": "/d/s.jsonl",
+        });
+        let a = json!({
+            "seed": "old",
+            "seedMarker": "\u{2500} Mac\u{1b}[2J\r\n",
+            "claudeResume": resume,
+        });
+        let r = spawn_req(&a, true).unwrap();
+        assert_eq!(r.seed.as_deref(), Some("old"));
+        assert_eq!(r.seed_marker.as_deref(), Some("\u{2500} Mac[2J"));
+        let flags = ["--model", "opus", "--add-dir", "a"].map(String::from);
+        let want = ClaudeResume {
+            session_id: ID1.to_string(),
+            args: flags.to_vec(),
+            fork: true,
+            cmd: "claude-a".to_string(),
+            from_path: Some(PathBuf::from("/d/s.jsonl")),
+        };
+        assert_eq!(r.claude_resume, Some(want));
+        // v1 knows none of them.
+        let r = spawn_req(&a, false).unwrap();
+        assert_eq!((r.seed, r.seed_marker, r.claude_resume), (None, None, None));
+        let plain = spawn_req(&json!({"claudeResume": {"sessionId": ID1}}), true).unwrap();
+        let cr = plain.claude_resume.unwrap();
+        assert_eq!(cr.cmd, "claude");
+        assert!(!cr.fork && cr.args.is_empty() && cr.from_path.is_none());
+        let err = |a: Value| spawn_req(&a, true).err().unwrap_or_default();
+        let big = "x".repeat(crate::seed::SEED_MAX + 1);
+        assert_eq!(err(json!({"seed": big})), "seed too large");
+        assert_eq!(err(json!({"seed": 5})), "seed must be a string");
+        let bad_id = json!({"claudeResume": {"sessionId": "x"}});
+        assert_eq!(err(bad_id), "claudeResume: invalid sessionId");
+        let bad_cmd = json!({"claudeResume": {"sessionId": ID1, "cmd": "a;b"}});
+        assert_eq!(err(bad_cmd), "claudeResume: invalid cmd");
+        let many: Vec<String> = (0..33).map(|i| format!("--x{i}")).collect();
+        let too_many = json!({"claudeResume": {"sessionId": ID1, "args": many}});
+        assert_eq!(err(too_many), "claudeResume: at most 32 args");
+        let not_text = json!({"claudeResume": {"sessionId": ID1, "args": [1]}});
+        assert_eq!(err(not_text), "claudeResume: args must be strings");
+        let not_object = json!({"claudeResume": "x"});
+        assert_eq!(err(not_object), "claudeResume must be an object");
+    }
+
+    #[test]
+    fn spawn_seed_precedes_shell_output_and_marker_follows() {
+        let (rt, ctx, root) = test_ctx("seed");
+        let conn = Conn::new(1, true, Log::none());
+        ctx.hub.add(Arc::clone(&conn));
+        let seed = "old screen\x1b[c\x1b]52;c;aGk=\x07\x1bP$qm\x1b\\\x1b[1mbold\x1b[0m\r\n";
+        let msg = json!({
+            "id": 1,
+            "op": "spawn",
+            "shell": "fake",
+            "seed": seed,
+            "seedMarker": "-- Mac --",
+        });
+        rt.block_on(dispatch(&ctx, &conn, msg));
+        let out = lines(&conn.take_output());
+        assert_eq!(reply_to(&out, 1)["ok"], true, "{out:?}");
+        let sess = ctx.reg.find("p1").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut text = sess.lock().ring.text();
+        while !text.contains("hi") && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            text = sess.lock().ring.text();
+        }
+        let at = |s: &str| text.find(s).unwrap_or(usize::MAX);
+        let (seed_at, marker_at, hi_at) = (at("old screen"), at("-- Mac --"), at("hi"));
+        assert!(seed_at < marker_at && marker_at < hi_at, "{text:?}");
+        assert!(hi_at < usize::MAX, "{text:?}");
+        assert!(text.contains("\x1b[2m-- Mac --\x1b[22m"), "{text:?}");
+        // Sanitized: no query, no clipboard, no DECRQSS; SGR kept.
+        assert!(text.contains("\x1b[1mbold\x1b[0m"), "{text:?}");
+        for gone in ["\x1b[c", "]52;", "\x1bP"] {
+            assert!(!text.contains(gone), "{gone:?} in {text:?}");
+        }
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_resume_is_typed_after_the_prompt() {
+        let (rt, ctx, root) = test_ctx("claude-resume");
+        let conn = Conn::new(1, true, Log::none());
+        let bash = root.join("bin").join("bash");
+        let w1 = root.join("w1").to_string_lossy().into_owned();
+        let w2 = root.join("w2").to_string_lossy().into_owned();
+        let resume = json!({"sessionId": ID1, "args": ["--model", "opus"], "cmd": "claude-a"});
+        let msg = json!({
+            "id": 1,
+            "op": "spawn",
+            "shell": bash,
+            "cwd": w1,
+            "claudeResume": resume,
+            "envAdd": {"CLAUDE_CONFIG_DIR": "/u/.claude-a"},
+        });
+        rt.block_on(dispatch(&ctx, &conn, msg));
+        let out = lines(&conn.take_output());
+        let r = reply_to(&out, 1);
+        assert_eq!(r["ok"], true, "{out:?}");
+        let claude = &r["r"]["claude"];
+        assert_eq!(claude["sessionId"], ID1);
+        assert_eq!(claude["source"], "profile");
+        assert_eq!(claude["configDir"], "/u/.claude-a");
+        assert_eq!(claude["args"], json!(["--model", "opus"]));
+        let typed = wait_typed(&w1, "\r");
+        let head = format!("claude-a --resume {ID1} --model 'opus' --settings '");
+        assert!(typed.starts_with(&head), "{typed:?}");
+        assert_eq!(typed.matches("--resume").count(), 1, "typed once");
+        // The same conversation again: refused; a fork of it is fine.
+        let again = json!({
+            "id": 2,
+            "op": "spawn",
+            "shell": bash,
+            "cwd": w2,
+            "claudeResume": {"sessionId": ID1},
+        });
+        rt.block_on(dispatch(&ctx, &conn, again));
+        let fork = json!({
+            "id": 3,
+            "op": "spawn",
+            "shell": bash,
+            "cwd": w2,
+            "claudeResume": {"sessionId": ID1, "fork": true},
+        });
+        rt.block_on(dispatch(&ctx, &conn, fork));
+        let out = lines(&conn.take_output());
+        assert_eq!(reply_to(&out, 2)["e"], "resumed elsewhere", "{out:?}");
+        assert_eq!(reply_to(&out, 3)["ok"], true, "{out:?}");
+        let typed = wait_typed(&w2, "\r");
+        let head = format!("claude --resume {ID1} --fork-session --settings '");
+        assert!(typed.starts_with(&head), "{typed:?}");
+        // A shell nothing can be typed into.
+        let other = json!({
+            "id": 4,
+            "op": "spawn",
+            "shell": "titled",
+            "claudeResume": {"sessionId": ID2},
+        });
+        rt.block_on(dispatch(&ctx, &conn, other));
+        let out = lines(&conn.take_output());
+        assert_eq!(reply_to(&out, 4)["e"], "shell not supported", "{out:?}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn policy_keeps_the_claude_keys_it_is_not_given() {
+        let (rt, ctx, root) = test_ctx("policy");
+        let conn = Conn::new(1, true, Log::none());
+        let launch = json!({".claude-a": "claude-a", "bad": "x", ".claude-b": "a b"});
+        let set = json!({"id": 1, "op": "policy", "claudeGate": true, "claudeLaunch": launch});
+        rt.block_on(dispatch(&ctx, &conn, set));
+        let p = crate::dormant::read_policy(&ctx.opts.data);
+        assert!(p.claude_gate && p.history_on_disk);
+        let mut only_a = std::collections::BTreeMap::new();
+        only_a.insert(".claude-a".to_string(), "claude-a".to_string());
+        assert_eq!(p.claude_launch, only_a);
+        let history = json!({"id": 2, "op": "policy", "historyOnDisk": false});
+        rt.block_on(dispatch(&ctx, &conn, history));
+        let q = crate::dormant::read_policy(&ctx.opts.data);
+        assert!(!q.history_on_disk && q.claude_gate, "{q:?}");
+        assert_eq!(q.claude_launch, only_a);
+        let off = json!({"id": 3, "op": "policy", "claudeGate": false, "claudeLaunch": {}});
+        rt.block_on(dispatch(&ctx, &conn, off));
+        let r = crate::dormant::read_policy(&ctx.opts.data);
+        assert!(!r.claude_gate && r.claude_launch.is_empty() && r.history_on_disk);
+        let out = lines(&conn.take_output());
+        assert!(out.iter().all(|l| l["ok"] == true), "{out:?}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A dormant session (ended by a restart) of the prompt fake whose Claude ran in `cwd`.
+    fn dormant_claude_session(ctx: &Ctx, n: u64, cwd: &Path, claude: Value) -> String {
+        let shell = cwd.parent().unwrap().join("bin").join("bash");
+        let uid = format!("{n:032x}");
+        std::fs::create_dir_all(ctx.opts.data.join("sessions").join(&uid)).unwrap();
+        std::fs::create_dir_all(cwd).unwrap();
+        let m = SessionMeta {
+            v: 1,
+            uid,
+            id: format!("p{n}"),
+            shell: shell.to_string_lossy().into_owned(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            cols: 80,
+            rows: 24,
+            exited: true,
+            end_reason: Some("restart".to_string()),
+            ended_at: Some(1000),
+            claude: Some(claude),
+            ..SessionMeta::default()
+        };
+        ctx.reg.insert_loaded(m);
+        format!("p{n}")
+    }
+
+    #[test]
+    fn restore_without_resume_the_gate_and_the_resume_op() {
+        let (rt, ctx, root) = test_ctx("resume-op");
+        let conn = Conn::new(1, true, Log::none());
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin").join("bash"), "").unwrap();
+        let req = |id: u64, op: &str, args: Value| {
+            let mut m = args;
+            m["id"] = json!(id);
+            m["op"] = json!(op);
+            rt.block_on(dispatch(&ctx, &conn, m));
+            reply_to(&lines(&conn.take_output()), id)
+        };
+        // Three dormant terminals whose Claude ran (before any spawn: their ids are taken).
+        let (w7, w8, w9) = (root.join("w7"), root.join("w8"), root.join("w9"));
+        let c7 = json!({
+            "running": true,
+            "sessionId": ID3,
+            "source": "argv",
+            "cwd": w7,
+            "seenAt": 1,
+        });
+        let c8 = json!({
+            "running": true,
+            "sessionId": ID4,
+            "cwd": w8,
+            "configDir": root.join("home").join(".claude-b"),
+            "seenAt": 1,
+        });
+        let c9 = json!({
+            "running": true,
+            "sessionId": ID2,
+            "cwd": w9,
+            "configDir": "/u/.claude-z",
+            "seenAt": 1,
+        });
+        let p7 = dormant_claude_session(&ctx, 7, &w7, c7);
+        let p8 = dormant_claude_session(&ctx, 8, &w8, c8);
+        let p9 = dormant_claude_session(&ctx, 9, &w9, c9);
+        let w7 = w7.to_string_lossy().into_owned();
+        let w8 = w8.to_string_lossy().into_owned();
+        let w9 = w9.to_string_lossy().into_owned();
+        // `restore {resume:false}`: the hint, nothing typed.
+        let r = req(1, "restore", json!({"sid": p7, "resume": false}));
+        assert_eq!(r["r"]["exited"], false, "{r}");
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!typed_in(&w7).contains("--resume"), "{}", typed_in(&w7));
+        let text = ctx.reg.find(&p7).unwrap().lock().ring.text();
+        assert!(text.contains("Claude was running here"), "{text:?}");
+        // The resume op types it once; then Claude counts as running.
+        assert_eq!(req(2, "resume", json!({"sid": p7}))["r"], true);
+        let typed = wait_typed(&w7, "\r");
+        let head = format!("claude --resume {ID3} --settings '");
+        assert!(typed.starts_with(&head), "{typed:?}");
+        let again = req(3, "resume", json!({"sid": p7}));
+        assert_eq!(again["e"], "claude is running");
+        let gone = req(4, "resume", json!({"sid": "p99"}));
+        assert_eq!(gone["e"], "no such session: p99");
+        // A live shell without a conversation; a shell nothing can be typed into.
+        let titled = req(5, "spawn", json!({"shell": "titled"}));
+        let sid = titled["r"]["id"].as_str().unwrap().to_string();
+        let none = req(6, "resume", json!({"sid": sid}));
+        assert_eq!(none["e"], "no conversation");
+        let c = json!({"running": false, "sessionId": ID4, "source": "argv"});
+        let u = registry::MetaUpdate {
+            claude: Some(Some(c)),
+            ..registry::MetaUpdate::default()
+        };
+        ctx.reg.update_meta(&sid, u);
+        let other = req(7, "resume", json!({"sid": sid}));
+        assert_eq!(other["e"], "shell not supported");
+
+        // The gate on: a restore without resume waits for the op, in Claude's folder, no hint.
+        let policy = json!({
+            "historyOnDisk": true,
+            "claudeGate": true,
+            "claudeLaunch": {".claude-b": "claude-b"},
+        });
+        assert_eq!(req(8, "policy", policy)["r"], true);
+        let r = req(9, "restore", json!({"sid": p8, "resume": false}));
+        assert_eq!(r["r"]["claude"]["resumeWaiting"], true, "{r}");
+        assert_eq!(r["r"]["claude"]["running"], false, "{r}");
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!typed_in(&w8).contains("--resume"));
+        let text = ctx.reg.find(&p8).unwrap().lock().ring.text();
+        assert!(!text.contains("Claude was running"), "{text:?}");
+        // Its launcher sets the environment: none added.
+        let started = STARTED_IN.lock().unwrap().clone();
+        assert!(started.contains(&(w8.clone(), None)), "{started:?}");
+        // The resume op with a transcript file (under <data>/sync/claude/).
+        let sync = ctx.opts.data.join("sync").join("claude");
+        let file = sync.join(ID4).join("s.jsonl");
+        std::fs::create_dir_all(sync.join(ID4)).unwrap();
+        std::fs::write(&file, "{}\n").unwrap();
+        let outside = root.join("s.jsonl");
+        std::fs::write(&outside, "{}\n").unwrap();
+        let bad = req(10, "resume", json!({"sid": p8, "fromPath": outside}));
+        assert_eq!(bad["e"], "no conversation");
+        let ok = req(11, "resume", json!({"sid": p8, "fromPath": file}));
+        assert_eq!(ok["r"], true, "{ok}");
+        let typed = wait_typed(&w8, "\r");
+        let posix = crate::claude::ShellKind::Posix;
+        let quoted = crate::claude::quote(posix, &file.to_string_lossy()).unwrap();
+        let head = format!("claude-b --resume {quoted} --settings '");
+        assert!(typed.starts_with(&head), "{typed:?}");
+        let m = ctx.reg.find(&p8).unwrap().meta2();
+        assert_eq!(m.claude.map(|c| c.resume_waiting), Some(false));
+
+        // A non-default config folder with no launcher: the shell gets CLAUDE_CONFIG_DIR, and an
+        // explicit `restore` (resume true) types the resume even with the gate on.
+        let r = req(12, "restore", json!({"sid": p9}));
+        assert_eq!(r["r"]["exited"], false, "{r}");
+        let typed = wait_typed(&w9, "\r");
+        let head = format!("claude --resume {ID2} --settings '");
+        assert!(typed.starts_with(&head), "{typed:?}");
+        let started = STARTED_IN.lock().unwrap().clone();
+        let want = (w9, Some("/u/.claude-z".to_string()));
+        assert!(started.contains(&want), "{started:?}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
