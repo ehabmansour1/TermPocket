@@ -417,3 +417,67 @@ describe('90 Upload → Get between two PCs through the relay', { skip, timeout:
     assert.ok(!relayDevices.some((d) => d.id === devB.id), "the relay no longer has B's credential");
   });
 });
+
+// Handoff (2.4, handoff-spec §7 "Integration"): one PC alone with the test relay. Handoff on and a project opened:
+// its publish link uploads the change to the relay though no other computer is linked; sync.handoff.flush
+// answers {done, left}. Never the user's relay, install or keychain.
+describe('90 Handoff: a publish link uploads with no peer', { skip, timeout: 200_000 }, () => {
+  const C_ID = '01SYNCPC00000000000000000C';
+  let base;
+  let relay;
+  let C;
+  let localC;
+
+  before(async () => {
+    base = fs.mkdtempSync(path.join(REAL_TMP, 'tp-sync90h-'));
+    const keyC = writeSyncKeyFile(path.join(base, 'keys', 'c.key'), syncStoredForm());
+    relay = await startRelay({ env: { SYNC_QUOTA_MB: '8' } });
+    C = await startStack({ machineId: C_ID, relay: { url: relay.url, key: relay.key }, syncKeyFile: keyC });
+    await C.nextLine((l) => l.t === 'relay' && l.state === 'connected', 'C: relay connected');
+    localC = await rpc(C.port, C.token, { device: 'DESKTOP-C' });
+  });
+  after(async () => {
+    await closeAll();
+    if (base) fs.rmSync(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+  });
+
+  /** GET /sync/v1/usage on the test relay with C's own credential (<config>/sync.json). */
+  async function usedOnRelay() {
+    const cred = JSON.parse(fs.readFileSync(path.join(C.home, 'sync.json'), 'utf8').replace(/^\uFEFF/, ''));
+    const res = await fetch(`${relay.http}/sync/v1/usage`, { headers: { Authorization: `TP-Sync ${cred.id}.${cred.secret}` } });
+    assert.equal(res.status, 200);
+    return (await res.json()).used;
+  }
+
+  test('1 sync.handoff.set {on:true}, then a project with a change: its publish link uploads to the relay', { timeout: 150_000 }, async () => {
+    assert.ok(localC.info.features.includes('handoff'), `C advertises handoff: ${localC.info.features}`);
+    await waitFor(async () => (await localC.call('syncnet.status', {})).state === 'ok', 30_000, 'C: syncnet.status ok');
+    assert.equal(await usedOnRelay(), 0, 'nothing is on the relay yet');
+    const { dirs } = makeClones(path.join(base, 'repos'), C.gitEnv, { name: 'h1', into: [path.join(C.work, 'h1')], files: SEED });
+    const dir = dirs[0];
+    write(dir, 'src/app.js', APP_V1);
+    await localC.call('workspace.open', { path: dir });
+    const set = await localC.call('sync.handoff.set', { on: true });
+    assert.equal(set.configured, true);
+    assert.equal(set.on, true);
+    // The publisher finds the project (Recent), makes its publish link, and the link uploads within a tick or two.
+    const end = Date.now() + 120_000;
+    let last = null;
+    for (;;) {
+      last = await localC.call('sync.handoff.get', {});
+      if (typeof last.publish?.lastUp === 'number') break;
+      if (Date.now() > end) throw new Error(`no upload of the publish link; last: ${JSON.stringify(last.publish)}`);
+      await delay(1_000);
+    }
+    assert.ok(last.publish.checkouts >= 1, JSON.stringify(last.publish));
+    assert.equal(last.publish.linked, 0, 'no other computer is linked');
+    assert.deepEqual((await localC.call('sync.links', {})).links, [], 'a publish link is not a pair link');
+    assert.ok((await usedOnRelay()) > 0, 'the relay stores the upload');
+  });
+
+  test('2 sync.handoff.flush returns {done, left}', STEP, async () => {
+    const r = await localC.call('sync.handoff.flush', { budgetMs: 5_000 }, 20_000);
+    assert.equal(typeof r.done, 'number', JSON.stringify(r));
+    assert.equal(typeof r.left, 'number', JSON.stringify(r));
+  });
+});
