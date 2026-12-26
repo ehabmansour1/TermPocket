@@ -8,6 +8,12 @@
 //! last one, at most 5 minutes late while the output goes on, and at once on exit, dormant and app
 //! quit. What was put is kept in `<data>/sync/shelf.json`; the thread `tp-shelf` looks every 5 s.
 //! The lock `Shelf::st` is a leaf: it is never held while calling the terminal host or the relay.
+//!
+//! 2.4 (handoff, C7): a copy also names the terminal's Claude conversation, its history lines and
+//! whether the computer closed; the full scrollback (3000 lines) goes in relay objects listed by
+//! the ref, on exit, dormant, the Quit/Exit flush and at most every 30 minutes. With
+//! `handoff.json` the shelf runs only when handoff, its terminals and the consent are on. A reader
+//! trusts a copy only when the relay says this computer's TermPocket wrote it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -22,13 +28,14 @@ use crate::params::req_str;
 use crate::ptyhost;
 use crate::ptysess;
 use crate::svccore::Core;
-use crate::syncfmt::{self, clean_text, valid_machine};
+use crate::syncfmt::{self, clean_text, valid_machine, LIVE_CHUNK};
 use crate::synckey::SyncKey;
-use crate::syncnet;
+use crate::syncnet::{self, VaultListing};
+use crate::syncpub::{self, HandoffFlags};
 use crate::syncstore;
 use crate::util::{
     atomic_write, display, hex, is_id_byte, is_lower_hex, json_bytes, load_json, lock, now_ms,
-    sha256, str_of,
+    read_json, sha256, str_of,
 };
 use crate::workspace::valid_ws;
 
@@ -91,6 +98,27 @@ const NO_KEY: &str = "Upload/Get has no sync key on this computer";
 const NO_SCREEN: &str = "the terminal host sent no screen";
 /// The detail of a copy (or the index) that could not be put.
 const NOTE: &str = "a copy could not be put: ";
+/// 2.4 (C7): the full scrollback asks for this many history lines, then for fewer when that is
+/// larger than [`FULL_MAX`] (plain bytes; `sync.shelf.get {full}` reads at most that much too).
+const FULL_LINES: u32 = 3000;
+const FULL_LESS: u32 = 1000;
+const FULL_MAX: usize = 2 * 1024 * 1024;
+/// While the output moves, a terminal's full scrollback is put at most this often.
+const FULL_EVERY_MS: u64 = 30 * 60 * 1000;
+const FULL_EVERY: Duration = Duration::from_millis(FULL_EVERY_MS);
+/// The relay's listing (who wrote each ref) is read again after this long.
+const LISTING_TTL: Duration = Duration::from_secs(60);
+/// `sync.shelf.get {tail}` cuts to at most this many lines.
+const TAIL_MAX: u64 = 3000;
+/// A copy's Claude flags: at most this many, each at most this many characters.
+const ARGS_MAX: usize = 32;
+const ARG_MAX: usize = 512;
+/// A config dir's folder name (`.claude-a`): at most this many characters.
+const CFG_NAME_MAX: usize = 64;
+/// Why a computer closed (`closed.why`).
+const CLOSED_WHY: [&str; 4] = ["shutdown", "sleep", "quit", "exit"];
+const OVER_BUDGET: &str = "the full scrollback is over today's budget";
+const BASIC_HOST: &str = "the terminal host runs in basic mode";
 
 /// A put's answer: Ok(Ok(ver)) stored, Ok(Err(current)) when `expect` was not the current version.
 type Put = Result<Result<u64, u64>, SvcError>;
@@ -138,6 +166,120 @@ struct RefRec {
     rows: u64,
     /// When the output last moved (ms).
     at: u64,
+    /// 2.4: the terminal's Claude conversation, the history lines of the inline copy, the full
+    /// scrollback the ref lists, and the closing the copy says (C7).
+    claude: Option<ClaudeInfo>,
+    lines: u64,
+    full: Option<FullRec>,
+    closed: Option<Closed>,
+}
+
+/// The Claude conversation of a terminal (C7 `claude`), from ptyd's `meta.claude`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct ClaudeInfo {
+    pub session_id: String,
+    pub running: bool,
+    pub config_dir: Option<String>,
+    /// The config dir's folder name (`.claude-a`); `.claude` without one.
+    pub cfg_name: String,
+    pub cwd: String,
+    pub last_cwd: Option<String>,
+    pub args: Vec<String>,
+}
+
+impl ClaudeInfo {
+    /// As a copy's body has it.
+    fn body(&self) -> Value {
+        let mut v = json!({
+            "sessionId": self.session_id,
+            "running": self.running,
+            "configDir": self.config_dir,
+            "cfgName": self.cfg_name,
+            "cwd": self.cwd,
+            "args": self.args,
+        });
+        if let Some(last) = &self.last_cwd {
+            v["lastCwd"] = Value::from(last.as_str());
+        }
+        v
+    }
+
+    /// A body's `claude` as read (None when it is not one).
+    fn read(v: &Value) -> Option<ClaudeInfo> {
+        let sid = text(v, "sessionId").filter(|s| valid_uuid(s))?;
+        let config_dir = text(v, "configDir").map(|d| clean_text(d, CWD_MAX));
+        let named = text(v, "cfgName").filter(|n| valid_cfg_name(n));
+        let derived = config_dir.as_deref().and_then(cfg_name_of);
+        let cfg_name = named.map(str::to_string).or(derived);
+        Some(ClaudeInfo {
+            session_id: sid.to_string(),
+            running: v.get("running").and_then(Value::as_bool) == Some(true),
+            config_dir,
+            cfg_name: cfg_name.unwrap_or_else(|| ".claude".to_string()),
+            cwd: clean_text(str_of(v, "cwd"), CWD_MAX),
+            last_cwd: text(v, "lastCwd").map(|c| clean_text(c, CWD_MAX)),
+            args: args_of(v.get("args")),
+        })
+    }
+}
+
+/// An index's short form of [`ClaudeInfo`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Brief {
+    session_id: String,
+    running: bool,
+    cfg_name: String,
+}
+
+impl Brief {
+    fn of(c: &ClaudeInfo) -> Brief {
+        Brief {
+            session_id: c.session_id.clone(),
+            running: c.running,
+            cfg_name: c.cfg_name.clone(),
+        }
+    }
+
+    fn read(v: &Value) -> Option<Brief> {
+        ClaudeInfo::read(v).map(|c| Brief::of(&c))
+    }
+}
+
+/// A full scrollback in relay objects (`full:{o, size, chunk, lines, at}`), with the output
+/// position it shows and its object ids.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct FullRec {
+    o: String,
+    size: u64,
+    chunk: u64,
+    lines: u64,
+    at: u64,
+    seq: u64,
+    ids: Vec<String>,
+}
+
+/// `closed:{at, why}`: the computer closed then (shutdown, sleep, quit, exit).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Closed {
+    pub at: u64,
+    pub why: String,
+}
+
+impl Closed {
+    fn read(v: &Value) -> Option<Closed> {
+        let why = str_of(v, "why");
+        if !CLOSED_WHY.contains(&why) {
+            return None;
+        }
+        Some(Closed {
+            at: num(v, "at"),
+            why: why.to_string(),
+        })
+    }
 }
 
 /// A ref to delete.
@@ -164,6 +306,9 @@ struct Term {
     ws: Option<String>,
     title: String,
     cwd: String,
+    /// The host's folder name of the session (`<data>/sessions/<uid>`), and its Claude.
+    uid: String,
+    claude: Option<ClaudeInfo>,
 }
 
 /// What the terminal host drew.
@@ -175,6 +320,8 @@ struct Snap {
     /// No screen model: `vt` is the end of the raw output.
     raw: bool,
     seq: Option<u64>,
+    /// History lines above the screen.
+    lines: u64,
 }
 
 /// A terminal's output and copies while the app runs.
@@ -194,6 +341,10 @@ struct Track {
     copied: Option<Instant>,
     /// A failed copy: the next try and the wait that led to it.
     retry: Option<(Instant, Duration)>,
+    /// Exit or dormant: the full scrollback is put with the next copy (2.4).
+    full_wanted: bool,
+    /// A full scrollback was last tried then (over the budget it waits 30 minutes).
+    full_try: Option<Instant>,
 }
 
 impl Track {
@@ -215,6 +366,8 @@ impl Track {
             urgent: false,
             copied: None,
             retry: None,
+            full_wanted: false,
+            full_try: None,
         }
     }
 
@@ -231,6 +384,7 @@ impl Track {
         if t.ended && !self.ended {
             // The last output is copied at once (a copy that is current stays).
             self.urgent = self.dirty.is_some();
+            self.full_wanted = true;
         }
         self.ended = t.ended;
     }
@@ -267,6 +421,20 @@ struct Job {
     expect: u64,
     /// When the output last moved (ms).
     at: u64,
+    /// 2.4: a new full scrollback is taken with this copy; the one the ref lists now; the
+    /// closing the copy says.
+    full: bool,
+    old_full: Option<FullRec>,
+    closed: Option<Closed>,
+}
+
+/// What a pass is for: a look (`flush` false), a flush, a closing flush (`closing`: why), or the
+/// full scrollback of Quit/Exit (`full`).
+#[derive(Debug, Clone, Copy, Default)]
+struct Mode {
+    flush: bool,
+    closing: Option<&'static str>,
+    full: bool,
 }
 
 /// When a pass looks and what it may do.
@@ -277,6 +445,8 @@ struct Look {
     flush: bool,
     /// Copies this pass may take.
     limit: usize,
+    closing: Option<&'static str>,
+    full_all: bool,
 }
 
 /// One terminal of an index.
@@ -290,12 +460,19 @@ struct Entry {
     cols: u64,
     rows: u64,
     at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claude: Option<Brief>,
+    lines: u64,
+    #[serde(rename = "hasFull")]
+    has_full: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed: Option<Closed>,
 }
 
 impl Entry {
     /// As `sync.shelf.list` shows it (without the tag).
     fn listed(&self) -> Value {
-        json!({
+        let mut v = json!({
             "id": self.id,
             "ws": self.ws,
             "title": self.title,
@@ -303,7 +480,16 @@ impl Entry {
             "cols": self.cols,
             "rows": self.rows,
             "at": self.at,
-        })
+            "lines": self.lines,
+            "hasFull": self.has_full,
+        });
+        if let Some(c) = &self.claude {
+            v["claude"] = json!(c);
+        }
+        if let Some(c) = &self.closed {
+            v["closed"] = json!(c);
+        }
+        v
     }
 }
 
@@ -350,6 +536,9 @@ struct State {
     vault_gen: Option<u64>,
     /// Machines with a `sync.shelf.changed` on its way.
     emits: HashSet<String>,
+    /// 2.4: the last full scrollback was over the `fullvt` budget; the relay's listing.
+    over_budget: bool,
+    listing: Option<(Instant, Arc<VaultListing>)>,
 }
 
 #[derive(Default)]
@@ -381,7 +570,9 @@ fn shelf_of(core: &Arc<Core>) -> Arc<Shelf> {
 // ---- methods ---------------------------------------------------------------------------------
 
 /// `sync.shelf.list {machineId}` → `{machineId, at, terms:[{id, ws, title, cwd, cols, rows,
-/// at}]}`: the computer's shelf as its index on the relay lists it (kept in memory 30 s).
+/// at, lines, hasFull, claude?, closed?, trusted, conv?}]}`: the computer's shelf as its index on
+/// the relay lists it (kept in memory 30 s). `trusted` (2.4): the relay says that computer's
+/// TermPocket wrote the copy (null on relay 1.3); `conv`: the conversation's holder and lease.
 pub(crate) fn list(core: &Arc<Core>, p: &Value) -> SvcResult {
     let machine = machine_param(p)?;
     let sh = shelf_of(core);
@@ -389,20 +580,53 @@ pub(crate) fn list(core: &Arc<Core>, p: &Value) -> SvcResult {
         return Ok(answer);
     }
     let vault = keyed(core)?;
-    read_list(&sh, &vault, machine)
+    let conv = |sid: &str| conv_brief(core, sid);
+    read_list(&sh, &vault, machine, &conv)
 }
 
-/// `sync.shelf.get {machineId, id}` → `{id, ws, title, cwd, cols, rows, at, vt}`: one
-/// terminal's copy (E_NOTFOUND when it is not on that computer's shelf).
+/// `sync.shelf.get {machineId, id, full?, tail?}` → `{id, ws, title, cwd, cols, rows, at, vt,
+/// lines, hasFull, full, claude?, closed?, trusted}`: one terminal's copy (E_NOTFOUND when it is
+/// not on that computer's shelf). `full:true`: the full scrollback when the ref has one (`full`
+/// says whether `vt` is it); `tail:n`: only the last n lines.
 pub(crate) fn get(core: &Arc<Core>, p: &Value) -> SvcResult {
     let machine = machine_param(p)?;
     let id = req_str(p, "id")?;
     if !valid_sid(id) {
         return Err(SvcError::bad_param("id"));
     }
+    let tail = match p.get("tail") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=TAIL_MAX).contains(&n) => Some(n),
+            _ => return Err(SvcError::bad_param("tail")),
+        },
+    };
+    let opts = GetOpts {
+        full: p.get("full").and_then(Value::as_bool) == Some(true),
+        tail,
+    };
     let sh = shelf_of(core);
     let vault = keyed(core)?;
-    read_term(&sh, &vault, machine, id)
+    read_term(&sh, &vault, machine, id, opts)
+}
+
+/// What `sync.shelf.get` reads.
+#[derive(Debug, Clone, Copy, Default)]
+struct GetOpts {
+    full: bool,
+    tail: Option<u64>,
+}
+
+/// `conv` of a listed Claude terminal: the conversation ref's holder and lease (T2's cache).
+fn conv_brief(core: &Arc<Core>, sid: &str) -> Option<Value> {
+    let conv = crate::syncclaude::conv_of(core, sid, false).ok()??;
+    let (holder, name) = &conv.holder;
+    if holder.is_empty() {
+        return None;
+    }
+    let brief = json!({"holder": holder, "name": name, "live": conv.live, "beat": conv.beat,
+        "at": conv.beat});
+    Some(brief)
 }
 
 /// `sync.shelf.set {on}` → `{on, state, detail?}`: the setting (default on). Off deletes the
@@ -429,8 +653,10 @@ pub(crate) fn set(core: &Arc<Core>, p: &Value) -> SvcResult {
 /// `{"op":"sync.vault","tag","ver","dev"}` from the engine (the relay's `{t:"vault"}` push), or
 /// `{"op":"sync.vault","gen"}` (the vault generation of its hello). A shelf this computer read
 /// changed: it is read again and `sync.shelf.changed {machineId}` tells the clients (500 ms
-/// coalesced per computer). Runs on the link's reader.
+/// coalesced per computer). Runs on the link's reader. 2.4: the handoff's lease watch sees every
+/// push too.
 pub(crate) fn on_vault(core: &Arc<Core>, msg: &Value) {
+    crate::synchandoff::on_vault(core, msg);
     let sh = shelf_of(core);
     if let Some(generation) = msg.get("gen").and_then(Value::as_u64) {
         let mut st = lock(&sh.st);
@@ -477,7 +703,45 @@ fn emit_changed(core: &Core, sh: &Shelf, machine: &str) {
 
 /// App quit: a last copy of every terminal whose output moved, waiting at most `budget` for it
 /// (it goes on in the background while the process lives). Call it while the engine link is up.
+/// 2.4: the copies say `closed:{at, why:"quit"}` (see [`flush_closing`]).
 pub(crate) fn flush(core: &Arc<Core>, budget: Duration) {
+    flush_closing(core, budget, "quit");
+}
+
+/// [`flush`] for a computer that closes for `why` ("shutdown", "sleep", "quit" or "exit"): every
+/// copy on the shelf says so (C7 `closed`; the next normal copy clears it).
+pub(crate) fn flush_closing(core: &Arc<Core>, budget: Duration, why: &str) {
+    let mode = Mode {
+        flush: true,
+        closing: Some(closed_why(why)),
+        full: false,
+    };
+    run_flush(core, budget, mode);
+}
+
+/// One of [`CLOSED_WHY`] ("quit" for anything else).
+fn closed_why(why: &str) -> &'static str {
+    match why {
+        "shutdown" => "shutdown",
+        "sleep" => "sleep",
+        "exit" => "exit",
+        _ => "quit",
+    }
+}
+
+/// Quit/Exit only, after [`flush`]: the full scrollback of every terminal whose full copy is not
+/// current (2.4, C4.4, C7), waiting at most `budget`.
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn flush_full(core: &Arc<Core>, budget: Duration) {
+    let mode = Mode {
+        flush: true,
+        closing: None,
+        full: true,
+    };
+    run_flush(core, budget, mode);
+}
+
+fn run_flush(core: &Arc<Core>, budget: Duration, mode: Mode) {
     if core.is_stopping() {
         return;
     }
@@ -487,7 +751,7 @@ pub(crate) fn flush(core: &Arc<Core>, budget: Duration) {
     let spawned = std::thread::Builder::new()
         .name("tp-shelf-flush".to_string())
         .spawn(move || {
-            tick(&target, &sh, true);
+            tick(&target, &sh, mode);
             let _ = tx.send(());
         });
     if spawned.is_ok() {
@@ -495,14 +759,95 @@ pub(crate) fn flush(core: &Arc<Core>, budget: Duration) {
     }
 }
 
-/// Quit/Exit only: the full scrollback of the terminals whose output moved (2.4, C4.4, C7).
-#[allow(dead_code)] // h0 stub, removed at integration
-pub(crate) fn flush_full(_core: &Arc<Core>, _budget: Duration) {}
+/// `sync.shelf.status {}` → `{state:"on"|"off"|"consent"|"nokey"|"noserver"|"old"|"nohistory"|
+/// "budget", copies, at, error?}`: the shelf's state now (2.4, C7). `copies`: the terminals on the
+/// relay; `at`: the last copy (ms).
+pub(crate) fn status(core: &Core) -> Value {
+    let found = {
+        let all = lock(&SHELVES);
+        let me: *const Core = core;
+        let slot = all.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), me));
+        slot.map(|(_, sh)| Arc::clone(sh))
+    };
+    let flags = syncpub::flags(core);
+    let history = ptyhost::config_flag(core, HISTORY_KEY);
+    match found {
+        Some(sh) => {
+            let mut st = lock(&sh.st);
+            load(core, &mut st);
+            status_of(&st, &flags, history)
+        }
+        None => {
+            let mut st = State::default();
+            load(core, &mut st);
+            status_of(&st, &flags, history)
+        }
+    }
+}
 
-/// `sync.shelf.status`: the shelf's state now (2.4, C7).
-#[allow(dead_code)] // h0 stub, removed at integration
-pub(crate) fn status(_core: &Core) -> Value {
-    Value::Null
+/// [`status`] from the shelf's state.
+fn status_of(st: &State, flags: &HandoffFlags, history: bool) -> Value {
+    let copies = st.file.refs.values().filter(|r| r.put > 0).count();
+    let at = st.file.refs.values().map(|r| r.put).max();
+    let at = at.filter(|t| *t > 0);
+    let (state, error) = match gate(flags, st.file.on) {
+        Err(state) => (state, String::new()),
+        Ok(()) if !history => ("nohistory", String::new()),
+        Ok(()) => shown_state(&st.status, st.over_budget),
+    };
+    let mut out = json!({"state": state, "copies": copies, "at": at});
+    if !error.is_empty() {
+        out["error"] = Value::from(error);
+    }
+    out
+}
+
+/// A running shelf's state as `sync.shelf.status` names it, with the error to show.
+fn shown_state(s: &Status, over_budget: bool) -> (&'static str, String) {
+    let detail = s.detail.clone();
+    match s.state {
+        "nokey" | "noserver" | "old" | "off" | "consent" | "nohistory" => (s.state, String::new()),
+        "offline" => ("noserver", detail),
+        "nohost" => ("off", BASIC_HOST.to_string()),
+        _ if over_budget => ("budget", detail),
+        _ => ("on", detail),
+    }
+}
+
+/// Whether the shelf runs (C7): with `handoff.json`, only when handoff, its terminals and the
+/// consent are on; without it, as 2.3 (the shelf setting, default on). Err: the state it is in.
+fn gate(flags: &HandoffFlags, file_on: Option<bool>) -> Result<(), &'static str> {
+    if !flags.configured {
+        return match file_on {
+            Some(false) => Err("off"),
+            _ => Ok(()),
+        };
+    }
+    if !flags.on || !flags.terminals {
+        return Err("off");
+    }
+    if flags.consent_at.is_none() {
+        return Err("consent");
+    }
+    Ok(())
+}
+
+/// The last `n` lines of a snapshot's `vt` (the cut is after the `n`-th line end from the end),
+/// with the pen and link of the dropped part carried over; all of it when it has fewer lines.
+pub(crate) fn tail_lines(vt: &str, n: u64) -> String {
+    let n = usize::try_from(n).unwrap_or(usize::MAX);
+    last_lines(vt, n).unwrap_or_else(|| vt.to_string())
+}
+
+/// [`tail_lines`]; None when `vt` has no more than `n` lines.
+fn last_lines(vt: &str, n: usize) -> Option<String> {
+    let mut cut = vt.len();
+    for _ in 0..n.max(1) {
+        cut = vt.get(..cut)?.rfind("\r\n")?;
+    }
+    let mut out = carried(vt.get(..cut)?);
+    out.push_str(vt.get(cut + 2..)?);
+    Some(out)
 }
 
 fn machine_param(p: &Value) -> Result<&str, SvcError> {
@@ -519,7 +864,13 @@ fn cached(sh: &Shelf, machine: &str) -> Option<Value> {
     (at.elapsed() < LIST_TTL).then(|| answer.clone())
 }
 
-fn read_list(sh: &Shelf, vault: &dyn Vault, machine: &str) -> SvcResult {
+/// The list of `machine`'s shelf; `conv` gives a Claude terminal's conversation lease.
+fn read_list(
+    sh: &Shelf,
+    vault: &dyn Vault,
+    machine: &str,
+    conv: &dyn Fn(&str) -> Option<Value>,
+) -> SvcResult {
     let tag = vault.tag(&index_label(machine));
     let index = match vault.get(&tag)? {
         Some((_, sealed)) => {
@@ -528,7 +879,21 @@ fn read_list(sh: &Shelf, vault: &dyn Vault, machine: &str) -> SvcResult {
         }
         None => Index::default(),
     };
-    let terms: Vec<Value> = index.terms.iter().map(Entry::listed).collect();
+    let tags: Vec<&str> = index.terms.iter().map(|e| e.tag.as_str()).collect();
+    let listing = if tags.is_empty() {
+        None
+    } else {
+        listing_for(sh, vault, &tags)
+    };
+    let mut terms = Vec::with_capacity(index.terms.len());
+    for e in &index.terms {
+        let mut item = e.listed();
+        item["trusted"] = json!(trusted(listing.as_deref(), &e.tag, machine));
+        if let Some(c) = e.claude.as_ref().and_then(|c| conv(&c.session_id)) {
+            item["conv"] = c;
+        }
+        terms.push(item);
+    }
     let at = (index.at > 0).then_some(index.at);
     let answer = json!({"machineId": machine, "at": at, "terms": terms});
     let mut st = lock(&sh.st);
@@ -544,16 +909,92 @@ fn read_list(sh: &Shelf, vault: &dyn Vault, machine: &str) -> SvcResult {
     Ok(answer)
 }
 
-fn read_term(sh: &Shelf, vault: &dyn Vault, machine: &str, id: &str) -> SvcResult {
+fn read_term(sh: &Shelf, vault: &dyn Vault, machine: &str, id: &str, opts: GetOpts) -> SvcResult {
     let tag = vault.tag(&shelf_label(machine, id));
     let Some((_, sealed)) = vault.get(&tag)? else {
         let message = format!("terminal {id} is not on that computer's shelf");
         return Err(SvcError::new("E_NOTFOUND", message));
     };
     let plain = vault.open(&tag, &sealed)?;
-    let term = parse_term(&plain, id).ok_or_else(unreadable)?;
+    let mut term = parse_term(&plain, id).ok_or_else(unreadable)?;
+    let full = term.as_object_mut().and_then(|m| m.remove("full"));
+    let mut whole = false;
+    if opts.full {
+        if let Some((text, lines)) = full.as_ref().and_then(|f| full_text(vault, f)) {
+            term["vt"] = Value::from(text);
+            term["lines"] = Value::from(lines);
+            whole = true;
+        }
+    }
+    term["full"] = Value::Bool(whole);
+    if let Some(n) = opts.tail {
+        let cut = tail_lines(str_of(&term, "vt"), n);
+        term["vt"] = Value::from(cut);
+        term["lines"] = Value::from(num(&term, "lines").min(n));
+    }
+    let listing = listing_for(sh, vault, &[tag.as_str()]);
+    term["trusted"] = json!(trusted(listing.as_deref(), &tag, machine));
     remember(&mut lock(&sh.st), &tag, machine);
     Ok(term)
+}
+
+/// The full scrollback a copy names, downloaded and checked; None when it is too large, gone or
+/// damaged (the inline copy is shown then).
+fn full_text(vault: &dyn Vault, f: &Value) -> Option<(String, u64)> {
+    let o = str_of(f, "o");
+    let size = num(f, "size");
+    let chunk = num(f, "chunk");
+    if size > FULL_MAX as u64 || chunk == 0 || !valid_full_o(o) {
+        return None;
+    }
+    let bytes = vault.get_blob(o, size, chunk).ok()??;
+    if full_o(&bytes) != o {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    Some((text, num(f, "lines")))
+}
+
+/// The object name of a full scrollback: `vt:` + the sha256 hex of its text.
+fn full_o(plain: &[u8]) -> String {
+    format!("vt:{}", hex(&sha256(plain)))
+}
+
+fn valid_full_o(o: &str) -> bool {
+    let hash = o.strip_prefix("vt:").unwrap_or_default();
+    hash.len() == 64 && hash.bytes().all(is_lower_hex)
+}
+
+/// The relay's listing (who wrote each ref), read again after 60 s or when it does not list one
+/// of `tags`; None when it cannot be read.
+fn listing_for(sh: &Shelf, vault: &dyn Vault, tags: &[&str]) -> Option<Arc<VaultListing>> {
+    {
+        let st = lock(&sh.st);
+        if let Some((at, listing)) = &st.listing {
+            let fresh = at.elapsed() < LISTING_TTL;
+            let listed = |t: &&str| listing.refs.iter().any(|r| r.tag == *t);
+            let knows = tags.iter().all(listed);
+            if fresh && knows {
+                return Some(Arc::clone(listing));
+            }
+        }
+    }
+    let listing = Arc::new(vault.listing().ok()?);
+    lock(&sh.st).listing = Some((Instant::now(), Arc::clone(&listing)));
+    Some(listing)
+}
+
+/// Whether computer `machine`'s TermPocket wrote ref `tag` (C7 trust): the ref's `dev` is the one
+/// the relay lists for that computer. None on relay 1.3 (no device ids) or without a listing.
+fn trusted(listing: Option<&VaultListing>, tag: &str, machine: &str) -> Option<bool> {
+    let listing = listing?;
+    let found = listing.refs.iter().find(|r| r.tag == tag);
+    let dev = found.map_or("", |r| r.dev.as_str());
+    let want = listing.dev_of(machine);
+    if dev.is_empty() && want.is_none() {
+        return None;
+    }
+    Some(!dev.is_empty() && want == Some(dev))
 }
 
 /// Notes whose shelf a tag is (for the push events).
@@ -621,7 +1062,7 @@ fn worker(weak: &Weak<Core>, sh: &Shelf) {
         let due = last.is_none_or(|t| t.elapsed() >= TICK);
         if woke || (due && begun.elapsed() >= FIRST_LOOK) {
             last = Some(Instant::now());
-            tick(&core, sh, false);
+            tick(&core, sh, Mode::default());
         }
     }
 }
@@ -637,21 +1078,32 @@ fn wait_slice(sh: &Shelf) -> bool {
 }
 
 /// One look: the gates, then a pass (turned off: the deletions).
-fn tick(core: &Core, sh: &Shelf, flush: bool) {
+fn tick(arc: &Arc<Core>, sh: &Shelf, mode: Mode) {
+    let core: &Core = arc;
     let _gate = lock(&sh.gate);
     let now = Instant::now();
-    let (on, halted) = {
+    let flags = syncpub::flags(core);
+    let (gated, halted) = {
         let mut st = lock(&sh.st);
         load(core, &mut st);
-        (st.file.on.unwrap_or(true), st.halt.is_some_and(|t| now < t))
+        // Turning handoff off turns the shelf off (C7).
+        if flags.configured && !flags.on && st.file.on != Some(false) {
+            st.file.on = Some(false);
+            save(core, &st.file);
+        }
+        (gate(&flags, st.file.on), st.halt.is_some_and(|t| now < t))
     };
-    if halted && !flush {
+    if halted && !mode.flush {
         return;
     }
     let history = ptyhost::config_flag(core, HISTORY_KEY);
     let net = syncnet::net_state(core);
-    if !on || !history {
-        let state = if on { "nohistory" } else { "off" };
+    let off = match gated {
+        Err(state) => Some(state),
+        Ok(()) if !history => Some("nohistory"),
+        Ok(()) => None,
+    };
+    if let Some(state) = off {
         set_status(core, sh, state, "");
         let vault = Relay { core, key: None };
         let result = clear(core, sh, &vault, net.state == "ok");
@@ -688,7 +1140,8 @@ fn tick(core: &Core, sh: &Shelf, flush: bool) {
         core,
         key: Some(key),
     };
-    let host = PtyHost(core);
+    let host = PtyHost(arc);
+    let full_ok = |bytes: u64| syncpub::budget_ok(core, "fullvt", bytes);
     let cx = Ctx {
         core,
         shelf: sh,
@@ -696,8 +1149,9 @@ fn tick(core: &Core, sh: &Shelf, flush: bool) {
         vault: &vault,
         machine: &machine,
         kid: &kid,
+        full_ok: &full_ok,
     };
-    let result = run_pass(&cx, now, flush);
+    let result = run_pass(&cx, now, mode);
     settle(core, sh, result, true);
 }
 
@@ -808,11 +1262,14 @@ struct Ctx<'a> {
     vault: &'a dyn Vault,
     machine: &'a str,
     kid: &'a str,
+    /// Whether this many more bytes of full scrollback fit today's `fullvt` budget.
+    full_ok: &'a dyn Fn(u64) -> bool,
 }
 
 /// One pass: the own index (once), the terminals, the copies due, the index, the deletions.
 /// Err: the relay cannot be used now; anything else is one terminal's (tried again later).
-fn run_pass(cx: &Ctx, now: Instant, flush: bool) -> Result<(), SvcError> {
+fn run_pass(cx: &Ctx, now: Instant, mode: Mode) -> Result<(), SvcError> {
+    let flush = mode.flush;
     {
         let mut st = lock(&cx.shelf.st);
         if rebase(&mut st, cx.kid, cx.machine) {
@@ -827,6 +1284,8 @@ fn run_pass(cx: &Ctx, now: Instant, flush: bool) -> Result<(), SvcError> {
         ms: now_ms(),
         flush,
         limit: if flush { usize::MAX } else { COPIES_PER_PASS },
+        closing: mode.closing,
+        full_all: mode.full,
     };
     let jobs = {
         let mut st = lock(&cx.shelf.st);
@@ -956,15 +1415,49 @@ fn observe(
         let rec = st.file.refs.get(&t.id);
         let stored = rec.is_some_and(|r| r.put > 0 && r.created_at == t.created_at);
         let refresh = rec.is_some_and(|r| look.ms.saturating_sub(r.put) >= KEEPALIVE_MS);
+        let full_cur = rec.is_some_and(|r| full_current(r, t));
+        // What the ref says of this session (another one may reuse the id).
+        let same = rec.filter(|r| r.created_at == t.created_at);
+        let old_full = same.and_then(|r| r.full.clone());
+        let old_closed = same.and_then(|r| r.closed.clone());
+        // A closing flush: every copy says so.
+        let closes = match look.closing {
+            Some(why) => old_closed.as_ref().is_none_or(|c| c.why != why),
+            None => false,
+        };
         let Some(tr) = st.track.get_mut(&t.id) else {
             continue;
         };
-        if (!stored || refresh) && tr.dirty.is_none() {
+        // The full scrollback: on exit and dormant, and at Quit/Exit (`flush_full`).
+        let wanted = !full_cur && (look.full_all || tr.full_wanted);
+        if (!stored || refresh || wanted || closes) && tr.dirty.is_none() {
             tr.dirty = Some(look.now);
+        }
+        if wanted && tr.full_wanted {
+            tr.urgent = true;
         }
         if jobs.len() >= look.limit || !tr.due(look.now, look.flush) {
             continue;
         }
+        // … and with a copy at most every 30 minutes while the output moves.
+        let since_try = tr.full_try.map(|at| look.now.duration_since(at));
+        let tried = since_try.is_some_and(|d| d < FULL_EVERY);
+        let last_full = old_full.as_ref().map_or(0, |f| f.at);
+        let spaced = look.ms.saturating_sub(last_full) >= FULL_EVERY_MS;
+        let full = wanted || (!full_cur && !tried && spaced);
+        if full {
+            tr.full_try = Some(look.now);
+            tr.full_wanted = false;
+        }
+        let closed = match look.closing {
+            Some(why) => Some(Closed {
+                at: look.ms,
+                why: why.to_string(),
+            }),
+            // The full scrollback after a closing flush keeps what that one said.
+            None if look.full_all => old_closed,
+            None => None,
+        };
         let at = tr.out_ms;
         // The ref is known before it is put: an app that stops in between finds it again.
         let fresh = || RefRec {
@@ -984,15 +1477,25 @@ fn observe(
             tag: rec.tag.clone(),
             expect: rec.ver,
             at,
+            full,
+            old_full,
+            closed,
         };
         jobs.push(job);
     }
     (jobs, changed)
 }
 
+/// Whether `r`'s full scrollback shows terminal `t`'s newest output.
+fn full_current(r: &RefRec, t: &Term) -> bool {
+    let same = r.created_at == t.created_at;
+    same && r.full.as_ref().is_some_and(|f| f.seq >= t.seq)
+}
+
 /// Takes, seals and puts one copy. Err only when the relay cannot be used now.
 fn copy_one(cx: &Ctx, job: &Job, now: Instant) -> Result<(), SvcError> {
     let (host, vault) = (cx.host, cx.vault);
+    let full = full_of(cx, job)?;
     let taken = now_ms();
     let at = |snap: &Snap| match snap.seq {
         Some(seq) if seq > job.term.seq => taken,
@@ -1000,7 +1503,7 @@ fn copy_one(cx: &Ctx, job: &Job, now: Instant) -> Result<(), SvcError> {
     };
     let made = fitted(
         |lines| host.snapshot(&job.term.id, lines),
-        |snap| vault.seal(&job.tag, &body_of(&job.term, snap, at(snap))),
+        |snap| vault.seal(&job.tag, &body_of(job, snap, at(snap), full.as_ref())),
     );
     let (sealed, snap) = match made {
         Ok(Some(made)) => made,
@@ -1013,9 +1516,10 @@ fn copy_one(cx: &Ctx, job: &Job, now: Instant) -> Result<(), SvcError> {
             return Ok(());
         }
     };
-    match put_cas(vault, &job.tag, job.expect, &sealed) {
+    let objs = full.as_ref().map(|f| f.ids.clone()).unwrap_or_default();
+    match put_cas(vault, &job.tag, job.expect, &sealed, &objs) {
         Ok(ver) => {
-            stored(cx, job, &snap, ver, at(&snap), now);
+            stored(cx, job, &snap, ver, at(&snap), full, now);
             Ok(())
         }
         Err(e) if relay_wide(&e) => Err(e),
@@ -1026,8 +1530,82 @@ fn copy_one(cx: &Ctx, job: &Job, now: Instant) -> Result<(), SvcError> {
     }
 }
 
+/// The full scrollback a copy lists: a new one when the job takes one and it changed (its objects
+/// are put first), else the one the ref lists already. Over the `fullvt` budget, too large or not
+/// put, the old one stays. Err only when the relay cannot be used now.
+fn full_of(cx: &Ctx, job: &Job) -> Result<Option<FullRec>, SvcError> {
+    let old = job.old_full.clone();
+    if !job.full {
+        return Ok(old);
+    }
+    let snap = match take_full(cx.host, &job.term.id) {
+        Ok(Some(snap)) => snap,
+        Ok(None) => return Ok(old),
+        Err(e) => {
+            note(cx.core, &mut lock(&cx.shelf.st), &e.message);
+            return Ok(old);
+        }
+    };
+    let plain = snap.vt.as_bytes();
+    let o = full_o(plain);
+    let seq = snap.seq.unwrap_or(job.term.seq).max(job.term.seq);
+    if let Some(same) = old.as_ref().filter(|f| f.o == o) {
+        // An unchanged snapshot keeps its objects.
+        let kept = FullRec {
+            seq,
+            ..same.clone()
+        };
+        return Ok(Some(kept));
+    }
+    let size = plain.len() as u64;
+    if !(cx.full_ok)(size) {
+        let mut st = lock(&cx.shelf.st);
+        st.over_budget = true;
+        note(cx.core, &mut st, OVER_BUDGET);
+        return Ok(old);
+    }
+    match cx.vault.put_blob(&o, plain) {
+        Ok(ids) => {
+            lock(&cx.shelf.st).over_budget = false;
+            let full = FullRec {
+                o,
+                size,
+                chunk: LIVE_CHUNK,
+                lines: snap.lines,
+                at: now_ms(),
+                seq,
+                ids,
+            };
+            Ok(Some(full))
+        }
+        Err(e) if relay_wide(&e) => Err(e),
+        Err(e) => {
+            note(cx.core, &mut lock(&cx.shelf.st), &e.message);
+            Ok(old)
+        }
+    }
+}
+
+/// 3000 history lines, else 1000 when that is too large; None when even those are.
+fn take_full(host: &dyn Host, id: &str) -> Result<Option<Snap>, SvcError> {
+    let snap = host.snapshot(id, FULL_LINES)?;
+    if snap.vt.len() <= FULL_MAX {
+        return Ok(Some(snap));
+    }
+    let less = host.snapshot(id, FULL_LESS)?;
+    Ok((less.vt.len() <= FULL_MAX).then_some(less))
+}
+
 /// A copy is on the relay.
-fn stored(cx: &Ctx, job: &Job, snap: &Snap, ver: u64, at: u64, now: Instant) {
+fn stored(
+    cx: &Ctx,
+    job: &Job,
+    snap: &Snap,
+    ver: u64,
+    at: u64,
+    full: Option<FullRec>,
+    now: Instant,
+) {
     let t = &job.term;
     let seq = snap.seq.unwrap_or(t.seq).max(t.seq);
     let rec = RefRec {
@@ -1042,6 +1620,10 @@ fn stored(cx: &Ctx, job: &Job, snap: &Snap, ver: u64, at: u64, now: Instant) {
         cols: snap.cols,
         rows: snap.rows,
         at,
+        claude: t.claude.clone(),
+        lines: snap.lines,
+        full,
+        closed: job.closed.clone(),
     };
     let mut st = lock(&cx.shelf.st);
     st.file.refs.insert(t.id.clone(), rec);
@@ -1075,11 +1657,17 @@ fn failed(cx: &Ctx, job: &Job, now: Instant, why: &str) {
     note(cx.core, &mut st, why);
 }
 
-/// A put that takes the relay's version once when `expect` was stale.
-fn put_cas(vault: &dyn Vault, tag: &str, expect: u64, sealed: &[u8]) -> Result<u64, SvcError> {
+/// A put (listing `objs`) that takes the relay's version once when `expect` was stale.
+fn put_cas(
+    vault: &dyn Vault,
+    tag: &str,
+    expect: u64,
+    sealed: &[u8],
+    objs: &[String],
+) -> Result<u64, SvcError> {
     let mut expect = expect;
     for _ in 0..2 {
-        match vault.put(tag, expect, sealed)? {
+        match vault.put_objs(tag, expect, sealed, objs)? {
             Ok(ver) => return Ok(ver),
             Err(current) => expect = current,
         }
@@ -1110,7 +1698,7 @@ fn put_index(cx: &Ctx, now: Instant, flush: bool) -> Result<(), SvcError> {
     let vault = cx.vault;
     let tag = vault.tag(&index_label(cx.machine));
     let sealed = vault.seal(&tag, &body);
-    let put = sealed.and_then(|sealed| put_cas(vault, &tag, expect, &sealed));
+    let put = sealed.and_then(|sealed| put_cas(vault, &tag, expect, &sealed, &[]));
     let mut st = lock(&cx.shelf.st);
     st.idx_put = Some(now);
     match put {
@@ -1147,6 +1735,10 @@ fn index_entries(refs: &BTreeMap<String, RefRec>) -> Vec<Entry> {
             cols: r.cols,
             rows: r.rows,
             at: r.at,
+            claude: r.claude.as_ref().map(Brief::of),
+            lines: r.lines,
+            has_full: r.full.is_some(),
+            closed: r.closed.clone(),
         };
         list.push(e);
     }
@@ -1301,9 +1893,11 @@ where
     Ok((sealed.len() <= BODY_MAX).then_some((sealed, smaller)))
 }
 
-/// The plain body of a copy: `{v:1, id, ws, title, cwd, cols, rows, at, vt}`.
-fn body_of(t: &Term, snap: &Snap, at: u64) -> Vec<u8> {
-    let body = json!({
+/// The plain body of a copy: `{v:1, id, ws, title, cwd, cols, rows, at, vt}`, and (2.4) `lines`,
+/// `claude?`, `full?` and `closed?`.
+fn body_of(job: &Job, snap: &Snap, at: u64, full: Option<&FullRec>) -> Vec<u8> {
+    let t = &job.term;
+    let mut body = json!({
         "v": 1,
         "id": t.id,
         "ws": t.ws,
@@ -1313,7 +1907,18 @@ fn body_of(t: &Term, snap: &Snap, at: u64) -> Vec<u8> {
         "rows": snap.rows,
         "at": at,
         "vt": snap.vt,
+        "lines": snap.lines,
     });
+    if let Some(c) = &t.claude {
+        body["claude"] = c.body();
+    }
+    if let Some(f) = full {
+        body["full"] = json!({"o": f.o, "size": f.size, "chunk": f.chunk, "lines": f.lines,
+            "at": f.at});
+    }
+    if let Some(c) = &job.closed {
+        body["closed"] = json!({"at": c.at, "why": c.why});
+    }
     json_bytes(&body)
 }
 
@@ -1321,15 +1926,9 @@ fn body_of(t: &Term, snap: &Snap, at: u64) -> Vec<u8> {
 /// end) and the pen and link of the dropped part carried over. None without history to drop.
 fn screen_only(snap: &Snap) -> Option<Snap> {
     let rows = usize::try_from(snap.rows).ok()?.max(1);
-    let vt = snap.vt.as_str();
-    let mut cut = vt.len();
-    for _ in 0..rows {
-        cut = vt.get(..cut)?.rfind("\r\n")?;
-    }
-    let mut out = carried(vt.get(..cut)?);
-    out.push_str(vt.get(cut + 2..)?);
+    let cut = last_lines(&snap.vt, rows)?;
     Some(Snap {
-        vt: out,
+        vt: cut,
         ..snap.clone()
     })
 }
@@ -1476,12 +2075,23 @@ trait Vault {
     fn open(&self, tag: &str, sealed: &[u8]) -> Result<Vec<u8>, SvcError>;
     /// The ref's version and sealed body; None when there is no such ref.
     fn get(&self, tag: &str) -> Result<Option<(u64, Vec<u8>)>, SvcError>;
-    fn put(&self, tag: &str, expect: u64, sealed: &[u8]) -> Put;
+    /// A put whose ref lists the objects `objs` (they are on the relay already).
+    fn put_objs(&self, tag: &str, expect: u64, sealed: &[u8], objs: &[String]) -> Put;
+    #[cfg(test)]
+    fn put(&self, tag: &str, expect: u64, sealed: &[u8]) -> Put {
+        self.put_objs(tag, expect, sealed, &[])
+    }
     fn delete(&self, tag: &str, expect: u64) -> Result<(), SvcError>;
+    /// Puts the objects of blob `o` (those the relay lacks); returns their ids.
+    fn put_blob(&self, o: &str, plain: &[u8]) -> Result<Vec<String>, SvcError>;
+    /// Blob `o` from its objects; None when one is gone.
+    fn get_blob(&self, o: &str, size: u64, chunk: u64) -> Result<Option<Vec<u8>>, SvcError>;
+    /// `GET /sync/v1/vault`: who wrote each ref, and each computer's device.
+    fn listing(&self) -> Result<VaultListing, SvcError>;
 }
 
 /// termpocket-ptyd through the services' host link.
-struct PtyHost<'a>(&'a Core);
+struct PtyHost<'a>(&'a Arc<Core>);
 
 impl Host for PtyHost<'_> {
     fn terms(&self) -> Result<Vec<Term>, SvcError> {
@@ -1489,7 +2099,11 @@ impl Host for PtyHost<'_> {
         let fresh = core.host.call("list", Map::new(), HOST_WAIT, None);
         let fresh = fresh.map_err(|e| e.svc())?;
         let sessions = ptysess::list(core, None);
-        Ok(terms_of(&sessions, &fresh))
+        let mut terms = terms_of(&sessions, &fresh);
+        for t in &mut terms {
+            enrich(core, t);
+        }
+        Ok(terms)
     }
 
     fn snapshot(&self, id: &str, lines: u32) -> Result<Snap, SvcError> {
@@ -1497,6 +2111,25 @@ impl Host for PtyHost<'_> {
         let r = self.0.host.call("snapshot", args, HOST_WAIT, None);
         let r = r.map_err(|e| e.svc())?;
         snap_of(&r).ok_or_else(|| SvcError::new("E_PTY", NO_SCREEN))
+    }
+}
+
+/// A terminal's Claude with what only ptyd's `<data>/sessions/<uid>/meta.json` has (the flags,
+/// the folder), and the folder Claude last worked in (C10.6).
+fn enrich(core: &Arc<Core>, t: &mut Term) {
+    let Some(c) = t.claude.as_mut() else {
+        return;
+    };
+    if valid_sid(&t.uid) {
+        let dir = core.data_dir.join("sessions").join(&t.uid);
+        let meta = read_json(&dir.join("meta.json"));
+        let ours = meta.as_ref().filter(|m| str_of(m, "uid") == t.uid);
+        merge_disk(c, ours.and_then(|m| m.get("claude")));
+    }
+    if let Ok(Some(conv)) = crate::syncclaude::conv_of(core, &c.session_id, false) {
+        if let Some(last) = conv.last_cwd {
+            c.last_cwd = Some(clean_text(&last, CWD_MAX));
+        }
     }
 }
 
@@ -1543,12 +2176,39 @@ impl Vault for Relay<'_> {
         Ok(found.map(|r| (r.ver, r.body)))
     }
 
-    fn put(&self, tag: &str, expect: u64, sealed: &[u8]) -> Put {
-        syncnet::vault_put(self.core, tag, expect, sealed, &[], &[])
+    fn put_objs(&self, tag: &str, expect: u64, sealed: &[u8], objs: &[String]) -> Put {
+        syncnet::vault_put(self.core, tag, expect, sealed, objs, &[])
     }
 
     fn delete(&self, tag: &str, expect: u64) -> Result<(), SvcError> {
         syncnet::vault_delete(self.core, tag, expect)
+    }
+
+    fn put_blob(&self, o: &str, plain: &[u8]) -> Result<Vec<String>, SvcError> {
+        let key = self.sync_key()?;
+        let plan = syncfmt::plan_blob(key, o, plain.len() as u64, LIVE_CHUNK);
+        let missing = syncnet::have(self.core, &plan.ids)?;
+        for (i, id) in plan.ids.iter().enumerate() {
+            if !missing.contains(id) {
+                continue;
+            }
+            let i = u32::try_from(i).unwrap_or(u32::MAX);
+            let raw = crate::syncup::chunk_of(plain, plan.chunk, i);
+            let sealed = syncfmt::seal_chunk(key, &plan, i, raw);
+            let sealed = sealed.map_err(|e| SvcError::new("E_IO", e))?;
+            syncnet::put_obj(self.core, id, &sealed)?;
+        }
+        Ok(plan.ids)
+    }
+
+    fn get_blob(&self, o: &str, size: u64, chunk: u64) -> Result<Option<Vec<u8>>, SvcError> {
+        let key = self.sync_key()?;
+        let plan = syncfmt::plan_blob(key, o, size, chunk);
+        crate::syncget::download(self.core, key, o, size, chunk, &plan.ids)
+    }
+
+    fn listing(&self) -> Result<VaultListing, SvcError> {
+        syncnet::vault_listing(self.core)
     }
 }
 
@@ -1580,10 +2240,61 @@ fn terms_of(sessions: &Value, fresh: &Value) -> Vec<Term> {
             ws: ws_of(s),
             title: title_of(meta),
             cwd: cwd_of(meta),
+            uid: str_of(meta, "uid").to_string(),
+            claude: meta.get("claude").and_then(ClaudeInfo::read),
         };
         out.push(t);
     }
     out
+}
+
+/// What only `meta.json` knows of a terminal's Claude (the flags, its folder), for the same
+/// conversation.
+fn merge_disk(c: &mut ClaudeInfo, disk: Option<&Value>) {
+    let Some(d) = disk.filter(|d| str_of(d, "sessionId") == c.session_id) else {
+        return;
+    };
+    if c.cwd.is_empty() {
+        c.cwd = clean_text(str_of(d, "cwd"), CWD_MAX);
+    }
+    if c.config_dir.is_none() {
+        if let Some(dir) = text(d, "configDir") {
+            let dir = clean_text(dir, CWD_MAX);
+            if let Some(name) = cfg_name_of(&dir) {
+                c.cfg_name = name;
+            }
+            c.config_dir = Some(dir);
+        }
+    }
+    if c.args.is_empty() {
+        c.args = args_of(d.get("args"));
+    }
+}
+
+/// Claude's carried flags: strings of at most 512 characters, at most 32.
+fn args_of(v: Option<&Value>) -> Vec<String> {
+    let list = v.and_then(Value::as_array).map(Vec::as_slice);
+    let strings = list.unwrap_or_default().iter().filter_map(Value::as_str);
+    let fit = strings.filter(|a| a.chars().count() <= ARG_MAX);
+    fit.take(ARGS_MAX).map(str::to_string).collect()
+}
+
+/// A config dir's folder name (`.claude-a` of `/Users/me/.claude-a`).
+fn cfg_name_of(dir: &str) -> Option<String> {
+    let trimmed = dir.trim_end_matches(['/', '\\']);
+    let name = trimmed.rsplit(['/', '\\']).next()?;
+    valid_cfg_name(name).then(|| name.to_string())
+}
+
+fn valid_cfg_name(name: &str) -> bool {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    (1..=CFG_NAME_MAX).contains(&name.len()) && name.bytes().all(ok)
+}
+
+/// Claude's session id: `^[0-9a-f-]{36}$`.
+pub(crate) fn valid_uuid(id: &str) -> bool {
+    let ok = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-');
+    id.len() == 36 && id.bytes().all(ok)
 }
 
 /// The name a terminal shows: the user's (`titleSet`), else the program's, else the shell's.
@@ -1629,6 +2340,7 @@ fn snap_of(r: &Value) -> Option<Snap> {
                 rows: dim(Some(s), "rows", 24),
                 raw: false,
                 seq,
+                lines: num(s, "lines"),
             })
         }
         "raw" => {
@@ -1640,6 +2352,7 @@ fn snap_of(r: &Value) -> Option<Snap> {
                 rows: dim(session, "rows", 24),
                 raw: true,
                 seq,
+                lines: 0,
             })
         }
         _ => None,
@@ -1668,6 +2381,10 @@ fn entry_of(v: &Value, with_tag: bool) -> Option<Entry> {
         cols: num(v, "cols").min(1000),
         rows: num(v, "rows").min(500),
         at: num(v, "at"),
+        claude: v.get("claude").and_then(Brief::read),
+        lines: num(v, "lines"),
+        has_full: v.get("hasFull") == Some(&Value::Bool(true)) || v.get("full").is_some(),
+        closed: v.get("closed").and_then(Closed::read),
     })
 }
 
@@ -1694,8 +2411,14 @@ fn parse_term(plain: &[u8], id: &str) -> Option<Value> {
     }
     let vt = v.get("vt").and_then(Value::as_str)?;
     let mut out = entry_of(&v, false)?.listed();
-    if let Value::Object(map) = &mut out {
-        map.insert("vt".to_string(), Value::from(vt));
+    out["vt"] = Value::from(vt);
+    if let Some(c) = v.get("claude").and_then(ClaudeInfo::read) {
+        out["claude"] = c.body();
+    }
+    // Kept for `read_term` only (it answers `full` as a flag).
+    if let Some(f) = v.get("full").filter(|f| valid_full_o(str_of(f, "o"))) {
+        out["full"] = json!({"o": str_of(f, "o"), "size": num(f, "size"),
+            "chunk": num(f, "chunk"), "lines": num(f, "lines"), "at": num(f, "at")});
     }
     Some(out)
 }
@@ -1755,13 +2478,14 @@ fn save(core: &Core, f: &ShelfFile) {
 mod tests {
     use super::*;
     use crate::svccore::{test_core, TEST_MACHINE};
-    use crate::util::read_json;
+    use crate::syncnet::{VaultEntry, VaultMachine};
     use tokio::sync::mpsc::unbounded_channel;
 
     const WS: &str = "0123456789abcdef";
     const PEER: &str = "01PEERMACHINE0000000000000";
     const OTHER: &str = "01OTHERMACHINE000000000000";
     const TAG: &str = "0123456789abcdef0123456789abcdef";
+    const SID: &str = "0123abcd-0000-4000-8000-0123456789ab";
 
     fn term(id: &str, created_at: u64, seq: u64) -> Term {
         Term {
@@ -1772,13 +2496,17 @@ mod tests {
             ws: Some(WS.to_string()),
             title: format!("title {id}"),
             cwd: "/work".to_string(),
+            uid: format!("u{id}"),
+            claude: None,
         }
     }
 
-    /// Terminals, each drawing "screen of <id>".
+    /// Terminals, each drawing "screen of <id>" (with the line count asked for, from 1000 on).
     #[derive(Default)]
     struct FakeHost {
         terms: Mutex<Vec<Term>>,
+        /// The line counts asked for.
+        asked: Mutex<Vec<u32>>,
     }
 
     impl Host for FakeHost {
@@ -1786,15 +2514,22 @@ mod tests {
             Ok(self.terms.lock().unwrap().clone())
         }
 
-        fn snapshot(&self, id: &str, _lines: u32) -> Result<Snap, SvcError> {
+        fn snapshot(&self, id: &str, lines: u32) -> Result<Snap, SvcError> {
+            self.asked.lock().unwrap().push(lines);
             let terms = self.terms.lock().unwrap();
             let seq = terms.iter().find(|t| t.id == id).map(|t| t.seq);
+            let vt = if lines >= FULL_LESS {
+                format!("{lines} lines of {id} at {}", seq.unwrap_or(0))
+            } else {
+                format!("screen of {id}")
+            };
             Ok(Snap {
-                vt: format!("screen of {id}"),
+                vt,
                 cols: 80,
                 rows: 24,
                 raw: false,
                 seq,
+                lines: u64::from(lines.min(120)),
             })
         }
     }
@@ -1806,6 +2541,11 @@ mod tests {
         last_ver: Mutex<u64>,
         /// Every put fails with this code.
         fail: Mutex<Option<&'static str>>,
+        /// The objects each ref lists, the blobs (by name) and how many were put.
+        objs: Mutex<HashMap<String, Vec<String>>>,
+        blobs: Mutex<HashMap<String, Vec<u8>>>,
+        blob_puts: Mutex<u32>,
+        listing: Mutex<VaultListing>,
     }
 
     impl FakeVault {
@@ -1837,7 +2577,7 @@ mod tests {
             Ok(self.refs.lock().unwrap().get(tag).cloned())
         }
 
-        fn put(&self, tag: &str, expect: u64, sealed: &[u8]) -> Put {
+        fn put_objs(&self, tag: &str, expect: u64, sealed: &[u8], objs: &[String]) -> Put {
             if let Some(code) = *self.fail.lock().unwrap() {
                 return Err(SvcError::new(code, "refused"));
             }
@@ -1849,7 +2589,24 @@ mod tests {
             let mut last = self.last_ver.lock().unwrap();
             *last += 1;
             refs.insert(tag.to_string(), (*last, sealed.to_vec()));
+            let listed = objs.to_vec();
+            self.objs.lock().unwrap().insert(tag.to_string(), listed);
             Ok(Ok(*last))
+        }
+
+        fn put_blob(&self, o: &str, plain: &[u8]) -> Result<Vec<String>, SvcError> {
+            *self.blob_puts.lock().unwrap() += 1;
+            let plain = plain.to_vec();
+            self.blobs.lock().unwrap().insert(o.to_string(), plain);
+            Ok(vec![hex(&sha256(o.as_bytes()))])
+        }
+
+        fn get_blob(&self, o: &str, _size: u64, _chunk: u64) -> Result<Option<Vec<u8>>, SvcError> {
+            Ok(self.blobs.lock().unwrap().get(o).cloned())
+        }
+
+        fn listing(&self) -> Result<VaultListing, SvcError> {
+            Ok(self.listing.lock().unwrap().clone())
         }
 
         fn delete(&self, tag: &str, expect: u64) -> Result<(), SvcError> {
@@ -1877,6 +2634,7 @@ mod tests {
         let (core, base) = test_core(name);
         let host = FakeHost {
             terms: Mutex::new(terms),
+            ..FakeHost::default()
         };
         Rig {
             core,
@@ -1889,6 +2647,16 @@ mod tests {
 
     /// One pass with the fakes.
     fn pass(t: &Rig, now: Instant, flush: bool) -> Result<(), SvcError> {
+        let mode = Mode {
+            flush,
+            ..Mode::default()
+        };
+        pass_mode(t, now, mode, true)
+    }
+
+    /// One pass for `mode`; `budget`: the full scrollback fits today's budget.
+    fn pass_mode(t: &Rig, now: Instant, mode: Mode, budget: bool) -> Result<(), SvcError> {
+        let full_ok = move |_: u64| budget;
         let cx = Ctx {
             core: &t.core,
             shelf: &t.sh,
@@ -1896,8 +2664,13 @@ mod tests {
             vault: &t.vault,
             machine: TEST_MACHINE,
             kid: "kid1",
+            full_ok: &full_ok,
         };
-        run_pass(&cx, now, flush)
+        run_pass(&cx, now, mode)
+    }
+
+    fn no_conv(_: &str) -> Option<Value> {
+        None
     }
 
     fn shelf_tag(t: &Rig, sid: &str) -> String {
@@ -2000,6 +2773,7 @@ mod tests {
             rows: 2,
             raw,
             seq: Some(1),
+            lines: 0,
         }
     }
 
@@ -2061,15 +2835,16 @@ mod tests {
         let saved = read_json(&file_path(&t.core)).unwrap();
         assert_eq!(saved["refs"]["p1"]["tag"], shelf_tag(&t, "p1"));
         // What another computer reads.
-        let answer = read_list(&t.sh, &t.vault, TEST_MACHINE).unwrap();
+        let answer = read_list(&t.sh, &t.vault, TEST_MACHINE, &no_conv).unwrap();
         assert_eq!(answer["machineId"], TEST_MACHINE);
         assert_eq!(answer["terms"][1]["title"], "title p2");
         assert!(answer["terms"][1].get("tag").is_none());
-        let one = read_term(&t.sh, &t.vault, TEST_MACHINE, "p2").unwrap();
+        let opts = GetOpts::default();
+        let one = read_term(&t.sh, &t.vault, TEST_MACHINE, "p2", opts).unwrap();
         assert_eq!(one["vt"], "screen of p2");
-        let e = read_term(&t.sh, &t.vault, TEST_MACHINE, "p9").unwrap_err();
+        let e = read_term(&t.sh, &t.vault, TEST_MACHINE, "p9", opts).unwrap_err();
         assert_eq!(e.code, "E_NOTFOUND");
-        let none = read_list(&t.sh, &t.vault, OTHER).unwrap();
+        let none = read_list(&t.sh, &t.vault, OTHER, &no_conv).unwrap();
         assert_eq!(none["terms"], json!([]));
         assert_eq!(none["at"], Value::Null);
         // p2 ends: its copy and its index entry go.
@@ -2314,5 +3089,295 @@ mod tests {
         assert!(!Arc::ptr_eq(&shelf_of(&a), &shelf_of(&b)));
         let _ = std::fs::remove_dir_all(&base_a);
         let _ = std::fs::remove_dir_all(&base_b);
+    }
+
+    fn claude_term(id: &str) -> Term {
+        let mut t = term(id, 10, 5);
+        t.claude = Some(ClaudeInfo {
+            session_id: SID.to_string(),
+            running: true,
+            config_dir: Some("/home/me/.claude-a".to_string()),
+            cfg_name: ".claude-a".to_string(),
+            cwd: "/work".to_string(),
+            last_cwd: Some("/work/wt".to_string()),
+            args: vec!["--model".to_string(), "opus".to_string()],
+        });
+        t
+    }
+
+    fn full_mode() -> Mode {
+        Mode {
+            flush: true,
+            closing: None,
+            full: true,
+        }
+    }
+
+    #[test]
+    fn a_copy_carries_claude_lines_full_and_closed() {
+        let t = rig("shelf-c7", vec![claude_term("p1")]);
+        let t0 = Instant::now();
+        pass(&t, t0, true).unwrap();
+        let tag = shelf_tag(&t, "p1");
+        let copy = t.vault.body(&tag).unwrap();
+        assert_eq!(copy["v"], 1);
+        // The inline copy keeps the 2.3 fit.
+        assert_eq!(copy["vt"], "screen of p1");
+        assert_eq!(copy["lines"], 120);
+        assert_eq!(copy["claude"]["sessionId"], SID);
+        assert_eq!(copy["claude"]["cfgName"], ".claude-a");
+        assert_eq!(copy["claude"]["configDir"], "/home/me/.claude-a");
+        assert_eq!(copy["claude"]["lastCwd"], "/work/wt");
+        assert_eq!(copy["claude"]["args"], json!(["--model", "opus"]));
+        let o = full_o(b"3000 lines of p1 at 5");
+        assert_eq!(copy["full"]["o"], o.as_str());
+        assert_eq!(copy["full"]["lines"], 120);
+        assert_eq!(copy["full"]["chunk"], LIVE_CHUNK);
+        assert!(copy.get("closed").is_none());
+        // The ref lists its objects.
+        let objs = t.vault.objs.lock().unwrap()[&tag].len();
+        assert_eq!(objs, 1);
+        let entry = &index_body(&t)["terms"][0];
+        let brief = json!({"sessionId": SID, "running": true, "cfgName": ".claude-a"});
+        assert_eq!(entry["claude"], brief);
+        assert_eq!(entry["hasFull"], true);
+        assert_eq!(entry["lines"], 120);
+        // A closing flush: every copy says so, with the same full scrollback.
+        let closing = Mode {
+            flush: true,
+            closing: Some("sleep"),
+            full: false,
+        };
+        pass_mode(&t, t0, closing, true).unwrap();
+        let copy = t.vault.body(&tag).unwrap();
+        assert_eq!(copy["closed"]["why"], "sleep");
+        assert_eq!(copy["full"]["o"], o.as_str());
+        assert_eq!(*t.vault.blob_puts.lock().unwrap(), 1);
+        assert_eq!(index_body(&t)["terms"][0]["closed"]["why"], "sleep");
+        // The next normal copy clears it.
+        t.host.terms.lock().unwrap()[0].seq = 6;
+        pass(&t, t0 + secs(100), false).unwrap();
+        pass(&t, t0 + secs(200), false).unwrap();
+        let copy = t.vault.body(&tag).unwrap();
+        assert!(copy.get("closed").is_none());
+        let _ = std::fs::remove_dir_all(&t.base);
+    }
+
+    #[test]
+    fn the_full_scrollback_follows_exit_quit_and_the_budget() {
+        let t = rig("shelf-full", vec![term("p1", 10, 5)]);
+        let t0 = Instant::now();
+        let tag = shelf_tag(&t, "p1");
+        let puts = || *t.vault.blob_puts.lock().unwrap();
+        // Over the budget: the copy goes without it.
+        let flush = Mode {
+            flush: true,
+            ..Mode::default()
+        };
+        pass_mode(&t, t0, flush, false).unwrap();
+        assert!(t.vault.body(&tag).unwrap().get("full").is_none());
+        assert_eq!(puts(), 0);
+        assert!(lock(&t.sh.st).over_budget);
+        // Quit/Exit: every full scrollback that is not current, once.
+        pass_mode(&t, t0, full_mode(), true).unwrap();
+        let o = full_o(b"3000 lines of p1 at 5");
+        assert_eq!(t.vault.body(&tag).unwrap()["full"]["o"], o.as_str());
+        assert_eq!(puts(), 1);
+        assert!(!lock(&t.sh.st).over_budget);
+        pass_mode(&t, t0, full_mode(), true).unwrap();
+        assert_eq!(puts(), 1, "current");
+        // New output: the copy keeps the old one within 30 minutes …
+        t.host.terms.lock().unwrap()[0].seq = 6;
+        pass(&t, t0 + secs(100), false).unwrap();
+        pass(&t, t0 + secs(200), false).unwrap();
+        assert_eq!(t.vault.body(&tag).unwrap()["full"]["o"], o.as_str());
+        assert_eq!(puts(), 1);
+        // … and takes a new one at the exit.
+        t.host.terms.lock().unwrap()[0].ended = true;
+        pass(&t, t0 + secs(201), false).unwrap();
+        let o6 = full_o(b"3000 lines of p1 at 6");
+        assert_eq!(t.vault.body(&tag).unwrap()["full"]["o"], o6.as_str());
+        assert_eq!(puts(), 2);
+        // Asked 3000 lines for it, 200 for the inline copy.
+        let asked = t.host.asked.lock().unwrap().clone();
+        assert_eq!(asked.iter().filter(|n| **n == FULL_LINES).count(), 3);
+        assert!(asked.contains(&LINES_FULL));
+        // The reader: the full one with `full:true`.
+        let opts = GetOpts {
+            full: true,
+            tail: None,
+        };
+        let one = read_term(&t.sh, &t.vault, TEST_MACHINE, "p1", opts).unwrap();
+        assert_eq!(one["vt"], "3000 lines of p1 at 6");
+        assert_eq!(one["full"], true);
+        assert_eq!(one["hasFull"], true);
+        let inline = read_term(&t.sh, &t.vault, TEST_MACHINE, "p1", GetOpts::default());
+        let inline = inline.unwrap();
+        assert_eq!(inline["vt"], "screen of p1");
+        assert_eq!(inline["full"], false);
+        let _ = std::fs::remove_dir_all(&t.base);
+    }
+
+    #[test]
+    fn a_tail_keeps_the_last_lines_and_the_pen() {
+        let vt = "a\r\nb\r\n\x1b[1mc\r\nd";
+        assert_eq!(tail_lines(vt, 2), "\x1b[1mc\r\nd");
+        assert_eq!(tail_lines(vt, 1), "\x1b[0;1md");
+        assert_eq!(tail_lines(vt, 4), vt, "no more lines than that");
+        assert_eq!(tail_lines(vt, 200), vt);
+    }
+
+    #[test]
+    fn the_gate_follows_the_handoff_settings() {
+        let none = HandoffFlags::default();
+        assert_eq!(gate(&none, None), Ok(()), "no handoff.json: 2.3's default");
+        assert_eq!(gate(&none, Some(false)), Err("off"));
+        let all = HandoffFlags {
+            configured: true,
+            on: true,
+            terminals: true,
+            claude: true,
+            consent_at: Some(5),
+            copy_all: false,
+        };
+        // The shelf setting no longer decides.
+        assert_eq!(gate(&all, Some(false)), Ok(()));
+        let files_only = HandoffFlags {
+            terminals: false,
+            ..all
+        };
+        assert_eq!(gate(&files_only, None), Err("off"));
+        let no_consent = HandoffFlags {
+            consent_at: None,
+            ..all
+        };
+        // Setup failed after the key.
+        assert_eq!(gate(&no_consent, None), Err("consent"));
+        let turned_off = HandoffFlags { on: false, ..all };
+        assert_eq!(gate(&turned_off, None), Err("off"));
+    }
+
+    #[test]
+    fn the_status_names_the_state() {
+        let mut st = State::default();
+        let none = HandoffFlags::default();
+        let v = status_of(&st, &none, true);
+        assert_eq!(v, json!({"state": "on", "copies": 0, "at": null}));
+        assert_eq!(status_of(&st, &none, false)["state"], "nohistory");
+        st.file.on = Some(false);
+        assert_eq!(status_of(&st, &none, true)["state"], "off");
+        st.file.on = None;
+        let consent = HandoffFlags {
+            configured: true,
+            on: true,
+            terminals: true,
+            ..none
+        };
+        assert_eq!(status_of(&st, &consent, true)["state"], "consent");
+        let shown = [
+            ("nokey", "nokey"),
+            ("noserver", "noserver"),
+            ("offline", "noserver"),
+            ("old", "old"),
+            ("nohost", "off"),
+            ("on", "on"),
+            ("error", "on"),
+        ];
+        for (state, want) in shown {
+            st.status = Status {
+                state,
+                detail: "why".to_string(),
+            };
+            assert_eq!(status_of(&st, &none, true)["state"], want, "{state}");
+        }
+        assert_eq!(status_of(&st, &none, true)["error"], "why");
+        st.over_budget = true;
+        assert_eq!(status_of(&st, &none, true)["state"], "budget");
+        let stored = RefRec {
+            put: 7,
+            ..RefRec::default()
+        };
+        st.file.refs.insert("p1".to_string(), stored);
+        st.file.refs.insert("p2".to_string(), RefRec::default());
+        let v = status_of(&st, &none, true);
+        assert_eq!((&v["copies"], &v["at"]), (&json!(1), &json!(7)));
+    }
+
+    #[test]
+    fn lists_and_copies_say_whom_to_trust() {
+        let t = rig("shelf-trust", vec![claude_term("p1"), term("p2", 20, 7)]);
+        pass(&t, Instant::now(), true).unwrap();
+        let (p1, p2) = (shelf_tag(&t, "p1"), shelf_tag(&t, "p2"));
+        let entry = |tag: &str, dev: &str| VaultEntry {
+            tag: tag.to_string(),
+            dev: dev.to_string(),
+            ..VaultEntry::default()
+        };
+        let me = VaultMachine {
+            machine_id: TEST_MACHINE.to_string(),
+            dev: "s_mine".to_string(),
+            ..VaultMachine::default()
+        };
+        *t.vault.listing.lock().unwrap() = VaultListing {
+            refs: vec![entry(&p1, "s_mine"), entry(&p2, "s_other")],
+            machines: vec![me],
+            ..VaultListing::default()
+        };
+        let conv = |sid: &str| (sid == SID).then(|| json!({"holder": PEER, "name": "MACBOOK"}));
+        let answer = read_list(&t.sh, &t.vault, TEST_MACHINE, &conv).unwrap();
+        let terms = answer["terms"].as_array().unwrap();
+        let item = |id: &str| terms.iter().find(|x| x["id"] == id).unwrap().clone();
+        assert_eq!(item("p1")["trusted"], true);
+        assert_eq!(item("p1")["conv"]["name"], "MACBOOK");
+        assert_eq!(item("p1")["claude"]["sessionId"], SID);
+        assert_eq!(item("p1")["hasFull"], true);
+        assert_eq!(item("p2")["trusted"], false, "written by another device");
+        assert!(item("p2").get("conv").is_none());
+        assert!(item("p2").get("claude").is_none());
+        let opts = GetOpts {
+            full: false,
+            tail: Some(200),
+        };
+        let one = read_term(&t.sh, &t.vault, TEST_MACHINE, "p1", opts).unwrap();
+        assert_eq!(one["trusted"], true);
+        assert_eq!(one["claude"]["args"], json!(["--model", "opus"]));
+        assert_eq!(one["claude"]["lastCwd"], "/work/wt");
+        assert_eq!(one["vt"], "screen of p1");
+        let two = read_term(&t.sh, &t.vault, TEST_MACHINE, "p2", opts).unwrap();
+        assert_eq!(two["trusted"], false);
+        // Relay 1.3: no device ids, nothing to check.
+        lock(&t.sh.st).listing = None;
+        *t.vault.listing.lock().unwrap() = VaultListing::default();
+        let old = read_term(&t.sh, &t.vault, TEST_MACHINE, "p2", opts).unwrap();
+        assert_eq!(old["trusted"], Value::Null);
+        assert_eq!(trusted(None, &p1, TEST_MACHINE), None);
+        let _ = std::fs::remove_dir_all(&t.base);
+    }
+
+    #[test]
+    fn a_terminal_names_its_claude() {
+        let live = json!({"running": true, "sessionId": SID, "source": "hook",
+            "configDir": "C:\\Users\\me\\.claude-a"});
+        let mut c = ClaudeInfo::read(&live).unwrap();
+        assert_eq!(c.cfg_name, ".claude-a");
+        assert!(c.running);
+        let disk = json!({"running": false, "sessionId": SID, "args": ["--model", "opus", 7],
+            "cwd": "/w"});
+        merge_disk(&mut c, Some(&disk));
+        assert_eq!(c.args, ["--model", "opus"]);
+        assert_eq!(c.cwd, "/w");
+        let other = json!({"sessionId": "ffffffff-ffff-ffff-ffff-ffffffffffff", "cwd": "/x"});
+        let mut d = ClaudeInfo::read(&json!({"sessionId": SID})).unwrap();
+        merge_disk(&mut d, Some(&other));
+        assert_eq!(d.cwd, "", "another conversation's facts are not taken");
+        assert_eq!(d.cfg_name, ".claude");
+        assert!(ClaudeInfo::read(&json!({"sessionId": "not-a-uuid"})).is_none());
+        assert_eq!(cfg_name_of("/home/me/.claude/").as_deref(), Some(".claude"));
+        assert_eq!(cfg_name_of("/"), None);
+        let sessions = json!([{"id": "p1", "seq": 1}]);
+        let fresh = json!([{"id": "p1", "uid": "u1", "createdAt": 1, "claude": live}]);
+        let terms = terms_of(&sessions, &fresh);
+        assert_eq!(terms[0].uid, "u1");
+        assert_eq!(terms[0].claude.as_ref().unwrap().session_id, SID);
     }
 }
