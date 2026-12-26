@@ -1856,7 +1856,9 @@ fn map_in(links: &[MapLink], path: &str, is_dir: &dyn Fn(&Path) -> bool) -> Opti
         found.push((top.len(), l, rest));
     }
     found.sort_by_key(|(depth, _, _)| std::cmp::Reverse(*depth));
-    let (_, l, rest) = found.into_iter().find(|(_, l, _)| is_dir(l.top.as_path()))?;
+    let (_, l, rest) = found
+        .into_iter()
+        .find(|(_, l, _)| is_dir(l.top.as_path()))?;
     let mut deepest = l.top.clone();
     for part in &rest {
         if !safe_part(part) {
@@ -2044,7 +2046,8 @@ fn item_key(v: &Value) -> String {
 
 /// Drops the items older than 7 days; an empty journal that old closes.
 fn prune_away(a: &mut Away, now: u64) {
-    a.items.retain(|i| at_of(i).saturating_add(AWAY_KEEP_MS) > now);
+    a.items
+        .retain(|i| at_of(i).saturating_add(AWAY_KEEP_MS) > now);
     if a.items.is_empty() && a.until.saturating_add(AWAY_KEEP_MS) <= now {
         *a = Away::default();
     }
@@ -2544,7 +2547,8 @@ fn resolve(d: &mut Disc, path: &Path) -> Option<RepoLoc> {
     if d.resolved.len() >= RESOLVE_MAX {
         d.resolved.clear();
     }
-    d.resolved.insert(path.to_path_buf(), (Instant::now(), found.clone()));
+    d.resolved
+        .insert(path.to_path_buf(), (Instant::now(), found.clone()));
     found
 }
 
@@ -3376,7 +3380,14 @@ mod tests {
         ];
         for i in 0..10 {
             let top = base.join(format!("r0-wt{i}"));
-            cands.push(cand("r0", &format!("wt{i}"), &top, false, Prio::Worktree, i));
+            cands.push(cand(
+                "r0",
+                &format!("wt{i}"),
+                &top,
+                false,
+                Prio::Worktree,
+                i,
+            ));
         }
         let plan = plan_picks(cands, &cx_of(&base));
         assert_eq!(plan.picks.len(), 1 + WT_PER_REPO);

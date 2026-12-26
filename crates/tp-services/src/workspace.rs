@@ -711,16 +711,16 @@ mod tests {
         let again = open_hidden(&core, &proj).unwrap();
         assert_eq!(again, ws, "the same id again");
         let w = load(&core, &ws).unwrap();
-        assert_eq!(w.roots, [proj.clone()]);
+        assert_eq!(w.roots, std::slice::from_ref(&proj));
         assert!(recent_roots(&core).is_empty());
         // Opened as a window later: the same workspace, now in Recent.
         let opened = open_folder(&core, &proj).unwrap();
         assert_eq!(opened["ws"], ws.as_str());
-        assert_eq!(recent_ws(&core), [ws.clone()]);
+        assert_eq!(recent_ws(&core), std::slice::from_ref(&ws));
         let roots = recent_roots(&core);
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].0, ws);
-        assert_eq!(roots[0].1, [proj.clone()]);
+        assert_eq!(roots[0].1, std::slice::from_ref(&proj));
         let meta = load_json(&file).unwrap().unwrap();
         assert_eq!(meta["hidden"], Value::Null);
         assert_eq!(open_hidden(&core, &proj).unwrap(), ws);
