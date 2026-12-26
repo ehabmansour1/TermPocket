@@ -394,7 +394,7 @@ test('handoff: the setup flag is valid 2 minutes and taken once; Not now snoozes
 function fake({
   pcGet = { on: true, kid: KID, publish: { checkouts: 4 } }, key = { state: 'none' }, kid = { kid: KID, ok: true },
   consent = 'on', replace = true, plan = true, precheck = null, mirrorRes = { ok: true }, online = true,
-  pcErrors = {}, server = { state: 'ok' }, hasRelay = true,
+  pcErrors = {}, server = { state: 'ok' }, hasRelay = true, hereGet = {}, hereErrors = {},
 } = {}) {
   const log = [];
   const store = memStore();
@@ -406,6 +406,8 @@ function fake({
     now: () => NOW,
     call: async (m, p) => {
       log.push(`here ${m}${p && Object.keys(p).length ? ` ${JSON.stringify(p)}` : ''}`);
+      if (hereErrors[m]) throw hereErrors[m];
+      if (m === 'sync.handoff.get') return hereGet;
       if (m === 'sync.mirror.get') return mirror;
       if (m === 'syncnet.status') return server;
       if (m === 'sync.handoff.set') return { on: !!p.on };
@@ -612,6 +614,46 @@ test('createSetup: after a 38-character pairing (consent, decision, server, plan
   const f = fake({ pcErrors: { 'sync.handoff.get': Object.assign(new Error('unknown method'), { code: 'E_NOMETHOD' }) } });
   const old = await f.setup.pairFinish(PC);
   assert.equal(old.error, 'old');
+});
+
+test('createSetup: run again while handoff is on here, the decision never turns it off', async () => {
+  const on = { configured: true, on: true, terminals: true, claude: true };
+  const offFirst = (log) => log.some((l) => l.startsWith('here sync.handoff.set {"on":false'));
+  const runs = {
+    mac: (s) => s.macFinish(PC, { code: CODE, choice: 'on' }),
+    pair: (s) => s.pairFinish(PC, { choice: 'on' }),
+    pc: (s) => s.pcSetup({ choice: 'on' }),
+  };
+  for (const [name, run] of Object.entries(runs)) {
+    const f = fake({ hereGet: on });
+    const r = await run(f.setup);
+    assert.equal(r.ok, true, `${name}: ${JSON.stringify(r)}`);
+    const i = idx(f.log, 'here sync.handoff.set {"terminals":true,"claude":true,"consent":true}');
+    assert.ok(idx(f.log, 'here sync.handoff.get') < i, `${name}: read first`);
+    assert.ok(!offFirst(f.log), `${name}: terminals, Claude, links and shelf stay on\n${f.log.join('\n')}`);
+  }
+  // A step that stops after the decision (Cancel at the plan, the server check, the copies, another
+  // key) leaves handoff on: nothing turned it off.
+  const stops = [{ plan: false }, { precheck: 'WINDOWS-PC does not use a relay.' }, { mirrorRes: { ok: false, why: 'x' } }, { kid: { kid: OTHER_KID, ok: true } }];
+  for (const opts of stops) {
+    const f = fake({ hereGet: on, ...opts });
+    const r = await f.setup.macFinish(PC, { code: CODE, choice: 'on' });
+    assert.equal(r.ok, false);
+    assert.ok(f.log.includes('here sync.handoff.set {"terminals":true,"claude":true,"consent":true}'), JSON.stringify(opts));
+    assert.ok(!offFirst(f.log), JSON.stringify(opts));
+  }
+  // Files only, while on: the choice is written, on stays.
+  let f = fake({ hereGet: on });
+  await f.setup.pairFinish(PC, { choice: 'files' });
+  assert.ok(f.log.includes('here sync.handoff.set {"terminals":false,"claude":false,"consent":true}'));
+  assert.ok(!offFirst(f.log));
+  // Off here, or the state not known: the first decision as before.
+  f = fake({ hereGet: { configured: true, on: false } });
+  await f.setup.pairFinish(PC, { choice: 'on' });
+  assert.ok(f.log.includes('here sync.handoff.set {"on":false,"terminals":true,"claude":true,"consent":true}'));
+  f = fake({ hereErrors: { 'sync.handoff.get': Object.assign(new Error('timed out'), { code: 'E_TIMEOUT' }) } });
+  assert.equal((await f.setup.pairFinish(PC, { choice: 'on' })).ok, true);
+  assert.ok(f.log.includes('here sync.handoff.set {"on":false,"terminals":true,"claude":true,"consent":true}'));
 });
 
 test('createSetup: a window of another PC opens the setup in a window of this computer', async () => {

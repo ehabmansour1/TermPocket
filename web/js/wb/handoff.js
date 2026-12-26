@@ -4,7 +4,8 @@
 // agent/test/handoff.test.mjs runs it in plain Node. The rendering is handoff-ui.js.
 //
 // Setup (C1): on the first computer (the PC) Set up asks the one consent line, writes the decision
-// (sync.handoff.set {on:false, terminals, claude, consent:true}), gets the sync key (sync_key_create, or
+// (sync.handoff.set {on:false, terminals, claude, consent:true}; without on when handoff is already
+// on, so a setup run again never turns it off), gets the sync key (sync_key_create, or
 // sync_key_code when it has one), turns handoff on and shows the code. On the second computer (the
 // Mac) the dialog checks that the PC is on and set up (or asks it to show its setup:
 // sync.handoff.prompt), takes the typed code and the consent, writes the decision, compares the key
@@ -677,10 +678,17 @@ export function createSetup(deps = {}) {
     const c = choice || await d.ask('consent', {});
     return c === 'on' || c === 'files' ? c : null;
   }
-  /** Step 2/4: the decision first (works without the key; local callers only). */
-  function decide(choice) {
+  /**
+   * Step 2/4: the decision first (works without the key; local callers only). When handoff is
+   * already on here (the setup run again, another PC, a new pairing) the choice is written without
+   * `on`: it stays on, as do its links and the terminal shelf, also when a later step stops.
+   */
+  async function decide(choice) {
     const all = choice === 'on';
-    return d.call('sync.handoff.set', { on: false, terminals: all, claude: all, consent: true }, { timeout: 20000 });
+    let get = null;
+    try { get = await d.call('sync.handoff.get', {}, { timeout: 15000 }); } catch { get = null; }
+    const params = get && get.on === true ? { terminals: all, claude: all, consent: true } : { on: false, terminals: all, claude: all, consent: true };
+    return d.call('sync.handoff.set', params, { timeout: 20000 });
   }
 
   /** The PC (steps 1-4): consent → decision → key (create or show) → on. → {ok, code, kid, choice} */

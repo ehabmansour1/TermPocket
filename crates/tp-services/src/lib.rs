@@ -418,10 +418,7 @@ const FULL_MIN: Duration = Duration::from_secs(3);
 /// Every flush of `kind` within `budget` (C4.4): [`Services::flush_all_kind`] and
 /// `sync.handoff.flush` (as Quit) share it, one at a time. Returns the links' (done, left).
 pub(crate) fn flush_core(core: &Arc<Core>, budget: Duration, kind: FlushKind) -> (u32, u32) {
-    syncpace::flush_window(core, Some(Instant::now() + budget));
-    let out = run_flush(&core.flush, budget, kind, flush_steps(core, kind));
-    syncpace::flush_window(core, None);
-    out
+    run_flush(&core.flush, budget, kind, flush_steps(core, kind))
 }
 
 /// The `why` of the shelf's and the conversations' last copies for `kind`.
@@ -437,8 +434,14 @@ fn flush_why(kind: FlushKind) -> &'static str {
 /// One flush step: gets the time left, returns (done, left).
 type Step = Box<dyn Fn(Duration) -> (u32, u32) + Send>;
 
+/// Opens the flush window of the upload pace until a deadline (`Some`), or closes it (`None`).
+type WindowFn = Box<dyn Fn(Option<Instant>) + Send>;
+
 /// The steps of a flush.
 struct FlushSteps {
+    /// Only the flush that runs the steps opens and closes it: a second caller that waits for
+    /// that flush leaves it alone.
+    window: WindowFn,
     auto: Step,
     claude: Step,
     shelf: Step,
@@ -448,6 +451,8 @@ struct FlushSteps {
 
 fn flush_steps(core: &Arc<Core>, kind: FlushKind) -> FlushSteps {
     let why = flush_why(kind);
+    let c = Arc::clone(core);
+    let window: WindowFn = Box::new(move |until| syncpace::flush_window(&c, until));
     let c = Arc::clone(core);
     let auto: Step = Box::new(move |budget| syncauto::flush(&c, budget));
     let c = Arc::clone(core);
@@ -471,6 +476,7 @@ fn flush_steps(core: &Arc<Core>, kind: FlushKind) -> FlushSteps {
         (0, 0)
     });
     FlushSteps {
+        window,
         auto,
         claude,
         shelf,
@@ -530,16 +536,18 @@ fn run_flush(gate: &FlushGate, budget: Duration, kind: FlushKind, steps: FlushSt
 
 /// The links, transcripts and shelf workers in parallel (class Flush), each with the time left;
 /// then, at Quit and Exit with 3 s left, the full scrollback and the server copy. A worker still
-/// running at the deadline is left to finish on its own.
+/// running at the deadline is left to finish on its own. The flush window is open meanwhile.
 fn flush_now(deadline: Instant, kind: FlushKind, steps: FlushSteps) -> (u32, u32) {
     let left = || deadline.saturating_duration_since(Instant::now());
     let FlushSteps {
+        window,
         auto,
         claude,
         shelf,
         full,
         web,
     } = steps;
+    window(Some(deadline));
     let (tx, rx) = std::sync::mpsc::channel::<(usize, (u32, u32))>();
     let mut started = 0;
     for (i, step) in [auto, claude, shelf].into_iter().enumerate() {
@@ -572,6 +580,7 @@ fn flush_now(deadline: Instant, kind: FlushKind, steps: FlushSteps) -> (u32, u32
             syncpace::with_class(syncpace::Class::Flush, || web(rest));
         }
     }
+    window(None);
     links
 }
 
@@ -745,6 +754,7 @@ mod tests {
             })
         };
         FlushSteps {
+            window: Box::new(|_| {}),
             auto: step(0),
             claude: step(1),
             shelf: step(2),
@@ -827,6 +837,48 @@ mod tests {
             let out = run_flush(&gate, Duration::from_millis(100), FlushKind::Sleep, short);
             assert_eq!(out, NOT_DONE);
         });
+    }
+
+    #[test]
+    fn only_the_running_flush_opens_and_closes_the_window() {
+        type Seen = Vec<(&'static str, Option<Instant>)>;
+        let calls = zeros();
+        let gate = FlushGate::default();
+        let seen: Arc<Mutex<Seen>> = Arc::default();
+        let window = |who: &'static str| -> WindowFn {
+            let seen = Arc::clone(&seen);
+            Box::new(move |until| lock(&seen).push((who, until)))
+        };
+        let started = Instant::now();
+        std::thread::scope(|s| {
+            // Quit's 8 s flush runs; a sleep (here 100 ms) joins it and gives up first.
+            s.spawn(|| {
+                let mut steps = fake_steps([600, 0, 0, 0, 0], &calls);
+                steps.window = window("quit");
+                run_flush(&gate, Duration::from_secs(8), FlushKind::Quit, steps)
+            });
+            for _ in 0..400 {
+                if !lock(&seen).is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut short = fake_steps([0; 5], &calls);
+            short.window = window("sleep");
+            let out = run_flush(&gate, Duration::from_millis(100), FlushKind::Sleep, short);
+            assert_eq!(out, NOT_DONE);
+            // The flush still runs: its window is still open, until Quit's own deadline.
+            let now = lock(&seen).clone();
+            assert_eq!(now.len(), 1, "{now:?}");
+            assert_eq!(now[0].0, "quit");
+            let open = now[0].1.unwrap().saturating_duration_since(started);
+            assert!(open >= Duration::from_secs(7), "shortened: {open:?}");
+        });
+        // Closed once, by Quit at its end; the joiner ran nothing.
+        let all = lock(&seen).clone();
+        let who: Vec<_> = all.iter().map(|(w, t)| (*w, t.is_some())).collect();
+        assert_eq!(who, [("quit", true), ("quit", false)]);
+        assert_eq!(counts(&calls)[0], 1);
     }
 
     #[test]
