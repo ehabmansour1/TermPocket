@@ -25,6 +25,7 @@ use crate::ptysess;
 use crate::svccore::{Caller, Core};
 use crate::syncclaude::{self, Conv, Fetched, Installed};
 use crate::syncfmt::valid_machine;
+use crate::syncpace;
 use crate::syncpub::{self, AwayItem, HandoffFlags, Mapped};
 use crate::syncshelf::{tail_lines, valid_uuid};
 use crate::util::{display, lock, now_ms, str_of};
@@ -40,6 +41,16 @@ const GATE_TRIES: u32 = 3;
 const LIVE_FRESH_MS: u64 = 12 * 60 * 1000;
 /// Continue and Take back wait this long for the folder's copy to catch up (C11.2 step 3).
 const CATCHUP_MS: u64 = 120_000;
+/// Continue and Take back answer within this long (their clients wait 150 s): the catch-up gets
+/// what is left after the time kept for the conversation (its download, take and install, and
+/// the terminal) or for a shell's start.
+const CALL_MS: u64 = 140_000;
+const CLAUDE_MS: u64 = 50_000;
+const START_MS: u64 = 15_000;
+/// A Continue's answer is given again, while its terminal runs, for this long (a retry after the
+/// client gave up gets the terminal the first one started); at most this many are kept.
+const AGAIN_MS: u64 = 10 * 60 * 1000;
+const AGAIN_MAX: usize = 64;
 const POLL: Duration = Duration::from_secs(1);
 /// A continued Claude terminal is seeded with this many lines (a shell with all of them).
 const SEED_LINES: u64 = 200;
@@ -59,7 +70,6 @@ const IDLE_MS: u64 = 3_000;
 const IDLE_MAX_MS: u64 = 60_000;
 const IDLE_POLL: Duration = Duration::from_millis(500);
 const EXIT_MS: u64 = 30_000;
-const FLUSH_WAIT: Duration = Duration::from_secs(10);
 /// A hand-over request this computer made is watched this long (C9).
 const ASK_MS: u64 = 10 * 60 * 1000;
 /// The host's answer to a `policy` op.
@@ -102,6 +112,7 @@ const BUSY_TEXT: &str = "Claude already runs this conversation in another termin
 const EXIT_FIRST: &str = "Exit Claude here first (type /exit), then press Take back.";
 const UNTRUSTED: &str = "this copy was not written by that computer's TermPocket";
 const LOCAL_ONLY: &str = "only this computer's own windows can do this";
+const STILL_RUNNING: &str = "this terminal is still being continued here: try again in a moment";
 
 // ---- methods ---------------------------------------------------------------------------------
 
@@ -111,19 +122,26 @@ const LOCAL_ONLY: &str = "only this computer's own windows can do this";
 /// folder, and for Claude its conversation. A conversation that changed on both computers is
 /// `E_TX_DIVERGED {saved, name, machineId}` and starts nothing: the user chooses `fork` (the other
 /// computer's version as a new conversation) or `keepLocal` (this computer's). Local callers
-/// only.
+/// only. The user waits: its downloads are not limited, and a retry (the client gave up) waits
+/// for the first call and gets the terminal it started.
 pub(crate) fn continue_call(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     local_only(caller)?;
-    continue_with(&Live::new(core, Some(caller)), p)
+    let st = state_of(core);
+    let env = Live::new(core, Some(caller));
+    syncpace::with_user(|| continue_once(&env, &st, p))
 }
 
 /// `sync.handoff.takeBack {id, fork?, keepLocal?, fromSaved?}` → `{id, claude:"resumed"|"fork",
 /// note?, notes}` (C11.3): local terminal `id`'s conversation back from where it continued, or
-/// ("Continue here" while unknown) resumed now. Local callers only.
+/// ("Continue here" while unknown) resumed now. Local callers only; one at a time per terminal.
 pub(crate) fn take_back(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     local_only(caller)?;
     let st = state_of(core);
-    take_back_with(&Live::new(core, Some(caller)), &st, p)
+    let env = Live::new(core, Some(caller));
+    let start = env.now();
+    let key = format!("term:{}", req_str(p, "id")?);
+    let run = || take_back_by(&env, &st, p, start);
+    syncpace::with_user(|| one_at_a_time(&env, &st, &key, run))
 }
 
 /// `sync.handoff.leases {keepBoth?}` → `{terms:[{id, sid, state:"mine"|"elsewhere"|"unknown"|
@@ -293,9 +311,12 @@ trait Env {
     fn take(&self, sid: &str, from: &Conv, term: &str) -> Result<Conv, SvcError>;
     fn release(&self, sid: &str, back_to: &Conv) -> Result<(), SvcError>;
     fn install(&self, f: &Fetched, target: &Path) -> Result<Installed, SvcError>;
+    /// A take that keeps this computer's transcript (no install): its uploads go on now.
+    fn unhold(&self, sid: &str);
+    /// A fetch that is not installed: its download goes.
+    fn discard(&self, f: &Fetched, target: &Path);
     fn busy(&self, cfgs: &[PathBuf], sid: &str) -> bool;
     fn project_dir(&self, path: &str) -> Option<String>;
-    fn flush_claude(&self);
     fn answer(&self, sid: &str, give: bool) -> Result<(), SvcError>;
     /// Holds (or releases) the uploads of checkout `top`; "While you were away"; an event.
     fn hold(&self, top: &Path, on: bool);
@@ -431,16 +452,20 @@ impl Env for Live<'_> {
         syncclaude::install(self.core, f, target)
     }
 
+    fn unhold(&self, sid: &str) {
+        syncclaude::unhold(self.core, sid);
+    }
+
+    fn discard(&self, f: &Fetched, target: &Path) {
+        syncclaude::discard(self.core, f, target);
+    }
+
     fn busy(&self, cfgs: &[PathBuf], sid: &str) -> bool {
         syncclaude::sessions_busy(cfgs, sid)
     }
 
     fn project_dir(&self, path: &str) -> Option<String> {
         syncclaude::project_dir_name(path)
-    }
-
-    fn flush_claude(&self) {
-        syncclaude::flush(self.core, FLUSH_WAIT);
     }
 
     fn answer(&self, sid: &str, give: bool) -> Result<(), SvcError> {
@@ -734,8 +759,90 @@ fn maybe_running(c: &Conv, now: u64) -> bool {
     syncclaude::running_elsewhere(c, now)
 }
 
+/// `sync.handoff.continue` over `env`, one at a time per shelf terminal: a second call waits for
+/// the first, then gets its answer again while the terminal it started runs.
+fn continue_once(env: &dyn Env, st: &Mutex<St>, p: &Value) -> SvcResult {
+    let start = env.now();
+    let key = format!("{}/{}", req_str(p, "machineId")?, req_str(p, "id")?);
+    let how = [flag(p, "anyway"), flag(p, "fork"), flag(p, "keepLocal")];
+    one_at_a_time(env, st, &key, || {
+        if let Some(out) = again(env, st, &key, how) {
+            return Ok(out);
+        }
+        let out = continue_by(env, p, start)?;
+        let now = env.now();
+        let mut s = lock(st);
+        s.again.retain(|_, a| now.saturating_sub(a.at) < AGAIN_MS);
+        let room = s.again.len() < AGAIN_MAX || s.again.contains_key(&key);
+        if room {
+            let entry = Again {
+                at: now,
+                how,
+                out: out.clone(),
+            };
+            s.again.insert(key.clone(), entry);
+        }
+        Ok(out)
+    })
+}
+
+/// One Continue or Take back of the same terminal at a time (two would download next to each
+/// other): a second one (a retry after the client gave up) waits for the first, at most until
+/// its own client gives up.
+fn one_at_a_time(
+    env: &dyn Env,
+    st: &Mutex<St>,
+    key: &str,
+    run: impl FnOnce() -> SvcResult,
+) -> SvcResult {
+    let until = env.now().saturating_add(CALL_MS);
+    while !lock(st).running.insert(key.to_string()) {
+        if env.now() >= until {
+            return Err(SvcError::new("E_BUSY", STILL_RUNNING));
+        }
+        env.sleep(POLL);
+    }
+    let _running = Running { st, key };
+    run()
+}
+
+/// A running Continue or Take back: done when dropped.
+struct Running<'a> {
+    st: &'a Mutex<St>,
+    key: &'a str,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        lock(self.st).running.remove(self.key);
+    }
+}
+
+/// The answer of the same Continue (`how`: anyway, fork, keepLocal) a moment ago, while the
+/// terminal it started runs.
+fn again(env: &dyn Env, st: &Mutex<St>, key: &str, how: [bool; 3]) -> Option<Value> {
+    let a = lock(st).again.get(key).cloned()?;
+    if a.how != how || env.now().saturating_sub(a.at) >= AGAIN_MS {
+        return None;
+    }
+    let id = str_of(&a.out, "id").to_string();
+    let runs = |s: &Value| {
+        let exited = s.get("exited") == Some(&Value::Bool(true));
+        let dormant = s.get("dormant").is_some_and(Value::is_object);
+        str_of(s, "id") == id && !exited && !dormant
+    };
+    env.terms().iter().any(runs).then_some(a.out)
+}
+
 /// `sync.handoff.continue` over `env` (C11.2).
+#[cfg(test)]
 fn continue_with(env: &dyn Env, p: &Value) -> SvcResult {
+    continue_by(env, p, env.now())
+}
+
+/// `sync.handoff.continue` for a call that began at `start` (ms): the catch-up waits at most
+/// until the time kept for the rest.
+fn continue_by(env: &dyn Env, p: &Value, start: u64) -> SvcResult {
     let machine = req_str(p, "machineId")?;
     if !valid_machine(machine) {
         return Err(SvcError::bad_param("machineId"));
@@ -763,7 +870,8 @@ fn continue_with(env: &dyn Env, p: &Value) -> SvcResult {
     let ws = ws_for(env, p, mapped.as_ref());
     // 3. Its last changes.
     let behind = mapped.as_ref().filter(|m| !m.caught_up);
-    if behind.is_some_and(|m| !catch_up(env, &m.ws, id)) {
+    let until = catch_up_until(start, claude.map_or(START_MS, |_| CLAUDE_MS));
+    if behind.is_some_and(|m| !catch_up(env, &m.ws, id, until)) {
         notes.push(Note::new("MAYBE_STALE", MAYBE_STALE));
     }
     // 4. The conversation.
@@ -829,18 +937,25 @@ fn ws_for(env: &dyn Env, p: &Value, mapped: Option<&Mapped>) -> Option<String> {
     ws.filter(|w| env.ws_known(w)).map(str::to_string)
 }
 
-/// Waits at most 120 s while folder `ws` is not caught up (C11.7), telling the clients; false
-/// when it did not catch up.
-fn catch_up(env: &dyn Env, ws: &str, id: &str) -> bool {
+/// The end of the catch-up of a call that began at `start`: 120 s, or less when the rest needs
+/// `keep` ms of the call's 140 s.
+fn catch_up_until(start: u64, keep: u64) -> u64 {
+    start.saturating_add(CATCHUP_MS.min(CALL_MS.saturating_sub(keep)))
+}
+
+/// Waits while folder `ws` is not caught up (C11.7), at most until `until` (ms), telling the
+/// clients; false when it did not catch up.
+fn catch_up(env: &dyn Env, ws: &str, id: &str, until: u64) -> bool {
     let start = env.now();
     loop {
         if env.caught_up(ws) != Some(false) {
             return true;
         }
-        let waited = env.now().saturating_sub(start);
-        if waited >= CATCHUP_MS {
+        let now = env.now();
+        if now >= until {
             return false;
         }
+        let waited = now.saturating_sub(start);
         let progress = json!({"id": id, "phase": "catchup", "done": 0, "total": 1,
             "waited": waited});
         env.emit(PROGRESS, progress);
@@ -924,9 +1039,13 @@ fn carry_claude(env: &dyn Env, cx: &ClaudeCx, notes: &mut Vec<Note>) -> Result<C
             Ok(done) => note_tail(env, &done, notes),
             Err(e) if e.code == DIVERGED_CODE => {
                 // Changed on both computers: the fork starts from the other computer's version.
+                env.discard(&fetched, &target);
                 resume.from_path = Some(saved_of(&e).unwrap_or(target));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                env.discard(&fetched, &target);
+                return Err(e);
+            }
         }
         return Ok(Carried {
             state: "fork",
@@ -935,20 +1054,29 @@ fn carry_claude(env: &dyn Env, cx: &ClaudeCx, notes: &mut Vec<Note>) -> Result<C
             back_to: None,
         });
     }
-    env.take(sid, &conv, "")?;
+    if let Err(e) = env.take(sid, &conv, "") {
+        env.discard(&fetched, &target);
+        return Err(e);
+    }
     match env.install(&fetched, &target) {
         Ok(done) => note_tail(env, &done, notes),
-        // Changed on both computers, and the user keeps this computer's version.
-        Err(e) if e.code == DIVERGED_CODE && cx.keep_local => {}
+        // Changed on both computers, and the user keeps this computer's version: nothing is
+        // installed, so its uploads go on now.
+        Err(e) if e.code == DIVERGED_CODE && cx.keep_local => {
+            env.unhold(sid);
+            env.discard(&fetched, &target);
+        }
         Err(e) if e.code == DIVERGED_CODE => {
             // Changed on both computers: the lease goes back and the user chooses a version.
             give_back(env, sid, &conv);
+            env.discard(&fetched, &target);
             let saved = saved_of(&e).map(|s| display(&s));
             let data = json!({"saved": saved, "name": conv.holder.1, "machineId": cx.machine});
             return Err(SvcError::new(DIVERGED_CODE, DIVERGED).with_data(data));
         }
         Err(e) => {
             give_back(env, sid, &conv);
+            env.discard(&fetched, &target);
             return Err(e);
         }
     }
@@ -1068,9 +1196,18 @@ fn args_of(claude: &Value) -> Vec<String> {
 
 // ---- take back and hand-over -----------------------------------------------------------------
 
-/// `sync.handoff.takeBack` over `env` (C11.3). The transcript is installed before the take, so a
-/// conversation that changed on both computers (E_TX_DIVERGED) is never taken.
+/// `sync.handoff.takeBack` over `env` (C11.3): fetch, take (compare-and-set), rename into place,
+/// resume. When the install or the resume fails after the take, the lease goes back; a
+/// conversation that changed on both computers is `E_TX_DIVERGED {saved}` and stays with the
+/// other computer until the user chooses (`fromSaved`: its version as a new conversation, no
+/// take; `keepLocal`: this computer's, taken).
+#[cfg(test)]
 fn take_back_with(env: &dyn Env, st: &Mutex<St>, p: &Value) -> SvcResult {
+    take_back_by(env, st, p, env.now())
+}
+
+/// `sync.handoff.takeBack` for a call that began at `start` (ms).
+fn take_back_by(env: &dyn Env, st: &Mutex<St>, p: &Value, start: u64) -> SvcResult {
     let id = req_str(p, "id")?;
     let fork = flag(p, "fork");
     let keep_local = flag(p, "keepLocal");
@@ -1106,7 +1243,8 @@ fn take_back_with(env: &dyn Env, st: &Mutex<St>, p: &Value) -> SvcResult {
         return Err(SvcError::new("E_CLAUDE_RUNNING", EXIT_FIRST));
     }
     let mut notes = Vec::new();
-    if t.ws.as_deref().is_some_and(|ws| !catch_up(env, ws, id)) {
+    let until = catch_up_until(start, CLAUDE_MS);
+    if t.ws.as_deref().is_some_and(|ws| !catch_up(env, ws, id, until)) {
         notes.push(Note::new("MAYBE_STALE", MAYBE_STALE));
     }
     let home = env.home();
@@ -1118,31 +1256,56 @@ fn take_back_with(env: &dyn Env, st: &Mutex<St>, p: &Value) -> SvcResult {
     let (target, from_path) = target_of(&cfg, pdn.as_deref(), &env.data_dir(), &t.sid);
     let fetched = env.fetch(&t.sid, &target)?;
     let off = env.peer(&holder).is_some_and(|peer| !peer.1);
-    match env.install(&fetched, &target) {
-        Ok(done) => note_tail(env, &done, &mut notes),
-        Err(e) if e.code == DIVERGED_CODE && from_saved => {
-            // The other computer's version as a new conversation: no take.
-            env.resume(id, true, saved_of(&e).as_deref())?;
-            return Ok(taken_back(env, &t, "fork", &notes));
-        }
-        Err(e) if e.code == DIVERGED_CODE && keep_local => {
-            // This computer's version: taken and resumed; the saved copy stays.
-            env.take(&t.sid, &conv, id)?;
-            env.resume(id, false, from_path.as_deref())?;
-            mine(st, &t, false);
-            return Ok(taken_back(env, &t, "resumed", &notes));
-        }
-        Err(e) => return Err(e),
-    }
-    if off && conv.live && conv.closed.is_none() {
-        notes.push(went_off(&name));
-    }
-    if fork {
-        env.resume(id, true, from_path.as_deref())?;
+    let went = off && conv.live && conv.closed.is_none();
+    if fork || from_saved {
+        // A new conversation from the other computer's version: no take.
+        let from = match env.install(&fetched, &target) {
+            Ok(done) => {
+                note_tail(env, &done, &mut notes);
+                if went {
+                    notes.push(went_off(&name));
+                }
+                from_path
+            }
+            Err(e) if e.code == DIVERGED_CODE && from_saved => {
+                env.discard(&fetched, &target);
+                saved_of(&e)
+            }
+            Err(e) => {
+                env.discard(&fetched, &target);
+                return Err(e);
+            }
+        };
+        env.resume(id, true, from.as_deref())?;
         return Ok(taken_back(env, &t, "fork", &notes));
     }
-    env.take(&t.sid, &conv, id)?;
-    env.resume(id, false, from_path.as_deref())?;
+    if let Err(e) = env.take(&t.sid, &conv, id) {
+        env.discard(&fetched, &target);
+        return Err(e);
+    }
+    match env.install(&fetched, &target) {
+        Ok(done) => note_tail(env, &done, &mut notes),
+        Err(e) if e.code == DIVERGED_CODE && keep_local => {
+            // This computer's version: taken and resumed; the saved copy stays, and nothing is
+            // installed, so its uploads go on now.
+            env.unhold(&t.sid);
+            env.discard(&fetched, &target);
+        }
+        Err(e) => {
+            // Changed on both computers (the user chooses, E_TX_DIVERGED {saved}), or the install
+            // failed: the lease goes back.
+            give_back(env, &t.sid, &conv);
+            env.discard(&fetched, &target);
+            return Err(e);
+        }
+    }
+    if went {
+        notes.push(went_off(&name));
+    }
+    if let Err(e) = env.resume(id, false, from_path.as_deref()) {
+        give_back(env, &t.sid, &conv);
+        return Err(e);
+    }
     mine(st, &t, false);
     Ok(taken_back(env, &t, "resumed", &notes))
 }
@@ -1166,12 +1329,12 @@ fn taken_back(env: &dyn Env, t: &Local, state: &str, notes: &[Note]) -> Value {
 }
 
 /// The holder's half of a hand-over (C11.3b): once the Claude running `sid` here has been idle
-/// for 3 s, `/exit` is typed; when it stopped (at most 30 s) the transcript is flushed and the
-/// answer `give` written. A Claude busy for a whole minute keeps the conversation.
+/// for 3 s, `/exit` is typed; when it stopped (at most 30 s) the answer `give` is written (it
+/// puts that conversation's last lines, live:false). A Claude busy for a whole minute, or still
+/// running 30 s after `/exit`, keeps the conversation. The other conversations are left alone.
 fn give_over(env: &dyn Env, sid: &str) {
     let Some(id) = running_with(env, sid) else {
         // Nothing runs it here.
-        env.flush_claude();
         give_answer(env, sid, true);
         return;
     };
@@ -1189,7 +1352,12 @@ fn give_over(env: &dyn Env, sid: &str) {
     while running_with(env, sid).is_some() && env.now().saturating_sub(start) < EXIT_MS {
         env.sleep(POLL);
     }
-    env.flush_claude();
+    if running_with(env, sid).is_some() {
+        // `/exit` did not end it (a draft or a dialog took the line): it stays here.
+        env.log("handoff: Claude did not stop after /exit; the conversation stays here");
+        give_answer(env, sid, false);
+        return;
+    }
     give_answer(env, sid, true);
 }
 
@@ -1353,6 +1521,20 @@ struct St {
     last_look: u64,
     recheck: bool,
     rechecked: u64,
+    /// The Continues and Take backs running now (`machine/id`, `term:id`).
+    running: BTreeSet<String>,
+    /// The answers of the last Continues (`machine/id`), given again to a retry.
+    again: HashMap<String, Again>,
+}
+
+/// A Continue's answer, kept for a retry.
+#[derive(Debug, Clone)]
+struct Again {
+    /// When it was given (ms).
+    at: u64,
+    /// Its anyway, fork and keepLocal.
+    how: [bool; 3],
+    out: Value,
 }
 
 /// What a look starts from.
@@ -1685,6 +1867,8 @@ fn gate(env: &dyn Env, t: &Local, l: &mut Lease, cx: &LookCx) {
         };
         match env.take(&t.sid, &c, &t.id) {
             Ok(_) => {
+                // Its own transcript goes on (nothing to install): it uploads at once.
+                env.unhold(&t.sid);
                 resume_gated(env, t, l);
                 return;
             }
@@ -1721,6 +1905,8 @@ fn take_later(env: &dyn Env, t: &Local, l: &mut Lease, cx: &LookCx) {
     if c.holder.0.is_empty() || c.holder.0 == cx.me {
         match env.take(&t.sid, &c, &t.id) {
             Ok(_) => {
+                // It runs here already (nothing to install): it uploads at once.
+                env.unhold(&t.sid);
                 l.take_later = false;
                 return;
             }
@@ -1887,6 +2073,7 @@ mod tests {
         pdn: Option<String>,
         spawned: RefCell<Option<Map<String, Value>>>,
         spawn_err: Option<SvcError>,
+        resume_err: Option<SvcError>,
         policy: RefCell<Map<String, Value>>,
     }
 
@@ -2017,7 +2204,10 @@ mod tests {
         fn resume(&self, id: &str, fork: bool, from: Option<&Path>) -> SvcResult {
             let from = from.map(display).unwrap_or_default();
             self.note(format!("resume {id} {fork} {from}"));
-            Ok(json!({"id": id}))
+            match &self.resume_err {
+                Some(e) => Err(e.clone()),
+                None => Ok(json!({"id": id})),
+            }
         }
 
         fn input(&self, id: &str, d: &str) -> Result<(), SvcError> {
@@ -2056,16 +2246,20 @@ mod tests {
             self.installed.clone()
         }
 
+        fn unhold(&self, _sid: &str) {
+            self.note("unhold".to_string());
+        }
+
+        fn discard(&self, _f: &Fetched, _target: &Path) {
+            self.note("discard".to_string());
+        }
+
         fn busy(&self, _cfgs: &[PathBuf], _sid: &str) -> bool {
             self.busy
         }
 
         fn project_dir(&self, _path: &str) -> Option<String> {
             self.pdn.clone()
-        }
-
-        fn flush_claude(&self) {
-            self.note("flush".to_string());
         }
 
         fn answer(&self, _sid: &str, give: bool) -> Result<(), SvcError> {
@@ -2143,6 +2337,7 @@ mod tests {
             pdn: Some("C--work-app".to_string()),
             spawned: RefCell::default(),
             spawn_err: None,
+            resume_err: None,
             policy: RefCell::default(),
         }
     }
@@ -2482,6 +2677,65 @@ mod tests {
     }
 
     #[test]
+    fn continue_answers_within_its_clients_wait() {
+        // Claude: the catch-up leaves 50 s of the 140 s for the download, take and terminal.
+        let mut f = fake("catchup-claude");
+        if let Some(m) = f.mapped.as_mut() {
+            m.caught_up = false;
+        }
+        f.caught_at = None;
+        let out = continue_with(&f, &ask()).unwrap();
+        assert_eq!(out["claude"], json!("resumed"));
+        assert_eq!(out["notes"][0]["code"], json!("MAYBE_STALE"));
+        assert_eq!(f.now(), NOW + CALL_MS - CLAUDE_MS);
+        assert_eq!(f.count("spawn"), 1);
+        // Take back the same.
+        let mut f = fake("catchup-back");
+        f.terms.borrow_mut().push(term(TERM, false, false));
+        f.caught_at = None;
+        let st = Mutex::new(St::default());
+        let out = take_back_with(&f, &st, &json!({"id": TERM})).unwrap();
+        assert_eq!(out["note"], json!(STALE_TEXT));
+        assert_eq!(f.now(), NOW + CALL_MS - CLAUDE_MS);
+    }
+
+    #[test]
+    fn a_retry_waits_for_the_continue_and_gets_its_terminal() {
+        let f = fake("again");
+        let st = Mutex::new(St::default());
+        let out = continue_once(&f, &st, &ask()).unwrap();
+        assert_eq!(out["id"], json!("t9"));
+        assert!(lock(&st).running.is_empty());
+        // The client gave up and asks again while the terminal runs: the same answer.
+        let t9 = json!({"id": "t9", "title": "build"});
+        f.terms.borrow_mut().push(t9);
+        assert_eq!(continue_once(&f, &st, &ask()).unwrap(), out);
+        assert_eq!((f.count("fetch"), f.count("spawn")), (1, 1));
+        // Another choice: a new Continue.
+        let fork = json!({"machineId": PEER, "id": "s1", "fork": true});
+        assert_eq!(continue_once(&f, &st, &fork).unwrap()["claude"], json!("fork"));
+        assert_eq!(f.count("spawn"), 2);
+        // The terminal ended: a new Continue.
+        f.terms.borrow_mut()[0]["exited"] = json!(true);
+        assert_eq!(continue_once(&f, &st, &fork).unwrap()["claude"], json!("fork"));
+        assert_eq!(f.count("spawn"), 3);
+        // The first one still runs: the second waits for it, at most 140 s.
+        assert!(lock(&st).running.insert(format!("{PEER}/s1")));
+        let start = f.now();
+        assert_eq!(code(continue_once(&f, &st, &ask())), "E_BUSY");
+        assert_eq!(f.now(), start + CALL_MS);
+        assert_eq!(f.count("spawn"), 3);
+        // A Take back of another terminal does not wait for it.
+        let p = json!({"id": TERM});
+        f.terms.borrow_mut().push(term(TERM, false, false));
+        f.read(Ok(Some(conv(ME, false, 0))));
+        let run = || take_back_with(&f, &st, &p);
+        let out = one_at_a_time(&f, &st, "term:t1", run).unwrap();
+        assert_eq!(out["claude"], json!("resumed"));
+        assert!(!lock(&st).running.contains("term:t1"));
+    }
+
+    #[test]
     fn continue_trusts_only_the_other_computers_copies() {
         let mut f = fake("trust");
         f.item["trusted"] = json!(false);
@@ -2568,6 +2822,7 @@ mod tests {
         assert_eq!(code(continue_with(&f, &ask())), "E_IO");
         assert_eq!(f.count("release"), 1);
         assert_eq!(f.count("spawn"), 0);
+        assert_eq!(f.count("discard"), 1, "the download goes");
         // The terminal cannot start.
         let mut f = fake("release-spawn");
         f.spawn_err = Some(SvcError::new("E_PTY", "no terminal"));
@@ -2580,6 +2835,7 @@ mod tests {
         assert_eq!(code(continue_with(&f, &ask())), "E_LEASE");
         assert_eq!(f.count("install"), 0);
         assert_eq!(f.count("release"), 0);
+        assert_eq!(f.count("discard"), 1, "the download goes");
     }
 
     #[test]
@@ -2596,12 +2852,15 @@ mod tests {
         assert_eq!(f.count("take"), 1);
         assert_eq!(f.count("release"), 1);
         assert_eq!(f.count("spawn"), 0);
-        // [Keep this computer's version]: its own transcript goes on.
+        assert_eq!(f.count("discard"), 1);
+        // [Keep this computer's version]: its own transcript goes on, and uploads at once.
         let keep = json!({"machineId": PEER, "id": "s1", "keepLocal": true});
         let out = continue_with(&f, &keep).unwrap();
         assert_eq!(out["claude"], json!("resumed"));
         assert_eq!(f.count("take"), 2);
         assert_eq!(f.count("release"), 1, "the take is kept");
+        assert_eq!(f.count("unhold"), 1);
+        assert!(f.at("unhold") > f.at("install"));
         let spawned = f.spawned();
         assert_eq!(spawned["claudeResume"]["sessionId"], json!(SID));
         assert!(spawned["claudeResume"].get("fromPath").is_none());
@@ -2612,6 +2871,7 @@ mod tests {
         let spawned = f.spawned();
         assert_eq!(spawned["claudeResume"]["fromPath"], json!(saved));
         assert_eq!(f.count("take"), 2, "a fork takes nothing");
+        assert_eq!(f.count("unhold"), 1);
     }
 
     #[test]
@@ -2701,7 +2961,7 @@ mod tests {
     }
 
     #[test]
-    fn take_back_fetches_installs_takes_then_resumes() {
+    fn take_back_fetches_takes_installs_then_resumes() {
         let mut f = fake("back-order");
         f.terms.borrow_mut().push(term(TERM, false, false));
         // MACBOOK went off while its Claude ran there.
@@ -2711,12 +2971,38 @@ mod tests {
         let out = take_back_with(&f, &st, &json!({"id": TERM})).unwrap();
         assert_eq!(out["claude"], json!("resumed"));
         assert_eq!(out["note"], json!(WENT_OFF_TEXT));
-        assert!(f.at("fetch") < f.at("install"));
-        assert!(f.at("install") < f.at("take t1"));
-        assert!(f.at("take t1") < f.at("resume t1 false"));
+        assert!(f.at("fetch") < f.at("take t1"));
+        assert!(f.at("take t1") < f.at("install"));
+        assert!(f.at("install") < f.at("resume t1 false"));
+        assert_eq!(f.count("release"), 0);
         f.read(Ok(Some(conv(ME, true, NOW))));
         look(&f, &st);
         assert_eq!(lease_of(&st).state, "mine");
+        // The take fails (the holder wrote meanwhile): nothing is installed, the download goes.
+        let f = fake("back-stale");
+        f.terms.borrow_mut().push(term(TERM, false, false));
+        let moved = Err(SvcError::new("E_STALE", "moved on"));
+        f.takes.borrow_mut().push(moved);
+        let st = Mutex::new(St::default());
+        assert_eq!(code(take_back_with(&f, &st, &json!({"id": TERM}))), "E_STALE");
+        assert_eq!(f.count("install"), 0);
+        assert_eq!(f.count("discard"), 1);
+        assert_eq!(f.count("release"), 0);
+        // The install fails: the lease goes back.
+        let mut f = fake("back-install");
+        f.terms.borrow_mut().push(term(TERM, false, false));
+        f.installed = Err(SvcError::new("E_TX_BUSY", "busy"));
+        assert_eq!(code(take_back_with(&f, &st, &json!({"id": TERM}))), "E_TX_BUSY");
+        assert_eq!(f.count("release"), 1);
+        assert_eq!(f.count("discard"), 1);
+        assert_eq!(f.count("resume"), 0);
+        // The resume fails: the lease goes back too.
+        let mut f = fake("back-resume");
+        f.terms.borrow_mut().push(term(TERM, false, false));
+        f.resume_err = Some(SvcError::new("E_PTY", "session has exited"));
+        assert_eq!(code(take_back_with(&f, &st, &json!({"id": TERM}))), "E_PTY");
+        assert_eq!(f.count("release"), 1);
+        assert!(lock(&st).ops.is_empty());
     }
 
     #[test]
@@ -2727,19 +3013,24 @@ mod tests {
         let st = Mutex::new(St::default());
         let err = take_back_with(&f, &st, &json!({"id": TERM})).unwrap_err();
         assert_eq!(err.code, "E_TX_DIVERGED");
-        assert_eq!(f.count("take"), 0);
+        // Taken, then given back: the user chooses.
+        assert_eq!(f.count("take"), 1);
+        assert_eq!(f.count("release"), 1);
         assert_eq!(f.count("resume"), 0);
+        assert_eq!(f.count("discard"), 1);
         // The other computer's version, as a new conversation.
         let saved = display(&f.home.join("saved.jsonl"));
         let p = json!({"id": TERM, "fromSaved": true});
         let out = take_back_with(&f, &st, &p).unwrap();
         assert_eq!(out["claude"], json!("fork"));
         assert_eq!(f.count(&format!("resume t1 true {saved}")), 1);
-        assert_eq!(f.count("take"), 0);
-        // This computer's version: taken and resumed; the copy stays.
+        assert_eq!(f.count("take"), 1, "no take");
+        // This computer's version: taken and resumed; the copy stays; it uploads at once.
         let p = json!({"id": TERM, "keepLocal": true});
         take_back_with(&f, &st, &p).unwrap();
-        assert_eq!(f.count("take t1"), 1);
+        assert_eq!(f.count("take t1"), 2);
+        assert_eq!(f.count("release"), 1, "the take is kept");
+        assert_eq!(f.count("unhold"), 1);
         assert_eq!(f.count("resume t1 false"), 1);
     }
 
@@ -2760,6 +3051,7 @@ mod tests {
         f.read(Ok(Some(conv(ME, false, 0))));
         look(&f, &st);
         assert_eq!(f.count("take t1"), 1);
+        assert_eq!(f.count("unhold"), 1, "it runs here: it uploads at once");
         let lease = lease_of(&st);
         assert_eq!(lease.state, "mine");
         assert!(!lease.take_later);
@@ -2788,17 +3080,19 @@ mod tests {
         give_over(&f, SID);
         assert_eq!(f.count("input t1 /exit\\r"), 1);
         assert!(f.typed_at.get() >= NOW + 5_000 + IDLE_MS);
-        assert!(f.at("input") < f.at("flush"));
-        assert!(f.at("flush") < f.at("answer true"));
+        assert!(f.at("input") < f.at("answer true"));
         let changed = f.events_of(CHANGED);
         assert_eq!(changed[0]["handOver"], json!("give"));
-        // Claude does not stop: the answer still goes after 30 s.
+        // Claude does not stop (a draft or a dialog took the line): it keeps the conversation.
         let mut f = fake("give-slow");
         f.terms.borrow_mut().push(term(TERM, true, false));
         f.exits = false;
         give_over(&f, SID);
-        assert_eq!(f.count("answer true"), 1);
+        assert_eq!(f.count("answer true"), 0);
+        assert_eq!(f.count("answer false"), 1);
         assert!(f.now() >= f.typed_at.get() + EXIT_MS);
+        let changed = f.events_of(CHANGED);
+        assert_eq!(changed[0]["handOver"], json!("keep"));
         // Nothing runs it here.
         let f = fake("give-none");
         give_over(&f, SID);
@@ -2813,7 +3107,6 @@ mod tests {
         f.noisy_until = u64::MAX;
         give_over(&f, SID);
         assert_eq!(f.count("input"), 0);
-        assert_eq!(f.count("flush"), 0);
         assert_eq!(f.count("answer false"), 1);
         assert_eq!(f.now(), NOW + IDLE_MAX_MS);
         let changed = f.events_of(CHANGED);
@@ -2842,6 +3135,7 @@ mod tests {
         let st = Mutex::new(St::default());
         look(&f, &st);
         assert!(f.at("take t1") < f.at("resume t1 false"));
+        assert!(f.at("take t1") < f.at("unhold"), "nothing to install: it uploads at once");
         assert_eq!(lease_of(&st).state, "mine");
     }
 

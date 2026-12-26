@@ -59,7 +59,9 @@ const SVC_EXEMPT: [&str; 5] = [
 const MAX_INFLIGHT: usize = 16;
 const MAX_EXEMPT_INFLIGHT: usize = 256;
 /// The `sync.*` calls with 150 s instead of 30 s. 2.4 handoff: Continue and Take back wait for the
-/// catch-up (≤ 120 s) and the conversation download; a flush may take 15 s.
+/// catch-up and the conversation download; the services answer them within 140 s (the catch-up
+/// gets what the rest leaves, the download the user waits for is not limited, and a retry waits
+/// for the call still running and gets its terminal); a flush may take 15 s.
 const SYNC_LONG: [&str; 9] = [
     "sync.upload",
     "sync.apply",
