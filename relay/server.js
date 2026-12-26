@@ -99,7 +99,7 @@ function readVersion() {
     const v = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8')).version;
     if (typeof v === 'string' && v) return v;
   } catch { /* falls through */ }
-  return '1.4.0';
+  return '1.5.0';
 }
 
 function readMaxMachines() {
