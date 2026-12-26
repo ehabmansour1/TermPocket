@@ -904,6 +904,7 @@ impl Serve {
         let w1 = self.me.clone();
         let w2 = self.me.clone();
         let w3 = self.me.clone();
+        let w4 = self.me.clone();
         RelaySink {
             on_state: Arc::new(move |state: &str, detail: Option<&str>, info: &Value| {
                 if let Some(serve) = w1.upgrade() {
@@ -926,7 +927,21 @@ impl Serve {
                     None => open.session.finish(),
                 }
             }),
+            on_update: Arc::new(move |version: String| {
+                if let Some(serve) = w4.upgrade() {
+                    serve.on_relay_update(gen, &version);
+                }
+            }),
         }
+    }
+
+    /// The relay (1.5) mirrors this desktop version: the `update` line tells the host to check for
+    /// updates.
+    fn on_relay_update(&self, gen: u64, version: &str) {
+        if lock(&self.relay).gen != gen {
+            return;
+        }
+        self.emit(&lines::update_line(version));
     }
 
     /// A state report: sync triggers (index.js:466-477), the relay's version, the `relay` line.
