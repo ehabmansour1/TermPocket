@@ -12,8 +12,12 @@ name: Desktop update check
 # update runs, so the install fails, and reports whether TermPocket runs again afterwards
 # (nsis/hooks.nsh .onInstFailed).
 #
-# Manual only: run_id = a Desktop workflow run (its termpocket-windows-x64 artifact). Everything
-# here runs on the throwaway runner, never on a user's PC.
+# Manual (workflow_dispatch): run_id = a Desktop workflow run (its termpocket-windows-x64
+# artifact). Everything here runs on the throwaway runner, never on a user's PC.
+#
+# GitHub dispatches a workflow by file name only once the default branch has the file. Until then
+# a push of this file to an h24-* branch makes GitHub know the workflow (its run does nothing: the
+# job runs on workflow_dispatch only), so `gh workflow run <workflow id> --ref <branch>` works.
 
 on:
   workflow_dispatch:
@@ -21,6 +25,9 @@ on:
       run_id:
         description: 'A Desktop workflow run id (its termpocket-windows-x64 artifact is installed)'
         required: true
+  push:
+    branches: ['h24-*']
+    paths: ['.github/workflows/desktop-update-check.yml']
 
 permissions:
   contents: read
@@ -29,6 +36,7 @@ permissions:
 jobs:
   update-check:
     name: Quiet update in place (Windows x64)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 30
     env:
