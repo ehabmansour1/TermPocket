@@ -3636,7 +3636,11 @@ mod tests {
         assert_eq!(out["commits"]["how"], "ff", "{out}");
         let s2 = commit("v2\n");
         let c2 = s2.commits.clone().unwrap();
-        assert_eq!(Some(&c2.base), s1.commits.as_ref().map(|c| &c.base), "the same base");
+        assert_eq!(
+            Some(&c2.base),
+            s1.commits.as_ref().map(|c| &c.base),
+            "the same base"
+        );
         let state = commits_state(&test_ref(&dir), &s2, &c2).unwrap();
         assert_eq!(state, ("ff", Some("main".to_string())));
         let out = apply(&core, &w, &test_ref(&dir), &key, &s2, &auto).unwrap();
@@ -4719,7 +4723,9 @@ mod tests {
         // The fetch ran already (and found nothing): none under the lock.
         let e = follow_branch(&cx).err().unwrap();
         assert_eq!(e.code, "E_SYNC_NEEDS_BASE", "{}", e.message);
-        assert!(syncgit::rev_parse(&dir, "refs/remotes/origin/feature").unwrap().is_none());
+        assert!(syncgit::rev_parse(&dir, "refs/remotes/origin/feature")
+            .unwrap()
+            .is_none());
         cx.fetched = false;
         follow_fetch(&cx).unwrap();
         assert_eq!(tgit(&dir, &["rev-parse", "origin/feature"]), f1);

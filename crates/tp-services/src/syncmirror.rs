@@ -1897,7 +1897,10 @@ fn retired(
                 Ok(true) => core.log(&format!("sync-mirror: removed the old copy {name}")),
                 Ok(false) => syncwt::mark_kept(core, &ck.wt, cx.now),
                 Err(e) => {
-                    core.log(&format!("sync-mirror: {name} was not removed: {}", e.message));
+                    core.log(&format!(
+                        "sync-mirror: {name} was not removed: {}",
+                        e.message
+                    ));
                     syncwt::mark_kept(core, &ck.wt, cx.now);
                 }
             }
@@ -2333,10 +2336,15 @@ fn kept_in_row(core: &Core, machine: &str, wt: &str) -> Vec<CheckoutEntry> {
     drop(st);
     let at = |c: &CheckoutEntry| {
         let theirs = c.origin.as_ref().is_some_and(|o| o.0 == machine);
-        let there = tops.iter().any(|t| same_path(Path::new(&c.top), Path::new(t)));
+        let there = tops
+            .iter()
+            .any(|t| same_path(Path::new(&c.top), Path::new(t)));
         !c.main && c.kept_from.is_some() && theirs && there
     };
-    syncwt::known_checkouts(core).into_iter().filter(at).collect()
+    syncwt::known_checkouts(core)
+        .into_iter()
+        .filter(at)
+        .collect()
 }
 
 /// Removes the copy `ck` with force (a folder that is gone is only forgotten); never a main
@@ -3113,7 +3121,10 @@ mod tests {
         syncwt::mark_kept(&core, &ck.wt, 5);
         let mut w = cat_wt(&theirs, 1, "/pc/app/fix");
         w.remade = Some(77);
-        assert!(wt_copy(&core, &cx, &w, None, &mut Vec::new()).is_none(), "kept");
+        assert!(
+            wt_copy(&core, &cx, &w, None, &mut Vec::new()).is_none(),
+            "kept"
+        );
         w.from = Some(ck.wt.clone());
         let found = wt_copy(&core, &cx, &w, None, &mut Vec::new()).unwrap();
         assert!(same_path(&found.0, &top));
@@ -3144,7 +3155,10 @@ mod tests {
         let mut w = cat_wt(&theirs, 1, "/pc/app/fix");
         // A copy noted before 2.4.x takes the current one.
         assert!(wt_copy(&core, &cx, &w, None, &mut Vec::new()).is_some());
-        assert_eq!(syncwt::checkout(&core, &ck.wt).unwrap().peer_remade, Some(0));
+        assert_eq!(
+            syncwt::checkout(&core, &ck.wt).unwrap().peer_remade,
+            Some(0)
+        );
         assert!(wt_copy(&core, &cx, &w, None, &mut Vec::new()).is_some());
         // Made again there while this computer was off.
         w.remade = Some(9);
@@ -3178,7 +3192,10 @@ mod tests {
         let cx = pass_ctx(&peer, &[], &none);
         let top = main.join(".claude").join("worktrees").join("feat");
         let top_s = display(&top);
-        tgit(&main, &["worktree", "add", "-q", "-b", "old", top_s.as_str()]);
+        tgit(
+            &main,
+            &["worktree", "add", "-q", "-b", "old", top_s.as_str()],
+        );
         twrite(&top, "old.txt", b"old\n");
         let ck = noted_copy(&core, &older, &top);
         syncwt::mark_kept(&core, &ck.wt, 5);
@@ -3239,7 +3256,10 @@ mod tests {
             ..LinkView::default()
         }];
         let cx = pass_ctx(&peer, &[], &linked);
-        assert!(!takes_link(&cx, &ck, &w), "kept: same branch, a link from before");
+        assert!(
+            !takes_link(&cx, &ck, &w),
+            "kept: same branch, a link from before"
+        );
         ck.made_from = Some(w.wt.clone());
         assert!(takes_link(&cx, &ck, &w), "made again from it");
         ck.made_from = None;

@@ -2494,7 +2494,9 @@ fn catch_up(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState) -
     if pulled {
         git::on_activity_now(core, &o.w);
         let (top, peer) = (&rec.top, &rec.peer_name);
-        core.log(&format!("sync-auto: {top} fast-forwarded to the HEAD of {peer}"));
+        core.log(&format!(
+            "sync-auto: {top} fast-forwarded to the HEAD of {peer}"
+        ));
     }
     pulled
 }
@@ -2521,7 +2523,9 @@ fn waits_for_commits(
 ) -> bool {
     let failed = || {
         let st = lock(&core.auto);
-        st.runtime.get(key).is_some_and(|r| r.fetch_failed.is_some())
+        st.runtime
+            .get(key)
+            .is_some_and(|r| r.fetch_failed.is_some())
     };
     (fetch && failed()) || head_ahead(repo, stream)
 }
@@ -2560,7 +2564,10 @@ fn track_origin(core: &Core, repo: &RepoRef, stream: &StreamState) {
     let upstream = format!("--set-upstream-to=origin/{b}");
     let args = ["branch", "-q", upstream.as_str(), b];
     if syncgit::sgit(top, &args, None, syncgit::LONG).is_ok_and(|out| out.code == 0) {
-        core.log(&format!("sync-auto: {b} of {} tracks origin/{b}", display(top)));
+        core.log(&format!(
+            "sync-auto: {b} of {} tracks origin/{b}",
+            display(top)
+        ));
     }
 }
 
@@ -2746,7 +2753,10 @@ fn follow(
     // A fetch at the download proxy's pace does not hold the repository (R3A4). A failed one is
     // what follow_branch finds missing.
     if let Err(e) = syncget::follow_fetch(&cx) {
-        core.log(&format!("sync-auto: {} fetch for {branch}: {}", rec.top, e.message));
+        core.log(&format!(
+            "sync-auto: {} fetch for {branch}: {}",
+            rec.top, e.message
+        ));
     }
     cx.fetched = true;
     let guard = crate::sync::lock_repo(&repo.repo_key, "get", &repo.top);

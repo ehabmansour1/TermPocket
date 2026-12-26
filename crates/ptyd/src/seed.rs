@@ -467,7 +467,10 @@ mod tests {
     /// without one, stays; what is drawn on the alternate screen goes with it.
     #[test]
     fn a_tail_that_places_the_cursor_is_cut() {
-        assert_eq!(cut_cursor_tail("a\r\nb\r\n\r\n\x1b[2;2H\x1b[?25h"), "a\r\nb");
+        assert_eq!(
+            cut_cursor_tail("a\r\nb\r\n\r\n\x1b[2;2H\x1b[?25h"),
+            "a\r\nb"
+        );
         assert_eq!(cut_cursor_tail("a\x1b[5;1Hb\x1b[0m"), "a\x1b[5;1Hb\x1b[0m");
         assert_eq!(cut_cursor_tail("a\r\n\r\n\x1b[0m"), "a\r\n\r\n\x1b[0m");
         let alt = "a\r\nb\x1b[2;2H\x1b[?1049h\x1b[1;1Hvim\x1b[1;4H";

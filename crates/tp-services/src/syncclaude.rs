@@ -4994,7 +4994,10 @@ mod tests {
         // past the inline tail
         append(&path, &lines(305, 330, 1000));
         assert!(!can_give_in(&cx, SID, flushed(base, 30, "give")));
-        assert!(lock(&me.cl.st).tracks.contains_key(SID), "the track is put back");
+        assert!(
+            lock(&me.cl.st).tracks.contains_key(SID),
+            "the track is put back"
+        );
         let err = give_up(&cx, SID, at(base, 40)).unwrap_err();
         assert_eq!(err.code, "E_BUDGET");
         let body = vault.body(SID);
@@ -5020,7 +5023,9 @@ mod tests {
         me.env.budget.set(false);
         append(&path, &lines(300, 310, 1000));
         // a settled session file: a new object, which the budget does not allow
-        let extra = session_dir(&path, SID).join("subagents").join("agent-1.jsonl");
+        let extra = session_dir(&path, SID)
+            .join("subagents")
+            .join("agent-1.jsonl");
         write_file(&extra, b"{\"n\":1}\n");
         let old = std::time::UNIX_EPOCH + Duration::from_millis(T0 - 120_000);
         let f = OpenOptions::new().write(true).open(&extra).unwrap();
