@@ -214,7 +214,8 @@ pub fn refresh(app: &AppHandle, host: &Host, status: &HostStatus) {
     };
     let _ = tray.set_menu(Some(menu));
     // handoff: N2 begin
-    let tip = format!("TermPocket: {}", model.status);
+    // The status line and, while handoff is on, the safe line (main.rs refreshes it every 30 s).
+    let tip = crate::tray_tooltip(host, &model.status);
     let _ = tray.set_tooltip(Some(tip));
     // handoff: N2 end
 }

@@ -53,13 +53,21 @@ tauri-plugin-updater = "2.14"
 
 # Pairing tokens live in the OS keychain. keyring 3 falls back to an in-memory mock store when no
 # platform feature is enabled, so each desktop OS must name its native store.
-# windows: the console for `migrate` output.
+# windows: the console for `migrate` output. 2.4 (power.rs): the hidden end-session window
+# (WindowsAndMessaging, Gdi for WNDCLASSW, LibraryLoader for GetModuleHandleW), the shutdown block
+# reason (Shutdown) and SetProcessShutdownParameters (Threading, named here: never rely on
+# tp-services enabling it).
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_System_Console",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Shutdown",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -67,6 +75,18 @@ keyring = { version = "3", features = ["apple-native"] }
 # M5 (ptyd.rs): removexattr of the quarantine flag on the staged termpocket-ptyd. M7: the signal
 # mask of the `engine` subcommand (headless.rs).
 libc = "0.2"
+# 2.4 (power.rs): the NSWorkspace will-sleep and will-power-off observers. All four are in
+# Cargo.lock already (Tauri's); no default features, so nothing new is built.
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "NSNotification",
+  "NSOperation",
+  "NSString",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
