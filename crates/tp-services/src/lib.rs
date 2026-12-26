@@ -743,13 +743,18 @@ mod tests {
         }
     }
 
+    /// Five call counters at zero.
+    fn zeros() -> Arc<[AtomicU32; 5]> {
+        Arc::new(std::array::from_fn(|_| AtomicU32::new(0)))
+    }
+
     fn counts(calls: &[AtomicU32; 5]) -> Vec<u32> {
         calls.iter().map(|c| c.load(Ordering::SeqCst)).collect()
     }
 
     #[test]
     fn flush_all_runs_three_workers_at_once_and_the_rest_only_at_quit() {
-        let calls = Arc::new(std::array::from_fn::<AtomicU32, 5, _>(|_| AtomicU32::new(0)));
+        let calls = zeros();
         let gate = FlushGate::default();
         let started = Instant::now();
         let steps = fake_steps([300, 300, 300, 0, 0], &calls);
@@ -775,7 +780,7 @@ mod tests {
 
     #[test]
     fn flush_all_keeps_its_deadline_and_a_second_call_joins() {
-        let calls = Arc::new(std::array::from_fn::<AtomicU32, 5, _>(|_| AtomicU32::new(0)));
+        let calls = zeros();
         let gate = FlushGate::default();
         // A step that overruns (a seed, a slow relay): the flush returns at its deadline.
         let started = Instant::now();
@@ -786,7 +791,7 @@ mod tests {
         let full = counts(&calls)[3];
         assert_eq!(full, 0, "no full scrollback without 3 s left");
         // Two at once: the second waits for the first and gets its result.
-        let calls = Arc::new(std::array::from_fn::<AtomicU32, 5, _>(|_| AtomicU32::new(0)));
+        let calls = zeros();
         let results = Mutex::new(Vec::new());
         std::thread::scope(|s| {
             s.spawn(|| {

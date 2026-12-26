@@ -675,6 +675,7 @@ mod tests {
         assert!(st.try_up(at(10), 2 * KIB, Class::Bulk).is_err());
         // After the window, Flush is limited like the others.
         st.up.tokens = 0.0;
+        st.up.at = Some(at(8000));
         assert!(st.try_up(at(8000), 100 * KIB, Class::Flush).is_err());
         // The download bucket is separate.
         assert!(st.down.take(at(8000), BURST).is_ok());
