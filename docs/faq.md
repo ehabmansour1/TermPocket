@@ -264,10 +264,11 @@ Yes. The desktop app starts at login (tray › **Start at login**). The old 1.x 
 `scripts\install-autostart.ps1`.
 
 ### How do I update?
-The desktop app updates itself: it downloads a new version in the background and shows **Restart to
-Update**; your terminals keep running ([README › Updating](../README.md#updating)). Old 1.x agent: run the
-[install one-liner](../README.md#one-liner-powershell) again (with `-Version 1.0.0`). The phone app updates
-itself on its next start.
+The desktop app updates itself: it downloads a new version in the background and shows the **TermPocket
+update** window with **Update now**; your terminals keep running, and you never need to uninstall it
+([README › Updating](../README.md#updating)). With your own relay, it gets updates from your server. Old
+1.x agent: run the [install one-liner](../README.md#one-liner-powershell) again (with `-Version 1.0.0`).
+The phone app updates itself on its next start.
 
 ### Can I type Arabic or other languages?
 Yes. Terminals take whatever your phone's keyboard types, and the Screen keyboard types Unicode text into
