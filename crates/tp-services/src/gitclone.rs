@@ -570,6 +570,19 @@ pub(crate) fn worktree_remove(main_top: &Path, path: &Path) -> Result<(), SvcErr
     Ok(())
 }
 
+/// `git worktree remove --force <path>` from the repository of `main_top`: only for [Remove
+/// here], the user's explicit choice (its changes and untracked files go). The branch is kept.
+pub(crate) fn worktree_remove_force(main_top: &Path, path: &Path) -> Result<(), SvcError> {
+    let path_s = display(path);
+    let args = ["worktree", "remove", "--force", "--", path_s.as_str()];
+    let out = git::git_op(main_top, &args)?;
+    if out.code != 0 {
+        let last = last_line(&out.stderr);
+        return Err(git::git_err(format!("git worktree remove failed: {last}")));
+    }
+    Ok(())
+}
+
 /// A local HTTP server that answers every request with 401 (a remote that wants a sign-in);
 /// returns a repository address on it.
 #[cfg(test)]

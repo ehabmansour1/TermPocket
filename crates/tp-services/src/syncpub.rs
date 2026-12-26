@@ -51,8 +51,6 @@ const WATCH_MAX: usize = 64;
 /// `sync.handoff.flush`: the budget at most and by default (ms).
 const FLUSH_MAX_MS: i64 = 15_000;
 const FLUSH_MS: i64 = 5_000;
-/// The flush puts the full scrollback and the server copy only with this much time left.
-const FULL_LEFT: Duration = Duration::from_secs(3);
 const PATH_MAX: usize = 4096;
 const SLICE: Duration = Duration::from_secs(2);
 const LAST_RUN_EVERY: Duration = Duration::from_secs(60);
@@ -95,13 +93,17 @@ const CLAUDE_PCT: u64 = 35;
 const FULLVT_PCT: u64 = 5;
 /// Days of `files` bytes kept for the 7-day average.
 const FILES_DAYS: u64 = 7;
-/// What syncmirror says of a repository with no remote.
-const NO_REMOTE: &str = "no remote";
 
 const NO_KEY: &str = "Set up the sync key first.";
 const NO_CONSENT: &str = "Turn on copies of terminals and Claude on this computer first.";
 const REMOTE_CONSENT: &str = "Set this up on that computer first (its Welcome).";
 const LOCAL_ONLY: &str = "Only this computer's own windows can change this.";
+/// The buttons of the mirror's problem rows (`sync.handoff.fix`).
+const FIX_ACTIONS: [&str; 3] = ["copy", "retry", "remove"];
+/// The longest `entry` of `sync.handoff.fix` (a folder path or a worktree id), in bytes.
+const ENTRY_MAX: usize = 4096;
+/// A pick counts as active (`publish.active`) when it was used this recently.
+const ACTIVE_MS: u64 = 14 * DAY_MS;
 const NOT_KEPT: &str = "some changes were not kept today.";
 
 /// The problem kinds of C2.
@@ -129,7 +131,6 @@ const KINDS: [&str; 16] = [
 /// `handoff.json` as the services read it; `configured` = the file exists. `terminals` and
 /// `claude` are on only while handoff is on and the consent is stored.
 #[derive(Clone, Copy, Debug, Default)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) struct HandoffFlags {
     pub configured: bool,
     pub on: bool,
@@ -205,7 +206,6 @@ pub(crate) fn map_path(core: &Arc<Core>, machine: &str, path: &str) -> Option<Ma
 
 /// An item of "While you were away" (C12).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) enum AwayItem {
     Conversation {
         sid: String,
@@ -259,7 +259,6 @@ pub(crate) fn away_note(core: &Core, item: AwayItem) {
 
 /// The paired computers: (machineId, name, online, lastSeen). The relay's machines are read
 /// again when they are more than a minute old.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn peers_online(core: &Arc<Core>) -> Vec<(String, String, bool, u64)> {
     let p = pub_of(core);
     let now = now_ms();
@@ -284,7 +283,6 @@ pub(crate) fn peers_online(core: &Arc<Core>) -> Vec<(String, String, bool, u64)>
 }
 
 /// The command that starts Claude for config dir `cfg_name` here (`claudeLaunch`).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn launch_cmd(core: &Core, cfg_name: &str) -> Option<String> {
     if !valid_cfg_name(cfg_name) {
         return None;
@@ -298,7 +296,6 @@ pub(crate) fn launch_cmd(core: &Core, cfg_name: &str) -> Option<String> {
 
 /// Lets one unseeded checkout upload; dropping it lets the next one go (C3).
 #[derive(Debug)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) struct SeedTicket {
     flag: Arc<AtomicBool>,
 }
@@ -310,7 +307,6 @@ impl Drop for SeedTicket {
 }
 
 /// A seeding turn, or `None` while another checkout seeds (one at a time, C3).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn seed_gate(core: &Arc<Core>) -> Option<SeedTicket> {
     let flag = Arc::clone(&pub_of(core).seeding);
     let taken = flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst);
@@ -320,7 +316,6 @@ pub(crate) fn seed_gate(core: &Arc<Core>) -> Option<SeedTicket> {
 /// Whether `bytes` more of `class` ("claude" or "fullvt"; "files" is only counted) fit today's
 /// budget (C13); they are counted when they fit. Without handoff.json, or before the usage is
 /// known, everything fits.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn budget_ok(core: &Core, class: &str, bytes: u64) -> bool {
     let p = pub_of(core);
     let mut st = lock(&p.st);
@@ -351,7 +346,6 @@ pub(crate) fn pending(core: &Core) -> u32 {
 }
 
 /// The upload and download limits (KiB/s) for the pacer (C4.1).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn speed(core: &Core) -> (u32, u32) {
     let p = pub_of(core);
     let mut st = lock(&p.st);
@@ -364,17 +358,8 @@ pub(crate) fn speed(core: &Core) -> (u32, u32) {
 
 /// Whether the discovery keeps a watcher on hidden workspace `ws` (the maintenance tick must not
 /// stop it).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn keep_watching(core: &Core, ws: &str) -> bool {
     lock(&pub_of(core).st).watched.contains(ws)
-}
-
-/// The published worktrees in priority order (the catalogue lists them in this order, C3).
-#[allow(dead_code)] // h0 stub, removed at integration
-pub(crate) fn publish_order(core: &Core) -> Vec<String> {
-    let p = pub_of(core);
-    let st = lock(&p.st);
-    st.picks.iter().map(|i| i.wt.clone()).collect()
 }
 
 /// Asks for a discovery now (handoff turned on, a room join, a worktree trigger; C3).
@@ -453,8 +438,6 @@ struct Pub {
     file_gate: Mutex<()>,
     /// Serialises `sync.handoff.set`.
     set_gate: Mutex<()>,
-    /// Serialises `sync.handoff.flush`.
-    flush_gate: Mutex<()>,
     /// An unseeded checkout is uploading ([`seed_gate`]).
     seeding: Arc<AtomicBool>,
 }
@@ -494,6 +477,8 @@ struct PickInfo {
     wt: String,
     ws: String,
     name: String,
+    /// A live terminal or open window is in it, or it was used in the last 14 days.
+    active: bool,
 }
 
 type Slot = (PathBuf, Arc<Pub>);
@@ -830,7 +815,7 @@ fn get_value(core: &Arc<Core>) -> Value {
     }
     let facts_now = Facts {
         links: link_facts(&links_json, &views, &cache.picks),
-        repos: repo_facts(&mirror),
+        mirror: crate::syncmirror::problems(core),
         relay: relay.to_string(),
         on: s.on,
         used: num("used"),
@@ -844,18 +829,16 @@ fn get_value(core: &Arc<Core>) -> Value {
         claude: claude.clone(),
         now,
     };
-    let mut problems = Vec::new();
-    for prob in build_problems(&facts_now) {
-        problems.push(problem_value(&prob));
-    }
+    let problems = build_problems(&facts_now);
     let dirs = claude_dirs(&terms, &claude, &s.claude_launch);
     let kid = key.map(|k| k.kid_hex());
+    let busy_ms = crate::syncpace::busy_ms(core);
     let server_v = server_json(usage, cache.usage_at, &server);
     json!({
         "configured": configured, "on": s.on, "terminals": s.terminals, "claude": s.claude,
         "consentAt": s.consent_at, "kid": kid,
         "relay": {"state": relay, "short": short == Some(true)},
-        "speed": {"kibps": s.kibps, "dlKibps": s.dl_kibps, "busyMs": 0},
+        "speed": {"kibps": s.kibps, "dlKibps": s.dl_kibps, "busyMs": busy_ms},
         "server": server_v, "budget": budget, "publish": publish,
         "catchUp": {"done": catch_done, "total": catch_total},
         "peers": peers, "problems": problems, "shelf": shelf, "claudeStatus": claude,
@@ -940,10 +923,11 @@ fn publish_json(views: &[LinkView], cache: &Cache, pending: u32, seeding: bool) 
         let done = total.saturating_sub(unseeded.len());
         seeding_v = json!({"name": i.name, "done": done, "total": total});
     }
+    let active = picks.iter().filter(|i| i.active).count();
     json!({
         "checkouts": total, "linked": linked.len(), "watching": cache.watching,
         "seeding": seeding_v, "unseeded": unseeded.len(), "pending": pending,
-        "bytesLeft": null, "lastUp": last_up, "over": cache.over,
+        "bytesLeft": null, "lastUp": last_up, "over": cache.over, "active": active,
     })
 }
 
@@ -1026,20 +1010,27 @@ pub(crate) fn set(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     };
     let now = now_ms();
     let mut was_on = false;
+    let mut copied_all = false;
     let saved = edit(core, &pr, true, |s| {
         was_on = s.on;
+        copied_all = s.copy_all;
         apply_set(s, &req, caller.local, now)?;
         match key_err {
             Some(e) => Err(no_key(e)),
             None => Ok(()),
         }
     })?;
+    let copy_all = saved.as_ref().is_some_and(|s| s.copy_all);
     let on = saved.is_some_and(|s| s.on);
     if was_on && !on {
         turned_off(core, &pr);
     }
     if on && !was_on {
         kick(core);
+    }
+    if copy_all && !copied_all {
+        // [Copy all]: the mirror copies everything at its next pass, within seconds.
+        crate::syncmirror::pass_soon(core);
     }
     core.emit_all("sync.handoff.changed", json!({}));
     Ok(get_value(core))
@@ -1197,42 +1188,8 @@ pub(crate) fn flush_call(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcRes
     local_only(caller)?;
     let ms = clamp_int(p, "budgetMs", 0, FLUSH_MAX_MS, FLUSH_MS);
     let budget = Duration::from_millis(u64::try_from(ms).unwrap_or(0));
-    let (done, left) = flush_now(core, budget);
+    let (done, left) = crate::flush_core(core, budget, crate::FlushKind::Quit);
     Ok(json!({"done": done, "left": left}))
-}
-
-fn flush_now(core: &Arc<Core>, budget: Duration) -> (u32, u32) {
-    let p = pub_of(core);
-    let _gate = lock(&p.flush_gate);
-    let started = Instant::now();
-    let counts = std::thread::scope(|s| {
-        let claude = std::thread::Builder::new()
-            .name("tp-flush-claude".to_string())
-            .spawn_scoped(s, || crate::syncclaude::flush(core, budget));
-        let shelf = std::thread::Builder::new()
-            .name("tp-flush-shelf".to_string())
-            .spawn_scoped(s, || crate::syncshelf::flush(core, budget));
-        let counts = crate::syncauto::flush(core, budget);
-        match claude {
-            Ok(h) => {
-                let _ = h.join();
-            }
-            Err(_) => crate::syncclaude::flush(core, budget),
-        }
-        match shelf {
-            Ok(h) => {
-                let _ = h.join();
-            }
-            Err(_) => crate::syncshelf::flush(core, budget),
-        }
-        counts
-    });
-    let rest = budget.saturating_sub(started.elapsed());
-    if rest >= FULL_LEFT {
-        crate::syncshelf::flush_full(core, rest);
-        crate::syncweb::flush(core, budget.saturating_sub(started.elapsed()));
-    }
-    counts
 }
 
 /// `sync.handoff.map {machineId, path}` → `{ws, path, top, wt, how, caughtUp}` (C11.1).
@@ -1293,6 +1250,33 @@ pub(crate) fn prompt(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult 
     let name = crate::syncfmt::clean_text(name, 64);
     let from = json!({"machineId": machine, "name": name});
     core.emit_all("sync.handoff.prompt", json!({ "from": from }));
+    Ok(json!({"ok": true}))
+}
+
+/// `sync.handoff.fix {action:"copy"|"retry"|"remove", machineId, entry}` → `{ok:true}` (C6.6):
+/// the button of a mirror problem row. [Copy] and [Retry] copy the entry of computer `machineId`
+/// (its top folder there, or a worktree id) at the next pass whatever the download policy says;
+/// [Remove here] removes the kept copy of a worktree that computer removed. Local callers only.
+pub(crate) fn fix(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
+    local_only(caller)?;
+    let action = opt_str(p, "action")?.unwrap_or_default();
+    if !FIX_ACTIONS.contains(&action) {
+        return Err(SvcError::bad_param("action"));
+    }
+    let machine = opt_str(p, "machineId")?.unwrap_or_default();
+    if !crate::syncfmt::valid_machine(machine) {
+        return Err(SvcError::bad_param("machineId"));
+    }
+    let entry = opt_str(p, "entry")?.unwrap_or_default();
+    if entry.is_empty() || entry.len() > ENTRY_MAX {
+        return Err(SvcError::bad_param("entry"));
+    }
+    if action == "remove" {
+        crate::syncmirror::remove_here(core, machine, entry)?;
+    } else {
+        crate::syncmirror::want_copy(core, machine, entry);
+    }
+    core.emit_all("sync.handoff.changed", json!({}));
     Ok(json!({"ok": true}))
 }
 
@@ -1462,6 +1446,8 @@ struct Problem {
     project: Option<Project>,
     text: String,
     action: Option<&'static str>,
+    /// The other computer the row is about (empty: none).
+    machine: String,
     at: u64,
 }
 
@@ -1484,19 +1470,12 @@ struct LinkFact {
     secret: Vec<String>,
 }
 
-/// A repository of a mirrored computer (`sync.mirror.get`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct RepoFact {
-    project: Project,
-    state: String,
-    error: String,
-}
-
 /// Everything the problem rows are made of.
 #[derive(Clone, Debug, Default)]
 struct Facts {
     links: Vec<LinkFact>,
-    repos: Vec<RepoFact>,
+    /// The mirror's own rows ([`crate::syncmirror::problems`]).
+    mirror: Vec<Value>,
     /// `relay.state` of `sync.handoff.get`.
     relay: String,
     on: bool,
@@ -1526,6 +1505,7 @@ fn problem(
         project: project.cloned(),
         text,
         action,
+        machine: String::new(),
         at,
     }
 }
@@ -1539,19 +1519,21 @@ fn problem_value(p: &Problem) -> Value {
     if let Some(a) = p.action {
         set_field(&mut v, "action", Value::from(a));
     }
+    if !p.machine.is_empty() {
+        set_field(&mut v, "machineId", Value::from(p.machine.as_str()));
+    }
     v
 }
 
-/// The rows, in this order: links, mirrored repositories, from-branches, the server, the
-/// budgets, then the shelf's and the conversations' own.
-fn build_problems(f: &Facts) -> Vec<Problem> {
-    let mut out = Vec::new();
+/// The rows, in this order: links, the mirror's (its repositories, then its worktrees),
+/// from-branches, the server, the budgets, then the shelf's and the conversations' own.
+fn build_problems(f: &Facts) -> Vec<Value> {
+    let mut rows = Vec::new();
     for l in &f.links {
-        out.extend(link_problems(l, f.now));
+        rows.extend(link_problems(l, f.now).iter().map(problem_value));
     }
-    for r in &f.repos {
-        out.extend(repo_problem(r, f.now));
-    }
+    rows.extend(f.mirror.iter().cloned());
+    let mut out = Vec::new();
     for item in &f.from_branch {
         out.push(from_branch_problem(item, f.now));
     }
@@ -1572,7 +1554,8 @@ fn build_problems(f: &Facts) -> Vec<Problem> {
     }
     out.extend(status_problems(&f.shelf, "shelf", f.now));
     out.extend(status_problems(&f.claude, "claude", f.now));
-    out
+    rows.extend(out.iter().map(problem_value));
+    rows
 }
 
 fn link_problems(l: &LinkFact, now: u64) -> Vec<Problem> {
@@ -1621,33 +1604,10 @@ fn link_problems(l: &LinkFact, now: u64) -> Vec<Problem> {
         };
         out.push(problem("secret", pr, text, None, now));
     }
+    for row in &mut out {
+        row.machine.clone_from(&l.machine);
+    }
     out
-}
-
-fn repo_problem(r: &RepoFact, now: u64) -> Option<Problem> {
-    let n = &r.project.name;
-    let pr = Some(&r.project);
-    let e = &r.error;
-    let row = match r.state.as_str() {
-        "needs-token" => {
-            let text = format!("{n}: not copied, it needs a GitHub sign-in.");
-            problem("token", pr, text, Some("signin"), now)
-        }
-        "skipped" if e.contains(NO_REMOTE) => {
-            let text = format!("{n}: not copied, it has no remote.");
-            problem("noremote", pr, text, None, now)
-        }
-        "notcopied" | "not-copied" => {
-            let text = format!("{n}: not copied yet.");
-            problem("notcopied", pr, text, Some("copy"), now)
-        }
-        "error" | "skipped" => {
-            let text = format!("{n}: not copied: {e}");
-            problem("clone", pr, text, Some("retry"), now)
-        }
-        _ => return None,
-    };
-    Some(row)
 }
 
 fn from_branch_problem(item: &Value, now: u64) -> Problem {
@@ -1663,7 +1623,9 @@ fn from_branch_problem(item: &Value, now: u64) -> Problem {
         top: String::new(),
     };
     let at = item.get("at").and_then(Value::as_u64).unwrap_or(now);
-    problem("frombranch", Some(&project), text, Some("open"), at)
+    let mut row = problem("frombranch", Some(&project), text, Some("open"), at);
+    row.machine = str_of(item, "machine").to_string();
+    row
 }
 
 fn server_problems(f: &Facts) -> Vec<Problem> {
@@ -1779,30 +1741,6 @@ fn link_facts(links: &Value, views: &[LinkView], picks: &[PickInfo]) -> Vec<Link
             secret: v.secret.clone(),
             ..LinkFact::default()
         });
-    }
-    out
-}
-
-fn repo_facts(mirror: &Value) -> Vec<RepoFact> {
-    let mut out = Vec::new();
-    let peers = mirror.get("peers").and_then(Value::as_array);
-    for peer in peers.into_iter().flatten() {
-        if peer.get("on").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
-        let repos = peer.get("repos").and_then(Value::as_array);
-        for r in repos.into_iter().flatten() {
-            let mut project = project_of(str_of(r, "ws"), str_of(r, "top"));
-            let name = str_of(r, "name");
-            if !name.is_empty() {
-                project.name = name.to_string();
-            }
-            out.push(RepoFact {
-                project,
-                state: str_of(r, "state").to_string(),
-                error: str_of(r, "error").to_string(),
-            });
-        }
     }
     out
 }
@@ -2864,10 +2802,12 @@ fn discover(core: &Arc<Core>, p: &Pub, d: &mut Disc, quick: Vec<Source>, full: b
             return;
         }
         if let Some(ws) = set_up(core, d, &key, &machine, c) {
+            let live = matches!(c.prio, Prio::Terminal | Prio::Window);
             picks.push(PickInfo {
                 wt: c.wt.clone(),
                 ws,
                 name: top_name(&c.top),
+                active: live || now.saturating_sub(c.at) <= ACTIVE_MS,
             });
         }
     }
@@ -2906,7 +2846,6 @@ struct Worker {
 }
 
 /// Starts the thread `tp-pub` once.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn start(core: &Arc<Core>) {
     let p = pub_of(core);
     {
@@ -3568,14 +3507,6 @@ mod tests {
         }
     }
 
-    fn repo_fact(name: &str, state: &str, error: &str) -> RepoFact {
-        RepoFact {
-            project: project_of("", &format!("/home/me/{name}")),
-            state: state.to_string(),
-            error: error.to_string(),
-        }
-    }
-
     #[test]
     fn problems_from_facts() {
         let mut secret = link_fact("lib", "idle", "", 0);
@@ -3584,6 +3515,10 @@ mod tests {
             "kind": "got", "at": 7, "machine": PEER, "name": "MACBOOK", "project": "app",
             "ws": "ws-app", "branch": "main", "fromBranch": "main-from-macbook",
         });
+        let token = json!({
+            "kind": "token", "text": "web: not copied, it needs a GitHub sign-in.",
+            "machineId": PEER, "entry": "C:\\src\\web", "action": "signin", "at": 3,
+        });
         let f = Facts {
             links: vec![
                 link_fact("app", "branch", "main", 0),
@@ -3591,12 +3526,7 @@ mod tests {
                 link_fact("cli", "error", "the folder is gone", 0),
                 secret,
             ],
-            repos: vec![
-                repo_fact("web", "needs-token", ""),
-                repo_fact("old", "skipped", "it has no remote to clone from"),
-                repo_fact("doc", "notcopied", ""),
-                repo_fact("big", "copied", ""),
-            ],
+            mirror: vec![token.clone()],
             relay: "full".to_string(),
             on: true,
             used: 1800 * MIB,
@@ -3609,15 +3539,13 @@ mod tests {
             ..Facts::default()
         };
         let rows = build_problems(&f);
-        let kinds: Vec<&str> = rows.iter().map(|p| p.kind).collect();
+        let kinds: Vec<&str> = rows.iter().map(|p| str_of(p, "kind")).collect();
         let want = [
             "paused",
             "conflict",
             "error",
             "secret",
             "token",
-            "noremote",
-            "notcopied",
             "frombranch",
             "full",
             "budget",
@@ -3626,33 +3554,30 @@ mod tests {
             "claude",
         ];
         assert_eq!(kinds, want);
+        let text = |i: usize| str_of(&rows[i], "text").to_string();
         let paused = "app: paused. WINDOWS-PC is on main and this copy has its own changes.";
-        assert_eq!(rows[0].text, paused);
-        assert_eq!(rows[0].action, Some("follow"));
-        assert_eq!(rows[0].project.as_ref().unwrap().ws, "ws-app");
-        assert_eq!(rows[1].text, "api: 2 files changed on both computers.");
-        assert_eq!(rows[2].text, "cli: the folder is gone");
+        assert_eq!(text(0), paused);
+        assert_eq!(rows[0]["action"], "follow");
+        assert_eq!(rows[0]["project"]["ws"], "ws-app");
+        assert_eq!(rows[0]["project"]["name"], "app");
+        assert_eq!(rows[0]["machineId"], PEER, "the link's other computer");
+        assert_eq!(text(1), "api: 2 files changed on both computers.");
+        assert_eq!(text(2), "cli: the folder is gone");
         let key_file = "lib: id_utils.py was not copied (its name looks like a key file).";
-        assert_eq!(rows[3].text, key_file);
-        assert_eq!(rows[4].text, "web: not copied, it needs a GitHub sign-in.");
-        assert_eq!(rows[4].action, Some("signin"));
-        assert_eq!(rows[5].text, "old: not copied, it has no remote.");
-        assert_eq!(rows[6].text, "doc: not copied yet.");
-        assert_eq!(rows[6].action, Some("copy"));
-        let t = &rows[7].text;
+        assert_eq!(text(3), key_file);
+        assert_eq!(rows[4], token, "the mirror's row as it made it");
+        let t = text(5);
         assert!(t.starts_with("app: MACBOOK's commits are on branch main-from-macbook"));
         assert!(t.ends_with("this computer has commits on main that MACBOOK never got."));
-        assert_eq!(rows[7].at, 7);
-        let full = &rows[8].text;
-        assert!(full.starts_with("Your server is full (1,800 of 1,800 MB)."));
+        assert_eq!(rows[5]["at"], 7);
+        assert_eq!(rows[5]["machineId"], PEER);
+        assert!(text(6).starts_with("Your server is full (1,800 of 1,800 MB)."));
+        assert!(rows[6].get("machineId").is_none(), "about no computer");
         let budget = format!("Your server is nearly full for conversations: {NOT_KEPT}");
-        assert_eq!(rows[9].text, budget);
-        assert!(rows[10].text.contains("for terminal history:"));
-        assert_eq!(rows[11].text, "the relay refused a copy");
-        assert!(rows[12].text.contains("too large to keep"));
-        let v = problem_value(&rows[0]);
-        assert_eq!(v["project"]["name"], "app");
-        assert_eq!(v["action"], "follow");
+        assert_eq!(text(7), budget);
+        assert!(text(8).contains("for terminal history:"));
+        assert_eq!(text(9), "the relay refused a copy");
+        assert!(text(10).contains("too large to keep"));
         let many = LinkFact {
             secret: vec!["a.pem".to_string(), "b.key".to_string()],
             ..link_fact("x", "idle", "", 0)
@@ -3667,13 +3592,13 @@ mod tests {
         };
         let rows = build_problems(&old);
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].text.contains("relay 1.5"));
+        assert!(str_of(&rows[0], "text").contains("relay 1.5"));
         let nokey = Facts {
             relay: "nokey".to_string(),
             on: true,
             ..Facts::default()
         };
-        assert_eq!(build_problems(&nokey)[0].kind, "nokey");
+        assert_eq!(build_problems(&nokey)[0]["kind"], "nokey");
         assert_eq!(mb(412 * MIB), "412");
         assert_eq!(mb(1_234_567 * MIB), "1,234,567");
     }
@@ -3790,6 +3715,55 @@ mod tests {
     }
 
     #[test]
+    fn publish_counts_the_active_picks() {
+        let pick = |wt: &str, active: bool| PickInfo {
+            wt: wt.to_string(),
+            ws: format!("ws-{wt}"),
+            name: wt.to_string(),
+            active,
+        };
+        let cache = Cache {
+            picks: vec![pick("a", true), pick("b", false)],
+            ..Cache::default()
+        };
+        let v = publish_json(&[], &cache, 0, false);
+        assert_eq!(v["checkouts"], 2);
+        assert_eq!(v["active"], 1);
+        assert_eq!(publish_json(&[], &Cache::default(), 0, false)["active"], 0);
+    }
+
+    #[test]
+    fn a_problem_rows_button_fixes_it() {
+        let (core, base) = test_core("pub-fix");
+        let me = Caller::test(1, "c1");
+        let row = |action: &str, entry: &str| {
+            json!({"action": action, "machineId": PEER, "entry": entry})
+        };
+        let code = |p: &Value, c: &Caller| fix(&core, p, c).unwrap_err().code;
+        assert_eq!(code(&row("open", "C:\\src\\app"), &me), "E_BADPARAM");
+        assert_eq!(code(&row("copy", "C:\\src\\app"), &remote()), "E_LOCAL_ONLY");
+        assert_eq!(code(&row("copy", ""), &me), "E_BADPARAM");
+        assert_eq!(code(&row("copy", &"x".repeat(4097)), &me), "E_BADPARAM");
+        let bad = json!({"action": "copy", "machineId": "x y", "entry": "C:\\src\\app"});
+        assert_eq!(code(&bad, &me), "E_BADPARAM");
+        // [Copy] on a row of a mirrored computer: its next pass copies the entry.
+        let peer = json!({"machineId": PEER, "name": "WINDOWS-PC"});
+        let parent = display(&base.join("copies"));
+        let on = json!({"peer": peer, "on": true, "parent": parent});
+        crate::syncmirror::set(&core, &on, &me).unwrap();
+        let v = fix(&core, &row("copy", "C:\\src\\app"), &me).unwrap();
+        assert_eq!(v, json!({"ok": true}));
+        let wanted = crate::syncmirror::wanted_of(&core, PEER);
+        assert_eq!(wanted, vec!["C:\\src\\app".to_string()]);
+        fix(&core, &row("retry", "C:\\src\\app"), &me).unwrap();
+        assert_eq!(crate::syncmirror::wanted_of(&core, PEER).len(), 1, "noted once");
+        // [Remove here] of a copy that is not here.
+        let gone = fix(&core, &row("remove", &"e".repeat(16)), &me).unwrap_err();
+        assert_eq!(gone.code, "E_NOTFOUND");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn sources_from_terminals_and_transcripts() {
         let dormant = json!({"cwd": "/e", "lastCwd": "/f"});
         let list = json!([
@@ -3835,7 +3809,6 @@ mod tests {
         assert_eq!(v["catchUp"]["total"], 0);
         assert_eq!(v["peers"], json!([]));
         assert!(peers_online(&core).is_empty());
-        assert!(publish_order(&core).is_empty());
         assert!(!keep_watching(&core, "0123456789abcdef"));
         let p = json!({"machineId": PEER, "path": "/x"});
         let m = map(&core, &p, &me).unwrap();

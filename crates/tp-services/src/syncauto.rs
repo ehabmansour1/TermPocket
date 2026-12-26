@@ -1034,6 +1034,13 @@ pub(crate) fn unlink_keys(core: &Core, keys: &[String]) {
     drop_links(core, |l| keys.contains(&l.key()));
 }
 
+/// The keys of the links to worktree `peer_wt` of computer `machine` (its copies here, C6.6).
+pub(crate) fn link_keys_of(core: &Core, machine: &str, peer_wt: &str) -> Vec<String> {
+    let st = state(core);
+    let to = |l: &&LinkRec| l.peer_machine == machine && l.peer_wt.as_deref() == Some(peer_wt);
+    st.links.iter().filter(to).map(LinkRec::key).collect()
+}
+
 /// Removes the links `gone` picks and announces them.
 fn drop_links(core: &Core, gone: impl FnMut(&LinkRec) -> bool) {
     let removed: Vec<LinkRec> = {
@@ -2547,7 +2554,9 @@ fn follow(
         Ok(f) if f.how == FROM_BRANCH => paused(FROM_BRANCH, &f.branch),
         Ok(f) => {
             git::on_activity_now(core, &o.w);
-            core.log(&format!("sync-auto: {} follows {}", rec.top, f.branch));
+            let reset = f.reset.len();
+            let line = format!("sync-auto: {} follows {} ({reset} reset)", rec.top, f.branch);
+            core.log(&line);
             let again = open_link(core, rec)?;
             get_from(core, rec, &again, true, false)
         }
@@ -2784,7 +2793,6 @@ fn finish(core: &Core, rec: &LinkRec, up: &UpResult, get: &GetResult) {
 
 /// The publish link of a checkout (C3): it uploads for whichever computer continues the work and
 /// never Gets. Nothing changes when a pair link has the checkout.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn ensure_publish(
     core: &Arc<Core>,
     ck: &crate::syncwt::CheckoutEntry,
@@ -2880,7 +2888,6 @@ fn place_publish(
 }
 
 /// Removes the publish link of worktree `wt` (C3).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn drop_publish(core: &Arc<Core>, wt: &str) {
     if wt.is_empty() {
         return;
@@ -2890,7 +2897,6 @@ pub(crate) fn drop_publish(core: &Arc<Core>, wt: &str) {
 
 /// A link as the handoff status shows it (C3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) struct LinkView {
     pub ws: String,
     pub wt: String,
@@ -2907,7 +2913,6 @@ pub(crate) struct LinkView {
 }
 
 /// Every link, as [`LinkView`]s.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn link_views(core: &Core) -> Vec<LinkView> {
     let rows: Vec<(LinkRec, LinkView)> = {
         let st = state(core);
@@ -3080,7 +3085,6 @@ fn flush_scope(
 
 /// Holds (`on`) or releases the uploads of the checkout at `top` (C11): its links (and those
 /// inside it) upload nothing meanwhile; their Get goes on.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn hold_upload(core: &Core, top: &Path, reason: &str, on: bool) {
     let key = norm_path(&display(top));
     let full = {
@@ -3118,7 +3122,6 @@ fn upload_held(holds: &BTreeMap<String, String>, top: &str) -> bool {
 }
 
 /// Whether folder `ws` has everything its peer announced (C11.7); `None`: no pair link there.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn caught_up(core: &Core, ws: &str) -> Option<bool> {
     let pairs: Vec<LinkRec> = {
         let st = state(core);

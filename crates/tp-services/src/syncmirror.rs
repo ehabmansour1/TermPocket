@@ -70,6 +70,8 @@ const NO_HOME: &str = "give the folder for the copies (parent)";
 const DAMAGED: &str = "the catalogue on your server cannot be read";
 const NOT_COPIED: &str = "not copied yet";
 const NO_COMMIT: &str = "the worktree's commit is not here yet";
+const COPY_GONE: &str = "that copy is not here any more";
+const NOT_A_WORKTREE: &str = "that copy is the repository's main checkout";
 /// Worktrees and tombstones per catalogue (C6.4), entries asked for with [Copy].
 const WTS_MAX: usize = 64;
 const GONE_MAX: usize = 128;
@@ -1336,10 +1338,9 @@ fn download_wait(
     (!left.is_zero()).then_some(left)
 }
 
-/// The upload pacer waits for the speed limit (`busyMs > 0`, C4.2). Not readable from here yet:
-/// syncpace has no accessor for it (reported for integration).
-fn uploads_busy(_core: &Core) -> bool {
-    false
+/// Uploads other than seeding wait for the speed limit now (C4.2): downloads wait meanwhile.
+fn uploads_busy(core: &Core) -> bool {
+    crate::syncpace::uploads_waiting(core)
 }
 
 /// Waits for this pass's turn to download; false when TermPocket stops meanwhile.
@@ -1910,23 +1911,33 @@ fn remove_copy(
 // ---- for sync.handoff (S3) -------------------------------------------------------------------
 
 /// The mirror's problem rows (C14) for `sync.handoff.get`: `{kind, project?:{name, ws, top},
-/// text, action?, at}`.
-#[allow(dead_code)] // h0 stub, removed at integration
+/// text, action?, machineId, entry?, at}`, the repositories, then the worktrees. `entry` names
+/// the catalogue entry of computer `machineId` ([`want_copy`], [`remove_here`]): a repository's
+/// top folder there, or a worktree's id.
 pub(crate) fn problems(core: &Core) -> Vec<Value> {
     let st = state(core);
     let mut rows = Vec::new();
     for p in st.peers.iter().filter(|p| p.on) {
-        for r in p.repos.iter().chain(&p.wts) {
-            rows.extend(problem_row(r));
+        for r in &p.repos {
+            let entry = Some(r.peer_top.as_str()).filter(|t| !t.is_empty());
+            rows.extend(problem_row(&p.machine_id, r, entry));
+        }
+    }
+    for p in st.peers.iter().filter(|p| p.on) {
+        for r in &p.wts {
+            rows.extend(problem_row(&p.machine_id, r, r.peer_wt.as_deref()));
         }
     }
     rows
 }
 
-fn problem_row(r: &RepoStatus) -> Option<Value> {
+fn problem_row(machine: &str, r: &RepoStatus, entry: Option<&str>) -> Option<Value> {
     let kind = r.problem.as_deref()?;
     let text = r.note.as_deref()?;
-    let mut v = json!({"kind": kind, "text": text, "at": r.at});
+    let mut v = json!({"kind": kind, "text": text, "machineId": machine, "at": r.at});
+    if let Some(entry) = entry {
+        set_field(&mut v, "entry", Value::from(entry));
+    }
     let mut project = json!({"name": r.name});
     for (k, x) in [("ws", &r.ws), ("top", &r.top)] {
         if let Some(x) = x {
@@ -1942,7 +1953,6 @@ fn problem_row(r: &RepoStatus) -> Option<Value> {
 
 /// [Copy] (and [Make it again]) on a row of computer `machine`: the next pass copies the entry
 /// (`what`: its peer top folder or worktree id) whatever the download policy says.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn want_copy(core: &Core, machine: &str, what: &str) {
     note_peer(core, machine, |p| {
         if !p.wanted.iter().any(|w| w == what) {
@@ -1952,7 +1962,84 @@ pub(crate) fn want_copy(core: &Core, machine: &str, what: &str) {
             p.wanted.remove(0);
         }
     });
+    pass_soon(core);
+}
+
+/// The entries [`want_copy`] noted for computer `machine`.
+#[cfg(test)]
+pub(crate) fn wanted_of(core: &Core, machine: &str) -> Vec<String> {
+    let st = state(core);
+    let p = st.peers.iter().find(|p| p.machine_id == machine);
+    p.map(|p| p.wanted.clone()).unwrap_or_default()
+}
+
+/// A pass starts within seconds rather than at the next 10 minutes ([Copy all], C6.6).
+pub(crate) fn pass_soon(core: &Core) {
     state(core).pass_due = true;
+}
+
+/// [Remove here] on the kept copy of a worktree computer `machine` removed (its worktree id
+/// `wt`, C6.6): the user chose it, so the copy here goes with its changes and untracked files.
+/// Its branch stays and nothing on that computer is touched; its link and its row go.
+pub(crate) fn remove_here(core: &Core, machine: &str, wt: &str) -> Result<(), SvcError> {
+    let origin = (machine.to_string(), wt.to_string());
+    let copy_of = |c: &CheckoutEntry| !c.main && c.origin.as_ref() == Some(&origin);
+    let copies: Vec<CheckoutEntry> = syncwt::known_checkouts(core)
+        .into_iter()
+        .filter(copy_of)
+        .collect();
+    if copies.is_empty() {
+        return Err(SvcError::new("E_NOTFOUND", COPY_GONE));
+    }
+    for ck in &copies {
+        remove_forced(core, ck)?;
+    }
+    let mut keys = crate::syncauto::link_keys_of(core, machine, wt);
+    {
+        let st = state(core);
+        let rows = st.peers.iter().filter(|p| p.machine_id == machine);
+        for r in rows.flat_map(|p| p.wts.iter()) {
+            let key = r.key.as_ref().filter(|_| r.peer_wt.as_deref() == Some(wt));
+            if let Some(key) = key.filter(|k| !keys.contains(k)) {
+                keys.push(key.clone());
+            }
+        }
+    }
+    if !keys.is_empty() {
+        crate::syncauto::unlink_keys(core, &keys);
+    }
+    {
+        let mut st = state(core);
+        let s = &mut *st;
+        if let Some(p) = s.peers.iter_mut().find(|p| p.machine_id == machine) {
+            p.links.retain(|k| !keys.contains(k));
+            p.wts.retain(|r| r.peer_wt.as_deref() != Some(wt));
+            p.wanted.retain(|w| w != wt);
+        }
+        save(core, s);
+    }
+    emit_changed(core);
+    Ok(())
+}
+
+/// Removes the copy `ck` with force (a folder that is gone is only forgotten); never a main
+/// checkout.
+fn remove_forced(core: &Core, ck: &CheckoutEntry) -> Result<(), SvcError> {
+    let top = Path::new(&ck.top);
+    if !top.is_dir() {
+        syncwt::forget(core, &ck.wt);
+        return Ok(());
+    }
+    // `git worktree list` names the main checkout first.
+    let listed = syncgit::worktrees(top)?;
+    let main = listed.iter().find(|w| w.main && !w.bare);
+    let Some(main) = main.filter(|m| !same_path(&m.path, top)) else {
+        return Err(SvcError::new("E_GIT", NOT_A_WORKTREE));
+    };
+    gitclone::worktree_remove_force(&main.path, top)?;
+    syncwt::forget(core, &ck.wt);
+    core.log(&format!("sync-mirror: removed a worktree copy here: {}", ck.top));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2508,6 +2595,45 @@ mod tests {
         assert!(tgit(&copy, &["branch", "--list", "feat"]).contains("feat"));
         let left = syncwt::known_checkouts(&core);
         assert!(!left.iter().any(|c| c.origin.as_ref() == Some(&origin)));
+        // [Remove here] (C6.6): a kept copy goes with its own files; its branch stays.
+        let kept = parent.join("kept");
+        let kept_s = display(&kept);
+        tgit(&copy, &["worktree", "add", "-q", "-b", "kept", kept_s.as_str()]);
+        twrite(&kept, "untracked.txt", b"only here\n");
+        syncwt::discover(&core, &kept).unwrap();
+        let is_kept = |c: &CheckoutEntry| c.branch.as_deref() == Some("kept");
+        let found = syncwt::known_checkouts(&core);
+        let ck = found.into_iter().find(is_kept).unwrap();
+        let theirs = "e".repeat(16);
+        let from = (PEER.to_string(), theirs.clone());
+        let marked = CheckoutEntry {
+            origin: Some(from),
+            ..ck
+        };
+        syncwt::note_checkout(&core, marked);
+        let row = RepoStatus {
+            state: "kept".to_string(),
+            peer_wt: Some(theirs.clone()),
+            key: Some("k-kept".to_string()),
+            ..RepoStatus::default()
+        };
+        let stored = PeerRec {
+            wts: vec![row],
+            links: vec!["k-kept".to_string()],
+            ..peer.clone()
+        };
+        state(&core).peers = vec![stored];
+        remove_here(&core, PEER, &theirs).unwrap();
+        assert!(!kept.exists());
+        assert!(tgit(&copy, &["branch", "--list", "kept"]).contains("kept"));
+        assert!(!syncwt::known_checkouts(&core).iter().any(is_kept));
+        {
+            let st = state(&core);
+            assert!(st.peers[0].wts.is_empty(), "its row goes");
+            assert!(st.peers[0].links.is_empty(), "its link goes");
+        }
+        let again = remove_here(&core, PEER, &theirs).unwrap_err();
+        assert_eq!(again.code, "E_NOTFOUND");
         stop_watchers(&core);
         let _ = std::fs::remove_dir_all(&bare);
         let _ = std::fs::remove_dir_all(&src);
