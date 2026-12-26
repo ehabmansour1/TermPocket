@@ -2557,7 +2557,8 @@ fn cand_of(machine: &str, loc: &RepoLoc, prio: Prio, at: u64, window: bool) -> C
 
 /// The linked worktrees of each repository found (C6.1): published when a source is inside,
 /// when it was made in the last day, or when it has changes or unpushed commits; at most 8 per
-/// repository, newest activity first.
+/// repository, newest activity first. A locked one is left alone, as `syncwt::discover` does: `git
+/// worktree add` locks a mirror's new copy until its files are there.
 fn worktree_cands(
     d: &mut Disc,
     machine: &str,
@@ -2577,7 +2578,7 @@ fn worktree_cands(
         };
         let mut linked: Vec<(u64, PathBuf)> = Vec::new();
         for wt in list {
-            if wt.main || wt.bare || wt.prunable || !wt.path.is_dir() {
+            if wt.main || wt.bare || wt.prunable || wt.locked || !wt.path.is_dir() {
                 continue;
             }
             linked.push((activity(&wt.path), wt.path));
@@ -3342,6 +3343,37 @@ mod tests {
         assert!(published().is_empty(), "no upload while handoff is off");
         assert!(!keep_watching(&core, &ws));
         let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_locked_worktree_is_not_published() {
+        // `git worktree add` locks a mirror's new copy until its files are there: a discovery
+        // then must not publish it as a worktree made here (C6.1, as syncwt::discover).
+        let Some(dir) = crate::syncgit::test_repo("pub-wt-locked", &["a.txt"]) else {
+            return;
+        };
+        let wt_dir = dir.with_file_name(format!("tp-svc-pub-wtl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wt_dir);
+        let wt_s = display(&wt_dir);
+        let add = ["worktree", "add", "-q", "-b", "w", wt_s.as_str()];
+        crate::syncgit::tgit(&dir, &add);
+        crate::syncgit::tgit(&dir, &["worktree", "lock", wt_s.as_str()]);
+        let machine = "01TESTMACHINE0000000000000";
+        let now = now_ms();
+        let mut sources = Vec::new();
+        add_source(&mut sources, &wt_dir, Prio::Terminal, now, true);
+        let mut d = Disc::default();
+        let loc = resolve(&mut d, &dir).unwrap();
+        let main = [cand_of(machine, &loc, Prio::Terminal, now, true)];
+        let found = worktree_cands(&mut d, machine, &main, &sources, now);
+        assert!(found.is_empty(), "a locked worktree was published");
+        crate::syncgit::tgit(&dir, &["worktree", "unlock", wt_s.as_str()]);
+        let found = worktree_cands(&mut d, machine, &main, &sources, now);
+        assert_eq!(found.len(), 1);
+        assert!(same_path(&found[0].top, &wt_dir), "{:?}", found[0].top);
+        assert!(!found[0].main);
+        let _ = std::fs::remove_dir_all(&wt_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

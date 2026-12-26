@@ -84,8 +84,6 @@ const KIND_PUBLISH: &str = "publish";
 const DETACHED: &str = "(detached)";
 /// `Pause.code` of a branch pause whose commits went to a `<b>-from-<peer>` branch (C5.8).
 const FROM_BRANCH: &str = "frombranch";
-/// `git switch` of `sync.auto {follow:true}`, at most.
-const FOLLOW_WAIT: Duration = Duration::from_secs(60);
 /// After a start or a wake, a pair link's upload waits this long at most for its first Get.
 const GET_FIRST_MAX: Duration = Duration::from_secs(600);
 /// The persisted maps are saved this long after they changed (C5.5).
@@ -2632,7 +2630,8 @@ fn note_from_branch(core: &Core, rec: &LinkRec, branch: &str, to: &str) {
 }
 
 /// `sync.auto {follow:true}` (C5.8): `git switch` to the branch the peer is on, with the changes
-/// here (git refuses when they overlap).
+/// here (git refuses when they overlap). A checkout: the repository's own filters run (git-lfs
+/// writes its files, not their pointers), as in the Get's follow.
 fn follow_now(core: &Core, rec: &LinkRec) -> Result<(), SvcError> {
     let branch = {
         let st = lock(&core.auto);
@@ -2648,7 +2647,7 @@ fn follow_now(core: &Core, rec: &LinkRec) -> Result<(), SvcError> {
         return Err(SvcError::new("E_CONFLICT", NOTHING_TO_FOLLOW));
     }
     let guard = crate::sync::lock_repo(&rec.repo_key, "get", top)?;
-    let out = syncgit::sgit(top, &["switch", b.as_str()], None, FOLLOW_WAIT);
+    let out = syncgit::checkout_git(top, &["switch", b.as_str()]);
     drop(guard);
     let out = out?;
     if out.code != 0 {
@@ -4323,6 +4322,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&wt_dir);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn follow_now_runs_the_repository_filters() {
+        // `sync.auto {follow:true}` is a checkout: the repository's filters write the files (here
+        // an LFS smudge filter that cannot run), so a failing one stops the switch.
+        let Some(dir) = test_repo("auto-follow-lfs", &["a.txt"]) else {
+            return;
+        };
+        let (core, base) = test_core("auto-follow-lfs-core");
+        syncgit::tgit(&dir, &["switch", "-q", "-c", "feature"]);
+        syncgit::twrite(&dir, "big.bin", b"big\n");
+        syncgit::tgit(&dir, &["add", "-A"]);
+        syncgit::tgit(&dir, &["commit", "-q", "-m", "feature"]);
+        syncgit::tgit(&dir, &["switch", "-q", "main"]);
+        syncgit::twrite(&dir, ".git/info/attributes", b"big.bin filter=lfs\n");
+        let smudge = ["config", "filter.lfs.smudge", "tp-no-such-lfs-filter"];
+        syncgit::tgit(&dir, &smudge);
+        syncgit::tgit(&dir, &["config", "filter.lfs.required", "true"]);
+        let loc = syncgit::test_loc(&dir);
+        let rec = LinkRec {
+            top: display(&dir),
+            repo_key: syncgit::repo_key(&loc.common),
+            ..rec(KEY)
+        };
+        let paused = Runtime {
+            state: State::Branch,
+            detail: Some("feature".to_string()),
+            ..Runtime::default()
+        };
+        lock(&core.auto).runtime.insert(rec.key(), paused);
+        let e = follow_now(&core, &rec).unwrap_err();
+        assert_eq!(e.code, "E_CONFLICT", "{}", e.message);
+        let branch = |d: &Path| syncgit::tgit(d, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        assert_eq!(branch(&dir), "main");
+        assert!(!dir.join("big.bin").exists());
+        // Once the filter can run (here: none is set), the follow switches.
+        syncgit::tgit(&dir, &["config", "--unset", "filter.lfs.smudge"]);
+        syncgit::tgit(&dir, &["config", "--unset", "filter.lfs.required"]);
+        follow_now(&core, &rec).unwrap();
+        assert_eq!(branch(&dir), "feature");
+        assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), b"big\n");
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
