@@ -1021,20 +1021,6 @@ fn make_link(
     })
 }
 
-/// The mirror's link (`sync.mirror`): the repository at `root` of folder `w` with the computer
-/// `peer` = (machineId, name), whose copy is in its folder `peer_ws`. A link of that repository
-/// to another computer stays (`E_EXISTS`). Returns the link's key, and whether it is new (false:
-/// it was linked to that computer already).
-pub(crate) fn link_for_mirror(
-    core: &Arc<Core>,
-    w: &Workspace,
-    root: &str,
-    peer: (&str, &str),
-    peer_ws: Option<&str>,
-) -> Result<(String, bool), SvcError> {
-    link_for_mirror_ex(core, w, root, peer, peer_ws, LinkExtra::default())
-}
-
 /// The link is as the catalogue has it already.
 fn as_listed(l: &LinkRec, peer: &Peer, extra: &LinkExtra) -> bool {
     let tags = extra.origin.is_none() || extra.tags.as_ref().is_none_or(|t| *t == l.tags);
@@ -2990,7 +2976,7 @@ fn link_caught_up(rec: &LinkRec, newest: Option<&(String, u64)>, fetching: bool)
     newest.is_none_or(|n| rec.last_stream.as_ref() == Some(n))
 }
 
-/// What a mirror link knows beyond [`link_for_mirror`]'s arguments (C6.5).
+/// What a mirror link knows beyond [`link_for_mirror_ex`]'s other arguments (C6.5).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LinkExtra {
     pub peer_wt: Option<String>,
@@ -2999,8 +2985,11 @@ pub(crate) struct LinkExtra {
     pub tags: Option<Vec<String>>,
 }
 
-/// [`link_for_mirror`] plus `extra` (C6.5): the peer's worktree and top whose stream the link
-/// takes, and for a worktree copy its origin and tags.
+/// The mirror's link (`sync.mirror`): the repository at `root` of folder `w` with the computer
+/// `peer` = (machineId, name), whose copy is in its folder `peer_ws`. A link of that repository
+/// to another computer stays (`E_EXISTS`). Returns the link's key, and whether it is new (false:
+/// it was linked to that computer already). `extra` (C6.5): the peer's worktree and top whose
+/// stream the link takes, and for a worktree copy its origin and tags.
 pub(crate) fn link_for_mirror_ex(
     core: &Arc<Core>,
     w: &Workspace,
