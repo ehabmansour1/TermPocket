@@ -1,19 +1,33 @@
 //! In-app updates (tauri-plugin-updater; packages signed with the project's minisign key).
 //!
-//! The host reads `plugins > updater > endpoints` (latest.json on the rolling `desktop-updates`
-//! release) 30 s after it starts and then every 6 hours while "Check for updates automatically" is
-//! on (`<data>/updates.json`, `{"auto": true}` by default; release builds only), and whenever the
-//! user asks (tray "Check for Updates…", the palette). A newer version is downloaded in the
-//! background to `<data>/updates/` and then offered: the tray shows "Restart to Update (x.y.z)",
-//! the editor window a status bar item and a notice (`tp-update` events, `update_status`). Nothing
-//! restarts until the user clicks.
+//! Where from: when this PC has a relay (relay.json with a `wss://` url), the user's own server
+//! first: `<relay origin>/updates/v1/{{target}}/{{arch}}/{{current_version}}` with the relay key
+//! (relay 1.5 mirrors the GitHub releases); then always GitHub (`plugins > updater > endpoints`:
+//! latest.json on the rolling `desktop-updates` release), without the key. The newer of the two
+//! wins (the server on a tie). A package from the server is downloaded from relay.json's origin
+//! (never from a host the relay names), so the relay key goes to the user's server only. Both are
+//! checked with the same minisign key and signed version: a relay can hold an update back (GitHub
+//! is checked too), never change one. `updplan.rs` has the decisions.
+//!
+//! When: 30 s after the host starts and then every 6 hours while "Check for updates
+//! automatically" is on (`<data>/updates.json` `auto`, on by default; release builds only), 5–30 s
+//! after the relay says it has a newer version (its `{t:"update"}` push, the `update` line of the
+//! front door), and whenever the user asks (tray "Check for Updates…", the palette, the update
+//! window). A newer version is downloaded in the background to `<data>/updates/`, then offered:
+//! the update window (updatewin.rs) opens by itself once per version when no editor window is open
+//! (the editor window shows a notice instead), the tray shows "Update to x.y.z…", the editor
+//! window a status bar item (`tp-update` events, `update_status`). With "Update by itself from now
+//! on" (`install`) a downloaded version installs when no key or pointer was pressed in any window
+//! for 2 minutes, never during a 1.x move; an automatic install of a version is tried once
+//! (`<data>/update-attempt.json`, `failed`).
 //!
 //! Installing quits like the tray's "Quit (terminals keep running)" (`crate::prepare_exit`): the
 //! windows back up their unsaved editors, the front door and the file services stop, and
 //! termpocket-ptyd keeps running, so the new version adopts the same terminals.
-//! - Windows: the plugin runs the NSIS installer with `/P /UPDATE /R` (passive: a progress bar, no
-//!   pages, the old version is never uninstalled first) and this process exits right after
-//!   (`on_before_exit` runs the quit above first); the installer starts the new version.
+//! - Windows: the plugin runs the NSIS installer with `/S /UPDATE /R` (quiet: no window, the old
+//!   version is never uninstalled first) and this process exits right after (`on_before_exit`
+//!   runs the quit above first); the installer starts the new version (nsis/hooks.nsh starts the
+//!   installed one again when the install fails).
 //! - macOS: the plugin replaces TermPocket.app in place (the .app.tar.gz), then the app restarts.
 //!
 //! When the editor window was open, the new version opens it again (`<data>/update-reopen`), also
@@ -21,18 +35,22 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use termpocket_desktop_core::machines::now_ms;
+use termpocket_desktop_core::migrate;
+use termpocket_desktop_core::updplan::{self, Attempt, AttemptResult, Source};
+use tp_door::UpdateServer;
+use url::Url;
 
-use crate::{lock, wins, Host};
+use crate::{lock, updatewin, wins, Host};
 
 /// Sent to every window when the updater's state changes (the `update_status` payload).
 pub const EVENT: &str = "tp-update";
@@ -40,10 +58,13 @@ pub const EVENT: &str = "tp-update";
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 /// Automatic checks are this far apart (ms).
 const EVERY_MS: u64 = 6 * 60 * 60 * 1000;
-/// How often the automatic checks look at the clock (a PC that slept checks soon after waking).
+/// How often the automatic checks look at the clock (a PC that slept checks soon after waking),
+/// and "Update by itself" at the idle time.
 const TICK: Duration = Duration::from_secs(60);
-/// `<data>/updates.json`: `{"auto": true}`.
-const PREFS_FILE: &str = "updates.json";
+/// One check request (the server's or GitHub's).
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+/// One package download.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 /// `<data>/updates/`: the downloaded package (cleared at start; only the newest one is kept).
 const PACKAGE_DIR: &str = "updates";
 /// `<data>/update-reopen`: the editor window was open when the update was installed.
@@ -51,37 +72,47 @@ const REOPEN_FILE: &str = "update-reopen";
 
 const CHECK_BUSY: &str = "Checking for Updates…";
 const DOWNLOAD_BUSY: &str = "Downloading Update…";
-const INSTALL_BUSY: &str = "Restarting to Update…";
+const INSTALL_BUSY: &str = "Updating TermPocket…";
 const NOTHING_READY: &str = "No update is ready to install yet.";
 const ALREADY: &str = "TermPocket is already checking for updates.";
-const RESTART: &str = "Restart to Update";
-const LATER: &str = "Later";
+const NOT_RUNNING: &str = "The updater is not running";
 
 /// Who asked for a check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     /// The automatic checks.
     Timer,
-    /// The tray's "Check for Updates…": the answer is a native dialog.
+    /// The tray's "Check for Updates…": the answer is the update window or a native dialog.
     Tray,
-    /// An editor window (palette): the answer arrives as `tp-update`.
+    /// A window (palette, the update window): the answer arrives as `tp-update`.
     Window,
+    /// A relay push (`{t:"update"}`): answers nowhere, like the timer.
+    Server,
 }
 
-/// A downloaded update, verified by the plugin, waiting for the user.
+impl Origin {
+    /// The user asked (tray or a window).
+    fn asked(self) -> bool {
+        matches!(self, Origin::Tray | Origin::Window)
+    }
+}
+
+/// A downloaded update, verified by the plugin, waiting to be installed.
 #[derive(Clone)]
 struct Ready {
     update: Update,
     file: PathBuf,
+    source: Source,
 }
 
 #[derive(Clone)]
 enum Phase {
     Idle,
     Checking,
-    Downloading(String),
+    Downloading(String, Source),
     Ready(Box<Ready>),
     Installing(String),
+    /// The text is in plain words (`updplan::plain_error`).
     Failed(String),
 }
 
@@ -89,12 +120,39 @@ enum Phase {
 enum Outcome {
     UpToDate,
     Ready(String),
+    /// In plain words.
     Failed(String),
+}
+
+/// Why one source's check failed.
+struct CheckError {
+    text: String,
+    /// No release JSON: from the server, an older relay or one with updates off (it answers 404).
+    no_release: bool,
+}
+
+impl CheckError {
+    fn plugin(e: tauri_plugin_updater::Error) -> CheckError {
+        let no_release = matches!(e, tauri_plugin_updater::Error::ReleaseNotFound);
+        CheckError {
+            text: e.to_string(),
+            no_release,
+        }
+    }
+
+    fn other(e: impl std::fmt::Display) -> CheckError {
+        CheckError {
+            text: e.to_string(),
+            no_release: false,
+        }
+    }
 }
 
 /// The updater's state, managed by Tauri.
 pub struct Updates {
     data_dir: PathBuf,
+    /// relay.json's folder: the update server.
+    config_dir: PathBuf,
     phase: Mutex<Phase>,
     /// A check (and its download) runs.
     busy: AtomicBool,
@@ -104,6 +162,12 @@ pub struct Updates {
     checked_at: Mutex<Option<u64>>,
     /// Windows: the host already stopped for the installer (`on_before_exit` ran).
     stopped: AtomicBool,
+    /// The last key or pointer press in a window (ms since the epoch; the host's start before).
+    last_input: AtomicU64,
+    /// The relay push acted on last: (version, when).
+    last_push: Mutex<Option<(String, u64)>>,
+    /// "The server has no updates" was logged (once per run).
+    no_server_logged: AtomicBool,
 }
 
 /// `update_status` and the `tp-update` payload.
@@ -118,7 +182,7 @@ pub struct UpdateStatus {
     version: Option<String>,
     /// The update's notes (ready).
     notes: Option<String>,
-    /// Why the last check or install failed (error).
+    /// Why the last check or install failed, in plain words (error).
     error: Option<String>,
     /// When the last check finished (ms since the epoch).
     checked_at: Option<u64>,
@@ -126,32 +190,42 @@ pub struct UpdateStatus {
     manual: bool,
     /// "Check for updates automatically".
     auto: bool,
+    /// "Update by itself from now on".
+    install: bool,
+    /// Where the update comes from: "server" | "github" (downloading, ready).
+    source: Option<&'static str>,
+    /// The ready version did not install last time (`updates.json` `failed`).
+    failed_before: bool,
 }
 
 /// What the tray menu shows for updates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrayUpdate {
-    /// The downloaded version: "Restart to Update (x.y.z)".
+    /// The downloaded version: "Update to x.y.z…".
     pub ready: Option<String>,
     /// While a check, download or install runs: the disabled "Check for Updates…" item's text.
     pub busy: Option<&'static str>,
 }
 
 impl Updates {
-    fn new(data_dir: PathBuf) -> Updates {
+    fn new(data_dir: PathBuf, config_dir: PathBuf) -> Updates {
         Updates {
             data_dir,
+            config_dir,
             phase: Mutex::new(Phase::Idle),
             busy: AtomicBool::new(false),
             manual: AtomicBool::new(false),
             checked_at: Mutex::new(None),
             stopped: AtomicBool::new(false),
+            last_input: AtomicU64::new(now_ms()),
+            last_push: Mutex::new(None),
+            no_server_logged: AtomicBool::new(false),
         }
     }
 
     /// Marks a check as running; false when one runs already or an update is being installed.
     fn begin(&self, origin: Origin) -> bool {
-        let asked = origin != Origin::Timer;
+        let asked = origin.asked();
         if matches!(*lock(&self.phase), Phase::Installing(_)) {
             return false;
         }
@@ -163,7 +237,7 @@ impl Updates {
         }
         self.manual.store(asked, Ordering::SeqCst);
         let mut phase = lock(&self.phase);
-        // A downloaded update stays offered while the feed is read again.
+        // A downloaded update stays offered while the feeds are read again.
         if !matches!(*phase, Phase::Ready(_)) {
             *phase = Phase::Checking;
         }
@@ -181,6 +255,13 @@ impl Updates {
     fn ready(&self) -> Option<Box<Ready>> {
         match &*lock(&self.phase) {
             Phase::Ready(ready) => Some(ready.clone()),
+            _ => None,
+        }
+    }
+
+    fn ready_version(&self) -> Option<String> {
+        match &*lock(&self.phase) {
+            Phase::Ready(ready) => Some(ready.update.version.clone()),
             _ => None,
         }
     }
@@ -235,12 +316,12 @@ fn tell(app: &AppHandle, message: String, kind: MessageDialogKind) {
         .show(|_| {});
 }
 
-/// "Check for updates automatically" (on unless `<data>/updates.json` says `"auto": false`).
-fn auto_enabled(data_dir: &Path) -> bool {
-    let body = fs::read_to_string(data_dir.join(PREFS_FILE)).unwrap_or_default();
-    let prefs: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-    let auto = prefs.get("auto").and_then(serde_json::Value::as_bool);
-    auto.unwrap_or(true)
+fn on_off(enabled: bool) -> &'static str {
+    if enabled {
+        "on"
+    } else {
+        "off"
+    }
 }
 
 /// Whether the previous version asked this one to open the editor window (removes the mark).
@@ -248,11 +329,19 @@ pub fn take_reopen(data_dir: &Path) -> bool {
     fs::remove_file(data_dir.join(REOPEN_FILE)).is_ok()
 }
 
-/// Manages the updater's state and starts the automatic checks (release builds).
-pub fn init(app: &AppHandle, data_dir: PathBuf) {
+/// Manages the updater's state and starts the automatic checks (release builds). First it reads
+/// what the last install did (`<data>/update-attempt.json`).
+pub fn init(app: &AppHandle, data_dir: PathBuf, config_dir: PathBuf) {
+    let running = app.package_info().version.to_string();
+    let attempt = updplan::take_attempt(&data_dir);
     // A package left by an earlier run is either installed by now or stale.
     let _ = fs::remove_dir_all(data_dir.join(PACKAGE_DIR));
-    app.manage(Updates::new(data_dir));
+    let state = Updates::new(data_dir, config_dir);
+    if let Some(attempt) = attempt {
+        let result = updplan::resolve_attempt(attempt, &running);
+        after_attempt(app, &state, result, &running);
+    }
+    app.manage(state);
     // Development builds check only when asked.
     if cfg!(debug_assertions) {
         return;
@@ -266,6 +355,46 @@ pub fn init(app: &AppHandle, data_dir: PathBuf) {
     }
 }
 
+/// The last install, seen at this start: installed (a failure noted earlier is forgotten), or
+/// not (that version is never installed by itself again; the windows say so).
+fn after_attempt(app: &AppHandle, state: &Updates, result: AttemptResult, running: &str) {
+    match result {
+        AttemptResult::Installed(version) => {
+            log(app, &format!("update: now on {version}"));
+            if updplan::read_prefs(&state.data_dir).failed.is_none() {
+                return;
+            }
+            let forget = |p: &mut updplan::Prefs| {
+                if p.failed
+                    .as_deref()
+                    .is_some_and(|f| !updplan::newer(f, running))
+                {
+                    p.failed = None;
+                }
+            };
+            if let Err(e) = updplan::update_prefs(&state.data_dir, forget) {
+                log(app, &format!("update: cannot save updates.json: {e}"));
+            }
+        }
+        AttemptResult::Failed(attempt) => {
+            let version = attempt.version;
+            log(
+                app,
+                &format!("update: {version} did not install; still on {running}"),
+            );
+            let failed = version.clone();
+            let saved = updplan::update_prefs(&state.data_dir, move |p| p.failed = Some(failed));
+            if let Err(e) = saved {
+                log(app, &format!("update: cannot save updates.json: {e}"));
+            }
+            let message =
+                format!("TermPocket {version} did not install. You still have {running}.");
+            *lock(&state.phase) = Phase::Failed(message);
+        }
+        AttemptResult::Stale => {}
+    }
+}
+
 fn run_timer(app: &AppHandle) {
     thread::sleep(FIRST_CHECK);
     loop {
@@ -273,9 +402,10 @@ fn run_timer(app: &AppHandle) {
             let state = app.try_state::<Updates>();
             if state.is_some_and(|s| s.begin(Origin::Timer)) {
                 changed(app);
-                run_check(app);
+                run_check(app, Origin::Timer);
             }
         }
+        install_when_idle(app);
         thread::sleep(TICK);
     }
 }
@@ -285,7 +415,7 @@ fn due(app: &AppHandle) -> bool {
     let Some(state) = app.try_state::<Updates>() else {
         return false;
     };
-    if !auto_enabled(&state.data_dir) {
+    if !updplan::read_prefs(&state.data_dir).auto {
         return false;
     }
     let last = *lock(&state.checked_at);
@@ -293,46 +423,87 @@ fn due(app: &AppHandle) -> bool {
     elapsed.is_none_or(|ms| ms >= EVERY_MS)
 }
 
+/// "Update by itself from now on": a downloaded version installs once no key or pointer was
+/// pressed in any window for 2 minutes, not while a check or a 1.x move runs, and never a
+/// version whose install did not work.
+fn install_when_idle(app: &AppHandle) {
+    let Some(state) = app.try_state::<Updates>() else {
+        return;
+    };
+    let Some(version) = state.ready_version() else {
+        return;
+    };
+    let prefs = updplan::read_prefs(&state.data_dir);
+    let idle = updplan::idle_enough(now_ms(), state.last_input.load(Ordering::SeqCst));
+    let busy = migrate::busy()
+        || state.stopped.load(Ordering::SeqCst)
+        || state.busy.load(Ordering::SeqCst);
+    if !updplan::may_install_by_itself(&prefs, &version, idle, busy) {
+        return;
+    }
+    log(
+        app,
+        &format!("update: installing {version} by itself (idle 2 min)"),
+    );
+    if let Err(e) = start_install(app, true) {
+        log(app, &format!("update: {e}"));
+    }
+}
+
+/// The updater's state when nothing runs.
+fn idle_status(current: String, prefs: &updplan::Prefs) -> UpdateStatus {
+    UpdateStatus {
+        state: "idle",
+        current,
+        version: None,
+        notes: None,
+        error: None,
+        checked_at: None,
+        manual: false,
+        auto: prefs.auto,
+        install: prefs.install,
+        source: None,
+        failed_before: false,
+    }
+}
+
 /// The updater's state for the windows.
 pub fn status(app: &AppHandle) -> UpdateStatus {
     let current = app.package_info().version.to_string();
     let Some(state) = app.try_state::<Updates>() else {
-        return UpdateStatus {
-            state: "idle",
-            current,
-            version: None,
-            notes: None,
-            error: None,
-            checked_at: None,
-            manual: false,
-            auto: true,
-        };
+        return idle_status(current, &updplan::Prefs::default());
     };
-    let auto = auto_enabled(&state.data_dir);
-    let checked_at = *lock(&state.checked_at);
-    let manual = state.manual.load(Ordering::SeqCst);
+    let prefs = updplan::read_prefs(&state.data_dir);
+    let mut out = idle_status(current, &prefs);
+    out.checked_at = *lock(&state.checked_at);
+    out.manual = state.manual.load(Ordering::SeqCst);
     let phase = lock(&state.phase);
-    let (name, version, notes, error) = match &*phase {
-        Phase::Idle => ("idle", None, None, None),
-        Phase::Checking => ("checking", None, None, None),
-        Phase::Downloading(v) => ("downloading", Some(v.clone()), None, None),
-        Phase::Ready(r) => {
-            let notes = r.update.body.clone();
-            ("ready", Some(r.update.version.clone()), notes, None)
+    match &*phase {
+        Phase::Idle => {}
+        Phase::Checking => out.state = "checking",
+        Phase::Downloading(version, source) => {
+            out.state = "downloading";
+            out.version = Some(version.clone());
+            out.source = Some(source.name());
         }
-        Phase::Installing(v) => ("installing", Some(v.clone()), None, None),
-        Phase::Failed(e) => ("error", None, None, Some(e.clone())),
-    };
-    UpdateStatus {
-        state: name,
-        current,
-        version,
-        notes,
-        error,
-        checked_at,
-        manual,
-        auto,
+        Phase::Ready(r) => {
+            let version = r.update.version.clone();
+            out.state = "ready";
+            out.failed_before = prefs.failed.as_deref() == Some(version.as_str());
+            out.version = Some(version);
+            out.notes = r.update.body.clone();
+            out.source = Some(r.source.name());
+        }
+        Phase::Installing(version) => {
+            out.state = "installing";
+            out.version = Some(version.clone());
+        }
+        Phase::Failed(e) => {
+            out.state = "error";
+            out.error = Some(e.clone());
+        }
     }
+    out
 }
 
 /// What the tray menu shows.
@@ -351,7 +522,7 @@ pub fn tray_state(app: &AppHandle) -> TrayUpdate {
             busy: None,
         },
         Phase::Checking => busy(CHECK_BUSY),
-        Phase::Downloading(_) => busy(DOWNLOAD_BUSY),
+        Phase::Downloading(..) => busy(DOWNLOAD_BUSY),
         Phase::Installing(_) => busy(INSTALL_BUSY),
         Phase::Idle | Phase::Failed(_) => TrayUpdate::default(),
     }
@@ -363,22 +534,96 @@ fn changed(app: &AppHandle) {
     crate::notify(app);
 }
 
-/// "Check for updates automatically" on or off.
+/// "Check for updates automatically" on or off (updates.json: read-modify-write).
 pub fn set_auto(app: &AppHandle, enabled: bool) -> Result<(), String> {
     let Some(state) = app.try_state::<Updates>() else {
-        return Err("The updater is not running".into());
+        return Err(NOT_RUNNING.into());
     };
-    let body = serde_json::json!({ "auto": enabled });
-    let file = state.data_dir.join(PREFS_FILE);
-    fs::write(file, format!("{body}\n")).map_err(text)?;
-    let turned = if enabled { "on" } else { "off" };
-    log(app, &format!("update: automatic checks {turned}"));
+    updplan::update_prefs(&state.data_dir, |p| p.auto = enabled)?;
+    log(
+        app,
+        &format!("update: automatic checks {}", on_off(enabled)),
+    );
     changed(app);
     Ok(())
 }
 
+/// "Update by itself from now on" on or off.
+pub fn set_install(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let Some(state) = app.try_state::<Updates>() else {
+        return Err(NOT_RUNNING.into());
+    };
+    updplan::update_prefs(&state.data_dir, |p| p.install = enabled)?;
+    log(
+        app,
+        &format!("update: update by itself {}", on_off(enabled)),
+    );
+    changed(app);
+    Ok(())
+}
+
+/// A key or pointer press in a window: "Update by itself" waits 2 minutes from here.
+pub fn activity(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Updates>() {
+        state.last_input.store(now_ms(), Ordering::SeqCst);
+    }
+}
+
+/// The front door's status changed (main.rs's listener, on the door's thread: cheap, never
+/// blocks). `pushed`: the newest version the relay said it mirrors. A newer one than this app,
+/// not downloaded yet, starts a check 5–30 s later (spread, so many PCs do not ask at once), once
+/// per version in 30 minutes, while "Check for updates automatically" is on.
+pub fn on_engine_status(app: &AppHandle, pushed: Option<&str>) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Some(pushed) = pushed else {
+        return;
+    };
+    let Some(state) = app.try_state::<Updates>() else {
+        return;
+    };
+    let running = app.package_info().version.to_string();
+    let ready = state.ready_version();
+    let now = now_ms();
+    {
+        let mut last = lock(&state.last_push);
+        let seen = last.as_ref().map(|(version, at)| (version.as_str(), *at));
+        // "auto" (updates.json) is read only when everything else says yes.
+        let ready = ready.as_deref();
+        if !updplan::should_check_on_push(true, &running, pushed, ready, seen, now) {
+            return;
+        }
+        if !updplan::read_prefs(&state.data_dir).auto {
+            return;
+        }
+        *last = Some((pushed.to_string(), now));
+    }
+    let delay = updplan::push_delay_ms(now);
+    log(
+        app,
+        &format!(
+            "update: the server has {pushed}: checking in {} s",
+            delay / 1000
+        ),
+    );
+    let handle = app.clone();
+    let spawned = thread::Builder::new()
+        .name("update-push".into())
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(delay));
+            check_in_background(&handle, Origin::Server);
+        });
+    if let Err(e) = spawned {
+        log(
+            app,
+            &format!("update: cannot check after the server's news: {e}"),
+        );
+    }
+}
+
 /// "Check for Updates…": checks, and downloads a newer version, off the calling thread. From the
-/// tray the answer is a native dialog; a window gets `tp-update` events.
+/// tray the answer is the update window or a native dialog; a window gets `tp-update` events.
 pub fn check_in_background(app: &AppHandle, origin: Origin) {
     let Some(state) = app.try_state::<Updates>() else {
         return;
@@ -394,25 +639,31 @@ pub fn check_in_background(app: &AppHandle, origin: Origin) {
     let spawned = thread::Builder::new()
         .name("update-check".into())
         .spawn(move || {
-            let outcome = run_check(&handle);
+            let outcome = run_check(&handle, origin);
             if origin == Origin::Tray {
                 answer_tray(&handle, outcome);
             }
         });
     if let Err(e) = spawned {
         state.busy.store(false, Ordering::SeqCst);
-        state.set_phase(Phase::Failed(e.to_string()));
+        state.set_phase(Phase::Failed(updplan::plain_error(&e.to_string())));
         changed(app);
     }
 }
 
-/// One check (after `begin`): reads the feed and downloads a newer version.
-fn run_check(app: &AppHandle) -> Outcome {
+/// One check (after `begin`): reads the server and GitHub and downloads a newer version.
+fn run_check(app: &AppHandle, origin: Origin) -> Outcome {
     let Some(state) = app.try_state::<Updates>() else {
-        return Outcome::Failed("The updater is not running".into());
+        return Outcome::Failed(NOT_RUNNING.into());
     };
     let result = tauri::async_runtime::block_on(fetch(app, &state));
     *lock(&state.checked_at) = Some(now_ms());
+    if let Err(e) = &result {
+        log(
+            app,
+            &format!("update: check failed: {}", tp_door::redact(e)),
+        );
+    }
     let outcome = {
         let mut phase = lock(&state.phase);
         let keep = matches!(*phase, Phase::Ready(_) | Phase::Installing(_));
@@ -425,49 +676,177 @@ fn run_check(app: &AppHandle) -> Outcome {
                 Outcome::UpToDate
             }
             Err(e) => {
+                let plain = updplan::plain_error(&e);
                 if !keep {
-                    *phase = Phase::Failed(e.clone());
+                    *phase = Phase::Failed(plain.clone());
                 }
-                Outcome::Failed(e)
+                Outcome::Failed(plain)
             }
         }
     };
     state.busy.store(false, Ordering::SeqCst);
-    match &outcome {
-        Outcome::UpToDate => {}
-        Outcome::Ready(version) => log(app, &format!("update: {version} is ready")),
-        Outcome::Failed(e) => log(app, &format!("update: check failed: {e}")),
+    if let Outcome::Ready(version) = &outcome {
+        if !origin.asked() {
+            offer_window(app, &state, version);
+        }
     }
     changed(app);
     outcome
 }
 
-/// Reads the feed; downloads (and verifies) a version newer than this one. Its version, or None
-/// when this one is the newest.
-async fn fetch(app: &AppHandle, state: &Updates) -> Result<Option<String>, String> {
+/// A check nobody asked for found `version` ready: the update window opens by itself (without
+/// the focus) once per version, unless "Update by itself" installs it or an editor window is open
+/// (that window shows its notice).
+fn offer_window(app: &AppHandle, state: &Updates, version: &str) {
+    let prefs = updplan::read_prefs(&state.data_dir);
+    let failed_before = prefs.failed.as_deref() == Some(version);
+    if prefs.install && !failed_before {
+        return;
+    }
+    if prefs.shown.as_deref() == Some(version) {
+        return;
+    }
+    let editor = app.webview_windows().keys().any(|l| l.starts_with("wb-"));
+    if editor {
+        return;
+    }
+    updatewin::open(app, false);
+    let shown = version.to_string();
+    if let Err(e) = updplan::update_prefs(&state.data_dir, move |p| p.shown = Some(shown)) {
+        log(app, &format!("update: cannot save updates.json: {e}"));
+    }
+}
+
+/// The user's server (relay 1.5): its update for this PC, with the relay key, from relay.json's
+/// origin only.
+async fn check_server(
+    app: &AppHandle,
+    server: &UpdateServer,
+) -> Result<Option<Update>, CheckError> {
+    let endpoint = updplan::server_endpoint(&server.origin);
+    let endpoint = Url::parse(&endpoint).map_err(CheckError::other)?;
     let hook = app.clone();
     let updater = app
         .updater_builder()
+        .endpoints(vec![endpoint])
+        .map_err(CheckError::plugin)?
+        .header("Authorization", format!("Bearer {}", server.key))
+        .map_err(CheckError::plugin)?
+        .timeout(CHECK_TIMEOUT)
+        .no_proxy()
         .on_before_exit(move || before_installer(&hook))
         .build()
-        .map_err(text)?;
-    let Some(update) = updater.check().await.map_err(text)? else {
+        .map_err(CheckError::plugin)?;
+    let Some(mut update) = updater.check().await.map_err(CheckError::plugin)? else {
         return Ok(None);
     };
-    let version = update.version.clone();
-    let before = state.ready();
-    let ready_version = before.as_ref().map(|r| r.update.version.as_str());
-    if ready_version == Some(version.as_str()) {
-        return Ok(Some(version));
+    // The relay names a download address; only its path is used, on relay.json's origin, so the
+    // key (sent with the download) never goes to another host.
+    let announced = update.download_url.as_str();
+    let moved =
+        updplan::server_download_url(&server.origin, announced).map_err(CheckError::other)?;
+    update.download_url = Url::parse(&moved).map_err(CheckError::other)?;
+    Ok(Some(update))
+}
+
+/// GitHub's latest.json (tauri.conf.json `plugins > updater > endpoints`), without the relay key.
+async fn check_github(app: &AppHandle) -> Result<Option<Update>, CheckError> {
+    let hook = app.clone();
+    let updater = app
+        .updater_builder()
+        .timeout(CHECK_TIMEOUT)
+        .on_before_exit(move || before_installer(&hook))
+        .build()
+        .map_err(CheckError::plugin)?;
+    updater.check().await.map_err(CheckError::plugin)
+}
+
+/// A failed server check is logged; "no updates there" (an older relay, or updates off on it)
+/// only once per run.
+fn server_failed(app: &AppHandle, state: &Updates, e: &CheckError) {
+    if !e.no_release {
+        let line = format!("update: server check failed: {}", tp_door::redact(&e.text));
+        log(app, &line);
+        return;
     }
-    state.set_phase(Phase::Downloading(version.clone()));
-    changed(app);
-    log(app, &format!("update: downloading {version}"));
-    // The plugin checks the package's signature before it returns the bytes.
-    let downloaded = update.download(|_, _| {}, || {}).await;
-    let saved = downloaded
-        .map_err(text)
-        .and_then(|bytes| state.save_package(&version, &bytes));
+    if !state.no_server_logged.swap(true, Ordering::SeqCst) {
+        log(
+            app,
+            "update: the server has no updates (an older relay, or UPDATES=0 there)",
+        );
+    }
+}
+
+/// Asks the server (when relay.json names one) and GitHub; downloads (and verifies) the newer
+/// version when it is newer than this one. Its version, or None when this one is the newest.
+async fn fetch(app: &AppHandle, state: &Updates) -> Result<Option<String>, String> {
+    let mut from_server = None;
+    let mut server_answered = false;
+    if let Some(server) = tp_door::update_server(&state.config_dir) {
+        match check_server(app, &server).await {
+            Ok(found) => {
+                server_answered = true;
+                from_server = found;
+            }
+            Err(e) => server_failed(app, state, &e),
+        }
+    }
+    let from_github = match check_github(app).await {
+        Ok(found) => found,
+        Err(e) if server_answered => {
+            let line = format!("update: github check failed: {}", tp_door::redact(&e.text));
+            log(app, &line);
+            None
+        }
+        Err(e) => return Err(e.text),
+    };
+    let server_version = from_server.as_ref().map(|u| u.version.as_str());
+    let github_version = from_github.as_ref().map(|u| u.version.as_str());
+    let found = updplan::pick(server_version, github_version);
+    let (update, source, spare) = match (found, from_server, from_github) {
+        (Some(Source::Server), Some(server), github) => {
+            // GitHub's copy of the same version: used when the server's download fails.
+            let same = github.filter(|g| !updplan::newer(&server.version, &g.version));
+            (server, Source::Server, same)
+        }
+        (Some(Source::Github), _, Some(github)) => (github, Source::Github, None),
+        _ => return Ok(None),
+    };
+    get(app, state, update, source, spare).await
+}
+
+/// Downloads `update` (from `source`; `spare` when that fails) unless it, or a newer version, is
+/// downloaded already.
+async fn get(
+    app: &AppHandle,
+    state: &Updates,
+    mut update: Update,
+    mut source: Source,
+    spare: Option<Update>,
+) -> Result<Option<String>, String> {
+    let before = state.ready();
+    if let Some(ready) = &before {
+        if !updplan::newer(&update.version, &ready.update.version) {
+            return Ok(Some(ready.update.version.clone()));
+        }
+    }
+    let first = download(app, state, &mut update, source).await;
+    let downloaded = match (first, spare) {
+        (Err(e), Some(mut github)) => {
+            let e = tp_door::redact(&e);
+            log(
+                app,
+                &format!("update: the server's download failed ({e}): trying GitHub"),
+            );
+            let again = download(app, state, &mut github, Source::Github).await;
+            update = github;
+            source = Source::Github;
+            again
+        }
+        (result, _) => result,
+    };
+    let version = update.version.clone();
+    let saved = downloaded.and_then(|bytes| state.save_package(&version, &bytes));
     let file = match saved {
         Ok(file) => file,
         Err(e) => {
@@ -478,8 +857,36 @@ async fn fetch(app: &AppHandle, state: &Updates) -> Result<Option<String>, Strin
             return Err(e);
         }
     };
-    state.set_phase(Phase::Ready(Box::new(Ready { update, file })));
+    log(
+        app,
+        &format!("update: {version} is ready (from {})", source.name()),
+    );
+    let ready = Ready {
+        update,
+        file,
+        source,
+    };
+    state.set_phase(Phase::Ready(Box::new(ready)));
     Ok(Some(version))
+}
+
+/// One package download. The plugin checks its signature and signed version before it returns
+/// the bytes.
+async fn download(
+    app: &AppHandle,
+    state: &Updates,
+    update: &mut Update,
+    source: Source,
+) -> Result<Vec<u8>, String> {
+    let version = update.version.clone();
+    state.set_phase(Phase::Downloading(version.clone(), source));
+    changed(app);
+    log(
+        app,
+        &format!("update: downloading {version} (from {})", source.name()),
+    );
+    update.timeout = Some(DOWNLOAD_TIMEOUT);
+    update.download(|_, _| {}, || {}).await.map_err(text)
 }
 
 /// The tray's answer to "Check for Updates…".
@@ -490,43 +897,21 @@ fn answer_tray(app: &AppHandle, outcome: Outcome) {
             let message = format!("TermPocket {current} is the latest version.");
             tell(app, message, MessageDialogKind::Info);
         }
-        Outcome::Ready(version) => offer(app, &version),
+        Outcome::Ready(_) => updatewin::open(app, true),
         Outcome::Failed(e) => {
-            let message = format!("Could not check for updates: {e}");
+            let message = format!("Could not check for updates. {e}");
             tell(app, message, MessageDialogKind::Error);
         }
     }
 }
 
-/// "TermPocket x.y.z is ready": Restart to Update / Later.
-fn offer(app: &AppHandle, version: &str) {
-    let handle = app.clone();
-    let message = format!(
-        "TermPocket {version} is ready to install. Restart TermPocket now to update? Your \
-         terminals keep running."
-    );
-    let buttons = MessageDialogButtons::OkCancelCustom(RESTART.into(), LATER.into());
-    app.dialog()
-        .message(message)
-        .title("Update TermPocket")
-        .kind(MessageDialogKind::Info)
-        .buttons(buttons)
-        .show(move |ok| {
-            if ok {
-                install_from_tray(&handle);
-            }
-        });
-}
-
-/// The tray's "Restart to Update (x.y.z)".
-pub fn install_from_tray(app: &AppHandle) {
-    if let Err(e) = install_in_background(app) {
-        tell(app, e, MessageDialogKind::Info);
-    }
-}
-
-/// "Restart to Update": installs the downloaded update off the calling thread.
+/// [Update now]: installs the downloaded update off the calling thread.
 pub fn install_in_background(app: &AppHandle) -> Result<(), String> {
+    start_install(app, false)
+}
+
+/// Installs the downloaded update off the calling thread; `auto`: "Update by itself" started it.
+fn start_install(app: &AppHandle, auto: bool) -> Result<(), String> {
     let Some(state) = app.try_state::<Updates>() else {
         return Err(NOTHING_READY.into());
     };
@@ -543,9 +928,9 @@ pub fn install_in_background(app: &AppHandle) -> Result<(), String> {
     let handle = app.clone();
     let spawned = thread::Builder::new()
         .name("update-install".into())
-        .spawn(move || install(&handle, *ready));
+        .spawn(move || install(&handle, *ready, auto));
     if let Err(e) = spawned {
-        *lock(&state.phase) = Phase::Failed(e.to_string());
+        *lock(&state.phase) = Phase::Failed(updplan::plain_error(&e.to_string()));
         changed(app);
         return Err(e.to_string());
     }
@@ -554,14 +939,27 @@ pub fn install_in_background(app: &AppHandle) -> Result<(), String> {
 
 /// Installs the update. Windows: the plugin quits this host (`before_installer`), starts the
 /// installer and exits the process; it returns only on failure. macOS: the new app is in place
-/// when it returns, so the host quits (terminals keep running) and restarts into it.
-fn install(app: &AppHandle, ready: Ready) {
+/// when it returns, so the host quits (terminals keep running) and restarts into it. The attempt
+/// is written first: the next start tells whether it worked.
+fn install(app: &AppHandle, ready: Ready, auto: bool) {
     let Some(state) = app.try_state::<Updates>() else {
         return;
     };
     let version = ready.update.version.clone();
     log(app, &format!("update: installing {version}"));
     state.mark_reopen(app.get_webview_window(wins::MAIN_LABEL).is_some());
+    let attempt = Attempt {
+        version: version.clone(),
+        from: app.package_info().version.to_string(),
+        at: now_ms(),
+        auto,
+    };
+    if let Err(e) = updplan::write_attempt(&state.data_dir, &attempt) {
+        log(
+            app,
+            &format!("update: cannot write update-attempt.json: {e}"),
+        );
+    }
     let installed = fs::read(&ready.file)
         .map_err(text)
         .and_then(|bytes| ready.update.install(bytes).map_err(text));
@@ -572,20 +970,26 @@ fn install(app: &AppHandle, ready: Ready) {
             app.restart();
         }
         Err(e) => {
+            let shown = tp_door::redact(&e);
             log(
                 app,
-                &format!("update: {version} could not be installed: {e}"),
+                &format!("update: {version} could not be installed: {shown}"),
             );
+            let failed = version.clone();
+            let saved = updplan::update_prefs(&state.data_dir, move |p| p.failed = Some(failed));
+            if let Err(e) = saved {
+                log(app, &format!("update: cannot save updates.json: {e}"));
+            }
+            let _ = fs::remove_file(state.data_dir.join(updplan::ATTEMPT_FILE));
             if state.stopped.load(Ordering::SeqCst) {
                 // The host already stopped for the installer: start this version again.
                 app.restart();
             }
             state.mark_reopen(false);
-            let failed = format!("The update could not be installed: {e}");
-            *lock(&state.phase) = Phase::Failed(failed);
+            *lock(&state.phase) = Phase::Failed(updplan::plain_error(&e));
             changed(app);
-            let message = format!("TermPocket {version} could not be installed: {e}");
-            tell(app, message, MessageDialogKind::Error);
+            // The update window says what went wrong, with [Try again].
+            updatewin::open(app, !auto);
         }
     }
 }

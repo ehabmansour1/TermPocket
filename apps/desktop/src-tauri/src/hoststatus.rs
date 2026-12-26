@@ -173,6 +173,8 @@ pub enum EngineEvent {
     /// The request with this id was answered, expired or cancelled.
     PairDone(String),
     DeviceConnected(DeviceSeen),
+    /// The relay mirrors this desktop version (relay 1.5 push): the updater checks.
+    Update(String),
 }
 
 /// What the host knows about its front door (`host-status` field `engine`).
@@ -191,6 +193,8 @@ pub struct EngineStatus {
     /// Pairing requests waiting for an answer, oldest first (the newest three).
     pub pair_requests: Vec<PairRequest>,
     pub last_device: Option<DeviceSeen>,
+    /// The newest version the relay said it mirrors.
+    pub relay_update: Option<String>,
 }
 
 impl EngineStatus {
@@ -204,6 +208,7 @@ impl EngineStatus {
             EngineEvent::PairRequest(request) => self.add_request(request),
             EngineEvent::PairDone(req) => self.pair_requests.retain(|r| r.req != req),
             EngineEvent::DeviceConnected(seen) => self.last_device = Some(seen),
+            EngineEvent::Update(version) => self.relay_update = Some(version),
         }
     }
 
@@ -248,6 +253,7 @@ impl EngineStatus {
         self.pair_url = None;
         self.pair_requests.clear();
         self.last_device = None;
+        self.relay_update = None;
     }
 }
 
@@ -267,6 +273,7 @@ pub fn parse_line(line: &str) -> Option<EngineEvent> {
         "pair.request" => pair_request_of(&value).map(EngineEvent::PairRequest),
         "pair.done" => request_id(&value).map(EngineEvent::PairDone),
         "device.connected" => device_seen_of(&value).map(EngineEvent::DeviceConnected),
+        "update" => update_of(&value).map(EngineEvent::Update),
         _ => None,
     }
 }
@@ -410,6 +417,15 @@ fn tailscale_of(value: &Value) -> Tailscale {
 fn fatal_of(value: &Value) -> String {
     let message = text(value, "message");
     message.unwrap_or_else(|| NO_START.into())
+}
+
+/// The version of an `update` line: 5–64 characters of `[0-9A-Za-z.+-]` (the updater compares it
+/// as semver).
+fn update_of(value: &Value) -> Option<String> {
+    let version = value.get("version")?.as_str()?;
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-');
+    let ok = (5..=64).contains(&version.len()) && version.chars().all(allowed);
+    ok.then(|| version.to_string())
 }
 
 /// The pairing page URL, only when it is plain http on this computer's loopback.
@@ -803,6 +819,34 @@ mod tests {
         for line in lines {
             assert_eq!(parse_line(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn update_lines_name_a_version() {
+        let line = r#"{"t":"update","version":"2.4.1"}"#;
+        assert_eq!(parse_line(line), Some(EngineEvent::Update("2.4.1".into())));
+        let pre = r#"{"t":"update","version":"2.4.1-preview+b.7"}"#;
+        let want = EngineEvent::Update("2.4.1-preview+b.7".into());
+        assert_eq!(parse_line(pre), Some(want));
+        let long = format!(r#"{{"t":"update","version":"1.2.3-{}"}}"#, "a".repeat(59));
+        let bad = [
+            r#"{"t":"update"}"#.to_string(),
+            r#"{"t":"update","version":5}"#.to_string(),
+            r#"{"t":"update","version":"2.4"}"#.to_string(),
+            r#"{"t":"update","version":"../x/y"}"#.to_string(),
+            r#"{"t":"update","version":"2.4.1 "}"#.to_string(),
+            long,
+        ];
+        for line in bad {
+            assert_eq!(parse_line(&line), None, "{line}");
+        }
+        let mut status = EngineStatus::default();
+        status.apply(EngineEvent::Update("2.4.1".into()));
+        assert_eq!(status.relay_update.as_deref(), Some("2.4.1"));
+        status.apply(EngineEvent::Update("2.4.2".into()));
+        assert_eq!(status.relay_update.as_deref(), Some("2.4.2"));
+        status.reset(EngineState::Stopped);
+        assert_eq!(status.relay_update, None);
     }
 
     #[test]

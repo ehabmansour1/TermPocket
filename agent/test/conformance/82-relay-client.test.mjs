@@ -5,7 +5,8 @@
 // Observes: ?m=/default=0, &m= on data sockets, the local leg's headers (/status.phones ip/via), retries after
 // HTTP 401/502, a silent relay, a 1.0 hello, ≤ 3 pairing tags resent after a reconnect, close 4000 and the
 // replaced delay, relay.set/makeDefault/share guards and texts, relay.json .bak/.removed, exactly one control
-// socket per machine id, relayed close codes and reasons, the key never in stack.log, and `nodeFallback`.
+// socket per machine id, relayed close codes and reasons, the key never in stack.log, `nodeFallback`, and the
+// relay's update push (relay 1.5: {t:"update",version} → one `update` stdout line, for a valid version only).
 // Never the user's relay, install or keychain.
 
 import { test, describe, before, after } from 'node:test';
@@ -54,6 +55,7 @@ function within(promise, ms, what) {
 const A_ID = '01RELAYCLIENT00000000000A1';
 const T_ID = '01RELAYCLIENT00000000000T1';
 const R_ID = '01RELAYCLIENT00000000000R1';
+const U_ID = '01RELAYCLIENT00000000000U1';
 const F_A = '01RELAYFALLBACK000000000A1';
 const F_B = '01RELAYFALLBACK000000000B1';
 const STEP = { timeout: 60_000 };
@@ -348,5 +350,31 @@ describe('82 the relay client against the real relay 1.2', { skip, timeout: 420_
     assert.deepEqual(res.conflicts, []);
     assert.equal(fs.readFileSync(path.join(clones.dirs[1], 'a.txt'), 'utf8').replace(/\r\n/g, '\n'), 'changed on A\n');
     fs.rmSync(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+  });
+});
+
+// No knob: the update push runs on the release binary too (its own stand-in and stack, so the relay.set null of
+// test 11 above does not matter here).
+describe('82 the relay client: the relay\'s update push', { skip, timeout: 120_000 }, () => {
+  let sr;
+  before(async () => {
+    sr = await startStandIn();
+  });
+  after(async () => {
+    await closeAll();
+    await sr?.close();
+  });
+
+  test('{t:"update"} from the relay: one update line, for the valid version only', { timeout: 60_000 }, async () => {
+    const U = await startStack({ machineId: U_ID, relay: { url: sr.url, key: sr.key, mayDefault: false } });
+    await U.nextLine(relayLine('connected'), 'relay connected');
+    const a = await sr.waitAgent((x) => x.query.get('m') === U_ID);
+    sr.send(a, { t: 'update', version: 5 });
+    sr.send(a, { t: 'update', version: 'x/../y' });
+    sr.send(a, { t: 'update', version: '9.9.9' });
+    const line = await U.nextLine((l) => l.t === 'update', 'the update line');
+    assert.deepEqual(line, { t: 'update', version: '9.9.9' });
+    const updates = U.lines.filter((l) => l.t === 'update');
+    assert.equal(updates.length, 1, JSON.stringify(updates));
   });
 });

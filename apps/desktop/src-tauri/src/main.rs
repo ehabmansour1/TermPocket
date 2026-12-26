@@ -15,6 +15,7 @@ mod headless;
 mod pairing;
 mod tray;
 mod updater;
+mod updatewin;
 mod wins;
 
 use std::collections::HashSet;
@@ -542,7 +543,11 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
     // The windows helper (winhelper.ps1 + winhelper.cs) ships in `<resources>/helper` (M6b).
     let helper_dir = resources.map(|d| d.join(frontdoor::HELPER_DIR));
     let handle = app.handle().clone();
-    let listener: frontdoor::Listener = Box::new(move |_| notify(&handle));
+    let listener: frontdoor::Listener = Box::new(move |status: &hoststatus::EngineStatus| {
+        // The relay's news of a newer version (its `update` push): the updater checks soon.
+        updater::on_engine_status(&handle, status.relay_update.as_deref());
+        notify(&handle);
+    });
     // Not started here: start_host starts it once the terminal host is there (m67 §2.7).
     let setup = DoorSetup {
         paths: paths.clone(),
@@ -560,7 +565,8 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
     // An update restarted the app with the editor window open: open it again (also after
     // `--background`, the arguments the old version ran with).
     let reopen = updater::take_reopen(&host.paths.data_dir);
-    updater::init(app.handle(), host.paths.data_dir.clone());
+    let (data_dir, config_dir) = (host.paths.data_dir.clone(), host.paths.config_dir.clone());
+    updater::init(app.handle(), data_dir, config_dir);
     tray::create(app.handle())?;
     // On the main thread: macOS registers its NSWorkspace observers here.
     install_power_hooks(app.handle(), &host);
@@ -843,10 +849,12 @@ fn run_host(mode: Mode) {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(second_launch))
         // Editor windows draw their own title bar on Windows (wins.rs): a state saved by an older
-        // version (decorated) must not bring the native title bar back.
+        // version (decorated) must not bring the native title bar back. The update window is
+        // always small and centred (updatewin.rs).
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(StateFlags::all().difference(StateFlags::DECORATIONS))
+                .with_denylist(&[updatewin::LABEL])
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
@@ -882,6 +890,9 @@ fn run_host(mode: Mode) {
             commands::update_check,
             commands::update_install,
             commands::update_auto_set,
+            commands::update_window_open,
+            commands::update_self_set,
+            commands::update_activity,
         ])
         .setup(move |app| setup(app, &mode))
         .build(tauri::generate_context!())

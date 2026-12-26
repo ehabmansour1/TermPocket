@@ -35,6 +35,9 @@ const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
 const MAX_BACKOFF_MS: u64 = 30_000;
 /// A session's id as the relay sends it: 1–64 characters.
 const MAX_SESSION_ID: usize = 64;
+/// A version in a relay `update` push: 5–64 characters (`0.0.0` is the shortest).
+const MIN_VERSION: usize = 5;
+const MAX_VERSION: usize = 64;
 
 /// The client's timings (relayClient.js:64-77); tests and `--test-relay-retry-ms` shorten them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +93,8 @@ pub(crate) struct RelaySink {
     /// A relayed client: its open data socket. The handler owns the session and must call
     /// `open.session.finish()` when both legs are gone.
     pub on_open: Arc<dyn Fn(RelayOpen, WsClient) + Send + Sync>,
+    /// The relay mirrors this desktop version: the host checks for updates.
+    pub on_update: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 /// One relayed client (`{t:"open", id, ip, origin, ua}`).
@@ -458,6 +463,44 @@ pub(crate) fn parse_vault_push(m: &Value) -> Option<Value> {
     Some(json!({"vault": true, "tag": tag, "ver": ver, "dev": dev}))
 }
 
+/// A semver version as the relay names it (spec O3.4): `MAJOR.MINOR.PATCH` (digits, no leading
+/// zeros except `0`), an optional `-<pre>` and `+<build>` of `[0-9A-Za-z.-]`, at most 64
+/// characters; no `v` prefix.
+pub(crate) fn valid_version(s: &str) -> bool {
+    if s.len() > MAX_VERSION {
+        return false;
+    }
+    let (rest, build) = match s.split_once('+') {
+        Some((rest, build)) => (rest, Some(build)),
+        None => (s, None),
+    };
+    let (core, pre) = match rest.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (rest, None),
+    };
+    let ident = |t: &str| {
+        let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'-';
+        !t.is_empty() && t.bytes().all(ok)
+    };
+    if pre.is_some_and(|p| !ident(p)) || build.is_some_and(|b| !ident(b)) {
+        return false;
+    }
+    let number = |n: &&str| {
+        let digits = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        digits && (n.len() == 1 || !n.starts_with('0'))
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3 && parts.iter().all(number)
+}
+
+/// A relay 1.5 `{t:"update", version}` push: the version the relay mirrors (5–64 characters,
+/// [`valid_version`]), or `None`.
+pub(crate) fn parse_update_push(m: &Value) -> Option<String> {
+    let version = m.get("version").and_then(Value::as_str)?;
+    let sized = (MIN_VERSION..=MAX_VERSION).contains(&version.len());
+    (sized && valid_version(version)).then(|| version.to_string())
+}
+
 /// `hello.sync` of a relay 1.2 (`{api: 1, epoch, head}`): `(epoch, head)` (relayClient.js:61-65).
 pub(crate) fn parse_hello_sync(v: Option<&Value>) -> Option<(String, u64)> {
     let obj = v?.as_object()?;
@@ -556,6 +599,14 @@ fn emit_sync(sh: &Shared, msg: Value) {
         return;
     }
     (sh.sink.on_sync)(msg);
+}
+
+/// A relay 1.5 `update` push to the sink (no lock held).
+fn emit_update(sh: &Shared, version: String) {
+    if lock(&sh.st).disposed {
+        return;
+    }
+    (sh.sink.on_update)(version);
 }
 
 fn stopped(rx: &watch::Receiver<bool>) -> bool {
@@ -850,6 +901,10 @@ fn on_message(sh: &Arc<Shared>, text: &str) {
             Some(msg) => emit_sync(sh, msg),
             None => sh.env.log.debug("relay: ignored an invalid vault message"),
         },
+        Some("update") => match parse_update_push(&m) {
+            Some(version) => emit_update(sh, version),
+            None => sh.env.log.debug("relay: ignored an invalid update message"),
+        },
         _ => {}
     }
 }
@@ -1068,6 +1123,42 @@ mod tests {
     }
 
     #[test]
+    fn update_pushes_are_checked() {
+        for good in [
+            "2.4.1",
+            "2.4.1-preview",
+            "2.4.1+b1",
+            "0.0.0",
+            "10.20.30-rc.1+x-y",
+        ] {
+            let m = json!({"t": "update", "version": good});
+            assert_eq!(parse_update_push(&m).as_deref(), Some(good), "{good}");
+        }
+        let long_ok = format!("1.2.3-{}", "a".repeat(58));
+        assert_eq!(long_ok.len(), 64);
+        let long_ok_push = json!({"t": "update", "version": long_ok.clone()});
+        assert_eq!(parse_update_push(&long_ok_push), Some(long_ok));
+        let too_long = format!("1.2.3-{}", "a".repeat(59));
+        assert_eq!(too_long.len(), 65);
+        let bad = [
+            json!({"t": "update", "version": "v2.4.1"}),
+            json!({"t": "update", "version": "2.4"}),
+            json!({"t": "update", "version": ""}),
+            json!({"t": "update", "version": too_long}),
+            json!({"t": "update", "version": 241}),
+            json!({"t": "update"}),
+            json!({"t": "update", "version": "01.2.3"}),
+            json!({"t": "update", "version": "2.4.1-"}),
+            json!({"t": "update", "version": "2.4.1+a+b"}),
+            json!({"t": "update", "version": "../x"}),
+            json!({"t": "update", "version": "2.4.1 "}),
+        ];
+        for m in bad {
+            assert_eq!(parse_update_push(&m), None, "{m}");
+        }
+    }
+
+    #[test]
     fn pair_tags_are_cleaned() {
         let a = "a".repeat(32);
         let b = "b".repeat(32);
@@ -1086,10 +1177,12 @@ mod tests {
         states: Mutex<Vec<State>>,
         syncs: Mutex<Vec<Value>>,
         opens: Mutex<Vec<Open>>,
+        updates: Mutex<Vec<String>>,
     }
 
     fn sink(seen: &Arc<Seen>) -> RelaySink {
         let (a, b, c) = (Arc::clone(seen), Arc::clone(seen), Arc::clone(seen));
+        let u = Arc::clone(seen);
         RelaySink {
             on_state: Arc::new(move |s: &str, d: Option<&str>, i: &Value| {
                 let entry = (s.to_string(), d.map(String::from), i.clone());
@@ -1103,6 +1196,7 @@ mod tests {
                 drop(ws);
                 open.session.finish();
             }),
+            on_update: Arc::new(move |v: String| u.updates.lock().unwrap().push(v)),
         }
     }
 
@@ -1207,6 +1301,7 @@ mod tests {
                 states: Mutex::new(Vec::new()),
                 syncs: Mutex::new(Vec::new()),
                 opens: Mutex::new(Vec::new()),
+                updates: Mutex::new(Vec::new()),
             });
             let url = format!("ws://127.0.0.1:{port}");
             let client = RelayClient::start_with(
@@ -1266,6 +1361,45 @@ mod tests {
     }
 
     #[test]
+    fn update_pushes_reach_the_sink() {
+        rt().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ctl = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let frames = [
+                    json!({"t": "hello", "relay": "1.5.0", "multi": true}),
+                    json!({"t": "update", "version": "9.9.9"}),
+                    json!({"t": "update", "version": "../x"}),
+                    json!({"t": "update"}),
+                    // Handled after the three above: the test waits for it.
+                    json!({"t": "sync", "seq": 7}),
+                ];
+                for frame in frames {
+                    ctl.send(Message::text(frame.to_string())).await.unwrap();
+                }
+                // The socket stays open until the test ends.
+                while let Some(Ok(_)) = ctl.next().await {}
+            });
+            let seen = Arc::new(Seen {
+                states: Mutex::new(Vec::new()),
+                syncs: Mutex::new(Vec::new()),
+                opens: Mutex::new(Vec::new()),
+                updates: Mutex::new(Vec::new()),
+            });
+            let relay = cfg(format!("ws://127.0.0.1:{port}"), true);
+            let client = RelayClient::start_with(relay, None, sink(&seen), env());
+            let synced = || !seen.syncs.lock().unwrap().is_empty();
+            wait_until("the sync push after the updates", synced).await;
+            let updates = seen.updates.lock().unwrap().clone();
+            assert_eq!(updates, vec!["9.9.9".to_string()]);
+            client.stop().await;
+            server.abort();
+        });
+    }
+
+    #[test]
     fn an_http_refusal_is_reported_and_retried() {
         rt().block_on(async {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1284,6 +1418,7 @@ mod tests {
                 states: Mutex::new(Vec::new()),
                 syncs: Mutex::new(Vec::new()),
                 opens: Mutex::new(Vec::new()),
+                updates: Mutex::new(Vec::new()),
             });
             let relay = cfg(format!("ws://127.0.0.1:{port}"), true);
             let client = RelayClient::start_with(relay, None, sink(&seen), env());
@@ -1311,6 +1446,7 @@ mod tests {
                 states: Mutex::new(Vec::new()),
                 syncs: Mutex::new(Vec::new()),
                 opens: Mutex::new(Vec::new()),
+                updates: Mutex::new(Vec::new()),
             });
             let relay = cfg(format!("ws://127.0.0.1:{port}"), true);
             let client = RelayClient::start_with(relay, None, sink(&seen), env());

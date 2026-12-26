@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "workbench",
-  "description": "The editor window, which loads the app's own workbench.html: one window, wb-main, that shows one PC and optionally one of its folders and is switched in place (window_switch retargets it before it reloads, window_boot gives the reloaded page its target). Core APIs and events, closing and destroying the window (the hot-exit close handler), the title bar's window controls (minimize, maximize / restore, dragging and double-click to maximize: the editor windows draw their own title bar on Windows), window state, the folder dialog, the opener, and the app's own commands (opening a folder of this PC and revealing its files included). The six sync_key_* commands (Upload/Get sync key) are granted to every wb-* window, but the host answers them only for windows of this PC (wins::is_local_window); a window of another PC gets only the key's state. The pairing window (label \"pair\") loads the engine's loopback /pair page and matches no capability, so it can call nothing.",
+  "description": "The editor window, which loads the app's own workbench.html: one window, wb-main, that shows one PC and optionally one of its folders and is switched in place (window_switch retargets it before it reloads, window_boot gives the reloaded page its target). Core APIs and events, closing and destroying the window (the hot-exit close handler), the title bar's window controls (minimize, maximize / restore, dragging and double-click to maximize: the editor windows draw their own title bar on Windows), window state, the folder dialog, the opener, and the app's own commands (opening a folder of this PC and revealing its files included). The six sync_key_* commands (Upload/Get sync key) are granted to every wb-* window, but the host answers them only for windows of this PC (wins::is_local_window); a window of another PC gets only the key's state. The pairing window (label \"pair\") loads the engine's loopback /pair page and matches no capability, so it can call nothing. The update window (label \"update\") has its own capability (update.json).",
   "windows": ["wb-*"],
   "permissions": [
     "core:default",
@@ -46,6 +46,8 @@
     "allow-update-status",
     "allow-update-check",
     "allow-update-install",
-    "allow-update-auto-set"
+    "allow-update-auto-set",
+    "allow-update-window-open",
+    "allow-update-activity"
   ]
 }

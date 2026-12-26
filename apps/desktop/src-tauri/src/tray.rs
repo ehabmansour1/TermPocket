@@ -1,11 +1,11 @@
 //! The tray icon: the host's only UI while no window is open.
 //!
-//! Open TermPocket · Restart to Update (x.y.z) (once an update is downloaded) · Pair a device… ·
-//! the phone-access status line · the terminals line ("Terminals: 5 running · 2 to restart") · one
-//! item per device waiting for pairing approval (click: Allow / Deny) · "Last connected: LAPTOP-B
-//! via relay" · Start at login · Check for Updates… · Revert to previous agent (only after a
-//! migration, within its revert window) · Quit (terminals keep running) · Quit and end all
-//! terminals. The menu is rebuilt when what it shows changes.
+//! Open TermPocket · Update to x.y.z… (once an update is downloaded: the update window) · Pair a
+//! device… · the phone-access status line · the terminals line ("Terminals: 5 running · 2 to
+//! restart") · one item per device waiting for pairing approval (click: Allow / Deny) · "Last
+//! connected: LAPTOP-B via relay" · Start at login · Check for Updates… · Revert to previous agent
+//! (only after a migration, within its revert window) · Quit (terminals keep running) · Quit and
+//! end all terminals. The menu is rebuilt when what it shows changes.
 
 use std::thread;
 
@@ -18,7 +18,7 @@ use termpocket_desktop_core::machines::now_ms;
 use tp_services::PtyStatus;
 
 use crate::updater::{self, TrayUpdate};
-use crate::{lock, pairing, wins, Host};
+use crate::{lock, pairing, updatewin, wins, Host};
 
 /// The tray icon's id (main.rs reads the icon by it for the tooltip).
 pub(crate) const TRAY_ID: &str = "main";
@@ -31,7 +31,6 @@ const PAIR: &str = "Pair a device…";
 const GONE: &str = "That pairing request is no longer waiting.";
 const LOGIN: &str = "Start at login";
 const CHECK_UPDATES: &str = "Check for Updates…";
-const RESTART_UPDATE: &str = "Restart to Update";
 const REVERT: &str = "Revert to previous agent";
 const QUIT: &str = "Quit (terminals keep running)";
 const QUIT_ALL: &str = "Quit and end all terminals";
@@ -51,7 +50,7 @@ pub struct Model {
     last: Option<String>,
     autostart: bool,
     revert: bool,
-    /// Restart to Update (x.y.z) / the Check for Updates… item (updater.rs).
+    /// Update to x.y.z… / the Check for Updates… item (updater.rs).
     update: TrayUpdate,
 }
 
@@ -131,7 +130,7 @@ fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
     let login = CheckMenuItem::with_id(app, "autostart", LOGIN, true, model.autostart, NO_KEY)?;
     let mut restart = None;
     if let Some(version) = &model.update.ready {
-        let label = format!("{RESTART_UPDATE} ({version})");
+        let label = format!("Update to {version}…");
         restart = Some(MenuItem::with_id(
             app,
             "update-install",
@@ -251,7 +250,7 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
         "pair" => pair(app),
         "autostart" => toggle_autostart(app),
         "update-check" => updater::check_in_background(app, updater::Origin::Tray),
-        "update-install" => updater::install_from_tray(app),
+        "update-install" => updatewin::open(app, true),
         "revert" => in_background(app, revert),
         "quit" => in_background(app, quit),
         "quit-all" => confirm_quit_all(app),

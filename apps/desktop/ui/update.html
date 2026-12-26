@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>TermPocket update</title>
+  <link rel="stylesheet" href="update.css">
+  <script type="module" src="update.js"></script>
+</head>
+<body>
+  <!-- TermPocket desktop: the update window (src-tauri/src/updatewin.rs). update.js shows one view. -->
+  <main>
+    <section id="view-ready" class="view" hidden>
+      <p class="lead" id="ready-title"></p>
+      <p id="ready-current"></p>
+      <p class="warn" id="ready-failed" hidden>The update did not install last time. You can try again now.</p>
+      <h2>What's new</h2>
+      <div class="notes" id="ready-notes"></div>
+      <label class="check"><input type="checkbox" id="self">Update by itself from now on</label>
+      <p class="hint" id="self-hint" hidden>TermPocket updates when you have not used it for 2 minutes, or at the next start. Your terminals keep running.</p>
+      <p class="warn" id="self-error" hidden></p>
+      <div class="buttons">
+        <button type="button" class="primary" id="ready-update">Update now</button>
+        <button type="button" id="ready-later">Later</button>
+      </div>
+    </section>
+    <section id="view-busy" class="view" hidden>
+      <p class="lead" id="busy-text">Checking for updates…</p>
+      <div class="buttons">
+        <button type="button" id="busy-close">Close</button>
+      </div>
+    </section>
+    <section id="view-installing" class="view" hidden>
+      <p class="lead">Updating TermPocket… It opens again by itself. Your terminals keep running.</p>
+    </section>
+    <section id="view-error" class="view" hidden>
+      <h2>The update did not work</h2>
+      <p id="error-text"></p>
+      <div class="buttons">
+        <button type="button" class="primary" id="error-retry">Try again</button>
+        <button type="button" id="error-later">Later</button>
+      </div>
+    </section>
+    <section id="view-latest" class="view" hidden>
+      <p class="lead" id="latest-text"></p>
+      <div class="buttons">
+        <button type="button" class="primary" id="latest-close">Close</button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

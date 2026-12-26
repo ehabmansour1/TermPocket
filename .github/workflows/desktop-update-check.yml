@@ -1,0 +1,152 @@
+name: Desktop update check
+
+# The Windows installer of one Desktop run, installed on a clean runner and then run again the way
+# the in-app updater runs it (tauri.conf.json installMode "quiet": /S /UPDATE /R /ARGS --background).
+# Proves that:
+#   - the update goes in place: the old uninstaller never runs (it always deletes the Apps entry
+#     HKCU ...\Uninstall\TermPocket, so a value written there after the first install must still be
+#     there; a marker file in the install folder too),
+#   - the installer starts TermPocket again with the updater's arguments (--background), with no
+#     window or dialog.
+# A last step (informational, allowed to fail) holds a file of the install folder open while the
+# update runs, so the install fails, and reports whether TermPocket runs again afterwards
+# (nsis/hooks.nsh .onInstFailed). Tauri installs the bundled resources (web\, helper\, ...) right
+# in the install folder: the held file is one of those, never an .exe.
+#
+# Manual (workflow_dispatch): run_id = a Desktop workflow run (its termpocket-windows-x64
+# artifact). Everything here runs on the throwaway runner, never on a user's PC.
+#
+# GitHub dispatches a workflow by file name only once the default branch has the file. Until then
+# a push of this file to an h24-* branch makes GitHub know the workflow (its run does nothing: the
+# job runs on workflow_dispatch only), so `gh workflow run <workflow id> --ref <branch>` works.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'A Desktop workflow run id (its termpocket-windows-x64 artifact is installed)'
+        required: true
+  push:
+    branches: ['h24-*']
+    paths: ['.github/workflows/desktop-update-check.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  update-check:
+    name: Quiet update in place (Windows x64)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs.run_id }}
+      APPS_KEY: HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TermPocket
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download the installer of the Desktop run
+        run: |
+          if ($env:RUN_ID -notmatch '^\d+$') { throw "run_id must be a number, not '$env:RUN_ID'" }
+          gh run download $env:RUN_ID -R $env:GITHUB_REPOSITORY -n termpocket-windows-x64 -D dl
+          if ($LASTEXITCODE -ne 0) { throw "gh run download failed ($LASTEXITCODE)" }
+          $setup = Get-ChildItem dl -Recurse -Filter 'TermPocket_*_x64-setup.exe' | Select-Object -First 1
+          if (-not $setup) {
+            Get-ChildItem dl -Recurse | ForEach-Object { Write-Host $_.FullName }
+            throw 'no TermPocket_*_x64-setup.exe in the artifact'
+          }
+          if ($setup.Name -notmatch '^TermPocket_(.+)_x64-setup\.exe$') { throw "unexpected name: $($setup.Name)" }
+          $version = $Matches[1]
+          "SETUP=$($setup.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "VERSION=$version" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "INSTDIR=$(Join-Path $env:LOCALAPPDATA 'TermPocket')" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Write-Host "installer: $($setup.FullName) (version $version)"
+
+      - name: First install (/S)
+        run: |
+          $p = Start-Process -FilePath $env:SETUP -ArgumentList '/S' -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(300000)) { throw 'the installer did not finish within 5 minutes' }
+          $p.WaitForExit()
+          if ($p.ExitCode -ne 0) { throw "the installer exited with $($p.ExitCode)" }
+          $exe = Join-Path $env:INSTDIR 'TermPocket.exe'
+          if (-not (Test-Path $exe)) {
+            Get-ChildItem $env:INSTDIR -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.FullName }
+            throw "$exe is missing"
+          }
+          $shown = (Get-ItemProperty $env:APPS_KEY).DisplayVersion
+          if ($shown -ne $env:VERSION) { throw "the Apps entry says DisplayVersion '$shown', not $env:VERSION" }
+          Set-Content -Path (Join-Path $env:INSTDIR 'tp-marker.txt') -Value 'desktop-update-check' -Encoding utf8
+          New-ItemProperty -Path $env:APPS_KEY -Name TpUpdateCheck -Value 'kept' -PropertyType String -Force | Out-Null
+          $running = @(Get-Process TermPocket -ErrorAction SilentlyContinue).Count
+          Write-Host "installed $env:VERSION in $env:INSTDIR (TermPocket processes running: $running)"
+          Get-ChildItem $env:INSTDIR | ForEach-Object { Write-Host "  $($_.Name)" }
+
+      - name: Update as the in-app updater does (/S /UPDATE /R /ARGS --background)
+        run: |
+          $p = Start-Process -FilePath $env:SETUP -ArgumentList '/S', '/UPDATE', '/R', '/ARGS', '--background' -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(300000)) { throw 'the installer did not finish within 5 minutes' }
+          $p.WaitForExit()
+          Write-Host "installer exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "the installer exited with $($p.ExitCode)" }
+          $deadline = (Get-Date).AddSeconds(60)
+          $app = $null
+          while (-not $app -and (Get-Date) -lt $deadline) {
+            $app = Get-CimInstance Win32_Process -Filter "Name = 'TermPocket.exe'" |
+              Where-Object { $_.CommandLine -like '*--background*' } | Select-Object -First 1
+            if (-not $app) { Start-Sleep -Seconds 2 }
+          }
+          if (-not $app) {
+            Get-CimInstance Win32_Process -Filter "Name LIKE 'TermPocket%'" |
+              ForEach-Object { Write-Host "$($_.ProcessId) $($_.CommandLine)" }
+            throw 'the installer did not start TermPocket --background within 60 s'
+          }
+          Write-Host "started again: $($app.CommandLine)"
+          if (-not (Test-Path (Join-Path $env:INSTDIR 'tp-marker.txt'))) { throw 'tp-marker.txt is gone from the install folder' }
+          $kept = (Get-ItemProperty $env:APPS_KEY -Name TpUpdateCheck -ErrorAction SilentlyContinue).TpUpdateCheck
+          if ($kept -ne 'kept') { throw 'the Apps entry was written again from scratch: the old uninstaller ran' }
+          $shown = (Get-ItemProperty $env:APPS_KEY).DisplayVersion
+          if ($shown -ne $env:VERSION) { throw "the Apps entry says DisplayVersion '$shown', not $env:VERSION" }
+          "### Quiet update in place`n`nTermPocket $env:VERSION updated in place (the old uninstaller did not run) and started again: ``$($app.CommandLine)``" |
+            Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          # The throwaway runner only: end what the update started.
+          Get-Process TermPocket, termpocket-ptyd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 3
+
+      - name: A failed update starts TermPocket again (informational)
+        continue-on-error: true
+        run: |
+          $exe = Join-Path $env:INSTDIR 'TermPocket.exe'
+          Start-Process -FilePath $exe -ArgumentList '--background'
+          Start-Sleep -Seconds 10
+          $file = Get-ChildItem $env:INSTDIR -Recurse -File |
+            Where-Object { $_.DirectoryName -ne $env:INSTDIR -and $_.Extension -ne '.exe' } |
+            Select-Object -First 1
+          if (-not $file) { throw 'no file in a folder of the install folder to hold open' }
+          Write-Host "holding open: $($file.FullName)"
+          $lock = [System.IO.File]::Open($file.FullName, 'Open', 'Read', 'None')
+          try {
+            $p = Start-Process -FilePath $env:SETUP -ArgumentList '/S', '/UPDATE', '/R', '/ARGS', '--background' -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(300000)) { Write-Host 'the installer did not finish within 5 minutes' }
+            $p.WaitForExit()
+            $code = $p.ExitCode
+          } finally {
+            $lock.Dispose()
+          }
+          Start-Sleep -Seconds 20
+          $apps = @(Get-CimInstance Win32_Process -Filter "Name = 'TermPocket.exe'")
+          $apps | ForEach-Object { Write-Host "$($_.ProcessId) $($_.CommandLine)" }
+          $line = "installer exit code with a locked file: $code; TermPocket processes afterwards: $($apps.Count)"
+          Write-Host $line
+          "### A failed update (informational)`n`n$line" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          if ($apps.Count -eq 0) { throw 'TermPocket is not running after the failed update' }
+
+      - name: End what the checks started (the runner only)
+        if: always()
+        run: |
+          Get-Process TermPocket, termpocket-ptyd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

@@ -1,5 +1,6 @@
 //! The door's JSON lines (m67 D10, §3 rule 2, §4.4): the managed lines (`relay`, `ready`,
-//! `pair`, `tailscale`, `devices.warning`, `device.connected`, `fatal`) and the wire codes.
+//! `pair`, `tailscale`, `devices.warning`, `device.connected`, `update`, `fatal`) and the wire
+//! codes.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
@@ -144,6 +145,12 @@ pub(crate) fn tailscale_line(url: Option<&str>) -> Value {
     }
 }
 
+/// `{"t":"update","version"}`: the relay mirrors this desktop version (relay 1.5 push), so the
+/// host checks for updates.
+pub(crate) fn update_line(version: &str) -> Value {
+    json!({"t": "update", "version": version})
+}
+
 /// `{"t":"devices.warning","detail"}` (devices.json was reset).
 pub(crate) fn devices_warning_line(detail: &str) -> Value {
     json!({"t": "devices.warning", "detail": detail})
@@ -222,6 +229,8 @@ mod tests {
         let on = tailscale_line(Some("https://pc.example.com"));
         assert_eq!(on["url"], "https://pc.example.com");
         assert_eq!(devices_warning_line("x")["detail"], "x");
+        let update = update_line("2.4.1");
+        assert_eq!(update.to_string(), r#"{"t":"update","version":"2.4.1"}"#);
         let fatal = fatal_with("port 1 on h is already in use", Some("EADDRINUSE"), Some(1));
         let want = json!({"t": "fatal", "message": "port 1 on h is already in use",
             "code": "EADDRINUSE", "port": 1});

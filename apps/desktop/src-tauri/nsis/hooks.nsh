@@ -8,6 +8,13 @@
 ; with /UPDATE): settings, data and terminals are untouched, and the old uninstaller never runs.
 ; Installing the same version again (repair or uninstall) or an older one keeps the page.
 ;
+; The in-app updater runs this installer quietly (tauri.conf.json installMode "quiet": /S /UPDATE
+; /R /ARGS ...): no window, the old version is never uninstalled first, and the template's
+; .onInstSuccess starts the new version with the same arguments. The updater quits TermPocket
+; before the installer starts, and nothing in the template starts it again when the install fails,
+; so .onInstFailed (below) starts the installed version again: a failed update never leaves
+; TermPocket not running.
+;
 ; The old PowerShell install of TermPocket (scripts/install.ps1) wrote the same Apps entry
 ; (HKCU ... \Uninstall\TermPocket) with scripts\uninstall.ps1 as its uninstaller, which ends that
 ; install's terminals. The page is skipped for it too: the app moves that install in itself
@@ -31,6 +38,7 @@ Var TpUninstaller
 Var TpFound
 Var TpInstalledVersion
 Var TpVersionOrder
+Var TpLaunchArgs
 
 !define MUI_CUSTOMFUNCTION_GUIINIT TpGuiInit
 
@@ -71,6 +79,20 @@ Var TpVersionOrder
     tp_skip_page:
     StrCpy $TpSkippedReinstall 1
     SetShellVarContext all
+  FunctionEnd
+
+  ; A failed update (/UPDATE, quiet or passive) starts the installed version again: the updater
+  ; already quit TermPocket, and the template's .onInstSuccess restarts it only on success.
+  Function .onInstFailed
+    ${If} $UpdateMode = 1
+    ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      ClearErrors
+      ${GetOptions} $InstallerArgs "/ARGS" $TpLaunchArgs
+      ${If} ${Errors}
+        StrCpy $TpLaunchArgs ""
+      ${EndIf}
+      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$TpLaunchArgs"
+    ${EndIf}
   FunctionEnd
 !macroend
 

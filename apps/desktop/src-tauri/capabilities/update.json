@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "update",
+  "description": "The update window (label \"update\", update.html): its state, check, install, \"Update by itself\", activity, and closing itself.",
+  "windows": [
+    "update"
+  ],
+  "permissions": [
+    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-close",
+    "allow-update-status",
+    "allow-update-check",
+    "allow-update-install",
+    "allow-update-self-set",
+    "allow-update-activity"
+  ]
+}
