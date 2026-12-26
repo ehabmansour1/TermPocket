@@ -111,8 +111,6 @@ pub struct Services {
 struct Inner {
     core: Arc<Core>,
     rt: Mutex<Option<Runtime>>,
-    /// `flush_all` runs one at a time (2.4, C4.4).
-    flush: FlushGate,
 }
 
 impl Drop for Inner {
@@ -137,7 +135,6 @@ pub struct OpenedFolder {
 /// Why the host flushes ([`Services::flush_all_kind`], 2.4, C4.4): the full scrollback and the
 /// server copy are put only at Quit and Exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub enum FlushKind {
     Quit,
     Exit,
@@ -176,10 +173,10 @@ pub fn start(cfg: Config) -> Result<Services, String> {
     syncclaude::start(&core);
     synchandoff::start(&core);
     syncweb::start(&core);
+    syncpub::start(&core);
     let inner = Inner {
         core,
         rt: Mutex::new(Some(rt)),
-        flush: FlushGate::default(),
     };
     Ok(Services {
         inner: Arc::new(inner),
@@ -327,7 +324,6 @@ impl Services {
     }
 
     /// Every flush within `budget`, as at Quit (2.4, C4.4). Returns (done, left).
-    #[allow(dead_code)] // h0 stub, removed at integration
     pub fn flush_all(&self, budget: Duration) -> (u32, u32) {
         self.flush_all_kind(budget, FlushKind::Quit)
     }
@@ -337,18 +333,12 @@ impl Services {
     /// meanwhile), then at Quit and Exit with 3 s left the full scrollback and the server copy.
     /// A second call while one runs waits for it and returns its result. Returns the links'
     /// (done, left).
-    #[allow(dead_code)] // h0 stub, removed at integration
     pub fn flush_all_kind(&self, budget: Duration, kind: FlushKind) -> (u32, u32) {
-        let core = &self.inner.core;
-        syncpace::flush_window(core, Some(Instant::now() + budget));
-        let out = run_flush(&self.inner.flush, budget, kind, flush_steps(core));
-        syncpace::flush_window(core, None);
-        out
+        flush_core(&self.inner.core, budget, kind)
     }
 
     /// Unseeded checkouts plus links with changes not uploaded yet (2.4, C2), for the Quit
     /// warning.
-    #[allow(dead_code)] // h0 stub, removed at integration
     pub fn handoff_pending(&self) -> u32 {
         syncpub::pending(&self.inner.core)
     }
@@ -425,6 +415,25 @@ fn opened(info: &Value) -> OpenedFolder {
 /// Full scrollback and the server copy need this much of the budget left.
 const FULL_MIN: Duration = Duration::from_secs(3);
 
+/// Every flush of `kind` within `budget` (C4.4): [`Services::flush_all_kind`] and
+/// `sync.handoff.flush` (as Quit) share it, one at a time. Returns the links' (done, left).
+pub(crate) fn flush_core(core: &Arc<Core>, budget: Duration, kind: FlushKind) -> (u32, u32) {
+    syncpace::flush_window(core, Some(Instant::now() + budget));
+    let out = run_flush(&core.flush, budget, kind, flush_steps(core, kind));
+    syncpace::flush_window(core, None);
+    out
+}
+
+/// The `why` of the shelf's and the conversations' last copies for `kind`.
+fn flush_why(kind: FlushKind) -> &'static str {
+    match kind {
+        FlushKind::Quit => "quit",
+        FlushKind::Exit => "exit",
+        FlushKind::EndSession => "shutdown",
+        FlushKind::Suspend | FlushKind::Sleep => "sleep",
+    }
+}
+
 /// One flush step: gets the time left, returns (done, left).
 type Step = Box<dyn Fn(Duration) -> (u32, u32) + Send>;
 
@@ -437,17 +446,18 @@ struct FlushSteps {
     web: Step,
 }
 
-fn flush_steps(core: &Arc<Core>) -> FlushSteps {
+fn flush_steps(core: &Arc<Core>, kind: FlushKind) -> FlushSteps {
+    let why = flush_why(kind);
     let c = Arc::clone(core);
     let auto: Step = Box::new(move |budget| syncauto::flush(&c, budget));
     let c = Arc::clone(core);
     let claude: Step = Box::new(move |budget| {
-        syncclaude::flush(&c, budget);
+        syncclaude::flush_as(&c, budget, why);
         (0, 0)
     });
     let c = Arc::clone(core);
     let shelf: Step = Box::new(move |budget| {
-        syncshelf::flush(&c, budget);
+        syncshelf::flush_closing(&c, budget, why);
         (0, 0)
     });
     let c = Arc::clone(core);
@@ -471,7 +481,7 @@ fn flush_steps(core: &Arc<Core>) -> FlushSteps {
 
 /// One flush at a time: a second caller waits for the running one and gets its result.
 #[derive(Default)]
-struct FlushGate {
+pub(crate) struct FlushGate {
     state: Mutex<GateState>,
     done: Condvar,
 }

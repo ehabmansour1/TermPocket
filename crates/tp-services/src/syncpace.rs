@@ -2,8 +2,9 @@
 //! pace classes (Flush > Normal > Bulk), the time spent waiting (`busyMs`) and the localhost proxy
 //! for git https downloads.
 //!
-//! The rates come from `<data>/sync/handoff.json` (`kibps`, `dlKibps`; 150 and 300 KiB/s by
-//! default), read again at most every 5 s. A thread's class and its preempt flag are thread-local
+//! The rates are the handoff settings' (`syncpub::speed`: `kibps`, `dlKibps` of
+//! `<data>/sync/handoff.json`; 150 and 300 KiB/s by default), read again at most every 5 s. A
+//! thread's class and its preempt flag are thread-local
 //! ([`with_class`], [`with_cancel`]); helper threads start with the defaults unless they are
 //! given the caller's context ([`current`], [`with_ctx`]).
 
@@ -15,8 +16,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
-
 use crate::svccore::Core;
 use crate::util::lock;
 
@@ -27,7 +26,6 @@ const UP_KIBPS: u64 = 150;
 const DOWN_KIBPS: u64 = 300;
 const KIBPS_MIN: u64 = 16;
 const KIBPS_MAX: u64 = 10240;
-const HANDOFF_FILE: &str = "handoff.json";
 /// The rates are read again this often.
 const RATES_TTL: Duration = Duration::from_secs(5);
 /// A waiting caller looks again at least this often (a flush, a preempt, new rates).
@@ -285,13 +283,10 @@ impl PaceState {
     }
 }
 
-/// The rates of `handoff.json` in bytes per second: (upload, download).
-fn rates_of(v: &Value) -> (u64, u64) {
-    let pick = |name: &str, default: u64| {
-        let n = v.get(name).and_then(Value::as_u64).unwrap_or(default);
-        n.clamp(KIBPS_MIN, KIBPS_MAX) * 1024
-    };
-    (pick("kibps", UP_KIBPS), pick("dlKibps", DOWN_KIBPS))
+/// The rates (KiB/s: upload, download) in bytes per second, within their range.
+fn rates_of((up, down): (u32, u32)) -> (u64, u64) {
+    let bytes = |kibps: u32| u64::from(kibps).clamp(KIBPS_MIN, KIBPS_MAX) * 1024;
+    (bytes(up), bytes(down))
 }
 
 // ---- the pacer of a Core ----------------------------------------------------------------------
@@ -341,10 +336,7 @@ fn refresh_rates(core: &Core) {
     if !stale {
         return;
     }
-    let path = core.data_dir.join("sync").join(HANDOFF_FILE);
-    let read = std::fs::read(path).ok();
-    let doc = read.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    let (up, down) = rates_of(&doc.unwrap_or(Value::Null));
+    let (up, down) = rates_of(crate::syncpub::speed(core));
     let mut st = lock(&core.pace.state);
     if st.fixed {
         return;
@@ -417,16 +409,26 @@ pub(crate) fn flush_window(core: &Core, until: Option<Instant>) {
 }
 
 /// The time upload work waited for the bucket in the last 60 s, in ms (`speed.busyMs`, C4.2).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn busy_ms(core: &Core) -> u64 {
     lock(&core.pace.state).busy_ms(Instant::now())
+}
+
+/// Upload work other than seeding (Flush or Normal) waits for the speed limit now: the mirror's
+/// downloads wait meanwhile (C6.6). Bulk work alone never holds them back.
+pub(crate) fn uploads_waiting(core: &Core) -> bool {
+    let st = lock(&core.pace.state);
+    waiting_ahead_of(&st.waiting, Class::Bulk)
+}
+
+/// Callers of a class above `class` are waiting.
+fn waiting_ahead_of(waiting: &[u32; 3], class: Class) -> bool {
+    waiting.iter().take(class.index()).sum::<u32>() > 0
 }
 
 // ---- the download proxy -----------------------------------------------------------------------
 
 /// The port of the localhost-only CONNECT proxy for git https downloads (started on first use).
 /// It tunnels only to port 443, and the bytes it brings in pass the download bucket.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn proxy_port(core: &Arc<Core>) -> Option<u16> {
     let mut slot = lock(&core.pace.proxy);
     if let Some(port) = *slot {
@@ -708,16 +710,29 @@ mod tests {
     }
 
     #[test]
+    fn only_waiting_edits_hold_the_downloads_back() {
+        assert!(!waiting_ahead_of(&[0, 0, 3], Class::Bulk));
+        assert!(waiting_ahead_of(&[0, 1, 0], Class::Bulk));
+        assert!(waiting_ahead_of(&[1, 0, 2], Class::Bulk));
+        let (core, base) = test_core("pace-waiting");
+        assert!(!uploads_waiting(&core));
+        lock(&core.pace.state).enter(Class::Bulk, Instant::now());
+        assert!(!uploads_waiting(&core), "a seed alone");
+        lock(&core.pace.state).enter(Class::Normal, Instant::now());
+        assert!(uploads_waiting(&core));
+        lock(&core.pace.state).leave(Class::Normal, Instant::now());
+        assert!(!uploads_waiting(&core));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn rates_come_from_the_handoff_file_within_their_range() {
-        let v = serde_json::json!({"kibps": 64, "dlKibps": 99_999});
-        assert_eq!(rates_of(&v), (64 * KIB, KIBPS_MAX * KIB));
-        let v = serde_json::json!({"kibps": 1});
-        assert_eq!(rates_of(&v), (KIBPS_MIN * KIB, DOWN_KIBPS * KIB));
-        assert_eq!(rates_of(&Value::Null), (UP_KIBPS * KIB, DOWN_KIBPS * KIB));
+        assert_eq!(rates_of((64, 99_999)), (64 * KIB, KIBPS_MAX * KIB));
+        assert_eq!(rates_of((1, 300)), (KIBPS_MIN * KIB, DOWN_KIBPS * KIB));
         let (core, base) = test_core("pace-rates");
         let dir = core.data_dir.join("sync");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(HANDOFF_FILE), br#"{"v":1,"kibps":32}"#).unwrap();
+        std::fs::write(dir.join("handoff.json"), br#"{"v":1,"kibps":32}"#).unwrap();
         // The test cores are not limited; a real one reads the file.
         lock(&core.pace.state).fixed = false;
         refresh_rates(&core);
