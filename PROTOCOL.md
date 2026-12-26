@@ -2053,8 +2053,10 @@ computer created, uploaded and installed is kept in `<data>/sync/syncclaude.json
 `claudeStatus` part of `sync.handoff.get`, §10.15.3): `on` | `off` | `consent` | `nokey` | `old` | `full` | `budget`, with `sessions`,
 `bytes`, `problems`, the hand-over requests made (`asks`) and received (`requests`).
 
-**Continue, Take back and hand-over.** Local callers only (`E_LOCAL_ONLY`); the door waits 150 s for `continue`
-and `takeBack` (§10.6). Progress and change events: §10.15.3.
+**Continue, Take back and hand-over.** Local callers only (`E_LOCAL_ONLY`; `leases` can be read by anyone, its
+`keepBoth` is local only); the door waits 150 s for `continue` and `takeBack` (§10.6). Both fail with
+`E_UNSUPPORTED` while a terminal host without feature `claudeResume` (§10.18.1; a ptyd of 2.3 that kept running)
+runs the terminals. Progress and change events: §10.15.3.
 
 ```
 sync.handoff.continue {machineId, id, cols?, rows?, ws?, anyway?, fork?, keepLocal?}
@@ -2253,12 +2255,14 @@ its own pane; any other needs rank ≥ 1 and: no owner, a higher rank than the o
 rank from the same device. A hidden owner keeps the size; a dormant terminal gets no owner.
 pty.restore {id, resume?} → Session                restart a dormant terminal: the shell starts again in
                                                    its last folder; a Claude tab runs claude --resume
-                                                   (2.4: resume:false restarts it without the resume line).
+                                                   (2.4: resume:false restarts it without the resume line;
+                                                   resume is not passed to a host without claudeResume).
 pty.resumeClaude {id, fork?, fromPath?} → Session  2.4: type the terminal's Claude resume line now (host op
                                                    resume); fork: as a new conversation; fromPath: an
                                                    absolute .jsonl to resume from. Host refusals: "claude
                                                    is running", "no conversation", "shell not supported",
-                                                   "resumed elsewhere" (E_PTY).
+                                                   "resumed elsewhere" (E_PTY). Needs a host with feature
+                                                   claudeResume (else E_UNSUPPORTED).
 pty.procs {id} → {busy, programs:[…], claude:null|{running, sessionId}}
 pty.policy {restoreAfterRestart?:"all"|"ask"} → {restoreAfterRestart}   read, or set, what happens after a reboot
 pty.create {…, profile?:"claude"}                  a shell that starts claude --session-id <uuid>
@@ -2272,7 +2276,8 @@ pty.create {…, seed?, seedMarker?, claudeResume?, envAdd?}   2.4 (Continue): s
                                                    fromPath? (absolute)}: the resume line typed once the
                                                    prompt is ready; envAdd only {CLAUDE_CONFIG_DIR: an
                                                    existing folder inside the home folder}. Anything else
-                                                   → E_BADPARAM. All need pty2 (else E_UNSUPPORTED).
+                                                   → E_BADPARAM. All need a host with feature
+                                                   claudeResume (else E_UNSUPPORTED).
 pty.rename {id, reset:true} → true                 "Reset name" (feature ptyTitle): title = the shell's
                                                    name, titleSet false; the new title comes with pty.changed
 pty.kill on a dormant terminal removes it. pty.input on it fails with "session has exited".

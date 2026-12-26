@@ -118,6 +118,8 @@ and the other computer continues them while it is off.
   other too.
 - After a start or a wake, a linked project first gets the other computer's changes, then uploads its own.
 - Uploads of different worktrees of one repository run at the same time.
+- The copies of the other computer's projects no longer fill Recent: a copy appears there once you open it
+  (Continue on Welcome lists them all).
 
 ### Fixed
 
