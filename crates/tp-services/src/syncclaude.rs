@@ -154,11 +154,6 @@ const LEASED: &str = "another computer took this conversation meanwhile";
 const CHANGED_FILE: &str = "the transcript changed while it was read";
 const TOO_BIG_BODY: &str = "the conversation does not fit in one copy on your server";
 
-#[cfg(target_os = "macos")]
-const KIND: &str = "Mac";
-#[cfg(not(target_os = "macos"))]
-const KIND: &str = "PC";
-
 // ---- the ref and the cache -------------------------------------------------------------------
 
 /// A piece of a transcript or file: its object name (`"tx:" + sha256 hex`) and length.
@@ -334,7 +329,6 @@ struct Written {
 /// A conversation ref (C9): its version, holder (machineId, name), lease and transcript facts.
 /// `beat` is the time of its version on this computer's clock.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) struct Conv {
     pub ver: u64,
     pub holder: (String, String),
@@ -351,7 +345,6 @@ pub(crate) struct Conv {
 
 /// A transcript downloaded to a temporary file, not installed yet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) struct Fetched {
     pub tmp: PathBuf,
     pub size: u64,
@@ -361,7 +354,6 @@ pub(crate) struct Fetched {
 
 /// How a fetched transcript was installed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) enum Installed {
     #[default]
     Written,
@@ -672,7 +664,6 @@ fn found(core: &Core) -> Option<Arc<Claude>> {
 // ---- the provided calls ----------------------------------------------------------------------
 
 /// Starts the conversation worker once.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn start(core: &Arc<Core>) {
     let cl = claude_of(core);
     {
@@ -694,7 +685,6 @@ pub(crate) fn start(core: &Arc<Core>) {
 }
 
 /// The conversations' state for `sync.handoff.get` (`claude`).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn status(core: &Arc<Core>) -> Value {
     let cl = claude_of(core);
     let mut st = lock(&cl.st);
@@ -703,7 +693,6 @@ pub(crate) fn status(core: &Arc<Core>) -> Value {
 }
 
 /// Quit, exit, end of session, sleep: the transcript tails, waiting at most `budget` (C4.4).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn flush(core: &Arc<Core>, budget: Duration) {
     flush_as(core, budget, "quit");
 }
@@ -733,7 +722,6 @@ pub(crate) fn flush_as(core: &Arc<Core>, budget: Duration, why: &'static str) {
 }
 
 /// The ref of conversation `sid` (`fresh`: read from the relay, not the cache).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn conv_of(core: &Arc<Core>, sid: &str, fresh: bool) -> Result<Option<Conv>, SvcError> {
     check_sid(sid)?;
     if !fresh {
@@ -750,7 +738,6 @@ pub(crate) fn conv_of(core: &Arc<Core>, sid: &str, fresh: bool) -> Result<Option
 }
 
 /// Downloads conversation `sid` next to `target` (progress events).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn fetch(core: &Arc<Core>, sid: &str, target: &Path) -> Result<Fetched, SvcError> {
     check_sid(sid)?;
     let look = Look::at_now(None);
@@ -758,7 +745,6 @@ pub(crate) fn fetch(core: &Arc<Core>, sid: &str, target: &Path) -> Result<Fetche
 }
 
 /// Takes the lease of `sid` from `from` for terminal `term` (compare-and-set; `E_LEASE`).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn take(core: &Arc<Core>, sid: &str, from: &Conv, term: &str) -> Result<Conv, SvcError> {
     check_sid(sid)?;
     let look = Look::at_now(None);
@@ -766,7 +752,6 @@ pub(crate) fn take(core: &Arc<Core>, sid: &str, from: &Conv, term: &str) -> Resu
 }
 
 /// Writes the lease of `sid` back to `back_to`.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn release(core: &Arc<Core>, sid: &str, back_to: &Conv) -> Result<(), SvcError> {
     check_sid(sid)?;
     let look = Look::at_now(None);
@@ -774,7 +759,6 @@ pub(crate) fn release(core: &Arc<Core>, sid: &str, back_to: &Conv) -> Result<(),
 }
 
 /// Installs `f` as `target` (`E_TX_BUSY`, `E_TX_DIVERGED {saved}`).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn install(core: &Arc<Core>, f: &Fetched, target: &Path) -> Result<Installed, SvcError> {
     let cl = claude_of(core);
     let _gate = lock(&cl.gate);
@@ -796,7 +780,6 @@ pub(crate) fn install(core: &Arc<Core>, f: &Fetched, target: &Path) -> Result<In
 }
 
 /// Claude's project folder name for `path`.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn project_dir_name(path: &str) -> Option<String> {
     // Claude replaces every UTF-16 unit that is not ASCII alphanumeric (a JS regex).
     let name: String = path.encode_utf16().map(dir_char).collect();
@@ -805,13 +788,11 @@ pub(crate) fn project_dir_name(path: &str) -> Option<String> {
 }
 
 /// Whether a live Claude in one of the config dirs `cfgs` runs conversation `sid`.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn sessions_busy(cfgs: &[PathBuf], sid: &str) -> bool {
     cfgs.iter().any(|cfg| dir_busy(&cfg.join("sessions"), sid))
 }
 
 /// Claude's last folders on this computer (C10.6).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn last_cwds(core: &Core) -> Vec<PathBuf> {
     let Some(cl) = found(core) else {
         return Vec::new();
@@ -821,7 +802,6 @@ pub(crate) fn last_cwds(core: &Core) -> Vec<PathBuf> {
 }
 
 /// Asks computer `machine` to hand conversation `sid` over (`leasereq`).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn ask(core: &Arc<Core>, machine: &str, sid: &str) -> Result<(), SvcError> {
     check_sid(sid)?;
     if !valid_machine(machine) {
@@ -832,33 +812,14 @@ pub(crate) fn ask(core: &Arc<Core>, machine: &str, sid: &str) -> Result<(), SvcE
 }
 
 /// Answers a hand-over request for `sid` (`give`: hand it over).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn answer(core: &Arc<Core>, sid: &str, give: bool) -> Result<(), SvcError> {
     check_sid(sid)?;
     let look = Look::at_now(None);
     with_live(core, true, |cx| answer_in(cx, sid, give, look))
 }
 
-/// The config dir for `cfg_name` here (C10 install): `<home>/<cfgName>` when that folder
-/// exists, else `<home>/.claude` and the note that says so.
-#[allow(dead_code)] // h0 stub, removed at integration
-pub(crate) fn config_dir(home: &Path, cfg_name: &str) -> (PathBuf, Option<String>) {
-    let plain = home.join(".claude");
-    if cfg_name.is_empty() || cfg_name == ".claude" {
-        return (plain, None);
-    }
-    let dir = home.join(cfg_name);
-    if valid_cfg_name(cfg_name) && dir.is_dir() {
-        return (dir, None);
-    }
-    let name = clean_text(cfg_name, NAME_MAX);
-    let note = format!("The Claude settings folder {name} is not on this {KIND}.");
-    (plain, Some(format!("{note} Using ~/.claude.")))
-}
-
 /// Whether conversation `c` counts as running on its holder (C9): live, not closed, and its
 /// last put less than 12 minutes before `now` (this computer's clock, as `c.beat`).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn running_elsewhere(c: &Conv, now: u64) -> bool {
     c.live && c.closed.is_none() && now.saturating_sub(c.beat) < LIVE_FRESH_MS
 }
@@ -866,7 +827,6 @@ pub(crate) fn running_elsewhere(c: &Conv, now: u64) -> bool {
 /// `{"op":"sync.vault","tag","ver","dev"}` from the engine (the relay's push) or `{gen}`: a
 /// conversation ref that changed is read again before its next put and the clients hear of
 /// it; a hand-over request or answer is looked at soon.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn on_vault(core: &Arc<Core>, msg: &Value) {
     let cl = claude_of(core);
     let changed = {
@@ -3348,13 +3308,6 @@ fn valid_sid(sid: &str) -> bool {
     sid.len() == 36 && sid.bytes().all(|b| is_lower_hex(b) || b == b'-')
 }
 
-fn valid_cfg_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(".claude") else {
-        return false;
-    };
-    rest.len() <= 32 && rest.bytes().all(name_byte)
-}
-
 fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"._-".contains(&b)
 }
@@ -4652,24 +4605,6 @@ mod tests {
         assert!(sessions_busy(&[me.cfg()], SID));
         assert!(!sessions_busy(&[me.cfg()], SID2));
         assert_eq!(bytes_of(&target), acdf);
-    }
-
-    #[test]
-    fn the_config_folder_is_the_same_name_or_claude() {
-        let me = Side::new("claude-cfg", TEST_MACHINE, "PC-1", DEV_ME);
-        let home = &me.env.home;
-        let work = home.join(".claude-work");
-        std::fs::create_dir_all(&work).unwrap();
-        std::fs::create_dir_all(home.join("Documents")).unwrap();
-        let plain = home.join(".claude");
-        assert_eq!(config_dir(home, ".claude-work"), (work, None));
-        assert_eq!(config_dir(home, ""), (plain.clone(), None));
-        assert_eq!(config_dir(home, ".claude"), (plain.clone(), None));
-        let want = format!("The Claude settings folder .claude-a is not on this {KIND}.");
-        let want = format!("{want} Using ~/.claude.");
-        assert_eq!(config_dir(home, ".claude-a"), (plain.clone(), Some(want)));
-        assert_eq!(config_dir(home, "Documents").0, plain);
-        assert_eq!(config_dir(home, "../.claude-work").0, plain);
     }
 
     #[test]

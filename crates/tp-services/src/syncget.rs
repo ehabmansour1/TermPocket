@@ -2060,7 +2060,6 @@ fn move_ref(
 /// What [`ff_prep`] did before a fast-forward: the paths reset, staged and in conflict, and its
 /// apply-log batch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) struct FfPrep {
     pub reset: Vec<String>,
     pub staged: Vec<String>,
@@ -2076,7 +2075,6 @@ pub(crate) struct FfPrep {
 /// 3. anything else: `conflicts`, and nothing is changed at all.
 ///
 /// `to` must be here (`E_SYNC_NEEDS_BASE`: fetch it first).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn ff_prep(
     core: &Arc<Core>,
     repo: &crate::syncgit::RepoRef,
@@ -2392,7 +2390,6 @@ fn prep_into(
 }
 
 /// What [`follow_branch`] works with (C5.8).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) struct FollowCx<'a> {
     pub core: &'a Arc<Core>,
     pub key: &'a crate::synckey::SyncKey,
@@ -2407,7 +2404,6 @@ pub(crate) struct FollowCx<'a> {
 /// The branch a followed peer is on now: `how` is "switched", "created", "fetched" or
 /// "frombranch".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) struct Followed {
     pub branch: String,
     pub how: &'static str,
@@ -2426,7 +2422,6 @@ pub(crate) struct Followed {
 /// Refused with `E_SYNC_BRANCH_BUSY` (b is checked out in another folder here), `E_SYNC_LOCAL`
 /// (`paths`: changes here that are neither the peer's nor what it got) and `E_SYNC_NEEDS_BASE`.
 /// A detached peer is never followed (`E_BADPARAM`).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn follow_branch(cx: &FollowCx<'_>) -> Result<Followed, SvcError> {
     let (repo, stream, peer) = (cx.repo, cx.stream, cx.peer_name);
     let top = &repo.top;

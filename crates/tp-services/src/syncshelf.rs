@@ -731,7 +731,6 @@ fn closed_why(why: &str) -> &'static str {
 
 /// Quit/Exit only, after [`flush`]: the full scrollback of every terminal whose full copy is not
 /// current (2.4, C4.4, C7), waiting at most `budget`.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn flush_full(core: &Arc<Core>, budget: Duration) {
     let mode = Mode {
         flush: true,
