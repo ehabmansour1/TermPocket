@@ -429,7 +429,8 @@ fn assign(core: &Arc<Core>, p: &Value) -> SvcResult {
 }
 
 /// `pty.restore {id, cols?, rows?, resume?}` → Session: a dormant terminal starts again (2.4:
-/// `resume:false` starts its Claude terminal without the resume line; it waits, C8).
+/// `resume:false` starts its Claude terminal without the resume line; it waits, C8). Without
+/// `resume`, under the Claude gate it is false unless this computer holds the conversation (C11.6).
 fn restore(core: &Arc<Core>, p: &Value) -> SvcResult {
     need_pty2(core)?;
     let id = id_param(p);
@@ -443,18 +444,35 @@ fn restore(core: &Arc<Core>, p: &Value) -> SvcResult {
     if let Some(rows) = clamp_js(p.get("rows"), 1, 500) {
         host_args.insert("rows".to_string(), Value::from(rows));
     }
-    if let Some(resume) = given(p, "resume") {
-        let resume = param(resume.as_bool(), "resume")?;
-        // An older ptyd knows no `resume` (it never resumes on its own then).
-        if core.host.claude_resume() {
-            host_args.insert("resume".to_string(), Value::Bool(resume));
-        }
+    let resume = match given(p, "resume") {
+        Some(resume) => Some(param(resume.as_bool(), "resume")?),
+        None => gated(core, &id).then_some(false),
+    };
+    // An older ptyd knows no `resume` (it never resumes on its own then).
+    if let Some(resume) = resume.filter(|_| core.host.claude_resume()) {
+        host_args.insert("resume".to_string(), Value::Bool(resume));
     }
     let hook = meta_hook();
     let meta = core.host.call("restore", host_args, HOST_WAIT, Some(hook));
     let meta = meta.map_err(|e| e.svc())?;
     core.log(&format!("terminals: {id} restarted"));
     Ok(ptysess::session(core, &id).unwrap_or(meta))
+}
+
+/// Whether a restore of terminal `id` (Restart, Restore all) must leave its Claude waiting for
+/// the gate (C11.6): Claude handoff and its consent are on (`claudeGate`), and this computer does
+/// not hold the conversation by its last look (`mine`). Another computer may have continued it;
+/// the lease watch then resumes it, or shows where it went.
+fn gated(core: &Arc<Core>, id: &str) -> bool {
+    let flags = crate::syncpub::flags(core);
+    if !flags.claude || flags.consent_at.is_none() {
+        return false;
+    }
+    let leases = crate::synchandoff::status(core);
+    let terms = &leases["terms"];
+    let terms = terms.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mine = |t: &Value| t["id"] == id && t["state"] == "mine";
+    !terms.iter().any(mine)
 }
 
 /// The host's answer is the session's new meta.
@@ -468,7 +486,8 @@ fn meta_hook() -> Hook {
 
 /// `pty.resumeClaude {id, fork?, fromPath?}` → Session (2.4, C11.5): the host types the
 /// terminal's Claude resume line now (host op `resume`; it refuses with "claude is running", "no
-/// conversation", "shell not supported" or "resumed elsewhere"). `fork`: as a new conversation;
+/// conversation", "shell not supported", "shell is busy" (another program runs in front of the
+/// shell) or "resumed elsewhere"). `fork`: as a new conversation;
 /// `fromPath`: from that transcript file.
 pub(crate) fn resume_claude(core: &Arc<Core>, p: &Value) -> SvcResult {
     need_resume(core)?;
@@ -744,6 +763,88 @@ mod tests {
         assert_eq!(s["size"]["owner"]["clientId"], "c4");
         assert_eq!(s["cols"], 90);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A core whose host is a ptyd with `claudeResume` that has the dormant terminal p1, with
+    /// `handoff` as its handoff.json.
+    struct GateRig {
+        core: Arc<Core>,
+        base: PathBuf,
+        gen: u64,
+        host: tokio::sync::mpsc::UnboundedReceiver<String>,
+    }
+
+    fn gate_rig(name: &str, handoff: Option<Value>) -> GateRig {
+        let (core, base) = crate::svccore::test_core(name);
+        if let Some(h) = handoff {
+            let dir = crate::syncstore::sync_dir(&core);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("handoff.json"), h.to_string()).unwrap();
+        }
+        let (tx, host) = unbounded_channel::<String>();
+        let status = crate::ptyhost::Status {
+            mode: "ptyd",
+            version: "2.2.0".to_string(),
+            pid: 7,
+            started_at: 1,
+        };
+        let gen = core.host.connect(tx, status);
+        let dormant = json!({"id": "p1", "createdAt": 1, "cols": 80, "rows": 24, "exited": true,
+            "dormant": {"reason": "restart", "restorable": true, "claude": true}});
+        ptysess::on_host_ready(&core, true, &json!({"pid": 7, "sessions": [dormant]}));
+        core.host.set_claude_resume(true);
+        GateRig {
+            core,
+            base,
+            gen,
+            host,
+        }
+    }
+
+    /// The host op of a `pty.restore` call with `params` (answered with a live meta).
+    fn host_restore(rig: &mut GateRig, params: Value) -> Value {
+        let worker = {
+            let core = rig.core.clone();
+            let me = Caller::test(1, "c1");
+            std::thread::spawn(move || call(&core, "pty.restore", &params, &me))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let frame = loop {
+            assert!(std::time::Instant::now() < deadline, "no restore request");
+            let Ok(line) = rig.host.try_recv() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let frame: Value = serde_json::from_str(line.trim()).unwrap();
+            if frame["op"] == "restore" {
+                break frame;
+            }
+        };
+        let meta = json!({"id": "p1", "shell": "sh", "cwd": "/", "cols": 80, "rows": 24,
+            "createdAt": 1, "exited": false});
+        let res = json!({"t": "res", "id": frame["id"], "ok": true, "r": meta});
+        crate::ptyhost::on_line(&rig.core, rig.gen, &res);
+        worker.join().unwrap().unwrap();
+        frame
+    }
+
+    #[test]
+    fn a_restart_under_the_claude_gate_leaves_claude_waiting() {
+        // Handoff off: a Restart sends no `resume` (ptyd types the resume line).
+        let mut off = gate_rig("ptyrpc-gate-off", None);
+        let f = host_restore(&mut off, json!({"id": "p1"}));
+        assert!(f.get("resume").is_none(), "{f}");
+        let _ = std::fs::remove_dir_all(&off.base);
+        // Claude handoff on and this computer does not hold the conversation (another one may
+        // have continued it meanwhile): the terminal waits for the gate, no resume line.
+        let on = json!({"on": true, "terminals": true, "claude": true, "consentAt": 1});
+        let mut rig = gate_rig("ptyrpc-gate-on", Some(on));
+        let f = host_restore(&mut rig, json!({"id": "p1"}));
+        assert_eq!(f["resume"], false, "{f}");
+        // The caller's choice stands.
+        let f = host_restore(&mut rig, json!({"id": "p1", "resume": true}));
+        assert_eq!(f["resume"], true, "{f}");
+        let _ = std::fs::remove_dir_all(&rig.base);
     }
 
     #[test]

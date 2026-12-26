@@ -673,6 +673,8 @@ pub(crate) fn on_vault(core: &Arc<Core>, msg: &Value) {
         let Some(machine) = st.tags.get(tag).cloned() else {
             return;
         };
+        // A shelf ref changed: who wrote it is read again (C7 trust).
+        st.listing = None;
         st.lists.remove(&machine);
         if !st.emits.insert(machine.clone()) {
             return;
@@ -887,7 +889,7 @@ fn read_list(
     let mut terms = Vec::with_capacity(index.terms.len());
     for e in &index.terms {
         let mut item = e.listed();
-        item["trusted"] = json!(trusted(listing.as_deref(), &e.tag, machine));
+        item["trusted"] = json!(trusted(listing.as_deref(), &e.tag, None, machine));
         if let Some(c) = e.claude.as_ref().and_then(|c| conv(&c.session_id)) {
             item["conv"] = c;
         }
@@ -910,7 +912,7 @@ fn read_list(
 
 fn read_term(sh: &Shelf, vault: &dyn Vault, machine: &str, id: &str, opts: GetOpts) -> SvcResult {
     let tag = vault.tag(&shelf_label(machine, id));
-    let Some((_, sealed)) = vault.get(&tag)? else {
+    let Some((ver, sealed)) = vault.get(&tag)? else {
         let message = format!("terminal {id} is not on that computer's shelf");
         return Err(SvcError::new("E_NOTFOUND", message));
     };
@@ -931,8 +933,11 @@ fn read_term(sh: &Shelf, vault: &dyn Vault, machine: &str, id: &str, opts: GetOp
         term["vt"] = Value::from(cut);
         term["lines"] = Value::from(num(&term, "lines").min(n));
     }
-    let listing = listing_for(sh, vault, &[tag.as_str()]);
-    term["trusted"] = json!(trusted(listing.as_deref(), &tag, machine));
+    // Continue starts from this copy (C16): who wrote this very version, read now. A listing
+    // that cannot be read fails the call (try again) instead of leaving the trust open.
+    let listing = Arc::new(vault.listing()?);
+    lock(&sh.st).listing = Some((Instant::now(), Arc::clone(&listing)));
+    term["trusted"] = json!(trusted(Some(&*listing), &tag, Some(ver), machine));
     remember(&mut lock(&sh.st), &tag, machine);
     Ok(term)
 }
@@ -984,16 +989,20 @@ fn listing_for(sh: &Shelf, vault: &dyn Vault, tags: &[&str]) -> Option<Arc<Vault
 }
 
 /// Whether computer `machine`'s TermPocket wrote ref `tag` (C7 trust): the ref's `dev` is the one
-/// the relay lists for that computer. None on relay 1.3 (no device ids) or without a listing.
-fn trusted(listing: Option<&VaultListing>, tag: &str, machine: &str) -> Option<bool> {
-    let listing = listing?;
+/// the relay lists for that computer (`ver`: for that version of the ref). None on relay 1.3
+/// (no device ids: `web` missing) or without a listing; on relay 1.4 a ref or computer listed
+/// without a device id, or another version, is not trusted.
+fn trusted(
+    listing: Option<&VaultListing>,
+    tag: &str,
+    ver: Option<u64>,
+    machine: &str,
+) -> Option<bool> {
+    let listing = listing.filter(|l| l.web)?;
     let found = listing.refs.iter().find(|r| r.tag == tag);
+    let found = found.filter(|r| ver.is_none_or(|v| r.ver == v));
     let dev = found.map_or("", |r| r.dev.as_str());
-    let want = listing.dev_of(machine);
-    if dev.is_empty() && want.is_none() {
-        return None;
-    }
-    Some(!dev.is_empty() && want == Some(dev))
+    Some(!dev.is_empty() && listing.dev_of(machine) == Some(dev))
 }
 
 /// Notes whose shelf a tag is (for the push events).
@@ -2546,6 +2555,8 @@ mod tests {
         blobs: Mutex<HashMap<String, Vec<u8>>>,
         blob_puts: Mutex<u32>,
         listing: Mutex<VaultListing>,
+        /// The listing cannot be read.
+        listing_down: Mutex<bool>,
     }
 
     impl FakeVault {
@@ -2606,6 +2617,9 @@ mod tests {
         }
 
         fn listing(&self) -> Result<VaultListing, SvcError> {
+            if *self.listing_down.lock().unwrap() {
+                return Err(SvcError::new("E_NET", "relay unreachable"));
+            }
             Ok(self.listing.lock().unwrap().clone())
         }
 
@@ -3053,13 +3067,16 @@ mod tests {
             remember(&mut st, TAG, PEER);
             st.lists
                 .insert(PEER.to_string(), (Instant::now(), json!({})));
+            st.listing = Some((Instant::now(), Arc::new(VaultListing::default())));
         }
         let push = json!({"op": "sync.vault", "tag": TAG, "ver": 3, "dev": "s_0"});
-        on_vault(&core, &push);
-        on_vault(&core, &push);
         let other = json!({"op": "sync.vault", "tag": "f".repeat(32), "ver": 1});
         on_vault(&core, &other);
+        assert!(lock(&sh.st).listing.is_some(), "not a shelf ref read here");
+        on_vault(&core, &push);
+        on_vault(&core, &push);
         assert!(lock(&sh.st).lists.is_empty(), "the list is read again");
+        assert!(lock(&sh.st).listing.is_none(), "and who wrote its refs");
         std::thread::sleep(Duration::from_millis(900));
         let line: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(line["ev"], "sync.shelf.changed");
@@ -3308,8 +3325,10 @@ mod tests {
         let t = rig("shelf-trust", vec![claude_term("p1"), term("p2", 20, 7)]);
         pass(&t, Instant::now(), true).unwrap();
         let (p1, p2) = (shelf_tag(&t, "p1"), shelf_tag(&t, "p2"));
+        let ver = |tag: &str| t.vault.refs.lock().unwrap()[tag].0;
         let entry = |tag: &str, dev: &str| VaultEntry {
             tag: tag.to_string(),
+            ver: ver(tag),
             dev: dev.to_string(),
             ..VaultEntry::default()
         };
@@ -3318,11 +3337,16 @@ mod tests {
             dev: "s_mine".to_string(),
             ..VaultMachine::default()
         };
-        *t.vault.listing.lock().unwrap() = VaultListing {
-            refs: vec![entry(&p1, "s_mine"), entry(&p2, "s_other")],
-            machines: vec![me],
+        // Relay 1.4 (`web`): device ids.
+        let listing = |refs: Vec<VaultEntry>, machines: Vec<VaultMachine>| VaultListing {
+            web: true,
+            refs,
+            machines,
             ..VaultListing::default()
         };
+        let mine = vec![me];
+        let refs = vec![entry(&p1, "s_mine"), entry(&p2, "s_other")];
+        *t.vault.listing.lock().unwrap() = listing(refs, mine.clone());
         let conv = |sid: &str| (sid == SID).then(|| json!({"holder": PEER, "name": "MACBOOK"}));
         let answer = read_list(&t.sh, &t.vault, TEST_MACHINE, &conv).unwrap();
         let terms = answer["terms"].as_array().unwrap();
@@ -3345,12 +3369,43 @@ mod tests {
         assert_eq!(one["vt"], "screen of p1");
         let two = read_term(&t.sh, &t.vault, TEST_MACHINE, "p2", opts).unwrap();
         assert_eq!(two["trusted"], false);
-        // Relay 1.3: no device ids, nothing to check.
+        // Rewritten by another device within the cached listing's minute: the copy Continue
+        // reads is checked against who wrote that version, read now.
+        let mut refs = t.vault.refs.lock().unwrap();
+        let body = refs[&p1].1.clone();
+        refs.insert(p1.clone(), (99, body));
+        drop(refs);
+        *t.vault.listing.lock().unwrap() = listing(vec![entry(&p1, "s_other")], mine.clone());
+        let forged = read_term(&t.sh, &t.vault, TEST_MACHINE, "p1", opts).unwrap();
+        assert_eq!(forged["trusted"], false);
+        // The listing names an older version of the ref.
+        let older = VaultEntry {
+            ver: 98,
+            ..entry(&p1, "s_mine")
+        };
+        *t.vault.listing.lock().unwrap() = listing(vec![older], mine.clone());
+        let stale = read_term(&t.sh, &t.vault, TEST_MACHINE, "p1", opts).unwrap();
+        assert_eq!(stale["trusted"], false);
+        // Relay 1.4 without a device id for the ref or the computer: not trusted.
+        *t.vault.listing.lock().unwrap() = listing(vec![entry(&p1, "")], Vec::new());
+        let bare = read_term(&t.sh, &t.vault, TEST_MACHINE, "p1", opts).unwrap();
+        assert_eq!(bare["trusted"], false);
+        // A listing that cannot be read: the copy is not given out (try again), never as
+        // unchecked; the list still answers.
+        *t.vault.listing_down.lock().unwrap() = true;
+        let down = read_term(&t.sh, &t.vault, TEST_MACHINE, "p1", opts);
+        assert_eq!(down.unwrap_err().code, "E_NET");
         lock(&t.sh.st).listing = None;
-        *t.vault.listing.lock().unwrap() = VaultListing::default();
+        lock(&t.sh.st).lists.clear();
+        assert!(read_list(&t.sh, &t.vault, TEST_MACHINE, &conv).is_ok());
+        *t.vault.listing_down.lock().unwrap() = false;
+        // Relay 1.3: no device ids, nothing to check.
+        let mut old = listing(vec![entry(&p1, "s_mine")], mine);
+        old.web = false;
+        *t.vault.listing.lock().unwrap() = old;
         let old = read_term(&t.sh, &t.vault, TEST_MACHINE, "p2", opts).unwrap();
         assert_eq!(old["trusted"], Value::Null);
-        assert_eq!(trusted(None, &p1, TEST_MACHINE), None);
+        assert_eq!(trusted(None, &p1, None, TEST_MACHINE), None);
         let _ = std::fs::remove_dir_all(&t.base);
     }
 

@@ -21,7 +21,7 @@ use tp_ipc::proto;
 use tp_ipc::util::now_ms;
 
 use crate::claude::{self, ClaudeState, Resume, ShellKind};
-use crate::registry::{ClaudeResume, Ctx, MetaUpdate, SessionMeta};
+use crate::registry::{ClaudeResume, Ctx, LiveRef, MetaUpdate, SessionMeta};
 
 /// Auto-restore: at most this many sessions per start, two at a time, one second apart.
 const MAX_AUTO_RESTORE: usize = 32;
@@ -633,6 +633,8 @@ fn restore_inner(ctx: &Arc<Ctx>, sid: &str, allow: AllowResume) -> Result<proto:
         cmd: &cmd,
         fork: false,
         from_path: None,
+        // The shell was started with `env` just now.
+        env: &[],
     };
     if let Some(line) = claude::resume_line(kind, &c, &how, &dir, &ctx.exe) {
         remember_resume(&dir, c.session_id.as_deref());
@@ -699,6 +701,16 @@ pub(crate) fn resume(
     if kind == ShellKind::Other {
         return Err("shell not supported".into());
     }
+    // Another program in the foreground (an editor, a dev server) would get the line as input.
+    let shell = LiveRef {
+        sid: sid.to_string(),
+        pid: meta.pid,
+        session_dir: sess.dir.clone(),
+        shell: meta.shell.clone(),
+    };
+    if crate::procs::busy(&shell).0 {
+        return Err("shell is busy".into());
+    }
     if !fork && resumed_elsewhere(ctx, sid, &id) {
         return Err("resumed elsewhere".into());
     }
@@ -709,15 +721,19 @@ pub(crate) fn resume(
         }
     }
     let launch = read_policy(&ctx.opts.data).claude_launch;
-    // The shell has the environment of its start: only the launcher counts here.
-    let (cmd, _) = claude::launch_of(c.config_dir.as_deref(), &launch, &crate::cwd::home_dir());
+    // The shell has the environment of its start, which may lack the conversation's config
+    // folder (Claude was started through a wrapper that set it): the line sets it.
+    let (cmd, env) = claude::launch_of(c.config_dir.as_deref(), &launch, &crate::cwd::home_dir());
     let how = Resume {
         cmd: &cmd,
         fork,
         from_path,
+        env: &env,
     };
     let line = claude::resume_line(kind, &c, &how, &sess.dir, &ctx.exe)
         .ok_or_else(|| "shell not supported".to_string())?;
+    // What may be half-typed at the prompt goes first.
+    let line = format!("{}{line}", claude::line_kill(kind));
     remember_resume(&sess.dir, (!fork).then_some(id.as_str()));
     // Not running until the scans see it (a typed resume counts as running for 20 s).
     let cleared = ClaudeState {

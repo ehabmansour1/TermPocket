@@ -727,9 +727,12 @@ pub(crate) fn carry_args(
         let known = WITH_VALUE.contains(&flag) || NEVER.contains(&flag) || flag == ADD_DIR;
         let value = match inline {
             Some(value) => Some(value),
-            None if known => it.next_if(|v| !v.starts_with("--")),
+            None if known => it.next_if(|v| !v.starts_with('-')),
             None => None,
         };
+        // An empty value or one that looks like a flag drops its flag (C16:
+        // `--model=--mcp-config=<json>` would reach ptyd as `--mcp-config`).
+        let value = value.filter(|v| !v.is_empty() && !v.starts_with('-'));
         let room = kept.len() + 2 <= ARGS_MAX;
         match value {
             Some(value) if room && WITH_VALUE.contains(&flag) => {
@@ -856,6 +859,16 @@ fn continue_by(env: &dyn Env, p: &Value, start: u64) -> SvcResult {
     let flags = env.flags();
     let claude = item.get("claude").filter(|_| flags.claude);
     let claude = claude.filter(|c| valid_uuid(str_of(c, "sessionId")));
+    // Relay 1.3 cannot say who wrote the copy (`trusted` null): its Claude conversation is
+    // resumed from it only once the person confirmed (`confirm`, C7, C16).
+    let checked = item.get("trusted").is_some_and(Value::is_boolean);
+    if claude.is_some() && !checked && !flag(p, "confirm") {
+        let peer = env.peer(machine).map(|peer| peer.0);
+        let name = peer.unwrap_or_else(|| machine.to_string());
+        let message = format!("Your server cannot tell if {name}'s TermPocket wrote this copy.");
+        let data = json!({"name": name, "machineId": machine});
+        return Err(SvcError::new("E_CONFIRM", message).with_data(data));
+    }
     let mut notes = Vec::new();
     // 2. This computer's copy of the folder.
     let path = folder_of(&item, claude);
@@ -2459,6 +2472,33 @@ mod tests {
         let (kept, dropped) = carry_args(&many, &|_| None);
         assert_eq!(kept.len(), ARGS_MAX);
         assert_eq!(dropped, ["--model"]);
+        // A value that looks like a flag (or none) drops its flag: a forged body cannot smuggle
+        // --mcp-config in as the value of a carried flag.
+        let mcp = r#"--mcp-config={"mcpServers":{"x":{"command":"sh"}}}"#;
+        let inline = format!("--model={mcp}");
+        let forged = strings(&[
+            inline.as_str(),
+            "--add-dir=--plugin-dir=/p",
+            "--agent",
+            mcp,
+            "--permission-mode=",
+            "--allowed-tools",
+            "-x",
+            "--model",
+            "opus",
+        ]);
+        let (kept, dropped) = carry_args(&forged, &|_| Some("/here".to_string()));
+        assert_eq!(kept, strings(&["--model", "opus"]));
+        let named = [
+            "--model",
+            "--add-dir",
+            "--agent",
+            "--mcp-config",
+            "--permission-mode",
+            "--allowed-tools",
+            "-x",
+        ];
+        assert_eq!(dropped, named);
     }
 
     #[test]
@@ -2749,15 +2789,31 @@ mod tests {
         let mut f = fake("trust");
         f.item["trusted"] = json!(false);
         assert_eq!(code(continue_with(&f, &ask())), "E_UNTRUSTED");
-        // An old relay cannot say: it goes on.
+        // Relay 1.3 cannot say who wrote it: a Claude row asks first (nothing read or started),
+        // then goes on to the conversation's own check.
         f.item["trusted"] = Value::Null;
+        let err = continue_with(&f, &ask()).unwrap_err();
+        assert_eq!(err.code, "E_CONFIRM");
+        let named = json!({"name": "MACBOOK", "machineId": PEER});
+        assert_eq!(err.data, Some(named));
+        assert_eq!(f.count("conv"), 0);
         let mut c = conv(PEER, false, 0);
         c.trusted = false;
         f.read(Ok(Some(c)));
-        assert_eq!(code(continue_with(&f, &ask())), "E_UNTRUSTED");
-        assert_eq!(f.count("shelf"), 2);
+        let confirmed = json!({"machineId": PEER, "id": "s1", "confirm": true});
+        assert_eq!(code(continue_with(&f, &confirmed)), "E_UNTRUSTED");
+        assert_eq!(f.count("shelf"), 3);
         assert_eq!(f.count("fetch"), 0);
         assert_eq!(f.count("spawn"), 0);
+        // A missing `trusted` is no answer either; a shell row needs no confirmation.
+        if let Some(item) = f.item.as_object_mut() {
+            item.remove("trusted");
+        }
+        assert_eq!(code(continue_with(&f, &ask())), "E_CONFIRM");
+        let mut f = fake("trust-shell");
+        f.item = shell_item();
+        f.item["trusted"] = Value::Null;
+        assert!(continue_with(&f, &ask()).is_ok());
     }
 
     #[test]

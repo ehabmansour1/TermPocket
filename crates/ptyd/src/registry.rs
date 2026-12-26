@@ -648,6 +648,8 @@ impl Registry {
             cmd: &cr.cmd,
             fork: cr.fork,
             from_path: cr.from_path.as_deref(),
+            // A new shell: started with the conversation's `envAdd`.
+            env: &[],
         };
         let Some(line) = crate::claude::resume_line(kind, st, &how, &sess.dir, &ctx.exe) else {
             ctx.log

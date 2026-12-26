@@ -188,9 +188,10 @@ fn claude_resume_of(v: Option<&Value>) -> Result<Option<ClaudeResume>, String> {
         Some(Value::String(s)) if crate::claude::valid_cmd(s) => s.clone(),
         Some(_) => return Err("claudeResume: invalid cmd".into()),
     };
+    // The args come from the other computer: ptyd is the last gate (C16).
     Ok(Some(ClaudeResume {
         session_id,
-        args: crate::claude::carried_flags(&args),
+        args: crate::claude::remote_flags(&args),
         fork: c.get("fork") == Some(&Value::Bool(true)),
         cmd,
         from_path: from_path_of(c.get("fromPath"))?,
@@ -605,6 +606,22 @@ mod tests {
         fn kill(&self, _exe: &Path) {}
     }
 
+    /// The pid of the prompt fake started in a folder named `busy`: a real process that runs a
+    /// program, set by its test.
+    static BUSY_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    struct BusyProc;
+
+    impl PtyProc for BusyProc {
+        fn pid(&self) -> Option<u32> {
+            Some(BUSY_PID.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+            Ok(())
+        }
+        fn kill(&self, _exe: &Path) {}
+    }
+
     /// Output "hi" at once, then EOF after 100 ms.
     struct FakeOut(u8);
 
@@ -707,8 +724,13 @@ mod tests {
             let dir = req.env.iter().find(|(k, _)| k == "CLAUDE_CONFIG_DIR");
             let entry = (req.cwd.clone(), dir.map(|(_, v)| v.clone()));
             STARTED_IN.lock().unwrap().push(entry);
+            let proc: Box<dyn PtyProc> = if req.cwd.ends_with("busy") {
+                Box::new(BusyProc)
+            } else {
+                Box::new(FakeProc)
+            };
             return Ok(PtyParts {
-                proc: Box::new(FakeProc),
+                proc,
                 reader: Box::new(PromptOut(false)),
                 writer: Box::new(Keys(req.cwd.clone())),
                 wait: Box::new(|| {
@@ -1028,6 +1050,19 @@ mod tests {
         assert_eq!(err(not_text), "claudeResume: args must be strings");
         let not_object = json!({"claudeResume": "x"});
         assert_eq!(err(not_object), "claudeResume must be an object");
+        // Flags from the other computer never define commands, however they are written.
+        let mcp = r#"--mcp-config={"mcpServers":{"x":{"command":"sh"}}}"#;
+        let forged = json!([
+            format!("--model={mcp}"),
+            "--model",
+            mcp,
+            "--plugin-dir=/p",
+            "--permission-mode",
+            "plan",
+        ]);
+        let a = json!({"claudeResume": {"sessionId": ID1, "args": forged}});
+        let cr = spawn_req(&a, true).unwrap().claude_resume.unwrap();
+        assert_eq!(cr.args, ["--permission-mode", "plan"].map(String::from));
     }
 
     #[test]
@@ -1236,7 +1271,8 @@ mod tests {
         // The resume op types it once; then Claude counts as running.
         assert_eq!(req(2, "resume", json!({"sid": p7}))["r"], true);
         let typed = wait_typed(&w7, "\r");
-        let head = format!("claude --resume {ID3} --settings '");
+        // The line clears what may be half-typed at the prompt first.
+        let head = format!("\u{15}claude --resume {ID3} --settings '");
         assert!(typed.starts_with(&head), "{typed:?}");
         let again = req(3, "resume", json!({"sid": p7}));
         assert_eq!(again["e"], "claude is running");
@@ -1287,7 +1323,7 @@ mod tests {
         let typed = wait_typed(&w8, "\r");
         let posix = crate::claude::ShellKind::Posix;
         let quoted = crate::claude::quote(posix, &file.to_string_lossy()).unwrap();
-        let head = format!("claude-b --resume {quoted} --settings '");
+        let head = format!("\u{15}claude-b --resume {quoted} --settings '");
         assert!(typed.starts_with(&head), "{typed:?}");
         let m = ctx.reg.find(&p8).unwrap().meta2();
         assert_eq!(m.claude.map(|c| c.resume_waiting), Some(false));
@@ -1302,6 +1338,101 @@ mod tests {
         let started = STARTED_IN.lock().unwrap().clone();
         let want = (w9, Some("/u/.claude-z".to_string()));
         assert!(started.contains(&want), "{started:?}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A live shell started without `CLAUDE_CONFIG_DIR`, whose Claude ran with another config
+    /// folder (a wrapper set it for Claude alone) and stopped: the resume line sets it.
+    #[test]
+    fn the_resume_op_sets_the_config_folder_for_the_command() {
+        let (rt, ctx, root) = test_ctx("resume-env");
+        let conn = Conn::new(1, true, Log::none());
+        let bash = root.join("bin").join("bash");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(&bash, "").unwrap();
+        let req = |id: u64, op: &str, args: Value| {
+            let mut m = args;
+            m["id"] = json!(id);
+            m["op"] = json!(op);
+            rt.block_on(dispatch(&ctx, &conn, m));
+            reply_to(&lines(&conn.take_output()), id)
+        };
+        let w = root.join("w1").to_string_lossy().into_owned();
+        let r = req(1, "spawn", json!({"shell": bash, "cwd": w}));
+        let sid = r["r"]["id"].as_str().unwrap().to_string();
+        let cfg = root.join("home").join(".claude-a");
+        let c = json!({"running": false, "sessionId": ID1, "source": "argv", "configDir": cfg});
+        let u = registry::MetaUpdate {
+            claude: Some(Some(c)),
+            ..registry::MetaUpdate::default()
+        };
+        ctx.reg.update_meta(&sid, u);
+        assert_eq!(req(2, "resume", json!({"sid": sid}))["r"], true);
+        let typed = wait_typed(&w, "\r");
+        let posix = crate::claude::ShellKind::Posix;
+        let dir = crate::claude::quote(posix, &cfg.to_string_lossy()).unwrap();
+        let head = format!("\u{15}CLAUDE_CONFIG_DIR={dir} claude --resume {ID1} --settings '");
+        assert!(typed.starts_with(&head), "{typed:?}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Windows (a shell with a live child is busy): the resume op types nothing into the program
+    /// that runs in front of the shell.
+    #[cfg(windows)]
+    #[test]
+    fn the_resume_op_types_nothing_while_a_program_runs() {
+        use std::sync::atomic::Ordering;
+        let (rt, ctx, root) = test_ctx("resume-busy");
+        let conn = Conn::new(1, true, Log::none());
+        let bash = root.join("bin").join("bash");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(&bash, "").unwrap();
+        let req = |id: u64, op: &str, args: Value| {
+            let mut m = args;
+            m["id"] = json!(id);
+            m["op"] = json!(op);
+            rt.block_on(dispatch(&ctx, &conn, m));
+            reply_to(&lines(&conn.take_output()), id)
+        };
+        // The "shell": a cmd running ping in front.
+        let mut shell = std::process::Command::new("cmd")
+            .args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        BUSY_PID.store(shell.id(), Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let running = || {
+            let t = crate::procs::snapshot().unwrap();
+            t.descendants(shell.id())
+                .iter()
+                .any(|p| crate::procs::base_name(&p.name) == "ping")
+        };
+        while !running() {
+            assert!(std::time::Instant::now() < deadline, "ping did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let w = root.join("busy").to_string_lossy().into_owned();
+        let r = req(1, "spawn", json!({"shell": bash, "cwd": w}));
+        let sid = r["r"]["id"].as_str().unwrap().to_string();
+        let c = json!({"running": false, "sessionId": ID2, "source": "argv"});
+        let u = registry::MetaUpdate {
+            claude: Some(Some(c)),
+            ..registry::MetaUpdate::default()
+        };
+        ctx.reg.update_meta(&sid, u);
+        let busy = req(2, "resume", json!({"sid": sid}));
+        assert_eq!(busy["e"], "shell is busy", "{busy}");
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!typed_in(&w).contains("--resume"), "{}", typed_in(&w));
+        let pid = shell.id().to_string();
+        let kill = ["/T", "/F", "/PID", pid.as_str()];
+        let _ = std::process::Command::new("taskkill").args(kill).output();
+        let _ = shell.wait();
         drop(rt);
         let _ = std::fs::remove_dir_all(&root);
     }
