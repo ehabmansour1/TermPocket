@@ -2,7 +2,7 @@
 // the "web_" id rule, kinds that only the relay key changes, SYNC_MAX_BROWSERS, what a browser may not do, who
 // may remove whom, the refs a browser may write (new or its own, no pin sets, 64 at most, WEB_DEVICE_MB, never
 // in the last 15% of the vault), a computer's PUT taking a browser's ref over, WEB_UPLOAD_MB a day, and the 1.4
-// fields (GET /vault web:1 and machines[].dev, hello.sync.web, usage.web, /healthz relay 1.4.0). Spawns the REAL
+// fields (GET /vault web:1 and machines[].dev, hello.sync.web, usage.web, /healthz relay 1.4.0+). Spawns the REAL
 // relay like relay-vault.test.mjs: a temp RELAY_DATA, an explicit free PORT, SYNC_QUOTA_MB=2 (a developer's
 // relay/.env must not leak in), raw HTTP requests and a stand-in agent written with `ws`. The relay never sees
 // plaintext, so bodies and objects are random bytes.
@@ -242,9 +242,9 @@ test('1 browser devices: the web_ id rule, kinds change only with the relay key,
   fs.writeFileSync(path.join(data, 'sync', 'devices.json'), JSON.stringify({ v: 1, devices: [oldDevice] }));
   const relay = await startRelay({ data, env: { SYNC_MAX_BROWSERS: '2' } });
   const health = JSON.parse((await request(relay, 'GET', '/healthz')).buf.toString());
-  assert.deepEqual([health.relay, health.sync], ['1.4.0', 1]);
+  assert.deepEqual([health.relay, health.sync], ['1.5.0', 1]);
   const pc = await agent(relay, ID_A);
-  assert.deepEqual(Object.keys(pc.hello.sync).sort(), ['api', 'epoch', 'head', 'vault', 'web']);
+  assert.deepEqual(Object.keys(pc.hello.sync).sort(), ['api', 'epoch', 'head', 'short', 'vault', 'web']);
   assert.deepEqual([pc.hello.sync.api, pc.hello.sync.web], [1, 1]);
   const a = await register(relay, ID_A);
   const b = await register(relay, ID_B);

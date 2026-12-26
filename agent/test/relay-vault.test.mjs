@@ -593,7 +593,7 @@ test('6 reset empties the vault; a restarted relay keeps refs and histories; Upl
   assert.equal(log.json.records.length, 1);
   assert.equal((await request(r1, 'POST', '/sync/v1/ack', { auth: devAuth(a), json: { acks: [{ tag, seq: posted.json.seqs[0] }] } })).status, 200);
   const health = JSON.parse((await request(r1, 'GET', '/healthz')).buf.toString());
-  assert.deepEqual([health.relay, health.sync], ['1.4.0', 1]);
+  assert.deepEqual([health.relay, health.sync], ['1.5.0', 1]);
 
   const t = randTag();
   const b1 = randBody();
