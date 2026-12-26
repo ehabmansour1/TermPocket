@@ -128,6 +128,12 @@ whole phone path step by step. (The old 1.x agent has a green / amber / red tray
 | An offline computer's terminals show no last output | This needs the sync code, relay 1.3 and `"terminalHistoryOnDisk"` left on in `config.json` on that computer. |
 | The website does not offer the Mac when the PC is off | Pair the browser with the Mac (Mac: **Pair a device…**; website: Menu › Computers › **Add a computer…**). *Keep a copy of every project* must be on. |
 | The other device does not follow the folder | Update TermPocket on the PC: the mirror needs 2.0. |
+| "Update TermPocket on WINDOWS-PC to 2.4 first." | Continuing terminals and Claude needs 2.4 on both computers. Update the PC, or choose **Copy its projects only** for the 2.3 copies. |
+| "WINDOWS-PC must be on to set this up." | Both computers must be on during the setup of [Keep working when a computer is off](user-guide.md#keep-working-when-a-computer-is-off). |
+| "This is not WINDOWS-PC's sync code (it uses key bdf3 01ef)." | Type the code that WINDOWS-PC shows in its setup dialog (7 groups of 4). |
+| "Your server needs relay 1.3 or newer for terminals and Claude." / "Update your server to relay 1.5 to keep more conversations." | [Update the relay](relay.md#updating-to-relay-15-short-lived-records) with `termpocket-relay-2.4.0.tar.gz` or newer. |
+| "Terminal output is not kept on your server." | That computer was set up with **Files only**. There, press **Turn off** on the card *Keep working when a computer is off*, then **Set up** again and choose **Turn on**. |
+| "Claude may still be running on WINDOWS-PC." | WINDOWS-PC went off without saying so less than 12 minutes ago. **Start a copy** continues as a new conversation; **Continue anyway** takes it over. |
 
 ## Relay
 

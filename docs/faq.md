@@ -235,6 +235,26 @@ and your own relay 1.3, you can keep working while the PC is off:
 website can also edit an encrypted copy of your projects when both computers are off:
 [the server copy](user-guide.md#when-both-computers-are-off-the-server-copy).
 
+### Can I continue my terminals when the PC is off?
+**Yes, with TermPocket 2.4 on both computers** and a one-time setup: Welcome › *Keep working when a
+computer is off* › **Set up**, first on the PC, then on the Mac (both on, your own relay 1.3 or newer;
+1.5 keeps the most). From then on each computer keeps its work on your relay, end-to-end encrypted, and
+when the PC is off the Mac continues it:
+
+- **files**: every Git project the PC works in, with its uncommitted changes, as a copy on the Mac;
+- **terminals with their output** (up to 3000 lines): press Enter on one to continue it in your copy of
+  its folder;
+- **Claude conversations**: a Claude terminal resumes the same conversation. Only one computer writes it
+  at a time; when the PC is back it shows *Continued on MACBOOK* with **Take back**;
+- **worktrees**, for example one Claude made, on their branch with the commits not pushed yet.
+
+What does not continue: programs that were running (a continued terminal is a new shell, so start your
+dev server again), `.env` and other files Git ignores, files whose names look like keys, and folders
+without Git. Uploads and downloads are speed-limited (150 KB/s and 300 KB/s by default); Git over ssh
+(`git@…` remotes) is not. Run the relay on a host only you use; on a shared host keep Welcome ›
+**Server copy for the website** off. Details:
+[Keep working when a computer is off](user-guide.md#keep-working-when-a-computer-is-off).
+
 ### Does it keep working when the PC is locked?
 Terminals, files, VS Code and system actions keep working; the screen view shows nothing until it is
 unlocked.

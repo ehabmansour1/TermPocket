@@ -4,6 +4,158 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 [vscode-extension/CHANGELOG.md](vscode-extension/CHANGELOG.md); the wire protocol is in
 [PROTOCOL.md](PROTOCOL.md).
 
+## 2.4.0 — 2026-12-26
+
+"Handoff": turn one computer off and go on with your work on the other.
+
+Why your Mac said "PC unconnected": you worked on the PC, turned it off, and the Mac had nothing to go on with,
+because almost nothing had reached your server. The PC had no sync key unless you had pressed one of two buttons in
+Welcome, and the Mac had never registered with the relay. Even when it was set up, 2.3 uploaded only projects the
+Mac had already copied, kept only the last 200 lines of each terminal with nothing about Claude, never carried a
+Claude conversation, folded a project's worktrees into one, and sent nothing when the PC shut down or went to sleep.
+A commit on the PC of files the Mac had already received also often paused the Mac's copy. 2.4 fixes all of this:
+after a one-time setup, each computer keeps its projects, its terminals and its Claude conversations on your server,
+and the other computer continues them while it is off.
+
+### Highlights
+
+- **Keep working on your other computer when one is off.** Each computer keeps uploading its work to your own
+  relay, end-to-end encrypted and at a limited speed: every Git project it works in, the worktrees, the output of its
+  terminals (up to 3000 lines) and the Claude conversations in them. When it is off, the other computer has its
+  projects as local copies and its terminals as tabs with their old output.
+- **One setup.** Welcome › *Keep working when a computer is off* › **Set up**: one question (**Turn on** or **Files
+  only**), then the PC shows its sync code and you type it once on the Mac, in a window of the Mac itself. The code
+  never goes through your server.
+- **Terminals and Claude conversations continue.** Press Enter on a terminal of the computer that is off: a new
+  shell starts in your copy of its folder with its old output above it, and a Claude terminal resumes the same
+  conversation. Only one computer writes a conversation at a time. When the first computer is back, its terminal
+  says *Continued on MACBOOK* with **Take back**, and it never resumes the conversation by itself.
+- **Worktrees.** Worktrees next to a project (for example the ones Claude makes with `git worktree add`) travel
+  too, on their branch with their unpushed commits.
+
+### Upgrading
+
+- **Both computers need 2.4** for terminals and Claude. With a PC on 2.3, the setup offers **Copy its projects
+  only** (the 2.3 copies).
+- **Update your relay** with `termpocket-relay-2.4.0.tar.gz` from this release (relay 1.5.0 and the matching website
+  files): [docs/relay.md › Updating to relay 1.5](docs/relay.md#updating-to-relay-15-short-lived-records). Terminals
+  and Claude need relay 1.3 or newer. Relay 1.4 works, with smaller daily budgets for conversations and terminal
+  history (Welcome says "Update your server to relay 1.5 to keep more conversations."). An older relay keeps
+  files only.
+- **Size the relay for your host.** Set `SYNC_QUOTA_MB`, `VAULT_QUOTA_MB` and `SYNC_TTL_DAYS` in `relay/.env` (for a
+  host with about 3 GB: 1800, 1200 and 14; see [Settings for a small
+  host](docs/relay.md#settings-for-a-small-host)). A computer that stays off longer than `SYNC_TTL_DAYS` loses its
+  uncommitted changes on the relay.
+- **The terminal host is termpocket-ptyd 2.2.0.** As with every new terminal host, it takes over your terminals once
+  after the update; they keep running.
+
+### Added
+
+- **Setup** on both computers, from the PC's banner "Continue your work on your other computers when this PC is off"
+  or the Mac's "Your work on WINDOWS-PC is not kept on this Mac yet". The Mac checks the code (length, typos, the key
+  it belongs to), joins your server, shows a download plan ("14 projects. 5 are active and are copied now. The other
+  9 are listed with [Copy].") and turns the copies on on both computers. Adding a PC with the 38-character code runs
+  the same setup.
+- **Welcome card *Keep working when a computer is off*:** the switches, the upload and download speed limits, your
+  server's space ("Your server: 412 MB of 1,800 MB used."), and the safe line "Everything is on your server · last
+  upload 12 s ago" or "Still copying to your server: 3 of 14 projects. Keep this PC on until it says done." The tray
+  tooltip shows the same line, and Quit warns "Not everything is on your server yet (3 projects)." with **Quit
+  anyway** and **Wait**.
+- **Every project is published,** not only the ones the other computer copied: the folders of your terminals, open
+  windows, copies, Claude's last folders and the folders of Claude conversations of the last 24 hours, Recent, and
+  their worktrees (at most 96; one main checkout and 8 worktrees per repository). The first upload of each project
+  runs one at a time and gives way to your edits. The home folder and drive roots are never published unless you
+  open them as a window.
+- **Terminals:** each copy on your server now also keeps up to 3000 lines of history (**Show earlier output**) and
+  what Claude ran in it. The TERMINAL panel lists the other computer's terminals of the open folder under
+  *Terminals on WINDOWS-PC (off)*, the others with **Show Other Terminals on This PC**. **Continue here** (or Enter)
+  and **Continue all** start them here; *Running on MACBOOK* shows the other computer's terminals while it is on.
+- **Claude conversations** are uploaded within 30 seconds of a change (at most 32 per computer). Continue resumes
+  one with this computer's own Claude command for that settings folder (the card asks once, for example "Which
+  command starts Claude for .claude-glm on this computer?"). **Ask MACBOOK to hand it over** while the other
+  computer is on, then **Hand over** or **Keep here** there. **Take back** on the first computer, **Start a copy**
+  (a new conversation from the old one), and a choice when the conversation changed on both computers.
+- **After a restart**, a Claude terminal waits until TermPocket has checked your server, and resumes its
+  conversation only when no other computer continued it ("Could not check if this conversation continued on
+  another computer." with **Continue here** when the server cannot be reached).
+- **Worktrees:** the other computer makes each worktree next to its copy, on its branch, and removes it when you
+  removed it and nothing would be lost (otherwise it keeps it, with **Remove here**). Source Control lists *Other
+  worktrees of this repository* with **Open**, and terminal tabs say "· worktree <name>".
+- **Sync problems** on Welcome: one list, each row with what to do (**Follow WINDOWS-PC**, **Open**, **Sign in**,
+  **Details**, **Copy** / **Copy all**, **Try again**, **Make it again**, **Remove here**).
+- **While you were away** on Welcome when a computer comes back: the files and commits that changed on the other
+  computer, the conversations continued there (**Take back**, **Take back all**), and what needs you.
+- **When the PC is off:** "WINDOWS-PC is off since 12:40." in its window, the status bar "WINDOWS-PC was last seen at
+  14:05. Last change received at 14:02." and "All changes received.", **Open the copy on this Mac** for its folders,
+  every copied project under Continue on Welcome, and, when the PC is back while you work in the copy, "WINDOWS-PC is
+  back. 2 terminals you continued here keep running on this Mac." with **Stay here** and **Open WINDOWS-PC in a new
+  window**.
+- **Relay 1.5.0:** short-lived records. TermPocket marks the records of conversations, terminals and hand-over
+  requests short, and the relay removes their replaced pieces a day after their last use instead of after
+  `SYNC_TTL_DAYS`, so a small server keeps much more.
+- **termpocket-ptyd 2.2.0:** a new terminal can start with another computer's output above its prompt (cleaned of
+  terminal queries and control strings first), Claude resumes through the launch command of its settings folder,
+  and restored Claude terminals can wait for the services before their resume line is typed.
+- `PROTOCOL.md`: `sync.handoff.*` (§10.15.3, §10.15.4), `git.worktrees` (§10.9), the catalogue's worktrees (§10.15),
+  the shelf additions (§10.15.1), relay 1.5 (§10.16) and ptyd 2.2.0 (§10.18).
+
+### Changed
+
+- **Your work is saved when the computer stops.** Shut down, log off, sleep and Quit now send what is not on your
+  server yet first: Windows holds a shutdown up to 5 seconds ("TermPocket is saving your work to your server"), and
+  a sleep 2 seconds; a Mac 5 seconds; Quit up to 8 seconds. The terminal copies say the computer was shut down or
+  went to sleep, so the other computer does not ask "Claude may still be running".
+- **One speed limit for everything:** all uploads share the Upload speed limit (150 KB/s by default) and all
+  downloads, https clones and fetches included, the Download speed limit (300 KB/s), so your connection stays
+  usable. The server copy no longer has a pace of its own.
+- **Commits after a copy fast-forward.** When the PC commits files the Mac already received, the Mac's copy now
+  moves to the commit instead of pausing. A file this computer uploaded and the other computer then changed applies
+  cleanly here, instead of counting as changed on both computers.
+- **Branches are followed.** When the other computer switches to another branch, a copy without its own changes
+  switches too (`git switch`, never forced, and it can be undone). With its own changes it pauses with **Follow
+  WINDOWS-PC**; commits that cannot go on a branch here land on `<branch>-from-<computer>`.
+- **Reverts travel.** Changing a file back to its committed version on one computer now changes it back on the
+  other too.
+- After a start or a wake, a linked project first gets the other computer's changes, then uploads its own.
+- Uploads of different worktrees of one repository run at the same time.
+
+### Fixed
+
+- A window that was reloaded while the PC was off now moves to the copy too, and waits for the copy to catch up
+  first ("Catching up from your server…").
+- A folder of a PC that is off no longer says "TermPocket is not connected" or "Update TermPocket to open folders":
+  it opens the copy, or says that its work was not copied.
+- Several worktrees of one repository no longer take turns as the one the other computer sees.
+- A Claude terminal resumes its conversation even when another terminal that resumed it earlier has been closed
+  since.
+
+### Security
+
+- Terminal output and conversations are uploaded only after you chose **Turn on** on that computer itself; the
+  switches, the speed limits and the Claude command can be changed only in a window of that computer. Everything is
+  sealed with your sync key like Upload/Get, and only one computer writes a conversation at a time. On relay 1.4 and
+  newer a copy or conversation counts only when the computer it names wrote it. Your relay sees which conversations
+  and terminals are active, their sizes and times. Run it on a host only you use, and on a shared host keep **Server
+  copy for the website** off. Details: [docs/security.md](docs/security.md#terminals-and-claude-conversations-on-your-server-termpocket-24).
+
+### Not yet
+
+- Folders without Git, and projects without a Git remote, are not copied.
+- Files Git ignores (`.env`, local settings, `node_modules`, build output) are not copied. Files whose names look
+  like keys are held back, each with a Sync problems row.
+- Programs that were running do not move: a continued terminal is a new shell, so start your dev server or build
+  again.
+- Local branches never checked out in a published worktree, tags and stashes do not travel.
+- Terminals outside TermPocket (Windows Terminal, VS Code, other apps) are not carried. Their projects are, and a
+  Claude running there is respected.
+- A commit made in the last seconds before a sudden power off and never uploaded makes the other computer's later
+  commits land on `<branch>-from-<computer>`, for you to merge.
+- Git over ssh (`git@…` remotes) is not speed-limited; only https clones and fetches are.
+- The desktop app does not open the website's server copy. The website and the phone show the last output of
+  terminals, read only: no Continue, conversations or full history there yet.
+- The PC cannot open windows of the Mac yet. While both are on, the PC lists the Mac's terminals (*Running on
+  MACBOOK*) and can ask it to hand a conversation over.
+
 ## 2.3.1 — 2026-12-26
 
 ### Changed

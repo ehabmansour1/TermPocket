@@ -425,7 +425,10 @@ conversation while the first one is off.
   one. It cannot read or change their contents. An incoming transcript never overwrites a longer local one that does
   not continue what this computer uploaded last: the incoming one is kept as a copy beside it, so a replay can at worst
   leave two versions, both kept. On relay 1.4 and newer a conversation record counts only when the computer that holds
-  it wrote it; any other is shown read-only, with no Continue and no Take back.
+  it wrote it (or the computer it was just handed back from); any other is shown read-only, with no Continue and no
+  Take back. A terminal copy likewise must come from that computer's own device, else it says "Not from
+  WINDOWS-PC's TermPocket" and cannot be continued. Relay 1.3 does not record which device wrote a record, so this
+  check needs relay 1.4 or newer.
 - **What the relay sees** (and whoever runs it or breaks into it): which conversations and terminals are active, how
   large they are, when they change and which computer holds them. It sees repeats of identical pieces, never their
   contents.
