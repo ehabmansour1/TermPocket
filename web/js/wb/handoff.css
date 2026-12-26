@@ -1,0 +1,50 @@
+/* "Keep working when a computer is off" (TermPocket 2.4): banner, strip, card, problems, away card and
+   the setup dialogs (handoff-ui.js). Uses the workbench's variables (wb.css) and the Welcome page's
+   classes (welcome.css). */
+
+.tph-banner {
+  display: flex; align-items: flex-start; gap: 8px; margin: 0 0 16px; padding: 8px 10px;
+  border: 1px solid var(--vsc-focus, #0078d4); border-radius: 4px; font-size: 13px; line-height: 20px;
+}
+.tph-banner > .wb-ci { flex: none; margin-top: 2px; }
+.tph-banner-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.tph-banner-actions { flex: none; display: inline-flex; gap: 6px; }
+.tph-banner-lines { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.tph-banner-line { display: flex; align-items: center; gap: 8px; }
+.tph-banner .wb-btn, .tph-card .wb-btn, .tph-problems .wb-btn, .tph-away .wb-btn, .tph-modal .wb-btn { cursor: pointer; }
+.tph-banner .wb-btn:disabled, .tph-card .wb-btn:disabled, .tph-problems .wb-btn:disabled, .tph-away .wb-btn:disabled { opacity: 0.5; cursor: default; }
+
+.tph-strip { flex: none; padding: 6px 12px 0; background: var(--vsc-editor-bg); }
+.tph-strip[hidden] { display: none; }
+.tph-strip .tph-banner { margin: 0 0 6px; }
+
+.tph-card .tpw-row + .tpw-row { margin-top: 2px; }
+.tph-speed-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 6px; font-size: 13px; }
+.tph-speed { width: 90px; }
+.tph-launch { width: 160px; }
+.tph-speed-err { font-size: 12px; color: var(--vsc-warning); }
+.tph-speed-err[hidden] { display: none; }
+.tph-launch-row { margin-top: 10px; }
+.tph-launch-row p { margin: 0 0 2px; }
+
+.tph-list { list-style: none; margin: 6px 0 0; padding: 0; }
+.tph-row { display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 22px; overflow-wrap: anywhere; }
+.tph-row + .tph-row { margin-top: 2px; }
+.tph-row > .wb-ci { flex: none; }
+.tph-row-text { flex: 1; min-width: 0; }
+.tph-row-actions { flex: none; display: inline-flex; gap: 6px; }
+.tph-row-all { justify-content: flex-start; margin: 4px 0; }
+.tph-problems .tph-row > .wb-ci { color: var(--vsc-warning); }
+
+.tph-shade { z-index: 2; }
+.tph-modal { width: min(560px, calc(100vw - 48px)); }
+.tph-modal-body { padding: 18px 24px 4px; font-size: 13px; line-height: 20px; user-select: text; }
+.tph-modal-body p { margin: 0 0 8px; }
+.tph-title { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
+.tph-field { display: flex; align-items: center; gap: 6px; margin: 4px 0 8px; }
+.tph-code { flex: 1; min-width: 0; font-family: var(--vsc-mono, monospace); letter-spacing: 0.04em; }
+.tph-count { flex: none; min-width: 52px; font-size: 12px; color: var(--vsc-fg-dim); text-align: right; }
+.tph-code-big { margin: 4px 0 10px; word-spacing: 0.3em; }
+.tph-safe { color: var(--vsc-fg-dim); }
+.tph-extra:empty { display: none; }
+.tpw-web-warn { color: var(--vsc-warning); }

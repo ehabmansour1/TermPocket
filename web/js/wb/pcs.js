@@ -17,10 +17,12 @@
 //   Continue  folders of all PCs that are open on another device or have terminals running;
 //             an offline PC's cached folders greyed under "DESKTOP-PC is offline since 12:40" — or,
 //             when this computer keeps a copy of that folder (always-on, this computer's sync.links),
-//             "Open the copy on This Mac"
+//             "Open the copy on This Mac"; with copies here (2.4) every copied project instead:
+//             "<name> · copy on this Mac · from 14:02" (routes.js continueRows)
 //   Copies    (always-on, in this computer's windows, per saved PC) "Keep a copy of every project":
 //             the folder and each project's state (sync.mirror.get here), set on both computers
-//             (sync.mirror.set here and on the PC); "Move to this computer when <PC> goes offline";
+//             (sync.mirror.set here and on the PC); "Move to this computer when <PC> goes offline"
+//             (disabled while the copies are off: "Turn on copies first.");
 //             while on, how to use this computer from the website (pair the browser with it: the
 //             link opens Pair a device…; then Computers › Add a computer… on the website)
 //
@@ -36,11 +38,13 @@ import { ci } from './base.js';
 import { folderName } from './folders.js';
 import {
   MACHINE_RE, pickRoute, tryRoute, routeVerdict, filterRoutes, relayHealth, httpOrigin, routeWsUrl,
-  cacheGet, cachePut, cacheDrop, trimRecent, mergeContinue, offlineText, othersOpenOn,
+  cacheGet, cachePut, cacheDrop, trimRecent, mergeContinue, offlineText, othersOpenOn, continueRows as copyRows,
 } from '../routes.js';
 import { normalizeCode, formatCode, parsePairLink, pairSocketUrl, exchangeCode } from '../pairing-client.js';
 import { splitCode, codeProblem, pairWithCode, syncCodeKid, kidText } from './sync.js';
 import { moveKey, copyOf, openCopyText, mirrorStateText, mirrorSummary, mirrorPeer, webPairHint, PAIR_LINK_TEXT } from './alwayson.js';
+import { TEXTS as HANDOFF_TEXTS, HANDOFF_FEATURE, createSetup, setupStepText } from './handoff.js';
+import { handoffAsk } from './handoff-ui.js';
 
 const REFRESH_MS = 60000;
 const MIN_REFRESH_GAP_MS = 10000;
@@ -274,7 +278,8 @@ function pairErrorText(err, origin) {
 
 /**
  * createPcs({wb, bridge, onChange?}) → {card(), continueRows(), continueData(), refresh(), startAdd(prefill?),
- *   repair(id), setOwnRecent(list), relayCandidates(), useSameRelay(id), dispose()}
+ *   repair(id), setOwnRecent(list), relayCandidates(), useSameRelay(id), savedPcs(), mirror(),
+ *   setupDeps(id), copyOnly(id), dispose()}  (the last four: 2.4 "Keep working when a computer is off")
  * bridge (workbench.js): machine {id, name, local}, deviceName, deviceId, status(), machinesList(),
  *   machineSave(input), machineDelete(id), machineConnect(id, {probe}), openWindow(id, ws?) (switches
  *   this window), hasFolder?() (this window shows a folder),
@@ -556,19 +561,54 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
       notes.length ? h('span', { class: 'tpw-entry-sub tpw-folder-note' }, notes.join(' · ')) : null)));
   }
 
+  /**
+   * 2.4 (D11): every project of an offline PC that has a copy on this computer (routes.js
+   * continueRows: this computer's sync.links and sync.mirror.get), instead of its cached folders.
+   */
+  function offlineCopyRows() {
+    if (!copies || !copies.length) return [];
+    const machines = (shown || []).filter((m) => !isLocalEntry(m) && engineOf(m) && stateOf(m.id).status === 'offline')
+      .map((m) => ({ id: m.id, name: nameOf(m), machineId: engineOf(m), offline: true }));
+    return machines.length ? copyRows(machines, mirror, copies, { here: thisLabel() }) : [];
+  }
+
+  /** A copy row: "<name> · copy on this Mac · from 14:02" → opens the copy here. */
+  function copyRow(r) {
+    return h('li', null, h('button', {
+      type: 'button',
+      class: ['tpw-pc', 'tpw-folder', 'copy'],
+      title: `${r.pc.name} is offline. ${openCopyText(thisLabel())}${r.root ? `: ${r.root}` : ''}`,
+      onClick: () => run(bridge.openWindow(LOCAL_ID, r.ws, {
+        name: r.name, pcName: thisName(), copyOf: { id: r.pc.id, name: r.pc.name, engineId: r.pc.engineId, ws: r.peerWs },
+      })),
+    },
+    ci('folder'),
+    h('span', { class: 'tpw-entry-text' },
+      h('span', { class: 'tpw-entry-label' }, r.text),
+      r.root ? h('span', { class: 'tpw-entry-sub' }, r.root) : null)));
+  }
+
   /** The Continue rows (li nodes), offline PCs' rows under their "offline since" banner. */
   function continueRows() {
-    const rows = continueData();
+    const copied = offlineCopyRows();
+    const withCopies = new Set(copied.map((r) => r.pc.id));
+    const rows = continueData().filter((r) => !(r.offline && withCopies.has(r.pc.id)));
     const pcsInvolved = new Set(rows.map((r) => r.pc.id));
     const showPc = pcsInvolved.size > 1 || rows.some((r) => r.pc.id !== bridge.machine.id);
     const nodes = [];
     let bannerFor = null;
+    const banner = (pc) => {
+      if (pc.id === bannerFor) return;
+      bannerFor = pc.id;
+      nodes.push(h('li', { class: 'tpw-offline-banner' }, ci('debug-disconnect'), h('span', null, offlineText(pc.name, lastSeenOf(pc.id)))));
+    };
     for (const r of rows) {
-      if (r.offline && r.pc.id !== bannerFor) {
-        bannerFor = r.pc.id;
-        nodes.push(h('li', { class: 'tpw-offline-banner' }, ci('debug-disconnect'), h('span', null, offlineText(r.pc.name, lastSeenOf(r.pc.id)))));
-      }
+      if (r.offline) banner(r.pc);
       nodes.push(continueRow(r, showPc));
+    }
+    for (const r of copied) {
+      banner(r.pc);
+      nodes.push(copyRow(r));
     }
     return nodes;
   }
@@ -606,7 +646,7 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
     try { next = await mirrorConn().request('sync.mirror.get', {}, { timeout: 15000 }); } catch { next = null; }
     if (my !== mirrorSeq || disposed) return;
     mirror = next && typeof next === 'object' ? next : null;
-    renderList();
+    changed(); // also Continue (the copies' names) and Welcome's banner (which PCs are kept here)
   }
 
   /** This computer's links: which offline PC folders have a copy here ("Open the copy on This Mac"). */
@@ -636,7 +676,8 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
     const busy = mirrorBusy.has(m.id);
     const box = h('input', { type: 'checkbox', checked: on, disabled: busy || !mirror });
     box.addEventListener('change', () => run(setMirror(m, box.checked)));
-    const moveBox = h('input', { type: 'checkbox', checked: store.get(moveKey(m.id), true) !== false });
+    // D11: moving needs the copies; while they are off the box is disabled ("Turn on copies first.").
+    const moveBox = h('input', { type: 'checkbox', checked: store.get(moveKey(m.id), true) !== false, disabled: !on, title: on ? null : HANDOFF_TEXTS.moveHint });
     moveBox.addEventListener('change', () => store.set(moveKey(m.id), !!moveBox.checked));
     const repos = p && Array.isArray(p.repos) ? p.repos.filter((x) => x && typeof x === 'object') : [];
     const note = mirrorNotes.get(m.id);
@@ -652,7 +693,8 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
         ? h('ul', { class: 'tpw-mirror-repos' }, repos.map((r) => h('li', { class: r.state === 'error' || r.state === 'needs-token' ? 'tone-warn' : null },
           h('span', { class: 'tpw-mirror-name' }, String(r.name || r.remote || 'project')), ` — ${mirrorStateText(r)}`)))
         : null,
-      h('label', { class: 'tpw-check' }, moveBox, h('span', null, `Move to this computer when ${name} goes offline`)),
+      h('label', { class: 'tpw-check' }, moveBox, h('span', null, `Move to this computer when ${name} goes offline`,
+        on ? null : h('span', { class: 'tpw-note' }, ` — ${HANDOFF_TEXTS.moveHint}`))),
       on ? webHint() : null,
       note ? h('p', { class: ['tpw-result', `tone-${note.tone}`] }, note.text) : null,
       note && note.sync && typeof showSync === 'function'
@@ -750,18 +792,22 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
     }
   }
 
-  async function setMirror(m, on) {
-    if (mirrorBusy.has(m.id)) return;
+  /**
+   * The copies on (or off) on both computers → {ok, why?, pending?} (pending: the PC is set when it is
+   * next online). skipCheck: the setup (handoff.js createSetup) ran mirrorPrecheck already.
+   */
+  async function setMirror(m, on, { skipCheck = false } = {}) {
+    if (mirrorBusy.has(m.id)) return { ok: false, why: 'The copies are being set up already.' };
     const name = nameOf(m);
     const engine = engineOf(m);
-    const say = (tone, text, sync = false) => mirrorNotes.set(m.id, { tone, text, sync });
+    const say = (tone, text, sync = false) => { mirrorNotes.set(m.id, { tone, text, sync }); return text; };
     mirrorBusy.add(m.id);
     mirrorNotes.delete(m.id);
     renderList();
     try {
-      if (on) {
+      if (on && !skipCheck) {
         const problem = await mirrorPrecheck(m, name, engine);
-        if (problem) { say('warn', typeof problem === 'string' ? problem : problem.text, typeof problem === 'object' && problem.sync === true); return; }
+        if (problem) return { ok: false, why: say('warn', typeof problem === 'string' ? problem : problem.text, typeof problem === 'object' && problem.sync === true) };
       }
       const r = await mirrorConn().request('sync.mirror.set', { peer: { machineId: engine, name }, on }, { timeout: 20000 });
       if (r && typeof r === 'object') mirror = r;
@@ -769,17 +815,22 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
       if (peer.ok) {
         store.del(pendingKey(m.id));
         say('ok', on ? `${name} and this computer now keep a copy of each other's projects.` : `The copies are no longer kept up to date. Their folders stay on both computers.`);
-      } else if (peer.old) {
-        store.del(pendingKey(m.id));
-        say('warn', `Done on this computer, but not on ${name}: ${peer.why}. Then turn this off and on again.`);
-      } else {
-        store.set(pendingKey(m.id), { on: !!on });
-        say('warn', on
-          ? `${name} could not be reached (${peer.why}), so it does not keep a copy of this computer's projects yet: that is done when ${name} is online again.`
-          : `${name} could not be reached, so it keeps its copies of this computer's projects up to date until it is online again.`);
+        return { ok: true };
       }
+      if (peer.old) {
+        store.del(pendingKey(m.id));
+        return { ok: false, why: say('warn', `Done on this computer, but not on ${name}: ${peer.why}. Then turn this off and on again.`) };
+      }
+      store.set(pendingKey(m.id), { on: !!on });
+      return {
+        ok: true,
+        pending: true,
+        why: say('warn', on
+          ? `${name} could not be reached (${peer.why}), so it does not keep a copy of this computer's projects yet: that is done when ${name} is online again.`
+          : `${name} could not be reached, so it keeps its copies of this computer's projects up to date until it is online again.`),
+      };
     } catch (err) {
-      say('err', errText(err));
+      return { ok: false, why: say('err', errText(err)) };
     } finally {
       mirrorBusy.delete(m.id);
       renderList();
@@ -1131,7 +1182,67 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
       say('ok', `Upload/Get is ready on this computer (${keyText}).`);
     } catch (err) {
       say('err', `${pcName} is paired, but Upload/Get could not be set up: ${errText(err)}`);
+      return;
     }
+    // 2.4 (C1): the computer code is a full setup of "Keep working when a computer is off": the
+    // consent line, the decision, the server, the download plan, the copies and handoff on both.
+    if (conn && typeof conn.has === 'function' && conn.has(HANDOFF_FEATURE)) {
+      try { await continueHandoff(savedId, pcName, say); } catch (err) { say('err', errText(err)); }
+    }
+  }
+
+  /** setUpSync's steps 3 (consent), 4, 7, 8, 9 and 10 (handoff.js createSetup().pairFinish). */
+  async function continueHandoff(savedId, pcName, say) {
+    if (!all) await loadList();
+    const m = findSaved(savedId);
+    if (!m || !engineOf(m)) return;
+    const pc = { id: m.id, name: nameOf(m) || pcName, machineId: engineOf(m) };
+    const setup = createSetup({
+      ...setupDeps(m),
+      ask: handoffAsk(wb),
+      step: (s, data) => say('ok', setupStepText(s, { pc: pc.name, here: thisLabel(), ...data })),
+    });
+    const r = await setup.pairFinish(pc);
+    if (r.cancelled) return;
+    if (!r.ok) { say('warn', r.text); return; }
+    let p = null;
+    try { p = await setup.progress(pc); } catch { p = null; }
+    const done = p ? p.text : setupStepText('done', { pc: pc.name, here: thisLabel() });
+    say(r.note ? 'warn' : 'ok', r.note ? `${done} ${r.note}` : done);
+  }
+
+  /** Is the saved PC `id` online now (probed when not known)? */
+  async function checkOnline(id) {
+    if (stateOf(id).status === 'online') return true;
+    if (!(shown || []).some((x) => x.id === id)) await loadList();
+    try { await probeOne(id); } catch { /* offline */ }
+    return stateOf(id).status === 'online';
+  }
+
+  /** handoff.js createSetup's dependencies for the saved PC `m` (this computer's windows). */
+  function setupDeps(m) {
+    const engine = engineOf(m);
+    const name = nameOf(m);
+    const tc = wb.app && wb.app.thisComputer;
+    const ms = (o) => (o && Number(o.timeout)) || 15000;
+    return {
+      call: (method, params, o) => (bridge.machine.local && mirrorConn()
+        ? mirrorConn().request(method, params || {}, { timeout: ms(o) })
+        : tc.call(method, params || {}, { timeout: ms(o) })),
+      pcCall: (id, method, params, o) => bridge.pcCall(id, (call) => call(method, params || {}, { timeout: ms(o) })),
+      syncKey: wb.app && wb.app.syncKey,
+      store,
+      here: () => thisLabel(),
+      online: () => checkOnline(m.id),
+      hasRelay: () => !relayOff(),
+      precheck: () => mirrorPrecheck(m, name, engine),
+      mirrorBoth: (pc, on) => setMirror(m, on, { skipCheck: true }),
+    };
+  }
+
+  /** The saved PCs a window of this computer may set up (not this computer): [{id, name, machineId}]. */
+  function savedPcs() {
+    return (all || []).filter((m) => m && !isLocalEntry(m) && engineOf(m)).map((m) => ({ id: m.id, name: nameOf(m), machineId: engineOf(m) }));
   }
 
   /** Advanced: the M2 form (address + the PC's pairing token) for PCs without pairing codes. */
@@ -1205,6 +1316,14 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
     },
     relayCandidates,
     useSameRelay: (id) => run(useSameRelay(id)),
+    // 2.4 "Keep working when a computer is off" (welcome.js, handoff-ui.js):
+    savedPcs,
+    /** This computer's sync.mirror.get (null: not read, or not a window of this computer). */
+    mirror: () => mirror,
+    /** createSetup's dependencies for the saved PC `id` (null when it is not saved). */
+    setupDeps: (id) => { const m = findSaved(id); return m ? setupDeps(m) : null; },
+    /** "Copy its projects only": today's copies (a PC on 2.3). */
+    copyOnly: (id) => { const m = findSaved(id); if (m) run(setMirror(m, true)); },
     dispose() {
       disposed = true;
       clearInterval(timer);

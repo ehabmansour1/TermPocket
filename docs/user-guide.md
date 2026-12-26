@@ -569,7 +569,97 @@ Good to know:
 
 ### Keep working when a computer is off
 
-New in 2.4. This section is written with the feature.
+New in 2.4. Your PC and your Mac keep each other's work on your server, encrypted, so you can turn
+one off and go on with the other: the projects, the terminal output and the Claude conversations.
+It needs your own relay (version 1.3 or newer for terminals and Claude; 1.5 keeps the most) and the
+same sync code on both computers. The setup below sets that up for you.
+
+**Set it up on the PC (the first computer).** Welcome shows "Continue your work on your other computers
+when this PC is off" with **Set up** and **Not now** (Not now hides it for 7 days). The card **Keep
+working when a computer is off** always has **Set up** while it is off.
+
+1. Set up asks once: "Your projects, terminal output and Claude conversations will be kept encrypted on
+   your server. They can hold secrets you typed or printed." Press **Turn on**, or **Files only** to
+   keep terminal output and conversations off your server.
+2. The PC shows its sync code (7 groups of 4) with **Copy** and **Done**. Type it on your other
+   computer when it asks. It never goes through your server.
+3. Below the code a line says how far the PC is: "Still copying to your server: 3 of 14 projects, about
+   20 min. Keep this PC on until it says done." and later "Everything is on your server".
+
+**Set it up on the Mac (the second computer).** Both computers must be on. Every Mac window shows "Your
+work on WINDOWS-PC is not kept on this Mac yet" with **Set up**.
+
+1. Set up opens a dialog in a window of this Mac (a window that shows the PC opens one for you: the
+   code is only typed into this Mac's own windows).
+2. If the PC is not set up yet, the dialog opens the setup on the PC: press **Turn on** there.
+3. Type the sync code the PC shows (the 38-character code from This PC › Pair a computer… works too),
+   then **Turn on** or **Files only**.
+4. The Mac checks the code, joins your server and shows a plan, for example "14 projects. 5 are active
+   (about 300 MB) and are copied now. The other 9 are listed with [Copy]." Press **Copy now**.
+5. The copies are turned on on both computers. The dialog shows the first copy pass until it is done.
+
+A PC with TermPocket 2.3 cannot keep terminals and Claude: the dialog offers **Copy its projects only**
+(the 2.3 copies). Adding a PC with the 38-character code (Welcome › PCs › Add a PC) runs the same setup
+after the pairing.
+
+**What is kept.**
+
+- Every project with Git that you worked on, its worktrees too, at most 96 ("96 projects are copied.
+  Older ones are not."). Folders without Git are not copied.
+- Files whose names look like keys (`id_*`, `.env*`, `*.pem`, `*.key`) are never uploaded, and a
+  project with more than 2000 changed files waits until you add its build folders to `.gitignore`.
+- With Turn on: the last output of each terminal and your Claude conversations, so the other computer
+  can continue them (see the next section).
+- The Mac copies the active projects first (a terminal or window open there, or a change in the last
+  14 days). The others show "not copied yet" with **Copy**, and **Copy all** copies the rest.
+
+**Speed limits.** Uploads and downloads are slowed so your connection stays usable: Upload speed limit
+150 KB/s and Download speed limit 300 KB/s by default (16 to 10240, on the card). "Uploading slowly
+(speed limit)." means uploads are waiting for the limit. Git over ssh (`git@…` remotes) is not
+limited; https clones and fetches are.
+
+**The safe line.** The card, the end of the setup and the tray tooltip say whether everything is on
+your server ("Everything is on your server · last upload 12 s ago") or what is still being copied. Keep
+the PC on until it says done before you take it away. Quit warns when something is not uploaded yet.
+
+**Your server.** The card shows its space: "Your server: 412 MB of 1,800 MB used." When it is full,
+new changes wait ("Free space on the server or raise SYNC_QUOTA_MB"). A relay older than 1.3 keeps
+files only; relay 1.4 keeps fewer conversations than 1.5 ([relay.md](relay.md#updating)).
+
+**Sync problems.** One list on Welcome, each row with what to do: a paused project (**Follow
+WINDOWS-PC**, **Open**), files changed on both computers (**Open**), a private repository that needs a
+GitHub sign-in on this computer (**Sign in**), a project with no remote, a worktree that was removed on
+the other computer but has files here (**Remove here**), commits put on a branch like
+`main-from-macbook` because both computers committed on `main`, and a server that is nearly full.
+
+**While you were away.** When a computer comes back, Welcome says what happened, for example "While
+you were away (WINDOWS-PC was off from 14:00 to 18:30) · MACBOOK changed 12 files in 3 projects · 2
+commits on fix-login · Claude continued "fix login" on MACBOOK". **Take back** brings a conversation
+back here; **Take back all** does it for every conversation whose computer is off or done with it.
+**Dismiss** hides the card.
+
+**When the PC is off.** A window of the PC says "WINDOWS-PC is off since 12:40." The status bar says
+"WINDOWS-PC was last seen at 14:05. Last change received at 14:02." and "All changes received." once
+the Mac has everything the PC uploaded. A folder of the PC opens the copy on this Mac (**Open the copy
+on this Mac**); without a copy it says "Its work was not copied to this Mac." with **Set up for next
+time**. Continue on Welcome lists every copied project of the PC ("<name> · copy on this Mac · from
+14:02"). "Move to this computer when WINDOWS-PC goes offline" needs the copies: while they are off it
+says "Turn on copies first."
+
+**The Claude command.** If you start Claude through your own command for a settings folder (for
+example `claudeglm` for `.claude-glm`), the card asks once: "Which command starts Claude for .claude-glm
+on this computer?" Type the command, or leave it empty for `claude`. Only this computer's answer is
+used; the other computer never chooses what runs here.
+
+**The terminal panel.** With a folder open, the TERMINAL panel shows only that folder's terminals,
+and the other computer's ones too: "Terminals on WINDOWS-PC (off)" lists the terminals that were in
+this folder there. The other computer's other terminals stay hidden until you turn on **Show Other
+Terminals on This PC** in the panel's menu; they then show in their own group "Other terminals on
+WINDOWS-PC (off)", where you can read them and still continue them. A window without a folder lists
+all of them.
+
+To turn it off: the card's **Turn off**. Terminal output and conversations stop being uploaded at once;
+the copies of your projects stay on both computers.
 
 ### Continue a terminal on your other computer
 

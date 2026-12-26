@@ -28,6 +28,12 @@
 //   PCs        other PCs: status, route, Add a PC by pairing code, Remove, Pair again (pcs.js); in
 //              this computer's windows, per PC: Keep a copy of every project (its folder and each
 //              project's state) and Move to this computer when <PC> goes offline (always-on)
+//   Handoff    Keep working when a computer is off (2.4, handoff-ui.js / handoff.js): the banner at
+//              the top (and above the editors while this page is hidden), While you were away, the
+//              card (state, safe line, speed limits, server usage, the Claude command question) and
+//              Sync problems; the PC's setup (consent, key, code) and the Mac's (showMacSetup); a
+//              window of another PC opens the setup in a window of this computer (handoff.setup
+//              flag + window_open)
 //
 // Everything OS-level goes through `bridge` (apps/desktop/ui/workbench.js, Tauri invoke), so this
 // module has no Tauri code. Also here: the side views shown while the workbench has no folder
@@ -35,7 +41,7 @@
 // (installMachineStatus). Remote strings (host names, URLs, details) are rendered with
 // textContent only (h() children).
 
-import { h, setChildren, copyText, appendChildren } from '../ui.js';
+import { h, setChildren, copyText, appendChildren, store } from '../ui.js';
 import { ci, linkCss, hasCodicon } from './base.js';
 import { cloneRepository, folderName } from './folders.js';
 import { desktopRepoUi, repoSupported } from './newrepo.js';
@@ -46,6 +52,13 @@ import { splitCode, normalizeAnyCode, formatSyncCode, formatComputerCode, kidTex
 import {
   WEB_FEATURE, REMOVED_TEXT, createWebCopy, webPending, rotatePendingText, enrolledText, removeWebBrowser, isBrowserDevice,
 } from './webcopy.js';
+import {
+  TEXTS as HANDOFF_TEXTS, HANDOFF_FEATURE, ASKED_KEY, createSetup, bannerState, isSnoozed, snooze, takeSetupFlag, safeText,
+  offSinceText, offlineStatusText, offlineFolderText, openCopyLabel, findCopy, inSentence,
+} from './handoff.js';
+import {
+  createStrip, bannerNode, handoffCard, problemsCard, awayCard, showMacSetup, runPcSetup, handoffAsk,
+} from './handoff-ui.js';
 
 // Shown only when the PC has no file services (the previous TermPocket install serves it, or an
 // older version): folders open through the services (PROTOCOL §10.7).
@@ -131,8 +144,19 @@ function button(label, { primary = false, small = true, disabled = false, title,
  */
 export function noFolderViews({ onOpenFolder, onUseVscode, onClone, onNewRepo, canOpenFolder = false } = {}) {
   const can = () => { try { return !!(typeof canOpenFolder === 'function' ? canOpenFolder() : canOpenFolder); } catch { return false; } };
-  const content = (lines) => {
+  const content = (lines, app) => {
     const ok = can();
+    // 2.4 (D11): this window's folder is on a PC that is off: not "Update TermPocket to open folders".
+    const ao = app && app.alwaysOn;
+    let off = null;
+    try { off = ao && typeof ao.offlinePc === 'function' ? ao.offlinePc() : null; } catch { off = null; }
+    if (off && !ok) {
+      const here = typeof app.thisComputerLabel === 'function' ? app.thisComputerLabel() : 'This computer';
+      return h('div', { class: 'wb-view-message tpw-view' },
+        h('p', null, offlineFolderText(off.name, true, here)),
+        h('div', { class: 'tpw-view-actions' },
+          button(openCopyLabel(here), { primary: true, small: false, onClick: () => { Promise.resolve(ao.openCopy && ao.openCopy()).catch(() => {}); } })));
+    }
     return h('div', { class: 'wb-view-message tpw-view' },
       lines(ok).map((t) => h('p', null, t)),
       h('div', { class: 'tpw-view-actions' },
@@ -145,12 +169,14 @@ export function noFolderViews({ onOpenFolder, onUseVscode, onClone, onNewRepo, c
     id, title, icon, order, kb,
     mount(container, ctx) {
       linkCss('./welcome.css');
-      const render = () => setChildren(container, content(lines));
+      const app = ctx && ctx.wb && ctx.wb.app;
+      const render = () => setChildren(container, content(lines, app));
       render();
       let off = null;
       try {
-        const conn = ctx && ctx.wb && ctx.wb.app && ctx.wb.app.conn;
+        const conn = app && app.conn;
         if (conn) off = [conn.on('features.changed', render), conn.on('ready', render)];
+        if (off && app.alwaysOn && typeof app.alwaysOn.onChange === 'function') off.push(app.alwaysOn.onChange(render));
       } catch { off = null; }
       return { show: render, dispose: () => { if (off) off.forEach((f) => f()); } };
     },
@@ -197,6 +223,51 @@ export { desktopRepoUi };
 export function installMachineStatus(wb, bridge) {
   const conn = wb.app.conn;
   let rejected = false;
+  // 2.4: while this window's PC is off, what this computer knows of it (its engine, app.thisComputer):
+  // {forSince, pc: {lastChange, lastUp, catchingUp}, link (the copy of this folder here) | null}.
+  let off = null;
+  let offLoading = false;
+  let offAt = 0;
+  const hereLabel = () => (wb.app && typeof wb.app.thisComputerLabel === 'function' ? wb.app.thisComputerLabel() : 'This computer');
+  async function loadOff(ms) {
+    if (offLoading || (off && off.forSince === ms.since && Date.now() - offAt < 60000)) return;
+    const tc = wb.app && wb.app.thisComputer;
+    if (!tc || typeof tc.call !== 'function') return;
+    offLoading = true;
+    try {
+      let engineId = typeof wb.app.pcEngineId === 'function' ? wb.app.pcEngineId() : null;
+      if (!engineId && typeof bridge.machinesList === 'function') {
+        try {
+          const list = await bridge.machinesList();
+          const m = (Array.isArray(list) ? list : []).find((x) => x && x.id === bridge.machine.id);
+          engineId = m && typeof m.machineId === 'string' ? m.machineId : null;
+        } catch { engineId = null; }
+      }
+      if (!engineId) return;
+      const place = typeof bridge.place === 'function' ? bridge.place() : null;
+      const ws = place && place.ws ? place.ws : (wb.workspace && wb.workspace.ws) || null;
+      let links = [];
+      try { const r = await tc.call('sync.links', {}, { timeout: 15000 }); links = r && Array.isArray(r.links) ? r.links : []; } catch { links = []; }
+      const mine = links.filter((l) => l && typeof l === 'object' && l.peer && l.peer.machineId === engineId);
+      const link = (ws ? mine.find((l) => l.peer.ws === ws) : null) || (ws ? null : mine[0]) || null;
+      let pc = {};
+      try {
+        const g = await tc.call('sync.handoff.get', {}, { timeout: 15000 });
+        const peer = g && Array.isArray(g.peers) ? g.peers.find((p) => p && p.machineId === engineId) : null;
+        const cu = g && g.catchUp && typeof g.catchUp === 'object' ? g.catchUp : null;
+        pc = {
+          lastChange: peer && Number(peer.lastChange) > 0 ? Number(peer.lastChange) : null,
+          lastUp: peer && Number(peer.lastUp) > 0 ? Number(peer.lastUp) : null,
+          catchingUp: !!cu && Number(cu.total) > 0 && Number(cu.done) < Number(cu.total),
+        };
+      } catch { pc = {}; } // an engine before 2.4: the link's times only
+      off = { forSince: ms.since, pc, link };
+      offAt = Date.now();
+    } finally {
+      offLoading = false;
+    }
+    render();
+  }
   const item = wb.status.add({
     id: 'status.host', side: 'left', order: 0, kind: 'remote', text: '$(remote) TermPocket',
     onClick: () => {
@@ -214,12 +285,21 @@ export function installMachineStatus(wb, bridge) {
     }
     if (ms && ms.state === 'offline') {
       const text = offlineText(name, ms.since);
-      item.set({
-        text: `$(debug-disconnect) ${text.replace(' is offline', ' offline')}`,
-        tooltip: `${text}.${ms.detail ? ` ${ms.detail}` : ''} TermPocket keeps trying to reach it. Click for the Welcome page.`,
-      });
+      // 2.4 (D11): "WINDOWS-PC was last seen at 14:05. Last change received at 14:02." (or "… is off.
+      // Its work was not copied to this Mac."), once this computer's copy of the folder is known.
+      if (off && off.forSince === ms.since) {
+        const line = offlineStatusText({ name, lastSeen: ms.since, ...off.pc }, off.link, { here: hereLabel() });
+        item.set({ text: `$(debug-disconnect) ${line}`, tooltip: `${line}${ms.detail ? ` ${ms.detail}` : ''} TermPocket keeps trying to reach it. Click for the Welcome page.` });
+      } else {
+        item.set({
+          text: `$(debug-disconnect) ${text.replace(' is offline', ' offline')}`,
+          tooltip: `${text}.${ms.detail ? ` ${ms.detail}` : ''} TermPocket keeps trying to reach it. Click for the Welcome page.`,
+        });
+      }
+      loadOff(ms);
       return;
     }
+    off = null;
     if (!conn.online) {
       item.set({ text: `$(debug-disconnect) ${name}`, tooltip: `${name}: not connected${conn.detail ? ` (${conn.detail})` : ''}. Click for the Welcome page.` });
       return;
@@ -240,8 +320,45 @@ export function installMachineStatus(wb, bridge) {
   conn.on('ready', render);
   bridge.onStatus(render);
   if (typeof bridge.onMachineState === 'function') bridge.onMachineState(render);
+  setInterval(() => { if (off) render(); }, 60000); // "Last change received at …" while the PC is off
   render();
   return { render };
+}
+
+/**
+ * 2.4 (D11): a window whose folder could not open because its PC is off (workbench.js): "WINDOWS-PC is
+ * off, so this folder cannot open. [Open the copy on this Mac]" (the copy from sync.handoff.map, else
+ * this computer's sync.links; app.alwaysOn.openCopy() moves there), or "WINDOWS-PC is off. Its work was
+ * not copied to this Mac. [Set up for next time]" (the setup opens in a window of this computer).
+ */
+export async function notifyOfflineFolder({ wb, app, bridge, engineId = null, ws, path = null }) {
+  const pcName = bridge.machine.name || 'The PC';
+  const here = typeof app.thisComputerLabel === 'function' ? app.thisComputerLabel() : 'This computer';
+  let engine = engineId;
+  if (!engine && typeof bridge.machinesList === 'function') {
+    try {
+      const m = (await bridge.machinesList() || []).find((x) => x && x.id === bridge.machine.id);
+      engine = m && typeof m.machineId === 'string' ? m.machineId : null;
+    } catch { engine = null; }
+  }
+  const call = (m, p, o) => app.thisComputer.call(m, p || {}, o);
+  const copy = engine && app.thisComputer ? await findCopy(call, { engineId: engine, ws, path }) : null;
+  const fail = (err) => wb.notify(err && err.message ? err.message : String(err), { severity: 'error' });
+  if (copy) {
+    wb.notify(offlineFolderText(pcName, true, here), {
+      severity: 'warning', timeout: 60000,
+      actions: [{ label: openCopyLabel(here), run: () => { Promise.resolve(app.alwaysOn && app.alwaysOn.openCopy && app.alwaysOn.openCopy()).catch(fail); } }],
+    });
+    return;
+  }
+  const setup = createSetup({
+    store,
+    invoke: (cmd, args) => (typeof bridge.windowOpen === 'function' ? bridge.windowOpen(args.machineId, args.ws) : Promise.reject(new Error('Open a window of this computer to set this up.'))),
+  });
+  wb.notify(offlineFolderText(pcName, false, here), {
+    severity: 'warning', timeout: 60000,
+    actions: [{ label: HANDOFF_TEXTS.setUpNextTime, run: () => { setup.askLocal({ id: bridge.machine.id, name: pcName }).catch(fail); } }],
+  });
 }
 
 /* ------------------------------------------------------------------ welcome page */
@@ -312,11 +429,227 @@ export function installWelcome(wb, bridge) {
   // re-renders); Continue, Recent and This PC (relay offers) follow its changes.
   const pcs = createPcs({
     wb, bridge,
-    onChange: () => { renderContinue(); renderRecent(); renderThisPcSlot(); },
+    onChange: () => { renderContinue(); renderRecent(); renderThisPcSlot(); renderHandoff(); },
     // "Keep a copy of every project" needs the same sync key on both computers: the Upload/Get card.
     showSync: () => { if (syncSlot.firstChild) syncSlot.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); },
   });
   machinesSlot.append(pcs.card());
+
+  /* -------------------------------------------------------------- Keep working when a computer is off (2.4) */
+  // Handoff spec C1 and C14 (U1): the banner at the top of this page (and above the editors while
+  // the page is hidden), "While you were away", the card and "Sync problems" in windows of this
+  // computer while its engine lists `handoff`; in a window of another PC only the banner line about
+  // that PC (this computer's state through app.thisComputer). Texts and steps: handoff.js.
+  const bannerSlot = h('div', { class: 'tpw-slot' });
+  const awaySlot = h('div', { class: 'tpw-slot' });
+  const hoSlot = h('div', { class: 'tpw-slot' });
+  const problemsSlot = h('div', { class: 'tpw-slot' });
+  startCol.prepend(bannerSlot, awaySlot);
+  pcSlot.after(hoSlot, problemsSlot);
+  const strip = createStrip(wb);
+  const ho = { get: null, error: '', away: null, computers: 0, busy: false, here: null };
+  let hoSeq = 0;
+  const hoFeature = () => !!bridge.machine.local && typeof conn.has === 'function' && conn.has(HANDOFF_FEATURE);
+  const hoCall = (m, p, o) => conn.request(m, p || {}, { timeout: (o && o.timeout) || 15000 });
+  const hereLabel = () => (wb.app && typeof wb.app.thisComputerLabel === 'function' ? wb.app.thisComputerLabel() : 'This computer');
+  const hereName = () => (wb.app && typeof wb.app.thisComputerName === 'function' ? wb.app.thisComputerName() : (bridge.machine.name || 'This computer'));
+  const relayInUse = () => {
+    const st = typeof bridge.status === 'function' ? bridge.status() : null;
+    return !st || !st.relay || !st.relay.state || st.relay.state !== 'off';
+  };
+
+  async function loadHandoff() {
+    const my = ++hoSeq;
+    if (bridge.machine.local) {
+      if (!hoFeature()) {
+        Object.assign(ho, { get: null, error: '', away: null, computers: 0 });
+        renderHandoff();
+        return;
+      }
+      let get = null;
+      let error = '';
+      let away = null;
+      let computers = 0;
+      try { get = await hoCall('sync.handoff.get'); } catch (err) { error = errText(err); }
+      try { away = await hoCall('sync.handoff.away', {}); } catch { away = null; }
+      if (get && get.on !== true) {
+        try {
+          const r = await hoCall('devices.list', {}, { timeout: 10000 });
+          computers = (r && Array.isArray(r.devices) ? r.devices : []).filter((d) => d && d.kind === 'computer').length;
+        } catch { computers = 0; }
+      }
+      if (my !== hoSeq) return;
+      Object.assign(ho, { get, error, away, computers });
+    } else {
+      const tc = wb.app && wb.app.thisComputer;
+      let get = null;
+      let mirror = null;
+      if (tc && typeof tc.call === 'function') {
+        try { get = await tc.call('sync.handoff.get', {}, { timeout: 15000 }); } catch { get = null; }
+        if (get) { try { mirror = await tc.call('sync.mirror.get', {}, { timeout: 15000 }); } catch { mirror = null; } }
+      }
+      if (my !== hoSeq) return;
+      ho.here = get ? { get, mirror } : null;
+    }
+    renderHandoff();
+  }
+
+  /** Which banner (handoff.js bannerState); null while something it needs is not known yet. */
+  function bannerNow() {
+    if (bridge.machine.local) {
+      if (!hoFeature() || !ho.get) return null;
+      if (ho.get.on === true && !pcs.mirror()) return null;
+      return bannerState({
+        features: [HANDOFF_FEATURE], handoff: ho.get, saved: pcs.savedPcs(), mirror: pcs.mirror(),
+        computers: ho.computers, snoozed: isSnoozed(store, Date.now()), here: hereLabel(),
+      });
+    }
+    const pc = pcs.savedPcs().find((m) => m.id === bridge.machine.id);
+    if (!ho.here || !pc || (ho.here.get.on === true && !ho.here.mirror)) return null;
+    return bannerState({ features: [HANDOFF_FEATURE], handoff: ho.here.get, mirror: ho.here.mirror, pc, here: hereLabel() });
+  }
+
+  function renderHandoff() {
+    const b = bannerNow();
+    const opts = { onSetup: (pc) => onBannerSetup(pc), onSnooze: () => { snooze(store, Date.now()); renderHandoff(); } };
+    setChildren(bannerSlot, bannerNode(b, opts));
+    strip.set(page.hidden ? bannerNode(b, opts) : null);
+    if (!hoFeature()) { setChildren(awaySlot); setChildren(hoSlot); setChildren(problemsSlot); return; }
+    const g = ho.get;
+    setChildren(awaySlot, awayCard({
+      away: ho.away, here: hereName(), busy: ho.busy,
+      onTakeBack: (sid) => run(takeBack([sid])),
+      onTakeAll: (sids) => run(takeBack(sids)),
+      onOpen: () => { if (problemsSlot.firstChild) problemsSlot.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); },
+      onDismiss: () => run(hoCall('sync.handoff.away', { clear: true }).then(() => loadHandoff())),
+    }));
+    setChildren(hoSlot, handoffCard({
+      get: g, error: ho.error, busy: ho.busy, asked: store.get(ASKED_KEY, []),
+      onSetup: () => run(cardSetup()),
+      onTurnOff: () => run(hoSet({ on: false })),
+      onSpeed: (key, v) => run(hoSet({ [key]: v })),
+      onLaunch: (cfg, cmd) => run(hoSet({ claudeLaunch: { ...(g && g.claudeLaunch && typeof g.claudeLaunch === 'object' ? g.claudeLaunch : {}), [cfg]: cmd } }).then(() => asked(cfg))),
+      onAsked: (cfg) => asked(cfg),
+    }));
+    const peers = g && Array.isArray(g.peers) ? g.peers.filter((p) => p && typeof p === 'object') : [];
+    setChildren(problemsSlot, g ? problemsCard({
+      problems: g.problems, pcName: peers.length === 1 ? String(peers[0].name || '') : '', busy: ho.busy,
+      onAction: (p, a) => run(problemAction(p, a)),
+      onCopyAll: () => run(hoSet({ copyAll: true })),
+    }) : null);
+  }
+
+  function asked(cfg) {
+    const list = store.get(ASKED_KEY, []);
+    store.set(ASKED_KEY, [...(Array.isArray(list) ? list : []).filter((x) => x !== cfg), cfg].slice(-64));
+    renderHandoff();
+  }
+
+  async function hoSet(params) {
+    ho.busy = true;
+    renderHandoff();
+    try {
+      const r = await hoCall('sync.handoff.set', params, { timeout: 20000 });
+      if (r && typeof r === 'object' && 'on' in r) ho.get = r;
+    } finally {
+      ho.busy = false;
+      loadHandoff();
+    }
+  }
+
+  async function takeBack(sids) {
+    ho.busy = true;
+    renderHandoff();
+    try {
+      for (const sid of sids) await hoCall('sync.handoff.takeBack', { id: sid }, { timeout: 150000 });
+    } finally {
+      ho.busy = false;
+      loadHandoff();
+    }
+  }
+
+  async function problemAction(p, action) {
+    const proj = p && p.project && typeof p.project === 'object' ? p.project : null;
+    if (action === 'open') { if (proj && proj.ws && typeof bridge.openWorkspace === 'function') await bridge.openWorkspace(proj.ws); return; }
+    if (action === 'signin') { await wb.commands.run('termpocket.github.addToken'); return; }
+    if (action === 'details') { await wb.dialog({ message: HANDOFF_TEXTS.problemsTitle, detail: String((p && p.text) || ''), buttons: ['OK'], type: 'info' }); return; }
+    // follow · copy · retry (make it again) · remove (here): the engine does it.
+    ho.busy = true;
+    renderHandoff();
+    try {
+      await hoCall('sync.handoff.fix', { kind: p.kind, action, project: proj, at: p.at || null }, { timeout: 60000 });
+    } finally {
+      ho.busy = false;
+      loadHandoff();
+    }
+  }
+
+  /** The PC's setup (C1 steps 1-5) in this window; the code dialog shows the safe line. */
+  async function startPcSetup() {
+    if (!bridge.machine.local || !wb.app.syncKey || ho.busy) return;
+    ho.busy = true;
+    renderHandoff();
+    try {
+      const r = await runPcSetup({
+        wb,
+        deps: { call: hoCall, syncKey: wb.app.syncKey, hasRelay: relayInUse, here: hereLabel(), store },
+        getSafe: async () => { const g = await hoCall('sync.handoff.get'); return g ? safeText(g.publish, g.speed) : ''; },
+      });
+      if (r && r.ok) loadSync();
+    } finally {
+      ho.busy = false;
+      loadHandoff();
+    }
+  }
+
+  /** The Mac's setup for the saved PC `id` (C1 showMacSetup), in this window of this computer. */
+  async function openMacSetup(id) {
+    if (!pcs.savedPcs().some((m) => m.id === id)) await pcs.refresh({ force: true });
+    const pc = pcs.savedPcs().find((m) => m.id === id);
+    const deps = pc ? pcs.setupDeps(id) : null;
+    if (!pc || !deps) { wb.notify('That PC is not saved on this computer.', { severity: 'warning' }); return; }
+    show();
+    showMacSetup({
+      wb, deps, pc, here: hereLabel(),
+      onCopyOnly: () => pcs.copyOnly(id),
+      onDone: () => { loadHandoff(); pcs.refresh({ force: true }); loadSync(); },
+    });
+  }
+
+  function onBannerSetup(pc) {
+    if (!pc) { run(startPcSetup()); return; }
+    if (bridge.machine.local) { run(openMacSetup(pc.id)); return; }
+    // A window of another PC never takes the code: a window of this computer opens the setup.
+    const setup = createSetup({
+      store,
+      invoke: (cmd, args) => (typeof bridge.windowOpen === 'function' ? bridge.windowOpen(args.machineId, args.ws) : Promise.reject(new Error('Open a window of this computer to set this up.'))),
+    });
+    run(setup.askLocal(pc));
+  }
+
+  /** The card's [Set up]: a saved PC on this computer (the Mac's dialog), or this computer's code. */
+  async function cardSetup() {
+    const list = pcs.savedPcs();
+    if (!list.length) return startPcSetup();
+    const items = [
+      ...list.map((m) => ({ label: `Set up ${m.name} on ${inSentence(hereLabel())}`, value: m })),
+      { label: 'Show the sync code of this computer', value: null },
+    ];
+    const it = await wb.quickPick(items, { placeholder: HANDOFF_TEXTS.cardTitle });
+    if (!it) return undefined;
+    return it.value ? openMacSetup(it.value.id) : startPcSetup();
+  }
+
+  /** The setup flag of a window of another PC (≤ 2 min old): open the Mac's dialog here. */
+  function takeFlag() {
+    if (!bridge.machine.local) return;
+    const id = takeSetupFlag(store, Date.now());
+    if (id) run(openMacSetup(id));
+  }
+  if (bridge.machine.local) {
+    window.addEventListener('focus', takeFlag);
+    setTimeout(takeFlag, 0);
+  }
 
   const hasEditors = () => { try { return wb.editors.tabs().length > 0; } catch { return false; } };
   function sync() {
@@ -324,7 +657,8 @@ export function installWelcome(wb, bridge) {
     const wasHidden = page.hidden;
     page.hidden = !on;
     closeBtn.hidden = !hasEditors();
-    if (wasHidden && on) { pcs.refresh(); loadSync(); refreshWeb(); }
+    if (wasHidden && on) { pcs.refresh(); loadSync(); refreshWeb(); loadHandoff(); }
+    if (wasHidden !== page.hidden) renderHandoff(); // the banner moves between this page and the strip
   }
   function show() { forced = true; render(); sync(); loadSync(); refreshWeb(); }
   function hide() { forced = false; sync(); if (!page.hidden) return; wb.focusEditor(); }
@@ -341,12 +675,15 @@ export function installWelcome(wb, bridge) {
   function renderStart() {
     const vscodeSource = bridge.source === 'vscode';
     const can = canOpen();
+    // 2.4 (D11): a window of a PC that is off says so, not "Update TermPocket to open folders".
+    const ms = !bridge.machine.local && typeof bridge.machineState === 'function' ? bridge.machineState() : null;
+    const soon = ms && ms.state === 'offline' ? offSinceText(bridge.machine.name || 'The PC', ms.since) : FOLDER_SOON;
     setChildren(startSlot,
       h('h2', null, 'Start'),
       h('ul', { class: 'tpw-list' },
         entry('terminal', 'New Terminal', 'A shell on the PC that keeps running when this window closes', () => wb.commands.run('workbench.action.terminal.new')),
-        entry('folder-opened', 'Open Folder…', can ? null : FOLDER_SOON, () => run(bridge.openFolder && bridge.openFolder()),
-          { disabled: !can || !bridge.openFolder, title: can ? null : `${FOLDER_SOON} ${FOLDER_SOON_DETAIL}` }),
+        entry('folder-opened', 'Open Folder…', can ? null : soon, () => run(bridge.openFolder && bridge.openFolder()),
+          { disabled: !can || !bridge.openFolder, title: can ? null : (soon === FOLDER_SOON ? `${FOLDER_SOON} ${FOLDER_SOON_DETAIL}` : soon) }),
         can && bridge.clone ? entry('source-control', 'Clone Repository…', 'git clone in a terminal of the PC', () => run(bridge.clone())) : null,
         can && bridge.newRepo && repoSupported(conn)
           ? entry(hasCodicon('repo') ? 'repo' : 'source-control', 'New Repository…', 'A new folder with Git, also on GitHub if you like', () => run(bridge.newRepo()))
@@ -354,8 +691,15 @@ export function installWelcome(wb, bridge) {
         vscodeSource
           ? (bridge.backToTerminals ? entry('vm', 'Back to This PC\'s Terminals', 'Leave the VS Code window and show all terminals of the PC', () => bridge.backToTerminals()) : null)
           : (bridge.openThroughVscode ? entry('window', 'Open through a VS Code Window…', 'Folders, files and Source Control of a VS Code window on the PC (needs the TermPocket extension)', () => bridge.openThroughVscode()) : null)),
-      bridge.machine.local ? null : h('p', { class: 'tpw-note' }, 'This window is connected to ', h('b', null, bridge.machine.name || 'another PC'), '.'));
+      bridge.machine.local ? null : machineLine());
   }
+  /** A window of another PC: "This window is connected to WINDOWS-PC.", or (2.4, D11) "WINDOWS-PC is off since 12:40." */
+  function machineLine() {
+    const ms = typeof bridge.machineState === 'function' ? bridge.machineState() : null;
+    if (ms && ms.state === 'offline') return h('p', { class: 'tpw-note' }, offSinceText(bridge.machine.name || 'The PC', ms.since));
+    return h('p', { class: 'tpw-note' }, 'This window is connected to ', h('b', null, bridge.machine.name || 'another PC'), '.');
+  }
+  if (typeof bridge.onMachineState === 'function') bridge.onMachineState(() => { if (!page.hidden) renderStart(); });
 
   /* -------------------------------------------------------------- Recent folders */
   async function loadRecentList() {
@@ -533,10 +877,25 @@ export function installWelcome(wb, bridge) {
     pairingComputer = true;
     renderThisPcSlot();
     try {
-      let key;
-      try { key = await wb.app.syncKey.status(); } catch (err) { key = { state: 'error', detail: errText(err) }; }
       let sync = null;
-      if (key && key.state === 'set') {
+      let key = null;
+      let viaHandoff = false;
+      // 2.4 (C1): with "Keep working when a computer is off" not on yet, the same consent line comes
+      // first and the code makes a full setup (the decision, the key, on).
+      if (hoFeature() && !(ho.get && ho.get.on === true)) {
+        const r = await createSetup({ call: hoCall, syncKey: wb.app.syncKey, hasRelay: relayInUse, ask: handoffAsk(wb), store }).pcSetup();
+        if (r.cancelled) return;
+        if (!r.ok) throw new Error(r.text);
+        sync = r.code || null;
+        viaHandoff = true;
+        loadSync();
+        loadHandoff();
+      } else {
+        try { key = await wb.app.syncKey.status(); } catch (err) { key = { state: 'error', detail: errText(err) }; }
+      }
+      if (viaHandoff) {
+        // the key is set up above
+      } else if (key && key.state === 'set') {
         sync = (await wb.app.syncKey.code()).code;
       } else if (key && key.state === 'locked') {
         throw new Error('The sync key is locked: allow TermPocket in the keychain, then try again.');
@@ -1194,15 +1553,26 @@ export function installWelcome(wb, bridge) {
     renderDevices();
     renderSync();
     renderWeb();
+    renderHandoff();
     // The PCs card (pcs.card()) and the Server copy card (webcopy.js) update themselves: a
     // half-filled Add form survives status changes.
   }
 
   bridge.onStatus(() => { if (!page.hidden) render(); else renderDevices(); });
   try {
-    conn.on('ready', () => { render(); loadRecentList(); loadSync(); });
+    conn.on('ready', () => { render(); loadRecentList(); loadSync(); loadHandoff(); });
     // The file services connect after the engine: Open Folder / Recent appear then.
-    conn.on('features.changed', () => { render(); loadRecentList(); loadSync(); });
+    conn.on('features.changed', () => { render(); loadRecentList(); loadSync(); loadHandoff(); });
+    if (bridge.machine.local) {
+      // Keep working when a computer is off (2.4): this computer's state changed; the Mac asks this
+      // PC to show its setup (sync.handoff.prompt, local windows only).
+      conn.on('sync.handoff.changed', () => loadHandoff());
+      conn.on('sync.handoff.prompt', () => {
+        if (ho.busy) return;
+        show();
+        if (!(ho.get && ho.get.on === true)) run(startPcSetup());
+      });
+    }
     // Upload/Get: the key or the server changed (this PC's own events).
     conn.on('sync.changed', (p) => { if (p && (p.reason === 'key' || p.reason === 'server') && !page.hidden) loadSync(); });
     conn.on('workspace.changed', (p) => { if (p && !p.ws && p.reason === 'recent') loadRecentList(); });
@@ -1226,6 +1596,7 @@ export function installWelcome(wb, bridge) {
   render();
   sync();
   loadSync();
+  loadHandoff();
   return {
     show,
     hide,

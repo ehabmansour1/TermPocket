@@ -42,6 +42,8 @@ const peerKey = (id) => `webcopy.peerPending.${id}`;
 export const TITLE_TEXT = 'Server copy for the website';
 export const SWITCH_TEXT = 'Let the website edit my projects when my computers are off';
 export const LEAD_TEXT = 'Your computers keep a copy of your projects encrypted on your server. When they are all off, the website can open that copy and edit its text files. The edits reach this computer when it is on again.';
+/** D9 (2.4): the website's page comes from your server, so whoever controls the server controls that page. */
+export const WARN_TEXT = 'The website copy is served by your server. Anyone who controls your server can change that page and read what you open there. On a shared host, keep this off.';
 export const SETUP_HINT = 'To set up a browser, open the website while this computer is on: Computers › Set up this browser for when your computers are off…';
 export const REMOVED_TEXT = 'It still knows your sync code. To lock it out for good, rotate the sync key.';
 export const STATE_TEXT = Object.freeze({
@@ -581,6 +583,7 @@ export function createWebCopy({ wb, conn, bridge, onRotate = null, isShown = () 
       h('h2', null, TITLE_TEXT),
       h('label', { class: 'tpw-check' }, box, h('span', null, SWITCH_TEXT, busy ? h('span', { class: 'tpw-note' }, ` — ${st.busy}`) : null)),
       h('p', { class: 'tpw-note' }, LEAD_TEXT),
+      h('p', { class: ['tpw-note', 'tpw-web-warn'] }, WARN_TEXT),
     ];
     if (!g) nodes.push(st.error && !st.loading ? statusRow('error', 'err', `Server copy: ${st.error}`) : statusRow('sync', 'off', 'Checking…'));
     else {

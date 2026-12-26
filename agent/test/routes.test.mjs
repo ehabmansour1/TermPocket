@@ -16,7 +16,7 @@ globalThis.localStorage = {
 
 const {
   tryRoute, pickRoute, filterRoutes, relayHealth, cacheGet, cachePut, cacheDrop, mergeContinue,
-  offlineText, httpOrigin, routeWsUrl, isVerifiedRoute, routeVerdict, othersOpenOn, sameRoutes,
+  offlineText, httpOrigin, routeWsUrl, isVerifiedRoute, routeVerdict, othersOpenOn, sameRoutes, continueRows,
 } = await import('../../web/js/routes.js');
 
 const MID_A = '01JABCDEFGHJKMNPQRSTVWXYZA';
@@ -371,4 +371,43 @@ test('routes: offlineText', () => {
   assert.equal(offlineText('DESKTOP-PC', new Date(2026, 11, 3, 9, 5).getTime(), now), 'DESKTOP-PC is offline since Dec 3');
   assert.equal(offlineText('DESKTOP-PC', null, now), 'DESKTOP-PC is offline (not seen yet)');
   assert.equal(offlineText('', 0, now), 'The PC is offline (not seen yet)');
+});
+
+test('routes: continueRows lists every mirrored project of an offline PC (2.4, D11)', () => {
+  const now = new Date(2026, 11, 23, 15, 0).getTime();
+  const at = (h, m) => new Date(2026, 11, 23, h, m).getTime();
+  const PC = 'pcEngine0001';
+  const OTHER = 'otherEngine01';
+  const machines = [
+    { id: 'm-pc', name: 'WINDOWS-PC', machineId: PC, offline: true },
+    { id: 'm-on', name: 'ONLINE-PC', machineId: OTHER, offline: false },
+  ];
+  // Five copies (more than the 3 cached folders mergeContinue shows for an offline PC).
+  const links = [];
+  for (let i = 1; i <= 5; i++) {
+    links.push({ ws: `w${i}`, root: `/Users/me/Copies/proj${i}`, peer: { machineId: PC, ws: `pcw${i}` }, lastGet: at(14, i), lastUp: null });
+  }
+  links.push({ ws: 'wo', root: '/Users/me/Copies/other', peer: { machineId: OTHER, ws: 'x' }, lastGet: at(14, 9) });
+  links.push({ ws: 'w1', root: '/dup', peer: { machineId: PC, ws: 'pcw1' } }); // a second link of the same copy
+  const mirror = { peers: [{ machineId: PC, on: true, repos: [
+    { name: 'proj-one', ws: 'w1', state: 'copied' },
+    { name: 'fresh', ws: 'w6', top: '/Users/me/Copies/fresh', state: 'copied' }, // cloned, no link yet
+    { name: 'waiting', state: 'waiting' },
+  ] }] };
+  const rows = continueRows(machines, mirror, { links }, { here: 'This Mac', now });
+  assert.equal(rows.length, 6);
+  assert.ok(rows.every((r) => r.pc.id === 'm-pc' && r.pc.engineId === PC));
+  assert.deepEqual(rows.map((r) => r.ws), ['w5', 'w4', 'w3', 'w2', 'w1', 'w6']);
+  assert.equal(rows[0].text, 'proj5 · copy on this Mac · from 14:05');
+  assert.equal(rows[4].text, 'proj-one · copy on this Mac · from 14:01');
+  assert.equal(rows[4].peerWs, 'pcw1');
+  assert.equal(rows[5].text, 'fresh · copy on this Mac');
+  assert.equal(rows[5].root, '/Users/me/Copies/fresh');
+  // without sync.mirror.get (a window of another PC): the links alone; an older day shows the weekday
+  const old = continueRows(machines, null, [{ ws: 'w1', root: 'C:\\Copies\\api', peer: { machineId: PC, ws: 'p' }, lastGet: new Date(2026, 11, 21, 9, 5).getTime() }], { here: 'This PC', now });
+  assert.deepEqual(old.map((r) => r.text), ['api · copy on this PC · from Mon 09:05']);
+  // an online PC, a PC without an engine id, nothing given
+  assert.deepEqual(continueRows([{ id: 'x', name: 'X', machineId: PC, offline: false }], mirror, links, { now }), []);
+  assert.deepEqual(continueRows([{ id: 'x', name: 'X', offline: true }], mirror, links, { now }), []);
+  assert.deepEqual(continueRows(null, null, null), []);
 });

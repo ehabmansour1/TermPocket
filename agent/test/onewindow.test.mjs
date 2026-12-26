@@ -154,3 +154,22 @@ test('layoutSet keeps the layout of the last 50 places', () => {
   assert.equal(st.get('wb.layout.index', [])[0], 'p5/-');
   assert.ok(LAYOUT_KEYS.includes('sideW') && LAYOUT_KEYS.includes('panelH'));
 });
+
+test('pcs.js with 2.4 handoff: loads in Node, the Move box needs the copies, Continue lists every copy', async () => {
+  const { TEXTS } = await import('../../web/js/wb/handoff.js');
+  assert.equal(TEXTS.moveHint, 'Turn on copies first.');
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../../web/js/wb/pcs.js', import.meta.url), 'utf8');
+  // D11: the Move box is disabled while the copies are off, with the hint
+  assert.match(src, /const moveBox = h\('input', \{[^}]*disabled: !on, title: on \? null : HANDOFF_TEXTS\.moveHint/);
+  assert.match(src, /on \? null : h\('span', \{ class: 'tpw-note' \}, ` — \$\{HANDOFF_TEXTS\.moveHint\}`\)/);
+  // D11: an offline PC's Continue rows come from routes.js continueRows (every copied project)
+  assert.match(src, /continueRows as copyRows/);
+  assert.match(src, /copyRows\(machines, mirror, copies, \{ here: thisLabel\(\) \}\)/);
+  // the handoff setup after a 38-character pairing (C1)
+  assert.match(src, /setup\.pairFinish\(pc\)/);
+  // handoff-ui.js (imported by pcs.js) builds no DOM at import: pcs.js still loads here
+  const ui = await import('../../web/js/wb/handoff-ui.js');
+  assert.equal(typeof ui.showMacSetup, 'function');
+  assert.equal(typeof ui.bannerNode, 'function');
+});
