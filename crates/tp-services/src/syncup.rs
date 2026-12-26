@@ -955,10 +955,14 @@ fn run_puts(core: &Core, jobs: &[(String, Vec<u8>)]) -> Result<u64, SvcError> {
             return;
         }
     };
+    // The helpers upload in the caller's pace class (and its preempt flag).
+    let cx = crate::syncpace::current();
     std::thread::scope(|s| {
         for _ in 1..PUT_WORKERS.min(jobs.len()) {
             let builder = std::thread::Builder::new().name("tp-sync-put".to_string());
-            if builder.spawn_scoped(s, work).is_err() {
+            let cx = cx.clone();
+            let paced = move || crate::syncpace::with_ctx(cx, work);
+            if builder.spawn_scoped(s, paced).is_err() {
                 break;
             }
         }

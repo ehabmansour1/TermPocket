@@ -70,6 +70,7 @@ fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
         "git.discard" => git::discard(core, p, caller),
         "git.commit" => git::commit(core, p, caller),
         "git.init" => git::init(core, p, caller),
+        "git.worktrees" => git::worktrees(core, p, caller),
         "git.log" => gitlog::log(core, p, caller),
         "git.refs" => gitlog::refs(core, p, caller),
         "git.commitChanges" => gitlog::commit_changes(core, p, caller),
@@ -119,13 +120,13 @@ fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
         "sync.handoff.map" => crate::syncpub::map(core, p, caller),
         "sync.handoff.away" => crate::syncpub::away(core, p, caller),
         "sync.handoff.prompt" => crate::syncpub::prompt(core, p, caller),
-        // git.worktrees: S2's handler in git.rs (none in h24-0), routed at integration.
+        "sync.handoff.fix" => crate::syncpub::fix(core, p, caller),
         // handoff: S end
         // handoff: T begin
         "sync.shelf.status" => Ok(crate::syncshelf::status(core)),
         "sync.handoff.continue" => crate::synchandoff::continue_call(core, p, caller),
         "sync.handoff.takeBack" => crate::synchandoff::take_back(core, p, caller),
-        "sync.handoff.leases" => crate::synchandoff::leases(core, p),
+        "sync.handoff.leases" => crate::synchandoff::leases(core, p, caller),
         "sync.handoff.ask" => crate::synchandoff::ask(core, p, caller),
         "sync.handoff.handOver" => crate::synchandoff::hand_over(core, p, caller),
         // handoff: T end
@@ -166,6 +167,8 @@ fn join_room(core: &Arc<Core>, ws: &str, caller: &Caller) {
     if !joined.first {
         return;
     }
+    // An open window is a source of the handoff discovery (2.4, C3).
+    crate::syncpub::kick(core);
     let Ok(w) = core.workspace_by_id(ws) else {
         return;
     };

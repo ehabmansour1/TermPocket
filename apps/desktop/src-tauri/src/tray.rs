@@ -20,7 +20,8 @@ use tp_services::PtyStatus;
 use crate::updater::{self, TrayUpdate};
 use crate::{lock, pairing, wins, Host};
 
-const TRAY_ID: &str = "main";
+/// The tray icon's id (main.rs reads the icon by it for the tooltip).
+pub(crate) const TRAY_ID: &str = "main";
 const NO_KEY: Option<&str> = None;
 /// Menu ids of the pairing requests: this prefix and the request id.
 const PAIR_REQ: &str = "pair-req:";

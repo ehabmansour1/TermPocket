@@ -131,6 +131,8 @@ pub struct Core {
     pub(crate) auto_wake: Condvar,
     /// The speed caps (syncpace.rs, 2.4): the upload and download buckets, the proxy's port.
     pub(crate) pace: crate::syncpace::Pacer,
+    /// One flush at a time: the host's (Quit, sleep) and `sync.handoff.flush` (2.4, C4.4).
+    pub(crate) flush: crate::FlushGate,
 }
 
 impl Core {
@@ -161,6 +163,7 @@ impl Core {
             auto: Mutex::default(),
             auto_wake: Condvar::new(),
             pace: crate::syncpace::Pacer::default(),
+            flush: crate::FlushGate::default(),
         };
         if let Some(line) = warning {
             core.log(&line);
@@ -407,7 +410,8 @@ fn tick(core: &Arc<Core>) {
         let idle = lock(&core.rooms).idle_for(&w.ws);
         let watching = lock(&w.watch).is_some();
         let expired = idle.is_some_and(|d| d >= IDLE_STOP);
-        if !watching || !expired {
+        // The handoff discovery keeps its watchers on the published checkouts (2.4, C3).
+        if !watching || !expired || crate::syncpub::keep_watching(core, &w.ws) {
             continue;
         }
         crate::watch::stop(&w);

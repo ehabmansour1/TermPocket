@@ -731,7 +731,6 @@ fn closed_why(why: &str) -> &'static str {
 
 /// Quit/Exit only, after [`flush`]: the full scrollback of every terminal whose full copy is not
 /// current (2.4, C4.4, C7), waiting at most `budget`.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn flush_full(core: &Arc<Core>, budget: Duration) {
     let mode = Mode {
         flush: true,
@@ -2177,7 +2176,8 @@ impl Vault for Relay<'_> {
     }
 
     fn put_objs(&self, tag: &str, expect: u64, sealed: &[u8], objs: &[String]) -> Put {
-        syncnet::vault_put(self.core, tag, expect, sealed, objs, &[])
+        // The terminal shelf's refs are short refs (relay 1.5, C13).
+        syncnet::vault_put_short(self.core, tag, expect, sealed, objs, &[])
     }
 
     fn delete(&self, tag: &str, expect: u64) -> Result<(), SvcError> {

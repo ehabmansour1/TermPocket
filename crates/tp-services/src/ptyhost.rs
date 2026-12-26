@@ -161,6 +161,8 @@ struct LinkState {
     announced: String,
     /// The host sends program titles and takes `resetTitle` (feature `ptyTitle`).
     titles: bool,
+    /// The host continues terminals and resumes Claude (feature `claudeResume`, 2.4).
+    claude_resume: bool,
 }
 
 /// The connection to the terminal host. Its lock is a leaf: nothing else is locked while it is
@@ -196,6 +198,17 @@ impl HostLink {
         lock(&self.state).titles = on;
     }
 
+    /// The host takes `seed`, `seedMarker` and `claudeResume` of `spawn`, the `resume` op and
+    /// `restore {resume}` (2.4): the engine advertises `claudeResume`. A ptyd of 2.3 that kept
+    /// running through the update does not.
+    pub(crate) fn claude_resume(&self) -> bool {
+        lock(&self.state).claude_resume
+    }
+
+    pub(crate) fn set_claude_resume(&self, on: bool) {
+        lock(&self.state).claude_resume = on;
+    }
+
     /// A new connection; returns its generation.
     pub(crate) fn connect(&self, tx: UnboundedSender<String>, status: Status) -> u64 {
         let mut st = lock(&self.state);
@@ -210,6 +223,7 @@ impl HostLink {
         st.conn = Some(conn);
         st.status = status;
         st.titles = false;
+        st.claude_resume = false;
         gen
     }
 
@@ -218,6 +232,7 @@ impl HostLink {
         let mut st = lock(&self.state);
         st.status = Status::default();
         st.titles = false;
+        st.claude_resume = false;
     }
 
     /// `line` differs from the last one announced (and is now the last one).
@@ -786,6 +801,8 @@ impl Supervisor {
         let features = ready.pointer("/host/features").and_then(Value::as_array);
         let titled = features.is_some_and(|f| f.iter().any(|x| x == "ptyTitle"));
         core.host.set_titles(v2 && titled);
+        let resumes = features.is_some_and(|f| f.iter().any(|x| x == "claudeResume"));
+        core.host.set_claude_resume(v2 && resumes);
         self.connected = true;
         tokio::spawn(write_task(writer, rx));
         crate::ptysess::on_host_ready(core, v2, &ready);

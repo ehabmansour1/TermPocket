@@ -36,6 +36,7 @@ const TICK: Duration = Duration::from_secs(5);
 const GATE_WAIT_MS: u64 = 20_000;
 const GATE_TRIES: u32 = 3;
 /// A conversation counts as running on its holder while it beat this recently (C9).
+#[cfg(test)]
 const LIVE_FRESH_MS: u64 = 12 * 60 * 1000;
 /// Continue and Take back wait this long for the folder's copy to catch up (C11.2 step 3).
 const CATCHUP_MS: u64 = 120_000;
@@ -104,10 +105,13 @@ const LOCAL_ONLY: &str = "only this computer's own windows can do this";
 
 // ---- methods ---------------------------------------------------------------------------------
 
-/// `sync.handoff.continue {machineId, id, cols?, rows?, ws?, anyway?, fork?}` → `{id, ws, cwd,
-/// claude:"resumed"|"fork"|"none"|"shell", note?, notes:[{code, text}], dropped}` (C11.2): a new
-/// terminal here with the shelf copy's output, in this computer's copy of its folder, and for
-/// Claude its conversation. Local callers only.
+/// `sync.handoff.continue {machineId, id, cols?, rows?, ws?, anyway?, fork?, keepLocal?}` → `{id,
+/// ws, cwd, claude:"resumed"|"fork"|"none"|"shell", note?, notes:[{code, text}], dropped}`
+/// (C11.2): a new terminal here with the shelf copy's output, in this computer's copy of its
+/// folder, and for Claude its conversation. A conversation that changed on both computers is
+/// `E_TX_DIVERGED {saved, name, machineId}` and starts nothing: the user chooses `fork` (the other
+/// computer's version as a new conversation) or `keepLocal` (this computer's). Local callers
+/// only.
 pub(crate) fn continue_call(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     local_only(caller)?;
     continue_with(&Live::new(core, Some(caller)), p)
@@ -124,9 +128,11 @@ pub(crate) fn take_back(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResu
 
 /// `sync.handoff.leases {keepBoth?}` → `{terms:[{id, sid, state:"mine"|"elsewhere"|"unknown"|
 /// "waiting"|"held", holder?, name?, at?, live?, kept?}]}` (C11.6). `keepBoth: id`: a held
-/// terminal's checkout uploads again; its conversation stays on this computer only.
-pub(crate) fn leases(core: &Arc<Core>, p: &Value) -> SvcResult {
+/// terminal's checkout uploads again; its conversation stays on this computer only (`keepBoth`:
+/// local callers only; reading the leases is open).
+pub(crate) fn leases(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     if let Some(id) = given(p, "keepBoth") {
+        local_only(caller)?;
         let id = id.as_str().filter(|i| !i.is_empty());
         let id = id.ok_or_else(|| SvcError::bad_param("keepBoth"))?;
         keep_both(&state_of(core), id)?;
@@ -512,6 +518,10 @@ fn no_cfg(name: &str) -> Note {
 }
 
 fn tail_saved(lines: u32) -> Note {
+    if lines == 1 {
+        let text = "The last line here never reached your server. It is saved as a copy.";
+        return Note::new("TAIL_SAVED", text);
+    }
     let text = format!("The last {lines} lines here never reached your server. {SAVED}");
     Note::new("TAIL_SAVED", text)
 }
@@ -721,7 +731,7 @@ pub(crate) fn carry_args(
 /// Whether `c` counts as running on its holder now (C9: live, not closed, and a beat within 12
 /// minutes; the age is taken from the holder's beat).
 fn maybe_running(c: &Conv, now: u64) -> bool {
-    c.live && c.closed.is_none() && now.saturating_sub(c.beat) < LIVE_FRESH_MS
+    syncclaude::running_elsewhere(c, now)
 }
 
 /// `sync.handoff.continue` over `env` (C11.2).
@@ -765,6 +775,7 @@ fn continue_with(env: &dyn Env, p: &Value) -> SvcResult {
                 cwd: &cwd,
                 anyway: flag(p, "anyway"),
                 fork: flag(p, "fork"),
+                keep_local: flag(p, "keepLocal"),
             };
             carry_claude(env, &cx, &mut notes)?
         }
@@ -844,6 +855,8 @@ struct ClaudeCx<'a> {
     cwd: &'a Path,
     anyway: bool,
     fork: bool,
+    /// Changed on both computers: this computer's version goes on (C11.2).
+    keep_local: bool,
 }
 
 /// What the Claude half gives the terminal: its state ("resumed", "fork", "none" or "shell"), the
@@ -908,7 +921,7 @@ fn carry_claude(env: &dyn Env, cx: &ClaudeCx, notes: &mut Vec<Note>) -> Result<C
     if cx.fork {
         // A new conversation from the other computer's: no take.
         match env.install(&fetched, &target) {
-            Ok(done) => note_tail(&done, notes),
+            Ok(done) => note_tail(env, &done, notes),
             Err(e) if e.code == DIVERGED_CODE => {
                 // Changed on both computers: the fork starts from the other computer's version.
                 resume.from_path = Some(saved_of(&e).unwrap_or(target));
@@ -924,12 +937,15 @@ fn carry_claude(env: &dyn Env, cx: &ClaudeCx, notes: &mut Vec<Note>) -> Result<C
     }
     env.take(sid, &conv, "")?;
     match env.install(&fetched, &target) {
-        Ok(done) => note_tail(&done, notes),
+        Ok(done) => note_tail(env, &done, notes),
+        // Changed on both computers, and the user keeps this computer's version.
+        Err(e) if e.code == DIVERGED_CODE && cx.keep_local => {}
         Err(e) if e.code == DIVERGED_CODE => {
-            // Changed on both computers: this one keeps its version, the lease goes back.
+            // Changed on both computers: the lease goes back and the user chooses a version.
             give_back(env, sid, &conv);
-            notes.push(Note::new("DIVERGED", DIVERGED));
-            return Ok(Carried::plain("none"));
+            let saved = saved_of(&e).map(|s| display(&s));
+            let data = json!({"saved": saved, "name": conv.holder.1, "machineId": cx.machine});
+            return Err(SvcError::new(DIVERGED_CODE, DIVERGED).with_data(data));
         }
         Err(e) => {
             give_back(env, sid, &conv);
@@ -962,8 +978,12 @@ fn give_back(env: &dyn Env, sid: &str, back_to: &Conv) {
     }
 }
 
-fn note_tail(done: &Installed, notes: &mut Vec<Note>) {
-    if let Installed::ReplacedTail { lines, .. } = done {
+fn note_tail(env: &dyn Env, done: &Installed, notes: &mut Vec<Note>) {
+    if let Installed::ReplacedTail { lines, saved } = done {
+        env.log(&format!(
+            "handoff: {lines} lines kept as a copy: {}",
+            display(saved)
+        ));
         notes.push(tail_saved(*lines));
     }
 }
@@ -1099,7 +1119,7 @@ fn take_back_with(env: &dyn Env, st: &Mutex<St>, p: &Value) -> SvcResult {
     let fetched = env.fetch(&t.sid, &target)?;
     let off = env.peer(&holder).is_some_and(|peer| !peer.1);
     match env.install(&fetched, &target) {
-        Ok(done) => note_tail(&done, &mut notes),
+        Ok(done) => note_tail(env, &done, &mut notes),
         Err(e) if e.code == DIVERGED_CODE && from_saved => {
             // The other computer's version as a new conversation: no take.
             env.resume(id, true, saved_of(&e).as_deref())?;
@@ -2330,6 +2350,9 @@ mod tests {
         assert_eq!(text(no_copy()), NO_COPY_TEXT);
         assert_eq!(text(no_cfg(".claude-a")), NO_CFG_TEXT);
         assert_eq!(text(tail_saved(12)), TAIL_TEXT);
+        let one = "The last line here never reached your server. It is saved as a copy.";
+        assert_eq!(text(tail_saved(1)), one);
+        assert_eq!(tail_saved(1).code, "TAIL_SAVED");
         assert_eq!(text(went_off("MACBOOK")), WENT_OFF_TEXT);
         assert_eq!(MAYBE_STALE, STALE_TEXT);
         assert_eq!(DIVERGED, DIVERGED_TEXT);
@@ -2560,22 +2583,35 @@ mod tests {
     }
 
     #[test]
-    fn continue_after_both_changed_starts_a_shell() {
+    fn continue_after_both_changed_asks_which_version() {
         let mut f = fake("diverged");
         f.installed = Err(diverged(&f.home));
-        let out = continue_with(&f, &ask()).unwrap();
-        assert_eq!(out["claude"], json!("none"));
-        assert_eq!(out["note"], json!(DIVERGED_TEXT));
+        let saved = display(&f.home.join("saved.jsonl"));
+        // The user chooses: nothing starts and the lease goes back.
+        let err = continue_with(&f, &ask()).unwrap_err();
+        assert_eq!(err.code, "E_TX_DIVERGED");
+        assert_eq!(err.message, DIVERGED_TEXT);
+        let data = json!({"saved": saved, "name": "MACBOOK", "machineId": PEER});
+        assert_eq!(err.data, Some(data));
+        assert_eq!(f.count("take"), 1);
         assert_eq!(f.count("release"), 1);
-        assert!(f.spawned().get("claudeResume").is_none());
-        // A fork starts from the other computer's version.
+        assert_eq!(f.count("spawn"), 0);
+        // [Keep this computer's version]: its own transcript goes on.
+        let keep = json!({"machineId": PEER, "id": "s1", "keepLocal": true});
+        let out = continue_with(&f, &keep).unwrap();
+        assert_eq!(out["claude"], json!("resumed"));
+        assert_eq!(f.count("take"), 2);
+        assert_eq!(f.count("release"), 1, "the take is kept");
+        let spawned = f.spawned();
+        assert_eq!(spawned["claudeResume"]["sessionId"], json!(SID));
+        assert!(spawned["claudeResume"].get("fromPath").is_none());
+        // [Continue MACBOOK's version as a new conversation]: a fork from the saved copy.
         let fork = json!({"machineId": PEER, "id": "s1", "fork": true});
         let out = continue_with(&f, &fork).unwrap();
         assert_eq!(out["claude"], json!("fork"));
-        let saved = display(&f.home.join("saved.jsonl"));
         let spawned = f.spawned();
         assert_eq!(spawned["claudeResume"]["fromPath"], json!(saved));
-        assert_eq!(f.count("take"), 1);
+        assert_eq!(f.count("take"), 2, "a fork takes nothing");
     }
 
     #[test]
@@ -2946,5 +2982,59 @@ mod tests {
         // A wake.
         assert!(s.begin(NOW + 90_000).recheck);
         assert!(!s.begin(NOW + 95_000).recheck);
+    }
+
+    #[test]
+    fn a_links_peer_top_maps_where_the_terminal_continues() {
+        // Wiring (§7 "Integration"): a link that knows the other computer's top, map_path, then
+        // the pty.create parameters of continue_plan.
+        let Some(dir) = crate::syncgit::test_repo("handoff-wire-map", &["a.txt"]) else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("handoff-wire-map-core");
+        crate::syncstore::test_set_key(&core);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let info = crate::workspace::open_folder(&core, &dir).unwrap();
+        let ws = info["ws"].as_str().unwrap().to_string();
+        let w = core.workspace_by_id(&ws).unwrap();
+        let root = display(&w.roots[0]);
+        let extra = crate::syncauto::LinkExtra {
+            peer_wt: Some("f".repeat(16)),
+            peer_top: Some("C:\\src\\app".to_string()),
+            ..crate::syncauto::LinkExtra::default()
+        };
+        let peer = (PEER, "WINDOWS-PC");
+        crate::syncauto::link_for_mirror_ex(&core, &w, &root, peer, None, extra).unwrap();
+        // A folder below the other computer's top: the deepest one that is here too.
+        let m = syncpub::map_path(&core, PEER, "C:\\src\\app\\src\\gone").unwrap();
+        assert_eq!(m.ws, ws);
+        assert_eq!(m.how, "repo");
+        assert!(m.top.join("a.txt").is_file(), "{}", display(&m.top));
+        assert_eq!(m.path, m.top.join("src"));
+        let exact = syncpub::map_path(&core, PEER, "C:\\src\\app").unwrap();
+        assert_eq!((exact.how, exact.path), ("exact", m.top.clone()));
+        let elsewhere = syncpub::map_path(&core, ME, "C:\\src\\app");
+        assert!(elsewhere.is_none(), "another computer");
+        assert!(syncpub::map_path(&core, PEER, "D:\\other").is_none());
+        // The terminal starts in that folder, in its window.
+        let item = json!({"vt": "line 1\r\n", "cols": 100, "rows": 30});
+        let plan = Plan {
+            item: &item,
+            name: "WINDOWS-PC",
+            at: NOW,
+            cwd: &m.path,
+            ws: Some(&m.ws),
+            cols: None,
+            rows: None,
+            resume: None,
+        };
+        let out = continue_plan(&plan);
+        assert_eq!(out["cwd"], json!(display(&m.path)));
+        assert_eq!(out["ws"], json!(ws));
+        assert_eq!(out["cols"], json!(100));
+        assert!(out["seedMarker"].is_string());
+        assert!(!out.contains_key("claudeResume"), "a shell");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

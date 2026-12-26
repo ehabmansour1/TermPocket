@@ -1034,6 +1034,25 @@ pub(crate) fn unlink_keys(core: &Core, keys: &[String]) {
     drop_links(core, |l| keys.contains(&l.key()));
 }
 
+/// The versions this computer uploaded on the link of folder `ws`'s repository `repo_key`
+/// (`ApplyReq.mine`, C5.6); empty without a link.
+pub(crate) fn mine_of(
+    core: &Core,
+    ws: &str,
+    repo_key: &str,
+) -> HashMap<String, Vec<Option<String>>> {
+    let st = lock(&core.auto);
+    let rt = st.runtime.get(&link_key(ws, repo_key));
+    rt.map(|r| r.mine.clone()).unwrap_or_default()
+}
+
+/// The keys of the links to worktree `peer_wt` of computer `machine` (its copies here, C6.6).
+pub(crate) fn link_keys_of(core: &Core, machine: &str, peer_wt: &str) -> Vec<String> {
+    let st = state(core);
+    let to = |l: &&LinkRec| l.peer_machine == machine && l.peer_wt.as_deref() == Some(peer_wt);
+    st.links.iter().filter(to).map(LinkRec::key).collect()
+}
+
 /// Removes the links `gone` picks and announces them.
 fn drop_links(core: &Core, gone: impl FnMut(&LinkRec) -> bool) {
     let removed: Vec<LinkRec> = {
@@ -1813,6 +1832,9 @@ fn upload_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> UpRe
         }
         save(core, &s.links);
     }
+    // Today's handoff budget counts the bytes Upload sent (C13; "files" always fits).
+    let bytes = v.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    crate::syncpub::budget_ok(core, "files", bytes);
     syncstore::emit_changed(core, &rec.ws, "upload");
     core.log(&format!("sync-auto: uploaded {n} files of {}", rec.top));
     Ok(Some(n))
@@ -2448,11 +2470,7 @@ fn ff_ready(
         return Ok(None);
     }
     let got = syncstore::stream_got(core, &stream.id);
-    let mine = {
-        let st = lock(&core.auto);
-        let rt = st.runtime.get(&rec.key());
-        rt.map(|r| r.mine.clone()).unwrap_or_default()
-    };
+    let mine = mine_of(core, &rec.ws, &rec.repo_key);
     let uploaded = |rel: &str, oid: &str| uploaded_oid(&mine, rel, oid);
     syncget::ff_prep(core, &o.repo, &from, &to, &got, &uploaded).map(Some)
 }
@@ -2544,15 +2562,42 @@ fn follow(
     let result = syncget::follow_branch(&cx);
     drop(guard);
     match result {
-        Ok(f) if f.how == FROM_BRANCH => paused(FROM_BRANCH, &f.branch),
+        Ok(f) if f.how == FROM_BRANCH => {
+            note_from_branch(core, rec, branch, &f.branch);
+            paused(FROM_BRANCH, &f.branch)
+        }
         Ok(f) => {
             git::on_activity_now(core, &o.w);
-            core.log(&format!("sync-auto: {} follows {}", rec.top, f.branch));
+            let reset = f.reset.len();
+            let line = format!(
+                "sync-auto: {} follows {} ({reset} reset)",
+                rec.top, f.branch
+            );
+            core.log(&line);
             let again = open_link(core, rec)?;
             get_from(core, rec, &again, true, false)
         }
         Err(e) => paused(e.code, branch),
     }
+}
+
+/// "While you were away" and the problem rows hear that the peer's commits went to branch `to`:
+/// this computer has commits on `branch` that the peer never got (C5.8, C12).
+fn note_from_branch(core: &Core, rec: &LinkRec, branch: &str, to: &str) {
+    let name = Path::new(&rec.top).file_name();
+    let project = name.map(|n| n.to_string_lossy().into_owned());
+    let item = crate::syncpub::AwayItem::Got {
+        machine: rec.peer_machine.clone(),
+        name: rec.peer_name.clone(),
+        project: project.unwrap_or_default(),
+        ws: rec.ws.clone(),
+        files: 0,
+        commits: 0,
+        branch: Some(branch.to_string()),
+        from_branch: Some(to.to_string()),
+        batch: format!("frombranch {to}"),
+    };
+    crate::syncpub::away_note(core, item);
 }
 
 /// `sync.auto {follow:true}` (C5.8): `git switch` to the branch the peer is on, with the changes
@@ -2609,7 +2654,8 @@ fn take(core: &Arc<Core>, rec: &LinkRec, o: &Opened, plan: Plan) -> Result<GetDo
         commits: plan.commits,
         choices: HashMap::new(),
         expect: plan.expect.into_iter().collect(),
-        ..Default::default()
+        group: None,
+        mine: mine_of(core, &rec.ws, &rec.repo_key),
     };
     let result = syncget::apply(core, &o.w, repo, &o.key, &plan.stream, &req);
     drop(guard);
@@ -2632,7 +2678,8 @@ fn take(core: &Arc<Core>, rec: &LinkRec, o: &Opened, plan: Plan) -> Result<GetDo
     let how = how.and_then(Value::as_str).unwrap_or("have");
     let tip = v.get("commits").and_then(|c| c.get("tip"));
     let tip = tip.and_then(Value::as_str).map(str::to_string);
-    let moved = how != "have";
+    // A commits conflict moves nothing either (C5.6).
+    let moved = !matches!(how, "have" | "conflict");
     let done: HashSet<String> = applied.iter().map(|p| norm_path(p.as_str())).collect();
     {
         let mut st = lock(&core.auto);
@@ -2784,7 +2831,6 @@ fn finish(core: &Core, rec: &LinkRec, up: &UpResult, get: &GetResult) {
 
 /// The publish link of a checkout (C3): it uploads for whichever computer continues the work and
 /// never Gets. Nothing changes when a pair link has the checkout.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn ensure_publish(
     core: &Arc<Core>,
     ck: &crate::syncwt::CheckoutEntry,
@@ -2880,7 +2926,6 @@ fn place_publish(
 }
 
 /// Removes the publish link of worktree `wt` (C3).
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn drop_publish(core: &Arc<Core>, wt: &str) {
     if wt.is_empty() {
         return;
@@ -2890,7 +2935,6 @@ pub(crate) fn drop_publish(core: &Arc<Core>, wt: &str) {
 
 /// A link as the handoff status shows it (C3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) struct LinkView {
     pub ws: String,
     pub wt: String,
@@ -2907,7 +2951,6 @@ pub(crate) struct LinkView {
 }
 
 /// Every link, as [`LinkView`]s.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn link_views(core: &Core) -> Vec<LinkView> {
     let rows: Vec<(LinkRec, LinkView)> = {
         let st = state(core);
@@ -3080,7 +3123,6 @@ fn flush_scope(
 
 /// Holds (`on`) or releases the uploads of the checkout at `top` (C11): its links (and those
 /// inside it) upload nothing meanwhile; their Get goes on.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn hold_upload(core: &Core, top: &Path, reason: &str, on: bool) {
     let key = norm_path(&display(top));
     let full = {
@@ -3118,7 +3160,6 @@ fn upload_held(holds: &BTreeMap<String, String>, top: &str) -> bool {
 }
 
 /// Whether folder `ws` has everything its peer announced (C11.7); `None`: no pair link there.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn caught_up(core: &Core, ws: &str) -> Option<bool> {
     let pairs: Vec<LinkRec> = {
         let st = state(core);
@@ -4120,5 +4161,93 @@ mod tests {
         assert_eq!(get.err().map(|e| e.code), Some("E_BUSY"));
         drop(up_b);
         assert!(crate::sync::lock_repo(key, "get", &b).is_ok());
+    }
+
+    /// A fake relay behind a fake engine (link `link`): the requests are kept; every object is
+    /// missing and then stored, the log takes every record.
+    fn fake_relay(core: &Arc<Core>, link: u64) -> std::thread::JoinHandle<Vec<Value>> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        crate::syncnet::attach(core, link, tx);
+        let core = Arc::clone(core);
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while let Some(line) = rx.blocking_recv() {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let req = frame["req"].clone();
+                let mut res = relay_answer(&req);
+                res["op"] = json!("net.res");
+                res["id"] = frame["id"].clone();
+                crate::syncnet::on_response(&core, &res);
+                seen.push(req);
+            }
+            seen
+        })
+    }
+
+    fn relay_answer(req: &Value) -> Value {
+        let ok = |json: Value| json!({"status": 200, "json": json});
+        let method = req["method"].as_str().unwrap_or_default();
+        let path = req["path"].as_str().unwrap_or_default();
+        let ids = req["json"]["ids"].clone();
+        let records = req["json"]["records"].as_array().map_or(0, Vec::len);
+        match (method, path) {
+            ("POST", "/sync/v1/obj/have") => ok(json!({"ok": true, "missing": ids})),
+            ("PUT", _) => json!({"status": 201, "json": {"ok": true, "stored": true}}),
+            ("POST", "/sync/v1/log") => {
+                let seqs: Vec<usize> = (1..=records).collect();
+                ok(json!({"ok": true, "seqs": seqs, "head": records}))
+            }
+            ("GET", "/sync/v1/usage") => ok(json!({"ok": true, "used": 0, "quota": 1u64 << 30})),
+            _ => json!({"status": 404, "json": {"ok": false, "code": "E_NOREF"}}),
+        }
+    }
+
+    #[test]
+    fn a_publish_link_uploads_a_record_with_no_peer() {
+        // Wiring (§7 "Integration"): a publish link (no other computer), its upload, the record
+        // on a fake relay.
+        let Some((bare, dir)) = syncgit::test_pushed("auto-publish-up") else {
+            return;
+        };
+        let (core, base) = test_core("auto-publish-up-core");
+        syncstore::test_set_key(&core);
+        let found = crate::syncwt::discover(&core, &dir).unwrap();
+        let mut ck = found.into_iter().find(|c| c.main).unwrap();
+        let info = crate::workspace::open_folder(&core, &dir).unwrap();
+        ck.ws = info["ws"].as_str().unwrap().to_string();
+        ensure_publish(&core, &ck).unwrap();
+        let rec = lock(&core.auto).links.first().cloned().unwrap();
+        assert!(rec.is_publish() && rec.peer_machine.is_empty(), "{rec:?}");
+        syncgit::twrite(&dir, "a.txt", b"changed here\n");
+        crate::syncnet::test_online(&core, &format!("s_{}", "3f".repeat(12)));
+        let engine = fake_relay(&core, 11);
+        let due = Due {
+            up: true,
+            get: false,
+        };
+        let ran = run_steps(&core, &rec, due, true);
+        let shown = {
+            let st = lock(&core.auto);
+            link_value(&rec, st.runtime.get(&rec.key()))
+        };
+        assert_eq!(ran, (false, true), "{shown}");
+        crate::syncnet::detach(&core, 11);
+        let seen = engine.join().unwrap();
+        let is_log = |r: &&Value| r["path"] == "/sync/v1/log";
+        let logs: Vec<&Value> = seen.iter().filter(is_log).collect();
+        assert!(!logs.is_empty(), "{seen:?}");
+        let tag = json!(ck.tags[0]);
+        for log in &logs {
+            for r in log["json"]["records"].as_array().unwrap() {
+                assert!(r["tags"].as_array().unwrap().contains(&tag), "{r}");
+            }
+        }
+        let views = link_views(&core);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].kind, "publish");
+        assert!(views[0].last_up.is_some(), "uploaded once");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -88,6 +88,17 @@ fn waited(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
     }
 }
 
+/// Continuing a terminal and resuming Claude (2.4): a ptyd with feature `claudeResume`, else
+/// E_UNSUPPORTED (a ptyd of 2.3 still runs the terminals).
+fn need_resume(core: &Core) -> Result<(), SvcError> {
+    need_pty2(core)?;
+    if core.host.claude_resume() {
+        return Ok(());
+    }
+    let message = "the terminal host is from an older TermPocket and cannot do this yet";
+    Err(SvcError::new("E_UNSUPPORTED", message))
+}
+
 /// Methods of pipe v2 only: on the Node host they are E_UNSUPPORTED (§6.7); with no host at all
 /// the caller is asked to try again.
 fn need_pty2(core: &Core) -> Result<(), SvcError> {
@@ -141,7 +152,7 @@ fn create(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     }
     let continued = handoff_params(p, &home_dir())?;
     if !continued.is_empty() {
-        need_pty2(core)?;
+        need_resume(core)?;
     }
     let given = p.get("cwd").and_then(Value::as_str).map(str::trim);
     let given = given.filter(|c| !c.is_empty());
@@ -434,7 +445,10 @@ fn restore(core: &Arc<Core>, p: &Value) -> SvcResult {
     }
     if let Some(resume) = given(p, "resume") {
         let resume = param(resume.as_bool(), "resume")?;
-        host_args.insert("resume".to_string(), Value::Bool(resume));
+        // An older ptyd knows no `resume` (it never resumes on its own then).
+        if core.host.claude_resume() {
+            host_args.insert("resume".to_string(), Value::Bool(resume));
+        }
     }
     let hook = meta_hook();
     let meta = core.host.call("restore", host_args, HOST_WAIT, Some(hook));
@@ -457,7 +471,7 @@ fn meta_hook() -> Hook {
 /// conversation", "shell not supported" or "resumed elsewhere"). `fork`: as a new conversation;
 /// `fromPath`: from that transcript file.
 pub(crate) fn resume_claude(core: &Arc<Core>, p: &Value) -> SvcResult {
-    need_pty2(core)?;
+    need_resume(core)?;
     let id = id_param(p);
     if ptysess::status_of(core, &id).is_none() {
         return Err(no_such(&id));

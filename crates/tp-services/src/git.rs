@@ -976,7 +976,6 @@ pub fn status(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
 /// detached, locked, prunable, main, current, changes, ahead, ws?}]}`: the worktrees of the
 /// folder's repository (`main`: the main checkout's folder). `changes` stops at 999, `ahead`
 /// counts the commits on no remote, `ws` is there when the folder is a known workspace.
-#[allow(dead_code)] // h0 stub, removed at integration
 pub fn worktrees(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     let w = core.workspace(p)?;
     let loc = pick_repo(&w, p, false)?;

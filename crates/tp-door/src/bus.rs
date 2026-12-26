@@ -33,7 +33,7 @@ const SVC_LOCAL: [&str; 1] = ["pty.list"];
 const SVC_FEATURES: [&str; 5] = ["fs", "git", "workspace", "state", "buffer"];
 /// The features passed on when tp-services advertises them (`wsFocus`: the machine's focus,
 /// `workspace.focus` / `workspace.focused`, PROTOCOL.md §10.7).
-const SVC_DYNAMIC: [&str; 9] = [
+const SVC_DYNAMIC: [&str; 10] = [
     "sync",
     "syncAuto",
     "gitClone",
@@ -43,6 +43,7 @@ const SVC_DYNAMIC: [&str; 9] = [
     "syncMirror",
     "syncShelf",
     "syncWeb",
+    "handoff",
 ];
 /// Forwarded methods only the door itself may call, never a `/ws` socket: the browser proof is
 /// checked by `syncnet.enrollWeb` (PROTOCOL.md §10.15.2).
@@ -70,6 +71,9 @@ const SYNC_LONG: [&str; 9] = [
     "sync.handoff.takeBack",
     "sync.handoff.flush",
 ];
+/// The services' events (without `to`) that only this computer's own clients get, never a
+/// paired device: the handoff setup's prompt opens the setup in a local window (2.4, C2).
+const LOCAL_EVENTS: [&str; 1] = ["sync.handoff.prompt"];
 /// The ids of a VS Code window's pseudo client (`vs:<windowId>`).
 const PSEUDO_PREFIX: &str = "vs:";
 /// How often expired calls are failed.
@@ -574,7 +578,12 @@ impl Bus {
         if let Some(t) = &tap {
             t.event(ev, &p);
         }
-        if let Some(cl) = &clients {
+        let Some(cl) = &clients else {
+            return;
+        };
+        if LOCAL_EVENTS.contains(&ev) {
+            cl.notify_local(ev, p);
+        } else {
             cl.broadcast(ev, p);
         }
     }
@@ -883,6 +892,38 @@ mod tests {
             for end in [&mut e1, &mut e2] {
                 assert_eq!(frames_of(end), std::slice::from_ref(&want));
             }
+        });
+    }
+
+    #[test]
+    fn the_handoff_prompt_reaches_only_this_computers_clients() {
+        rt().block_on(async {
+            let (bus, _lines) = bus_with_lines();
+            let quiet = Log::new(Arc::new(|_: &str| {}));
+            let clients = Clients::new(quiet.clone());
+            let (t1, mut e1) = pipe();
+            let (t2, mut e2) = pipe();
+            let c1 = ConnHandle::start(t1, "a", quiet.clone());
+            let c2 = ConnHandle::start(t2, "b", quiet);
+            let mut here = new_client("local");
+            here.local = true;
+            clients.add(&c1, here);
+            clients.add(&c2, new_client("d_phone"));
+            bus.attach(Arc::clone(&clients), Arc::new(|| {}));
+            let p = json!({"from": {"machineId": "m_0123456789abcdef", "name": "MAC"}});
+            let line = json!({"t": "evt", "ev": "sync.handoff.prompt", "p": p});
+            bus.handle_line(&line.to_string());
+            let want = json!({"t": "evt", "ev": "sync.handoff.prompt", "p": p});
+            assert_eq!(frames_of(&mut e1), std::slice::from_ref(&want));
+            assert!(
+                frames_of(&mut e2).is_empty(),
+                "a paired device does not get it"
+            );
+            // Every other event still reaches every client.
+            let line = json!({"t": "evt", "ev": "sync.handoff.changed", "p": {}});
+            bus.handle_line(&line.to_string());
+            assert_eq!(frames_of(&mut e1).len(), 1);
+            assert_eq!(frames_of(&mut e2).len(), 1);
         });
     }
 }

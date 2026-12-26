@@ -259,6 +259,14 @@ pub(crate) fn net_state(core: &Core) -> NetState {
     lock(&core.sync.net).state.clone()
 }
 
+/// Tests: the engine reports the relay as reachable, with this computer as device `dev`.
+#[cfg(test)]
+pub(crate) fn test_online(core: &Core, dev: &str) {
+    let mut net = lock(&core.sync.net);
+    net.state.state = "ok".to_string();
+    net.state.dev = dev.to_string();
+}
+
 // ---- requests -------------------------------------------------------------------------------
 
 /// One request through the engine; never fails (status 0 carries the reason).
@@ -878,6 +886,33 @@ pub(crate) fn vault_put(
     objs: &[String],
     pins: &[String],
 ) -> Result<Result<u64, u64>, SvcError> {
+    put_ref(core, tag, expect, body, objs, pins, false)
+}
+
+/// [`vault_put`] of a short ref (relay 1.5): the conversations', the hand-over requests' and the
+/// terminal shelf's, whose pieces no log record lists (C13). `short: true` goes only to a relay
+/// that says `short: 1`; an older one keeps the ref as any other.
+pub(crate) fn vault_put_short(
+    core: &Core,
+    tag: &str,
+    expect: u64,
+    body: &[u8],
+    objs: &[String],
+    pins: &[String],
+) -> Result<Result<u64, u64>, SvcError> {
+    let short = crate::syncpub::relay_short(core);
+    put_ref(core, tag, expect, body, objs, pins, short)
+}
+
+fn put_ref(
+    core: &Core,
+    tag: &str,
+    expect: u64,
+    body: &[u8],
+    objs: &[String],
+    pins: &[String],
+    short: bool,
+) -> Result<Result<u64, u64>, SvcError> {
     if !valid_tag(tag) {
         return Err(SvcError::bad_param("tag"));
     }
@@ -892,7 +927,10 @@ pub(crate) fn vault_put(
     let path = format!("/sync/v1/vault/{tag}");
     let encoded = URL_SAFE_NO_PAD.encode(body);
     crate::syncpace::pace(core, encoded.len());
-    let json = json!({"expect": expect, "body": encoded, "objs": objs, "pins": pins});
+    let mut json = json!({"expect": expect, "body": encoded, "objs": objs, "pins": pins});
+    if short {
+        crate::fs::set_field(&mut json, "short", Value::Bool(true));
+    }
     let res = call(core, "PUT", &path, None, Some(json), None);
     if (200..300).contains(&res.status) {
         return ver_of(&res).map(Ok).ok_or_else(bad_answer);
