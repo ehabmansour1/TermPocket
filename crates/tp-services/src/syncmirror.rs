@@ -2341,9 +2341,13 @@ mod tests {
         let (_, ba) = seal_catalog(&key, &tag, two).unwrap();
         assert_eq!(ab, ba);
         assert_ne!(ab, fp);
-        // Too large: the oldest worktrees go first; repositories and tombstones stay.
-        let long = format!("/src/{}", "x".repeat(4000));
-        let big = |i: u64| cat_wt(&format!("{i:016x}"), i, &long);
+        // Too large (folder names that do not compress): the oldest worktrees go first;
+        // repositories and tombstones stay.
+        let noise = |i: u64| -> String {
+            let part = |j: u32| hex(&sha256(format!("{i} {j}").as_bytes()));
+            (0..62).map(part).collect()
+        };
+        let big = |i: u64| cat_wt(&format!("{i:016x}"), i, &format!("/src/{}", noise(i)));
         c.wts = (0..64u64).map(big).collect();
         let (sealed, _) = seal_catalog(&key, &tag, c.clone()).unwrap();
         assert!(sealed.len() <= VAULT_BODY_MAX);
