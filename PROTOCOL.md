@@ -1900,7 +1900,8 @@ a non-boolean flag → `E_BADPARAM`. `consent:false` clears `consentAt` and turn
 computer may send only `{on:true}`, and only when `consentAt` is stored here (else `E_CONSENT`), or `{on:false}`;
 anything else from it → `E_LOCAL_ONLY` (as `flush`, `away` and `fix` from it). Turning handoff off (from anyone)
 also turns terminals and Claude off, writes the shelf off and removes the publish links (pair links stay); the setup's
-first call (`on:false` while off) only stores the decision. Turning `copyAll` on starts a mirror pass at once, so
+first call (`on:false` with `consent:true`, from this computer) only stores the decision and never turns handoff
+off (run again while it is on, the setup leaves `on` out). Turning `copyAll` on starts a mirror pass at once, so
 [Copy all] starts copying now. `relay.state` is ok, old (relay older than 1.3), noserver, nokey or full; `short` is
 relay 1.5's `short:1` of `GET /vault`. `budget.*.day` is the class's allowance today (null while the usage is not
 known). `claudeDirs` are the config dir names of the local terminals and of the cached
