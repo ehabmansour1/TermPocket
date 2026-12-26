@@ -279,8 +279,10 @@ pub(crate) fn note_checkout(core: &Core, ck: CheckoutEntry) {
 }
 
 /// Notes a checkout, published (`active`) or not; `at` = its last activity (0: as before, or
-/// now). Saved when something changed (not counting the times, nor counts that stay zero or
-/// non-zero), else at most every 10 minutes; a change makes the catalogue due.
+/// now). A checkout that is here is not gone: its tombstone goes (git gives a worktree made again
+/// at a place, or moved, the id of the one it replaces). Saved when something changed (not
+/// counting the times, nor counts that stay zero or non-zero), else at most every 10 minutes; a
+/// change makes the catalogue due.
 fn note(core: &Core, mut ck: CheckoutEntry, active: bool, at: u64) {
     if !valid_entry(&ck) {
         return;
@@ -305,9 +307,11 @@ fn note(core: &Core, mut ck: CheckoutEntry, active: bool, at: u64) {
             (0, None) => now,
             (given, _) => given,
         };
-        let same = prev
-            .as_ref()
-            .is_some_and(|p| p.active == active && same_entry(&p.ck, &ck));
+        let tombstones = s.gone.len();
+        s.gone.retain(|g| g.wt != ck.wt);
+        let back = s.gone.len() != tombstones;
+        let kept = prev.as_ref().filter(|p| p.active == active);
+        let same = !back && kept.is_some_and(|p| same_entry(&p.ck, &ck));
         s.cks.insert(ck.wt.clone(), Rec { ck, active, at });
         prune(s, now);
         if !same || now.saturating_sub(s.saved_at) >= SAVE_EVERY_MS {
@@ -635,8 +639,10 @@ fn look_at(
 /// Looks at the worktrees of the repository holding `path` (C6.1). The main checkout and the
 /// linked worktrees that qualify (at most 8, the newest activity first) are noted as published,
 /// the other linked ones as not; a known linked worktree that left `git worktree list` becomes a
-/// tombstone. Bare and prunable worktrees are skipped. Returns the published checkouts, the main
-/// one first. One look at a time.
+/// tombstone. Bare and prunable worktrees are skipped, and locked ones are never touched (one that
+/// `git worktree add` is still making is locked until its files are there: a look then would note
+/// a mirror's new copy as made here). Returns the published checkouts, the main one first. One
+/// look at a time.
 pub(crate) fn discover(core: &Core, path: &Path) -> Result<Vec<CheckoutEntry>, SvcError> {
     let _one = lock(&ONE_LOOK);
     let RepoProbe::Repo(loc) = git::repo_loc(path) else {
@@ -648,7 +654,7 @@ pub(crate) fn discover(core: &Core, path: &Path) -> Result<Vec<CheckoutEntry>, S
     let repo_key = syncgit::repo_key(&loc.common);
     bury_gone(core, &repo_key, &listed, &machine, now);
     let main_wt = synckey::worktree_id(&machine, &loc.common);
-    let usable = |w: &&Wt| !w.bare && !w.prunable;
+    let usable = |w: &&Wt| !w.bare && !w.prunable && !w.locked;
     let linked: Vec<&Wt> = listed.iter().filter(|w| !w.main).filter(usable).collect();
     // Without linked worktrees a known repository costs one git run: sync's own looks note its
     // main checkout.
@@ -697,9 +703,9 @@ pub(crate) fn discover(core: &Core, path: &Path) -> Result<Vec<CheckoutEntry>, S
 }
 
 /// The known linked worktrees of repository `repo_key` that left `git worktree list` become
-/// tombstones.
+/// tombstones; their links here (publish and pair) go with them.
 fn bury_gone(core: &Core, repo_key: &str, listed: &[Wt], machine: &str, now: u64) {
-    let changed = with_store(core, |s, path| {
+    let buried = with_store(core, |s, path| {
         let here = |top: &str| listed.iter().any(|w| same_path(&w.path, Path::new(top)));
         let ours = |r: &&Rec| r.ck.repo_key == repo_key && !r.ck.main;
         let left = s.cks.values().filter(ours).filter(|r| !here(&r.ck.top));
@@ -721,11 +727,15 @@ fn bury_gone(core: &Core, repo_key: &str, listed: &[Wt], machine: &str, now: u64
             prune(s, now);
             save(core, path, s);
         }
-        !gone.is_empty()
+        gone
     });
-    if changed {
-        crate::syncmirror::catalog_dirty(core);
+    if buried.is_empty() {
+        return;
     }
+    for wt in &buried {
+        crate::syncauto::drop_checkout_links(core, wt);
+    }
+    crate::syncmirror::catalog_dirty(core);
 }
 
 /// Discovery "at once" (C6.1, C6.8): a watcher event under `<common>/worktrees/` (`soon`), or
@@ -821,12 +831,27 @@ fn publish(core: &Arc<Core>, found: &[CheckoutEntry]) {
     if !crate::syncpub::flags(core).on {
         return;
     }
-    for ck in found.iter().filter(|c| !c.main) {
-        if let Err(e) = crate::syncauto::ensure_publish(core, ck) {
+    publish_found(core, found);
+}
+
+/// Publishes the linked worktrees of `found` as they were noted (with their worktree tag), each in
+/// its own folder (a hidden one when none is known yet, C3).
+fn publish_found(core: &Arc<Core>, found: &[CheckoutEntry]) {
+    for c in found.iter().filter(|c| !c.main) {
+        if let Err(e) = publish_one(core, c) {
             let why = &e.message;
-            core.log(&format!("sync: {} is not published: {why}", ck.top));
+            core.log(&format!("sync: {} is not published: {why}", c.top));
         }
     }
+}
+
+fn publish_one(core: &Arc<Core>, found: &CheckoutEntry) -> Result<(), SvcError> {
+    let mut ck = checkout(core, &found.wt).unwrap_or_else(|| found.clone());
+    if !ck.tags.is_empty() && !crate::workspace::valid_ws(&ck.ws) {
+        ck.ws = crate::workspace::open_hidden(core, Path::new(&ck.top))?;
+        note_checkout(core, ck.clone());
+    }
+    crate::syncauto::ensure_publish(core, &ck)
 }
 
 // ---- rules -----------------------------------------------------------------------------------
@@ -1271,6 +1296,69 @@ mod tests {
         let gone_ok = safe_to_remove(&nested, Some(&head)).unwrap();
         assert!(gone_ok, "the peer has it");
         let _ = std::fs::remove_dir_all(&sibling);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_worktree_made_again_is_not_gone() {
+        let (core, base) = test_core("syncwt-again");
+        let top = base.join("app");
+        let x = top.join(".claude").join("worktrees").join("x");
+        let linked = entry(&x, &"b".repeat(16), false);
+        note_checkout(&core, linked.clone());
+        // It left `git worktree list`: a tombstone.
+        bury_gone(&core, &linked.repo_key, &[], TEST_MACHINE, now_ms());
+        assert_eq!(tombstones(&core).len(), 1);
+        assert!(checkout(&core, &linked.wt).is_none());
+        // Made again at the same place, git gives it the same id: it is here, not gone.
+        note_checkout(&core, linked.clone());
+        assert!(tombstones(&core).is_empty());
+        reload(&core);
+        assert!(tombstones(&core).is_empty(), "saved");
+        assert!(checkout(&core, &linked.wt).is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn found_worktrees_are_published_and_their_links_go_with_them() {
+        let Some((bare, dir)) = test_pushed("syncwt-pub") else {
+            return;
+        };
+        let (core, base) = test_core("syncwt-pub-core");
+        crate::syncstore::test_set_key(&core);
+        let wt_dir = dir.with_file_name(format!("tp-svc-syncwt-pw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wt_dir);
+        let wt_s = display(&wt_dir);
+        let add = ["worktree", "add", "-q", "-b", "w", wt_s.as_str()];
+        tgit(&dir, &add);
+        let is_wt = |c: &CheckoutEntry| same_path(Path::new(&c.top), &wt_dir);
+        // A locked worktree (`git worktree add` locks one until its files are there) is not
+        // touched.
+        tgit(&dir, &["worktree", "lock", wt_s.as_str()]);
+        let found = discover(&core, &dir).unwrap();
+        assert!(found.iter().all(|c| c.main), "{found:?}");
+        assert!(!known_checkouts(&core).iter().any(is_wt));
+        tgit(&dir, &["worktree", "unlock", wt_s.as_str()]);
+        let found = discover(&core, &dir).unwrap();
+        let w = found.iter().find(|c| is_wt(c)).cloned().unwrap();
+        // Published at once (C6.1): as noted, with its worktree tag, in a folder of its own.
+        publish_found(&core, &found);
+        let views = crate::syncauto::link_views(&core);
+        let link = views.iter().find(|v| v.wt == w.wt);
+        let kind = link.map(|v| v.kind.as_str());
+        assert_eq!(kind, Some("publish"), "{views:?}");
+        let noted = checkout(&core, &w.wt).unwrap();
+        assert!(crate::workspace::valid_ws(&noted.ws), "{noted:?}");
+        assert_eq!(noted.tags.len(), 1);
+        // Removed: a tombstone, and its link goes with it.
+        tgit(&dir, &["worktree", "remove", "--force", wt_s.as_str()]);
+        discover(&core, &dir).unwrap();
+        assert_eq!(tombstones(&core).len(), 1);
+        let views = crate::syncauto::link_views(&core);
+        assert!(!views.iter().any(|v| v.wt == w.wt), "{views:?}");
+        let _ = std::fs::remove_dir_all(&wt_dir);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
         let _ = std::fs::remove_dir_all(&base);

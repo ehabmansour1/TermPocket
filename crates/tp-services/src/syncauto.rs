@@ -1053,6 +1053,15 @@ pub(crate) fn link_keys_of(core: &Core, machine: &str, peer_wt: &str) -> Vec<Str
     st.links.iter().filter(to).map(LinkRec::key).collect()
 }
 
+/// Removes the links of checkout `wt` here, publish and pair: its worktree left `git worktree
+/// list` (C6.1), so a link of it could only show "the folder is gone" and keep its place.
+pub(crate) fn drop_checkout_links(core: &Core, wt: &str) {
+    if wt.is_empty() {
+        return;
+    }
+    drop_links(core, |l| l.wt == wt);
+}
+
 /// Removes the links `gone` picks and announces them.
 fn drop_links(core: &Core, gone: impl FnMut(&LinkRec) -> bool) {
     let removed: Vec<LinkRec> = {
@@ -1607,6 +1616,8 @@ fn open_link(core: &Arc<Core>, rec: &LinkRec) -> Result<Opened, Stop> {
     let found = syncgit::scan(&loc.top, &loc.sub).map_err(|e| Stop::of(&e))?;
     let made = syncgit::repo_from(&w.machine_id, &loc, &found.info, Some(&*key));
     let mut repo = made.map_err(|e| Stop::of(&e))?;
+    // `repos.json` keeps the repository's own tags: a worktree's tag there would replace them.
+    let seen = repo.clone();
     if rec.origin.is_some() && !rec.tags.is_empty() {
         // A worktree copy: its stream keeps the tags it was linked with (C6.6).
         repo.tags = rec.tags.clone();
@@ -1614,7 +1625,7 @@ fn open_link(core: &Arc<Core>, rec: &LinkRec) -> Result<Opened, Stop> {
     if repo.tags.is_empty() {
         return Err(Stop::Pause(Pause::error(NO_TAGS)));
     }
-    syncgit::remember(core, &repo, &rec.ws);
+    syncgit::remember(core, &seen, &rec.ws);
     refresh_rec(core, rec, &repo);
     ensure_maps(core, rec, &repo.wt);
     Ok(Opened {
@@ -4246,6 +4257,50 @@ mod tests {
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].kind, "publish");
         assert!(views[0].last_up.is_some(), "uploaded once");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_worktree_link_leaves_the_repository_tags() {
+        // A look of a worktree's link (its stream has the worktree tag only) keeps the
+        // repository's own tags in `repos.json`: they do not flip, the catalogue stays.
+        let Some((bare, dir)) = syncgit::test_pushed("auto-wt-tags") else {
+            return;
+        };
+        let (core, base) = test_core("auto-wt-tags-core");
+        syncstore::test_set_key(&core);
+        let key = syncstore::key(&core).unwrap();
+        let loc = syncgit::test_loc(&dir);
+        let scanned = syncgit::scan(&loc.top, &loc.sub).unwrap();
+        let machine = core.machine_id().unwrap();
+        let main = syncgit::repo_from(&machine, &loc, &scanned.info, Some(&*key)).unwrap();
+        assert!(!main.tags.is_empty());
+        syncgit::remember(&core, &main, "");
+        let wt_dir = dir.with_file_name(format!("tp-svc-auto-wtt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wt_dir);
+        let wt_s = display(&wt_dir);
+        let add = ["worktree", "add", "-q", "-b", "w", wt_s.as_str()];
+        syncgit::tgit(&dir, &add);
+        let found = crate::syncwt::discover(&core, &wt_dir).unwrap();
+        let linked = found.iter().find(|c| !c.main).unwrap();
+        let ck = crate::syncwt::checkout(&core, &linked.wt).unwrap();
+        assert_eq!(ck.tags.len(), 1, "{ck:?}");
+        let ws = crate::workspace::open_hidden(&core, &wt_dir).unwrap();
+        let rec = LinkRec {
+            top: display(&wt_dir),
+            repo_key: ck.repo_key.clone(),
+            tags: ck.tags.clone(),
+            origin: ck.origin.clone(),
+            ..publish(&ws, &ck.wt)
+        };
+        assert!(open_link(&core, &rec).is_ok());
+        let known = syncstore::known_repos(&core);
+        assert_eq!(known.len(), 1, "{known:?}");
+        assert!(!known[0].tags.contains(&ck.tags[0]), "{known:?}");
+        assert_eq!(known[0].tags, main.tags);
+        let _ = std::fs::remove_dir_all(&wt_dir);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
         let _ = std::fs::remove_dir_all(&base);
