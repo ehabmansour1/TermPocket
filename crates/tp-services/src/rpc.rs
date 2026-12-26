@@ -113,6 +113,13 @@ fn call(core: &Arc<Core>, m: &str, p: &Value, caller: &Caller) -> SvcResult {
         "sync.web.flush" => crate::syncweb::flush_call(core, p),
         "sync.web.proof" => crate::syncweb::proof(core, p, caller),
         // handoff: S begin
+        "sync.handoff.get" => crate::syncpub::get(core, p, caller),
+        "sync.handoff.set" => crate::syncpub::set(core, p, caller),
+        "sync.handoff.flush" => crate::syncpub::flush_call(core, p, caller),
+        "sync.handoff.map" => crate::syncpub::map(core, p, caller),
+        "sync.handoff.away" => crate::syncpub::away(core, p, caller),
+        "sync.handoff.prompt" => crate::syncpub::prompt(core, p, caller),
+        // git.worktrees: S2's handler in git.rs (none in h24-0), routed at integration.
         // handoff: S end
         // handoff: T begin
         // handoff: T end

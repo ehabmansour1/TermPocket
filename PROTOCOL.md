@@ -1752,7 +1752,88 @@ the browser's own credential (id and secret, issued by the relay) crosses `/ws` 
 
 #### 10.15.3 Keep working when a computer is off (feature `handoff`)
 
-2.4; not advertised yet (written with the feature).
+With handoff on and the sync key, a computer publishes every project it works in, not only its open windows, so
+another computer of the same key can carry on while this one is off: the files through publish links (§10.15), the
+terminals through the shelf (§10.15.1) and Claude's conversations (§10.15.4). `handoff` is advertised at the end of
+the features (after `syncWeb`).
+
+Settings: `<data>/sync/handoff.json` (0600) `{v:1, on, terminals, claude, consentAt, kibps, dlKibps, copyAll,
+claudeLaunch:{<cfgName>: <cmd>}, lastRun, away:{since, until, items:[…]}, budget:{day, claude, fullvt, over,
+files}}`. Configured = the file exists; the defaults are off, `kibps` 150, `dlKibps` 300 (KiB/s, 16..10240),
+`copyAll:false`, `claudeLaunch:{}`. A corrupt file is set aside and reads as the defaults. `terminals` and `claude`
+act only while `on` is true and `consentAt` is stored. `claudeLaunch`: at most 32 entries, keys
+`^\.claude[A-Za-z0-9._-]{0,32}$` (a config dir name), values `^[A-Za-z0-9._-]{1,64}$` (null or "" removes one).
+`lastRun` is written every 60 s.
+
+```
+sync.handoff.get {} → {configured, on, terminals, claude, consentAt|null, kid|null,
+                       relay:{state, short}, speed:{kibps, dlKibps, busyMs},
+                       server:{used, quota, vaultUsed, vaultQuota, ttlDays, full, at}|null,
+                       budget:{claude:{used, day}, fullvt:{used, day}},
+                       publish:{checkouts, linked, watching, seeding:{name, done, total}|null, unseeded,
+                                pending, bytesLeft, lastUp, over},
+                       catchUp:{done, total}, peers:[{machineId, name, online, lastSeen, lastChange, mirror}],
+                       problems:[Problem], shelf, claudeStatus, claudeLaunch, claudeDirs:[{cfgName, cmd?}],
+                       copyAll}
+                                                 local windows and paired devices; answers from caches only
+                                                 (the usage ≤ 10 min old, the relay's machines ≤ 60 s while
+                                                 a window asks), never waits on the relay
+sync.handoff.set {on?, terminals?, claude?, consent?, kibps?, dlKibps?, copyAll?, claudeLaunch?} → as get
+                                                 local windows: everything; paired computers: only on
+sync.handoff.flush {budgetMs?} → {done, left}   local; budget ≤ 15000 ms, default 5000: the links' changes,
+                                                 the shelf and the conversations now, then the full
+                                                 scrollback and the server copy when ≥ 3 s are left
+sync.handoff.map {machineId, path} → {ws, path, top, wt, how, caughtUp}
+                                                 local and paired; how exact | repo | worktree | none (then
+                                                 ws, path, top and wt are null)
+sync.handoff.away {clear?} → {since|null, until|null, peers:[{machineId, name, projects:[{name, ws, files,
+                             commits, branch?, fromBranch?}], conversations:[{sid, title, holder, name, live}],
+                             problems:[Problem]}]}
+                                                 local; clear empties the journal first
+sync.handoff.prompt {machineId?, name?} → {ok}  paired computers: event sync.handoff.prompt {from:{machineId,
+                                                 name}} (name: the caller's device without one); only this
+                                                 computer's windows act on it
+Event sync.handoff.changed {}                    the settings, the published checkouts or the journal changed
+Problem = {kind, project?:{name, ws, top}, text, action?, at}
+                                                 kind paused | conflict | error | clone | token | noremote |
+                                                 worktree | full | old | nokey | shelf | claude | secret |
+                                                 frombranch | budget | notcopied; action open | signin |
+                                                 details | retry | follow | copy | remove
+```
+
+`set`: `on:true` without the key → `E_SYNC_NOKEY` "Set up the sync key first."; `terminals` or `claude` true without
+`consent:true` in the call or a stored `consentAt` → `E_CONSENT`; a speed outside 16..10240, a bad `claudeLaunch` or
+a non-boolean flag → `E_BADPARAM`. `consent:false` clears `consentAt` and turns terminals and Claude off. A paired
+computer may send only `{on:true}`, and only when `consentAt` is stored here (else `E_CONSENT`), or `{on:false}`;
+anything else from it → `E_LOCAL_ONLY` (as `flush` and `away` from it). Turning handoff off (from anyone) also turns
+terminals and Claude off, writes the shelf off and removes the publish links (pair links stay); the setup's first
+call (`on:false` while off) only stores the decision. `relay.state` is ok, old (relay older than 1.3), noserver,
+nokey or full; `short` is relay 1.5's `short:1` of `GET /vault`. `budget.*.day` is the class's allowance today (null
+while the usage is not known). `claudeDirs` are the config dir names of the local terminals and of the cached
+conversation refs, with their `claudeLaunch` command.
+
+Publishing (one checkout = `repoKey` + worktree id): the folders of live and dormant terminals (`cwdNow`, `cwd`,
+Claude's `cwd` and `lastCwd`), the open windows, the mirror's copies, Claude's last folders, the folders of Claude's
+transcripts changed in the last 24 h (the last `cwd` of each one's last 64 KiB; the config dirs' `projects/` folders
+are read once by real path), Recent, and the linked worktrees of each repository found (one inside a source, made in
+the last 24 h, or with changes or unpushed commits). Non-git folders are skipped. Never published unless opened as a
+window: the home folder, a drive or file system root, a parent of the data folders or a folder inside them. Priority:
+live terminal folder > open window > mirror copy > Claude's last folder > Recent > worktree, newest first within
+one; at most 1 main checkout and 8 worktrees per repository and 96 in all (`publish.over` counts the rest). Each
+checkout gets a hidden workspace (`meta.json` with `hidden:true`, not in Recent), its `repos.json` and
+`checkouts.json` entries and a publish link; at most 64 of them get a file watcher (terminal folders, windows and
+mirror copies first), the others keep the link tick. Discovery runs on key load, on `set {on:true}`, every 10
+minutes, and when the terminal folders, Claude's last folders or the open windows change (compared every 60 s). A
+publish link goes when its folder has been gone for 24 h, or when its checkout left every source 7 days ago with
+no changes and nothing unpushed. At most one unseeded checkout uploads at a time.
+
+Peers are the mirror's peers, with `online`/`lastSeen` from `GET /vault` machines. The away journal opens at a
+start or a wake after a gap of 10 minutes or more (`since` = the last `lastRun`); for 30 minutes the links' Gets
+and stopped links go in, with the conversations noted by §10.15.4; items are kept 7 days or until `away {clear:true}`.
+Budgets (C13), from `GET /sync/v1/usage`: conversations 35% and full terminal history 5% of the quota per day
+(relay 1.5: (share − pinned) / 2; older: share / (ttlDays + 1)); over it, that class skips new objects until the
+next day (problem "Your server is nearly full for conversations: some changes were not kept today."). Files (40%)
+are never skipped: a problem row when the 7-day average × (ttlDays + 1) is over their share.
 
 #### 10.15.4 Terminals and Claude conversations
 
