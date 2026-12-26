@@ -67,6 +67,7 @@ export const TEXTS = Object.freeze({
   relayShort: 'Update your server to relay 1.5 to keep more conversations.',
   takeBack: 'Take back',
   takeBackAll: 'Take back all',
+  noTerminalHere: 'This conversation has no terminal on this computer. Continue it from the TERMINAL panel.',
   open: 'Open',
   dismiss: 'Dismiss',
   save: 'Save',

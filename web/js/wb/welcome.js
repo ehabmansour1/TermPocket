@@ -347,7 +347,16 @@ export async function notifyOfflineFolder({ wb, app, bridge, engineId = null, ws
   if (copy) {
     wb.notify(offlineFolderText(pcName, true, here), {
       severity: 'warning', timeout: 60000,
-      actions: [{ label: openCopyLabel(here), run: () => { Promise.resolve(app.alwaysOn && app.alwaysOn.openCopy && app.alwaysOn.openCopy()).catch(fail); } }],
+      // the copy sync.handoff.map found (it may be another folder of the PC than the cached one)
+      actions: [{
+        label: openCopyLabel(here),
+        run: () => {
+          const open = copy.ws && typeof bridge.windowOpen === 'function'
+            ? bridge.windowOpen('local', copy.ws)
+            : app.alwaysOn && app.alwaysOn.openCopy && app.alwaysOn.openCopy();
+          Promise.resolve(open).catch(fail);
+        },
+      }],
     });
     return;
   }
@@ -557,11 +566,25 @@ export function installWelcome(wb, bridge) {
     }
   }
 
+  /**
+   * Take back (C11.3): sync.handoff.takeBack works on this computer's terminal of that conversation
+   * (pty.list's claude.sessionId = the away card's sid). A conversation without a terminal here is
+   * continued from the TERMINAL panel (its "Terminals on MACBOOK" rows).
+   */
   async function takeBack(sids) {
     ho.busy = true;
     renderHandoff();
     try {
-      for (const sid of sids) await hoCall('sync.handoff.takeBack', { id: sid }, { timeout: 150000 });
+      let list = [];
+      try { list = await hoCall('pty.list', {}); } catch { list = []; }
+      const terms = Array.isArray(list) ? list.filter((t) => t && t.id != null && t.claude && typeof t.claude === 'object') : [];
+      let missing = 0;
+      for (const sid of sids) {
+        const t = terms.find((x) => x.claude.sessionId === sid);
+        if (!t) { missing++; continue; }
+        await hoCall('sync.handoff.takeBack', { id: t.id }, { timeout: 150000 });
+      }
+      if (missing) wb.notify(HANDOFF_TEXTS.noTerminalHere, { severity: 'info' });
     } finally {
       ho.busy = false;
       loadHandoff();
@@ -1567,10 +1590,19 @@ export function installWelcome(wb, bridge) {
       // Keep working when a computer is off (2.4): this computer's state changed; the Mac asks this
       // PC to show its setup (sync.handoff.prompt, local windows only).
       conn.on('sync.handoff.changed', () => loadHandoff());
+      // Every window of this computer gets the event: one shows the setup (the focused one first; the
+      // others see the stamp the first one wrote).
       conn.on('sync.handoff.prompt', () => {
-        if (ho.busy) return;
-        show();
-        if (!(ho.get && ho.get.on === true)) run(startPcSetup());
+        const take = () => {
+          const at = Number(store.get('handoff.promptAt', 0)) || 0;
+          if (ho.busy || Math.abs(Date.now() - at) < 10000) return;
+          store.set('handoff.promptAt', Date.now());
+          show();
+          if (!(ho.get && ho.get.on === true)) run(startPcSetup());
+        };
+        let focused = false;
+        try { focused = document.hasFocus(); } catch { focused = false; }
+        if (focused) take(); else setTimeout(take, 400);
       });
     }
     // Upload/Get: the key or the server changed (this PC's own events).

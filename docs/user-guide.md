@@ -607,7 +607,7 @@ after the pairing.
 - Every project with Git that you worked on, its worktrees too, at most 96 ("96 projects are copied.
   Older ones are not."). Folders without Git are not copied.
 - Files whose names look like keys (`id_*`, `.env*`, `*.pem`, `*.key`) are never uploaded, and a
-  project with more than 2000 changed files waits until you add its build folders to `.gitignore`.
+  project with more than 2000 changed files is not copied until you add its build folders to `.gitignore`.
 - With Turn on: the last output of each terminal and your Claude conversations, so the other computer
   can continue them (see the next section).
 - The Mac copies the active projects first (a terminal or window open there, or a change in the last
@@ -624,7 +624,7 @@ the PC on until it says done before you take it away. Quit warns when something 
 
 **Your server.** The card shows its space: "Your server: 412 MB of 1,800 MB used." When it is full,
 new changes wait ("Free space on the server or raise SYNC_QUOTA_MB"). A relay older than 1.3 keeps
-files only; relay 1.4 keeps fewer conversations than 1.5 ([relay.md](relay.md#updating)).
+files only; relay 1.4 keeps fewer conversations than 1.5 ([relay.md](relay.md)).
 
 **Sync problems.** One list on Welcome, each row with what to do: a paused project (**Follow
 WINDOWS-PC**, **Open**), files changed on both computers (**Open**), a private repository that needs a
