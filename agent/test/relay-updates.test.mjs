@@ -1,5 +1,5 @@
 // Relay 1.5 (relay/updates.js + the hooks in relay/server.js): updates through your own server, the mirror of the
-// desktop app's updates (/updates/v1, the {t:"update"} push, /healthz `updates`; PROTOCOL.md §10.17). The unit part
+// desktop app's updates (/updates/v1, the {t:"update"} push, /healthz `updates`; PROTOCOL.md §10.20). The unit part
 // imports relay/updates.js; the rest spawns the REAL relay like relay-sync.test.mjs (a temp RELAY_DATA, an explicit
 // free PORT, every setting given so a developer's relay/.env cannot leak in) with UPDATES_TEST_POLL_MS=200 and a
 // stand-in feed on 127.0.0.1 (node:http) that serves latest.json and synthetic packages (random bytes), and can

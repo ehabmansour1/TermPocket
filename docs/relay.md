@@ -693,7 +693,7 @@ account's quota.
 Your computers then get their updates from GitHub, exactly as before. You can delete `RELAY_DATA/updates/`.
 
 **Check it.** The relay log shows `updates: on (feed …, every 10 min)` at the start, and
-`updates: 2.4.1 is ready (3 files, 57 MB)` once a version is complete. `curl https://pc.example.com/healthz` shows
+`updates: 2.4.1 is ready (3 files, 56.7 MB)` once a version is complete. `curl https://pc.example.com/healthz` shows
 `"updates":"2.4.1"` (`null` until the first copy is complete). On a computer, the app's log (`host.log`) says
 `update: 2.4.1 is ready (from server)` when it downloaded the update from your relay.
 

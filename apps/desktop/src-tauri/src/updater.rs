@@ -36,9 +36,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -46,7 +46,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use termpocket_desktop_core::machines::now_ms;
 use termpocket_desktop_core::migrate;
-use termpocket_desktop_core::updplan::{self, Attempt, AttemptResult, Source};
+use termpocket_desktop_core::updplan::{self, Attempt, AttemptResult, BackupRound, Source};
 use tp_door::UpdateServer;
 use url::Url;
 
@@ -54,6 +54,12 @@ use crate::{lock, updatewin, wins, Host};
 
 /// Sent to every window when the updater's state changes (the `update_status` payload).
 pub const EVENT: &str = "tp-update";
+/// Sent to each editor window right before "Update by itself" installs (payload: the round's
+/// number): back up the unsaved editors, then answer `update_backed_up`.
+pub const BACKUP_EVENT: &str = "tp-update-backup";
+/// How long "Update by itself" waits for the editor windows' answers (they back up for at most
+/// 3.5 s).
+const BACKUP_WAIT: Duration = Duration::from_secs(8);
 /// The first automatic check, this long after the host started.
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 /// Automatic checks are this far apart (ms).
@@ -76,6 +82,8 @@ const INSTALL_BUSY: &str = "Updating TermPocket…";
 const NOTHING_READY: &str = "No update is ready to install yet.";
 const ALREADY: &str = "TermPocket is already checking for updates.";
 const NOT_RUNNING: &str = "The updater is not running";
+const WAITS_FOR_EDITORS: &str =
+    "waits: an editor window has unsaved changes that could not be backed up";
 
 /// Who asked for a check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +176,14 @@ pub struct Updates {
     last_push: Mutex<Option<(String, u64)>>,
     /// "The server has no updates" was logged (once per run).
     no_server_logged: AtomicBool,
+    /// The editor windows' answers before "Update by itself" installs (`editors_safe`).
+    backup: Mutex<Option<BackupRound>>,
+    /// An editor window answered.
+    backup_answered: Condvar,
+    /// The last round's number.
+    backup_seq: AtomicU64,
+    /// The version whose wait for unsaved editors was logged.
+    wait_logged: Mutex<Option<String>>,
 }
 
 /// `update_status` and the `tp-update` payload.
@@ -220,7 +236,21 @@ impl Updates {
             last_input: AtomicU64::new(now_ms()),
             last_push: Mutex::new(None),
             no_server_logged: AtomicBool::new(false),
+            backup: Mutex::new(None),
+            backup_answered: Condvar::new(),
+            backup_seq: AtomicU64::new(0),
+            wait_logged: Mutex::new(None),
         }
+    }
+
+    /// True the first time `version` waits for unsaved editors (logged once per version).
+    fn first_wait(&self, version: &str) -> bool {
+        let mut logged = lock(&self.wait_logged);
+        if logged.as_deref() == Some(version) {
+            return false;
+        }
+        *logged = Some(version.to_string());
+        true
     }
 
     /// Marks a check as running; false when one runs already or an update is being installed.
@@ -330,10 +360,14 @@ pub fn take_reopen(data_dir: &Path) -> bool {
 }
 
 /// Manages the updater's state and starts the automatic checks (release builds). First it reads
-/// what the last install did (`<data>/update-attempt.json`).
-pub fn init(app: &AppHandle, data_dir: PathBuf, config_dir: PathBuf) {
+/// what the last install did (`<data>/update-attempt.json`). True when this start follows "Update
+/// by itself" (`updplan::quiet_start`): then no window opens by itself or takes the focus.
+pub fn init(app: &AppHandle, data_dir: PathBuf, config_dir: PathBuf) -> bool {
     let running = app.package_info().version.to_string();
     let attempt = updplan::take_attempt(&data_dir);
+    let quiet = attempt
+        .as_ref()
+        .is_some_and(|a| updplan::quiet_start(a, &running, now_ms()));
     // A package left by an earlier run is either installed by now or stale.
     let _ = fs::remove_dir_all(data_dir.join(PACKAGE_DIR));
     let state = Updates::new(data_dir, config_dir);
@@ -344,7 +378,7 @@ pub fn init(app: &AppHandle, data_dir: PathBuf, config_dir: PathBuf) {
     app.manage(state);
     // Development builds check only when asked.
     if cfg!(debug_assertions) {
-        return;
+        return quiet;
     }
     let handle = app.clone();
     let spawned = thread::Builder::new()
@@ -353,6 +387,7 @@ pub fn init(app: &AppHandle, data_dir: PathBuf, config_dir: PathBuf) {
     if let Err(e) = spawned {
         log(app, &format!("update: no automatic checks: {e}"));
     }
+    quiet
 }
 
 /// The last install, seen at this start: installed (a failure noted earlier is forgotten), or
@@ -424,8 +459,9 @@ fn due(app: &AppHandle) -> bool {
 }
 
 /// "Update by itself from now on": a downloaded version installs once no key or pointer was
-/// pressed in any window for 2 minutes, not while a check or a 1.x move runs, and never a
-/// version whose install did not work.
+/// pressed in any window for 2 minutes, not while a check or a 1.x move runs, never a version
+/// whose install did not work, and never while an editor window has unsaved changes it could not
+/// back up (quitting would lose them: nobody is there to answer Save All / Don't Save).
 fn install_when_idle(app: &AppHandle) {
     let Some(state) = app.try_state::<Updates>() else {
         return;
@@ -441,6 +477,16 @@ fn install_when_idle(app: &AppHandle) {
     if !updplan::may_install_by_itself(&prefs, &version, idle, busy) {
         return;
     }
+    if !editors_safe(app, &state) {
+        if state.first_wait(&version) {
+            log(app, &format!("update: {version} {WAITS_FOR_EDITORS}"));
+        }
+        return;
+    }
+    // A key pressed while the windows backed up: the 2 minutes start again.
+    if !updplan::idle_enough(now_ms(), state.last_input.load(Ordering::SeqCst)) {
+        return;
+    }
     log(
         app,
         &format!("update: installing {version} by itself (idle 2 min)"),
@@ -448,6 +494,55 @@ fn install_when_idle(app: &AppHandle) {
     if let Err(e) = start_install(app, true) {
         log(app, &format!("update: {e}"));
     }
+}
+
+/// Right before "Update by itself" installs: every editor window backs up its unsaved editors
+/// (`tp-update-backup`, answered with `update_backed_up`), as quitting would do. False when one
+/// could not (its PC cannot be reached, or keeps no backups) or did not answer in time: then the
+/// install waits for a later tick, or for the user.
+fn editors_safe(app: &AppHandle, state: &Updates) -> bool {
+    let windows: Vec<String> = app
+        .webview_windows()
+        .into_keys()
+        .filter(|label| label.starts_with("wb-"))
+        .collect();
+    if windows.is_empty() {
+        return true;
+    }
+    let id = state.backup_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    *lock(&state.backup) = Some(BackupRound::new(id, windows.clone()));
+    for label in &windows {
+        if let Err(e) = app.emit_to(label.as_str(), BACKUP_EVENT, id) {
+            log(app, &format!("update: cannot ask {label}: {e}"));
+        }
+    }
+    let deadline = Instant::now() + BACKUP_WAIT;
+    let mut round = lock(&state.backup);
+    loop {
+        if let Some(safe) = round.as_ref().and_then(BackupRound::outcome) {
+            *round = None;
+            return safe;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            *round = None;
+            return false;
+        }
+        let waited = state.backup_answered.wait_timeout(round, left);
+        round = waited.unwrap_or_else(PoisonError::into_inner).0;
+    }
+}
+
+/// An editor window's answer to round `id` of `tp-update-backup` (`ok`: its unsaved editors are
+/// backed up, or it has none).
+pub fn backed_up(app: &AppHandle, window: &str, id: u64, ok: bool) {
+    let Some(state) = app.try_state::<Updates>() else {
+        return;
+    };
+    if let Some(round) = lock(&state.backup).as_mut() {
+        round.answer(id, window, ok);
+    }
+    state.backup_answered.notify_all();
 }
 
 /// The updater's state when nothing runs.

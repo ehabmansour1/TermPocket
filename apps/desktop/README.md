@@ -127,7 +127,14 @@ TermPocket updates itself; an update never ends a terminal.
   installs on its own when no key or pointer was pressed in any TermPocket window for 2 minutes (the
   pages report presses at most every 15 s), never while a move from the 1.x agent runs. At a login
   start there is no input, so it installs once it is downloaded and 2 minutes have passed since the
-  start. The window is then not shown.
+  start. The window is then not shown. Right before it installs, the host asks each editor window
+  (event `tp-update-backup` with a round number) to back up its unsaved editors; the page answers
+  `update_backed_up {id, ok}`. When one says no (an editor of a computer that cannot be reached) or
+  does not answer within 8 s, nothing installs on this tick (`host.log`: "update: x.y.z waits: an
+  editor window has unsaved changes that could not be backed up", once per version). The start that
+  follows (an automatic `update-attempt.json` less than 5 minutes old) is quiet: no window opens by
+  itself whatever the old arguments were, and the editor window that was open opens again without the
+  focus.
 - **Files** in the data folder: `updates.json` `{"auto": true, "install": false, "shown": "x.y.z",
   "failed": "x.y.z"}` (all optional; unknown keys are kept): `auto` = **Check for updates
   automatically**, `install` = **Update by itself from now on**, `shown` = the version whose window
@@ -400,11 +407,13 @@ bar, `overlay` on macOS, where the traffic lights sit in that title bar, else `n
 | `update_self_set` | `{enabled}` | the `update_status` payload ("Update by itself from now on", saved in `updates.json` as `install`) |
 | `update_window_open` | none | `null` (opens the update window, or shows and focuses it) |
 | `update_activity` | none | `null` (a key or pointer press in a window; pages send it at most every 15 s, for "Update by itself") |
+| `update_backed_up` | `{id, ok}` | `null` (the editor window's answer to `tp-update-backup` round `id`: `ok` when its unsaved editors are backed up, or it has none) |
 
 Windows also receive a `host-status` event (the `host_status` payload) whenever it changes,
-`tp-update` (the `update_status` payload) whenever the updater's state changes, and
+`tp-update` (the `update_status` payload) whenever the updater's state changes,
 `tp-before-quit` right before Quit, or an update, stops the front door (folder windows back up
-their unsaved files).
+their unsaved files), and `tp-update-backup` (a round number) right before "Update by itself"
+installs (back up, then answer `update_backed_up`).
 
 ## Builds (CI)
 
@@ -469,7 +478,10 @@ version in `tauri.conf.json` at that commit) or release exists yet, it creates t
 publishes the release from that run. So the release steps are: raise the version, add its section to
 `CHANGELOG.md`, push to `main`. Self-hosted relays (1.5) pick the new version up from `latest.json` within
 10 minutes and tell their desktops. A run by hand with `from_run` (a Desktop run id) does the same for one
-run; `dry_run` only prints what would be done. Pushing a tag yourself still works.
+run; `dry_run` only prints what would be done. Pushing a tag yourself still works. It never releases a
+version that is not newer than every `desktop-v*` tag and the feed (a late re-run of an older build), nor a
+commit or version that already has a tag of its own: a `desktop-vX.Y.Z-preview` pushed on `main`'s commit
+keeps X.Y.Z a preview until you push `desktop-vX.Y.Z`.
 
 ## Trying a new build on a PC with the 1.x agent
 

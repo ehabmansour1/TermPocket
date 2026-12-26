@@ -60,7 +60,7 @@ const CALL_TIMEOUT_MS = 20_000;
 /** Windows: the helper's first start compiles winhelper.cs (Add-Type), up to ~45 s on a cold runner. */
 const SYSINFO_TIMEOUT_MS = 90_000;
 /** The managed lines of PROTOCOL.md §10.3 (Serve mode). The M6 {"t":"engine"} lines left with Node. */
-const LINE_TYPES = new Set(['ready', 'pair', 'devices.warning', 'relay', 'tailscale', 'pair.request', 'pair.done', 'device.connected', 'fatal']);
+const LINE_TYPES = new Set(['ready', 'pair', 'devices.warning', 'relay', 'tailscale', 'pair.request', 'pair.done', 'device.connected', 'update', 'fatal']);
 /** Allowed by the Host policy (an IP literal) but not loopback: /pair must not exist for it. */
 const REMOTE_HOST = '100.101.102.103';
 

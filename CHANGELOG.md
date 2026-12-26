@@ -103,8 +103,9 @@ and the other computer continues them while it is off.
   relay downloads the update from your server, without waiting 6 hours. GitHub stays the fallback. A new
   **TermPocket update** window shows the new version and what is new, with **Update now** and **Later**, and the box
   **Update by itself from now on** (off by default; then TermPocket updates when you have not used it for 2 minutes,
-  or at the next start). The tray, the status bar and the command palette open it. See [docs/relay.md › Updates
-  through your server](docs/relay.md#updates-through-your-server-relay-15-termpocket-24).
+  or at the next start, but never while an unsaved editor cannot be backed up; afterwards the editor window opens
+  again without taking the focus). The tray, the status bar and the command palette open it. See
+  [docs/relay.md › Updates through your server](docs/relay.md#updates-through-your-server-relay-15-termpocket-24).
 - `PROTOCOL.md`: `sync.handoff.*` (§10.15.3, §10.15.4), `git.worktrees` (§10.9), the catalogue's worktrees (§10.15),
   the shelf additions (§10.15.1), relay 1.5 (§10.16), ptyd 2.2.0 (§10.18), and updates through the relay
   (`/updates/v1` and the `update` message, §10.20, §10.14, §10.3).
@@ -134,7 +135,8 @@ and the other computer continues them while it is off.
   again by itself. If an update does not install, the version you had starts again, and TermPocket does not try that
   update again by itself. The tray item is now **Update to x.y.z…** (it was **Restart to Update**).
 - **New versions publish themselves.** When a build of main with a new app version succeeds, the Desktop release
-  workflow tags it and publishes the release and the update feed; the relays and the installed apps follow.
+  workflow tags it and publishes the release and the update feed; the relays and the installed apps follow. A version
+  that is not newer than the last release, or that has a preview tag already, is left alone.
 
 ### Fixed
 

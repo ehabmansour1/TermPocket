@@ -37,7 +37,7 @@
 //               be (8).
 //   UPDATES, UPDATES_FEED, UPDATES_POLL_MIN, UPDATES_MAX_MB
 //               Relay 1.5 / TermPocket 2.4: mirrors the desktop app's updates under RELAY_DATA/updates (updates.js;
-//               PROTOCOL.md §10.17): reads UPDATES_FEED (default the project's GitHub desktop-updates/latest.json)
+//               PROTOCOL.md §10.20): reads UPDATES_FEED (default the project's GitHub desktop-updates/latest.json)
 //               every UPDATES_POLL_MIN minutes (10), keeps packages up to UPDATES_MAX_MB (150) each, and tells the
 //               PCs at once. UPDATES=0 turns it off; it is off as well when RELAY_DATA is memory-only.
 //   UPDATES_TEST_POLL_MS  tests only (50-600000): the first poll and the interval in ms, and http:// allowed to

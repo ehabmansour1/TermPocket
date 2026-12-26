@@ -11,7 +11,7 @@
 //   machine_connect {id:'local'}    the engine's loopback /ws and its token (memory only, as in the app)
 //   machines_list                   This PC + cfg.savedPcs (made-up PCs whose routes do not answer)
 //   host_status                     engine "running", a sample relay (pc.example.com) and Tailscale name
-//   update_status / autostart_get / sync_key_status   fixed, quiet answers
+//   update_status / update_activity / autostart_get / sync_key_status   fixed, quiet answers
 // Everything else (pick_folder, pair_open, app_quit, migration_*, sync_key_* changes …) is refused with
 // a message, as a Tauri command error would be. The page is served from http://tauri.localhost/ (the
 // WebView2 origin of the Windows app), which the engine accepts on /ws (server.js DESKTOP_APP_ORIGINS).
@@ -60,6 +60,7 @@ export function tauriShim(cfg) {
   });
   const updates = () => ({
     state: 'idle', current: cfg.version, version: null, notes: null, error: null, checkedAt: Date.now() - 20 * 60 * 1000, manual: false, auto: true,
+    install: false, source: null, failedBefore: false,
   });
   const refuse = (cmd) => () => { throw `${cmd} is not available in the screenshot run`; };
 
@@ -82,6 +83,8 @@ export function tauriShim(cfg) {
     update_status: updates,
     update_check: updates,
     update_auto_set: updates,
+    update_self_set: updates,
+    update_activity: () => null,
     sync_key_status: () => ({ state: 'none' }),
     reveal: () => null,
     pick_folder: () => null,
@@ -90,6 +93,7 @@ export function tauriShim(cfg) {
     'plugin:opener|open_url': refuse('Opening links'),
     app_quit: refuse('Quit'),
     update_install: refuse('Installing updates'),
+    update_window_open: refuse('The update window'),
   };
 
   let maximized = true;

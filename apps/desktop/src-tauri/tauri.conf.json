@@ -52,6 +52,7 @@
       "endpoints": [
         "https://github.com/ehabmansour1/TermPocket/releases/download/desktop-updates/latest.json"
       ],
+      "requireSignedVersion": true,
       "windows": {
         "installMode": "quiet"
       }

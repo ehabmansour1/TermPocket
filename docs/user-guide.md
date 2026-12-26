@@ -993,9 +993,12 @@ need to uninstall it or run an installer yourself.
   when you update." appears there instead, with **See Update**.
 - **Update by itself from now on.** Tick this box in the update window, and TermPocket installs the next
   updates without asking: when you have not pressed a key or clicked in any TermPocket window for 2
-  minutes, or at the next start. It never restarts while you type, and never during a move from the 1.x
-  agent. Your terminals keep running; a phone that is connected at that moment reconnects after a few
-  seconds. The box is off at first; untick it to choose the time yourself again.
+  minutes, or at the next start. It never restarts while you type, never during a move from the 1.x
+  agent, and never while the editor window has unsaved changes that it cannot back up (for example in
+  a folder of another computer that is off): then it waits for you. Your terminals keep running; a
+  phone that is connected at that moment reconnects after a few seconds. Afterwards the editor window
+  opens again only if it was open, and it does not take the focus from the app you work in. The box is
+  off at first; untick it to choose the time yourself again.
 - **If an update does not work**, the window shows what went wrong in plain words, with **Try again**.
   An update that did not install is not tried again by itself; you still have the version you had.
 - **On Windows** the update installs quietly: no installer window, no questions, and nothing is

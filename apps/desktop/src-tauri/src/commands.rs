@@ -412,6 +412,19 @@ pub async fn update_activity(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// The editor window's answer to `tp-update-backup` round `id`, before "Update by itself"
+/// installs: `ok` when its unsaved editors are backed up (or it has none).
+#[tauri::command]
+pub async fn update_backed_up(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: u64,
+    ok: bool,
+) -> Result<(), String> {
+    updater::backed_up(&app, window.label(), id, ok);
+    Ok(())
+}
+
 // ------------------------------------------------------------------------------------------------
 // The Upload/Get sync key (synckey.rs; tp-services keeps K in memory only)
 // ------------------------------------------------------------------------------------------------

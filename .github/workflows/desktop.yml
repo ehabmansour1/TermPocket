@@ -30,9 +30,9 @@ name: Desktop
 # universal build is possible later.
 #
 # The `relay-bundle` job (Linux) packs termpocket-relay-<version>.tar.gz (m67-spec §9.2): relay/ (server.js,
-# sync.js, package.json, package-lock.json) with the vendored web app in relay/web/, the files a self-hosted
-# relay needs. desktop-release.yml attaches it to the release; docs/relay.md has the server download it
-# itself (never through a home connection, review RC22).
+# sync.js, updates.js, package.json, package-lock.json) with the vendored web app in relay/web/, the files a
+# self-hosted relay needs. desktop-release.yml attaches it to the release; docs/relay.md has the server
+# download it itself (never through a home connection, review RC22).
 #
 # No step builds the whole workspace with --release (no `cargo build --release --workspace`, no
 # `cargo test --release`): termpocket-ptyd has a compile_error! guard against the release profile (it

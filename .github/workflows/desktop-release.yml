@@ -10,14 +10,21 @@ name: Desktop release
 #    no tag desktop-v<app version> exists yet (the version in apps/desktop/src-tauri/tauri.conf.json at
 #    that commit), the `resolve` job creates the tag on that commit and `publish` makes the release from
 #    that run. So: raise the version, push to main, and the release, the update feed and (through the
-#    feed) every self-hosted relay's update mirror follow by themselves. When the tag or the release
-#    exists already, it does nothing (a notice says so). Only a Desktop run that succeeded, of a push (not
-#    a pull request, not a run by hand), of main, of this repository counts: a fork's pull request from a
-#    branch called main cannot start a release. GitHub runs this trigger only from main's copy of this
-#    file. The tag is made with the workflow's token, which starts no tag-push run of this workflow.
+#    feed) every self-hosted relay's update mirror follow by themselves. It does nothing (a notice says
+#    why) when the tag or the release exists already; when another desktop-v* tag is on that commit, or a
+#    tag desktop-v<version>-… is on a commit with the same app version (a -preview pushed by hand); and
+#    when the version is not newer (semver) than every desktop-v* tag and the update feed (a re-run of an
+#    older build that failed or was cancelled must not become Latest or move the feed back). Only a
+#    Desktop run that succeeded, of a push (not a pull request, not a run by hand), of main, of this
+#    repository counts: a fork's pull request from a branch called main cannot start a release. GitHub
+#    runs this trigger only from main's copy of this file. The tag is made with the workflow's token,
+#    which starts no tag-push run of this workflow.
 # 2. A tag push, as before:
 #      git tag desktop-v0.8.0-preview <commit> && git push origin desktop-v0.8.0-preview   (pre-release)
 #      git tag desktop-v0.8.0 <commit> && git push origin desktop-v0.8.0                   (full release)
+#    A preview of a version that is on main: either give main a version with a "-" (2.5.0-rc1, released
+#    by way 1 as a pre-release), or push desktop-v2.5.0-preview on main's commit; way 1 then leaves 2.5.0
+#    alone until you push desktop-v2.5.0 yourself.
 # 3. By hand (Actions > Desktop release > Run workflow): `tag` publishes an existing tag again, choosing
 #    pre-release and "Latest" there; `from_run` (a Desktop run id) does what a finished build of main does
 #    (way 1), for a run that had no release (for example one before this workflow had way 1). Give one of
@@ -220,6 +227,42 @@ jobs:
           RUN_SHA: ${{ steps.mode.outputs.sha }}
           IN_PRERELEASE: ${{ inputs.prerelease }}
           IN_LATEST: ${{ inputs.latest }}
+          # node -e "$NEWEST_JS" -- <app version> <known versions…>: prints the newest known version
+          # that is the same as or newer than the app version (semver order, the rule of the relay and
+          # the app), or nothing when the app version is newer than all of them. Versions that are not
+          # semver are left out.
+          NEWEST_JS: |
+            const re = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+            const parse = (s) => {
+              const m = re.exec(String(s));
+              return m ? { n: [m[1], m[2], m[3]].map(Number), pre: m[4] ? m[4].split('.') : [] } : null;
+            };
+            const cmp = (a, b) => {
+              for (let i = 0; i < 3; i++) if (a.n[i] !== b.n[i]) return a.n[i] < b.n[i] ? -1 : 1;
+              // A pre-release comes before its release.
+              if ((a.pre.length > 0) !== (b.pre.length > 0)) return a.pre.length > 0 ? -1 : 1;
+              for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i++) {
+                const x = a.pre[i];
+                const y = b.pre[i];
+                if (x === undefined) return -1;
+                if (y === undefined) return 1;
+                const xn = /^\d+$/.test(x);
+                const yn = /^\d+$/.test(y);
+                if (xn && yn && Number(x) !== Number(y)) return Number(x) < Number(y) ? -1 : 1;
+                if (xn !== yn) return xn ? -1 : 1;
+                if (!xn && x !== y) return x < y ? -1 : 1;
+              }
+              return 0;
+            };
+            const [app, ...known] = process.argv.slice(1);
+            const mine = parse(app);
+            if (!mine) { console.error(`not a version: ${app}`); process.exit(2); }
+            let top = null;
+            for (const k of known) {
+              const v = parse(k);
+              if (v && (!top || cmp(v, top.v) > 0)) top = { k, v };
+            }
+            process.stdout.write(top && cmp(mine, top.v) <= 0 ? top.k : '');
         run: |
           set -euo pipefail
           go=true
@@ -235,6 +278,41 @@ jobs:
               || gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
               echo "::notice::$tag exists: nothing to do (to publish it again, run this workflow by hand with tag $tag)"
               go=false
+            fi
+            if [ "$go" = true ]; then
+              # Every desktop-v* tag as it is now (one may have been made since the checkout).
+              git fetch --quiet --force origin '+refs/tags/desktop-v*:refs/tags/desktop-v*' \
+                || { echo "::error::cannot fetch the desktop-v* tags"; exit 1; }
+              # Released already under another tag: any desktop-v* tag on this commit, or a tag
+              # desktop-v<version>-… on a commit with the same app version (a -preview pushed by
+              # hand). Such a version is never made a full release by itself.
+              other=$(git tag -l --points-at "$sha" 'desktop-v*' | sed -n 1p)
+              if [ -z "$other" ]; then
+                for t in $(git tag -l "desktop-v$appver-*"); do
+                  tver=$(git show "$t^{commit}:apps/desktop/src-tauri/tauri.conf.json" 2>/dev/null \
+                    | jq -r '.version // empty' 2>/dev/null || true)
+                  if [ "$tver" = "$appver" ]; then other="$t"; break; fi
+                done
+              fi
+              if [ -n "$other" ]; then
+                echo "::notice::$other is a release of this commit or of $appver already: nothing to do (for a full release, push the tag $tag yourself)"
+                go=false
+              fi
+            fi
+            if [ "$go" = true ]; then
+              # Only a version newer than every desktop-v* tag and than the update feed: an older build
+              # that succeeds late (a re-run of a failed or cancelled run, from_run) must not become the
+              # Latest release or move the feed back.
+              feed="https://github.com/$REPO/releases/download/desktop-updates/latest.json"
+              feedver=$(curl -fsSL --max-time 30 "$feed" 2>/dev/null | jq -r '.version // empty' 2>/dev/null || true)
+              mapfile -t known < <(git tag -l 'desktop-v*' | sed 's/^desktop-v//')
+              if [ -n "$feedver" ]; then known+=("$feedver"); fi
+              newest=$(node -e "$NEWEST_JS" -- "$appver" "${known[@]}") \
+                || { echo "::error::cannot compare $appver with the released versions"; exit 1; }
+              if [ -n "$newest" ]; then
+                echo "::notice::$appver is not newer than $newest (a desktop-v* tag or the update feed): nothing to do (to release an older version anyway, push its tag yourself)"
+                go=false
+              fi
             fi
           else
             tag="$TAG"

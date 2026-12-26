@@ -205,6 +205,17 @@ pub fn boot(app: &AppHandle, label: &str) -> Result<Boot, String> {
 /// Shows `machine` / `ws` in the editor window: focuses it when it already shows that, asks it to
 /// switch when it shows something else, or opens it.
 pub fn open(app: &AppHandle, machine: &str, ws: Option<&str>) -> Result<(), String> {
+    open_with(app, machine, ws, true)
+}
+
+/// `open`; a new window takes the focus only when `take_focus` (a quiet start after "Update by
+/// itself" opens it behind the app the user works in).
+fn open_with(
+    app: &AppHandle,
+    machine: &str,
+    ws: Option<&str>,
+    take_focus: bool,
+) -> Result<(), String> {
     let host = app.state::<Host>();
     prune(app, &mut lock(&host.windows));
     if let Some(window) = app.get_webview_window(MAIN_LABEL) {
@@ -218,6 +229,7 @@ pub fn open(app: &AppHandle, machine: &str, ws: Option<&str>) -> Result<(), Stri
         .inner_size(1280.0, 840.0)
         .min_inner_size(720.0, 480.0)
         .browser_accelerator_keys(false)
+        .focused(take_focus)
         .initialization_script(boot_script(machine, ws, host.pc_name()));
     // Windows: no native frame (the page draws the window controls); the shadow keeps the border,
     // and the window stays resizable from its edges.
@@ -231,7 +243,9 @@ pub fn open(app: &AppHandle, machine: &str, ws: Option<&str>) -> Result<(), Stri
         .traffic_light_position(TRAFFIC_LIGHTS);
     match builder.build() {
         Ok(window) => {
-            focus(&window);
+            if take_focus {
+                focus(&window);
+            }
             Ok(())
         }
         Err(e) => {
@@ -277,7 +291,11 @@ pub fn show_or_welcome(app: &AppHandle) {
 
 /// Shows `machine` / `ws` in the editor window (`open`) and logs why when that fails.
 pub fn open_logged(app: &AppHandle, machine: &str, ws: Option<&str>) {
-    if let Err(e) = open(app, machine, ws) {
+    open_logged_with(app, machine, ws, true);
+}
+
+fn open_logged_with(app: &AppHandle, machine: &str, ws: Option<&str>, take_focus: bool) {
+    if let Err(e) = open_with(app, machine, ws, take_focus) {
         let host = app.state::<Host>();
         host.log(&format!("cannot open a window: {e}"));
     }
@@ -286,15 +304,27 @@ pub fn open_logged(app: &AppHandle, machine: &str, ws: Option<&str>) {
 /// "Open TermPocket": focus the editor window; else reopen the last folder of This PC (only while
 /// the engine owns this PC, so the folder's window can work); else This PC's Welcome.
 pub fn open_any(app: &AppHandle) {
+    open_any_with(app, true);
+}
+
+/// The start right after "Update by itself" (main.rs): the editor window that was open opens
+/// again as `open_any` opens it, but without the focus, behind the app the user works in.
+pub fn reopen_quietly(app: &AppHandle) {
+    open_any_with(app, false);
+}
+
+fn open_any_with(app: &AppHandle, take_focus: bool) {
     let Some(host) = app.try_state::<Host>() else {
         return;
     };
     if let Some(window) = app.get_webview_window(MAIN_LABEL) {
-        focus(&window);
+        if take_focus {
+            focus(&window);
+        }
         return;
     }
     if host.mode() == HostMode::Legacy || host.services.is_none() {
-        open_logged(app, LOCAL_ID, None);
+        open_logged_with(app, LOCAL_ID, None, take_focus);
         return;
     }
     // Recent may name a folder on a slow or unplugged drive, and a user launch that starts the
@@ -303,23 +333,23 @@ pub fn open_any(app: &AppHandle) {
     let handle = app.clone();
     let spawned = thread::Builder::new()
         .name("open-last".into())
-        .spawn(move || open_last(handle));
+        .spawn(move || open_last(handle, take_focus));
     if let Err(e) = spawned {
         host.log(&format!("cannot look up the last folder: {e}"));
-        open_logged(app, LOCAL_ID, None);
+        open_logged_with(app, LOCAL_ID, None, take_focus);
     }
 }
 
 /// The folder of This PC every device mirrors (its focus, `workspace.focus`), else the newest
 /// Recent one, when its root still exists, opened while the engine owns this PC; else Welcome.
-fn open_last(app: AppHandle) {
+fn open_last(app: AppHandle, take_focus: bool) {
     let host = app.state::<Host>();
     let services = host.services.as_ref();
     let last = services.and_then(|s| s.focused_workspace().or_else(|| s.last_workspace()));
     let usable = last.filter(|_| managed_after_start(&host));
     let ws = usable.map(|folder| folder.ws);
     let handle = app.clone();
-    let show = move || open_logged(&handle, LOCAL_ID, ws.as_deref());
+    let show = move || open_logged_with(&handle, LOCAL_ID, ws.as_deref(), take_focus);
     if let Err(e) = app.run_on_main_thread(show) {
         host.log(&format!("cannot open a window: {e}"));
     }

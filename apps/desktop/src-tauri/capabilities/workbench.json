@@ -48,6 +48,7 @@
     "allow-update-install",
     "allow-update-auto-set",
     "allow-update-window-open",
-    "allow-update-activity"
+    "allow-update-activity",
+    "allow-update-backed-up"
   ]
 }

@@ -7,15 +7,15 @@
 //! Runs what the tray runs, without a tray or windows: tp-services, the terminal host (only with
 //! `--ptyd`), then the front door (tp-door) in this process. stdout carries only
 //! the managed lines (PROTOCOL.md §10.3: `ready`, `pair`, `devices.warning`, `relay`, `tailscale`,
-//! `pair.request`, `pair.done`, `device.connected`, `fatal`), one JSON object per line; logs go
-//! to stderr. stdin takes the control lines (`pair.decide`; at most 64 KiB each). Exit code 0 on
-//! stdin EOF (macOS: also SIGINT, SIGTERM, SIGHUP), 1 after `fatal` or when the listener does not
-//! bind within 60 s, 2 on a usage error. No tray, autostart, migration or keychain: the sync key
-//! comes only from `--sync-key-file`, so a run on temporary folders never reads or replaces the
-//! user's key. Without `--web-root` the pages come from `TERMPOCKET_WEB_DIR` (absolute) or the
-//! installed `web/` folder, the helper from the installed `helper/` folder. This build has no test
-//! knobs (cargo feature `test-knobs`, D19): `--test` alone is accepted and changes nothing; any
-//! other knob is ignored with one warning on stderr.
+//! `pair.request`, `pair.done`, `device.connected`, `update`, `fatal`), one JSON object per line;
+//! logs go to stderr. stdin takes the control lines (`pair.decide`; at most 64 KiB each). Exit
+//! code 0 on stdin EOF (macOS: also SIGINT, SIGTERM, SIGHUP), 1 after `fatal` or when the listener
+//! does not bind within 60 s, 2 on a usage error. No tray, autostart, migration or keychain: the
+//! sync key comes only from `--sync-key-file`, so a run on temporary folders never reads or
+//! replaces the user's key. Without `--web-root` the pages come from `TERMPOCKET_WEB_DIR`
+//! (absolute) or the installed `web/` folder, the helper from the installed `helper/` folder. This
+//! build has no test knobs (cargo feature `test-knobs`, D19): `--test` alone is accepted and
+//! changes nothing; any other knob is ignored with one warning on stderr.
 
 use std::ffi::OsString;
 use std::io::{BufRead, Write};

@@ -18,6 +18,9 @@ pub const ATTEMPT_FILE: &str = "update-attempt.json";
 pub const IDLE_MS: u64 = 120_000;
 /// A relay push for a version already acted on is ignored for this long (ms).
 const PUSH_AGAIN_MS: u64 = 30 * 60 * 1000;
+/// A start this soon after an automatic install began is that install's restart (ms): the
+/// installer starts the new version (or the old one again) within seconds.
+const QUIET_START_MS: u64 = 5 * 60 * 1000;
 
 const SIGNATURE: &str =
     "The downloaded update is not signed by TermPocket, so it was not installed.";
@@ -243,6 +246,15 @@ pub fn resolve_attempt(attempt: Attempt, running: &str) -> AttemptResult {
     }
 }
 
+/// This start follows "Update by itself": the attempt was automatic, began less than 5 minutes
+/// ago, and this version is its result (installed, or the old version again after a failure).
+/// The user may be typing in another app then, so no window opens by itself or takes the focus.
+pub fn quiet_start(attempt: &Attempt, running: &str, now_ms: u64) -> bool {
+    attempt.auto
+        && now_ms.saturating_sub(attempt.at) < QUIET_START_MS
+        && resolve_attempt(attempt.clone(), running) != AttemptResult::Stale
+}
+
 /// No key or pointer press for [`IDLE_MS`].
 pub fn idle_enough(now_ms: u64, last_input_ms: u64) -> bool {
     now_ms.saturating_sub(last_input_ms) >= IDLE_MS
@@ -251,6 +263,59 @@ pub fn idle_enough(now_ms: u64, last_input_ms: u64) -> bool {
 /// "Update by itself" may install `version` now.
 pub fn may_install_by_itself(prefs: &Prefs, version: &str, idle: bool, busy: bool) -> bool {
     prefs.install && prefs.failed.as_deref() != Some(version) && idle && !busy
+}
+
+/// One round of "are your unsaved editors safe?" right before "Update by itself" installs: every
+/// editor window backs up its unsaved editors and answers whether they all are (or it has none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupRound {
+    id: u64,
+    /// The windows that have not answered yet.
+    waiting: Vec<String>,
+    /// A window could not back up its unsaved editors.
+    refused: bool,
+}
+
+impl BackupRound {
+    /// Round `id`, asked of the windows labelled `windows`.
+    pub fn new(id: u64, windows: Vec<String>) -> BackupRound {
+        BackupRound {
+            id,
+            waiting: windows,
+            refused: false,
+        }
+    }
+
+    /// The round's number: the windows answer with it.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// `window` answered round `id` (`ok`: its unsaved editors are backed up, or it has none). An
+    /// answer to another round, a second answer, or one from a window that was not asked changes
+    /// nothing.
+    pub fn answer(&mut self, id: u64, window: &str, ok: bool) {
+        if id != self.id {
+            return;
+        }
+        let before = self.waiting.len();
+        self.waiting.retain(|w| w != window);
+        if self.waiting.len() < before && !ok {
+            self.refused = true;
+        }
+    }
+
+    /// `Some(true)`: every window's editors are safe; `Some(false)`: a window's are not; `None`: a
+    /// window has not answered yet.
+    pub fn outcome(&self) -> Option<bool> {
+        if self.refused {
+            Some(false)
+        } else if self.waiting.is_empty() {
+            Some(true)
+        } else {
+            None
+        }
+    }
 }
 
 /// Act on a relay push: auto on, pushed newer than running, not the ready version (nor older than
@@ -502,6 +567,52 @@ mod tests {
         };
         assert!(!may_install_by_itself(&failed, "2.4.1", true, false));
         assert!(may_install_by_itself(&failed, "2.4.2", true, false));
+    }
+
+    #[test]
+    fn update_by_itself_waits_for_every_editor_window() {
+        assert_eq!(BackupRound::new(1, Vec::new()).outcome(), Some(true));
+        let windows = vec!["wb-main".to_string(), "wb-2".to_string()];
+        let mut round = BackupRound::new(7, windows.clone());
+        assert_eq!(round.id(), 7);
+        assert_eq!(round.outcome(), None);
+        round.answer(7, "wb-main", true);
+        assert_eq!(round.outcome(), None, "wb-2 has not answered");
+        round.answer(6, "wb-2", false);
+        assert_eq!(round.outcome(), None, "an answer to an older round");
+        round.answer(7, "update", false);
+        assert_eq!(round.outcome(), None, "a window that was not asked");
+        round.answer(7, "wb-main", false);
+        assert_eq!(round.outcome(), None, "a second answer");
+        round.answer(7, "wb-2", true);
+        assert_eq!(round.outcome(), Some(true));
+        let mut refused = BackupRound::new(8, windows);
+        refused.answer(8, "wb-2", false);
+        assert_eq!(refused.outcome(), Some(false), "not backed up");
+        refused.answer(8, "wb-main", true);
+        assert_eq!(refused.outcome(), Some(false));
+    }
+
+    #[test]
+    fn a_quiet_start_follows_an_automatic_install() {
+        let at = 1_798_300_000_000;
+        let auto = Attempt {
+            version: "2.4.1".into(),
+            from: "2.4.0".into(),
+            at,
+            auto: true,
+        };
+        assert!(quiet_start(&auto, "2.4.1", at + 20_000), "installed");
+        assert!(quiet_start(&auto, "2.4.0", at + 20_000), "failed");
+        assert!(!quiet_start(&auto, "2.3.9", at + 20_000), "stale");
+        assert!(quiet_start(&auto, "2.4.1", at + 299_999));
+        assert!(!quiet_start(&auto, "2.4.1", at + 300_000), "5 min later");
+        assert!(quiet_start(&auto, "2.4.1", at - 1_000), "clock went back");
+        let manual = Attempt {
+            auto: false,
+            ..auto
+        };
+        assert!(!quiet_start(&manual, "2.4.1", at + 20_000), "Update now");
     }
 
     #[test]

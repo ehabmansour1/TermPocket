@@ -4380,9 +4380,14 @@ dependencies = [
 name = "termpocket-desktop"
 version = "2.4.0"
 dependencies = [
+ "block2",
  "dunce",
  "keyring",
  "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "semver",
  "serde",
  "serde_json",
  "tauri",

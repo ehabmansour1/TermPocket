@@ -11,6 +11,10 @@
 //   ready update opens the update window) and "TermPocket: Update TermPocket...".
 // - Key and pointer presses are reported (`update_activity`, at most every 15 s): "Update by
 //   itself" waits until TermPocket was not used for 2 minutes.
+// - Right before "Update by itself" installs, the host asks (`tp-update-backup`, a round number):
+//   this window backs up its unsaved editors and answers `update_backed_up {id, ok}`. ok is false
+//   when some could not be backed up (a PC that cannot be reached): then nothing installs by
+//   itself, as nobody is there to answer Save All / Don't Save.
 // Updating quits like "Quit (terminals keep running)": the host sends tp-before-quit (unsaved
 // editors are backed up), terminals keep running, and the new version opens this window again.
 // The state comes from `update_status` and the host's `tp-update` events.
@@ -21,10 +25,11 @@ const ACTIVITY_EVERY = 15000;
 const errText = (err) => (err && err.message) || (typeof err === 'string' ? err : String(err || 'Unknown error'));
 
 /**
- * installUpdates({wb, invoke, listen}) → {status(), check(), open()}.
- * invoke(cmd, args) and listen(event, fn(payload)) are the page's Tauri wrappers.
+ * installUpdates({wb, invoke, listen, backup}) → {status(), check(), open()}.
+ * invoke(cmd, args) and listen(event, fn(payload)) are the page's Tauri wrappers; backup() backs up
+ * the unsaved editors and resolves true when every one is safe (or none is unsaved).
  */
-export function installUpdates({ wb, invoke, listen }) {
+export function installUpdates({ wb, invoke, listen, backup = async () => false }) {
   let status = null;
   let asked = false; // this window asked for a check: it also says "latest version" or the error
   let lastActivity = 0;
@@ -125,9 +130,18 @@ export function installUpdates({ wb, invoke, listen }) {
     return undefined;
   });
 
+  /** tp-update-backup: "Update by itself" installs only when every unsaved editor is backed up. */
+  async function answerBackup(id) {
+    if (!Number.isSafeInteger(id)) return;
+    let ok = false;
+    try { ok = (await backup()) === true; } catch { ok = false; }
+    invoke('update_backed_up', { id, ok }).catch((err) => console.warn('[termpocket] update_backed_up failed', errText(err)));
+  }
+
   window.addEventListener('keydown', activity, { capture: true, passive: true });
   window.addEventListener('pointerdown', activity, { capture: true, passive: true });
   listen('tp-update', apply).catch(() => {});
+  listen('tp-update-backup', answerBackup).catch(() => {});
   invoke('update_status').then(apply, (err) => console.warn('[termpocket] update_status failed', errText(err)));
   return { status: () => status, check, open };
 }

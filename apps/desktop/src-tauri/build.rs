@@ -34,6 +34,7 @@ const COMMANDS: &[&str] = &[
     "update_window_open",
     "update_self_set",
     "update_activity",
+    "update_backed_up",
 ];
 
 fn main() {

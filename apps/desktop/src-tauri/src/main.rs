@@ -566,12 +566,21 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
     // `--background`, the arguments the old version ran with).
     let reopen = updater::take_reopen(&host.paths.data_dir);
     let (data_dir, config_dir) = (host.paths.data_dir.clone(), host.paths.config_dir.clone());
-    updater::init(app.handle(), data_dir, config_dir);
+    let quiet = updater::init(app.handle(), data_dir, config_dir);
     tray::create(app.handle())?;
     // On the main thread: macOS registers its NSWorkspace observers here.
     install_power_hooks(app.handle(), &host);
     start_tray_tip(app.handle());
     match mode {
+        // Right after "Update by itself" the user may be typing in another app, and the installer
+        // passed on the old arguments (a start from the Start menu has none): only the editor
+        // window that was open opens again, without the focus.
+        _ if quiet => {
+            host.log("update: started again after updating by itself");
+            if reopen {
+                wins::reopen_quietly(app.handle());
+            }
+        }
         Mode::Window => wins::open_any(app.handle()),
         Mode::Open(dir) => {
             // Relative to the directory the command was typed in.
@@ -846,14 +855,17 @@ fn second_launch(app: &AppHandle, args: Vec<String>, cwd: String) {
 }
 
 fn run_host(mode: Mode) {
+    // Editor windows draw their own title bar on Windows (wins.rs): a state saved by an older
+    // version (decorated) must not bring the native title bar back. Not VISIBLE either: restoring
+    // it also focuses the window, and the editor window that opens again after "Update by itself"
+    // must not take the focus (wins.rs shows and focuses the other windows itself).
+    let not_restored = StateFlags::DECORATIONS | StateFlags::VISIBLE;
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(second_launch))
-        // Editor windows draw their own title bar on Windows (wins.rs): a state saved by an older
-        // version (decorated) must not bring the native title bar back. The update window is
-        // always small and centred (updatewin.rs).
+        // The update window is always small and centred (updatewin.rs).
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_state_flags(StateFlags::all().difference(StateFlags::DECORATIONS))
+                .with_state_flags(StateFlags::all().difference(not_restored))
                 .with_denylist(&[updatewin::LABEL])
                 .build(),
         )
@@ -893,6 +905,7 @@ fn run_host(mode: Mode) {
             commands::update_window_open,
             commands::update_self_set,
             commands::update_activity,
+            commands::update_backed_up,
         ])
         .setup(move |app| setup(app, &mode))
         .build(tauri::generate_context!())

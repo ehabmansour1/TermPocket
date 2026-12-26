@@ -210,11 +210,12 @@ never asked), and the download address the relay answers with is moved onto that
 so a relay cannot send the key anywhere else. That request ignores proxy settings. GitHub gets no key and no
 other secret. Every package, from the relay or from GitHub, is checked before it is installed: its minisign
 signature against the project's public key built into the app (`tauri.conf.json`, `plugins > updater >
-pubkey`), and the signed version against the announced one. The relay only copies the packages and their
-signatures; it never has the signing key, so it cannot change a package or make one of its own. A relay (or
-someone who took it over) can only leave a new version out, and because the app asks GitHub as well, the update
-still comes. The relay sees when each computer checks, which version it has and when it downloads one.
-Details: [relay.md](relay.md#updates-through-your-server-relay-15-termpocket-24).
+pubkey`), and the signed version against the announced one (`requireSignedVersion`: a package whose signature
+names no version is refused, so an old package cannot be passed off as a new version). The relay only copies
+the packages and their signatures; it never has the signing key, so it cannot change a package or make one of
+its own. A relay (or someone who took it over) can only leave a new version out, and because the app asks GitHub
+as well, the update still comes. The relay sees when each computer checks, which version it has and when it
+downloads one. Details: [relay.md](relay.md#updates-through-your-server-relay-15-termpocket-24).
 
 ### The app's front door (desktop app, from M7)
 

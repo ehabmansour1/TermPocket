@@ -2600,17 +2600,19 @@ feed: `{version, notes, pub_date, platforms}`; only the platforms `windows-x86_6
 - `manifest.json`: `{"v":1, "version", "notes", "pub_date"?, "feed", "at", "platforms": {"<platform>": {"file",
   "size", "sha256", "signature"}}}` (`notes` cut to 8000 characters; `file` is the last path segment of the
   package's url, `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`). At start the relay checks it and that every listed file
-  exists with its size (else the mirror is dropped and downloaded again), and removes `*.part`, `*.tmp` and every
+  exists with its size (else the mirror is dropped: `manifest.json` is removed, the version's folder stays, and the
+  next poll downloads only the packages that are not complete there), and removes `*.part`, `*.tmp` and every
   other version folder.
 
 **Authorization** (both routes): `Authorization: Bearer <RELAY_KEY>`, as on `/agent` (compared in constant time),
-with a failure limiter of its own (10 failures per address in 10 minutes, the address as for `/agent`). In this
-order: the address is blocked → `429 {ok:false, code:"E_RATE", e:"too many failed attempts from this address: wait
-10 minutes"}`; any other `Authorization` → the failure counts, the relay logs `WARN updates: bad relay key from
-<ip>`, and answers `401 {ok:false, code:"E_AUTH", e:"not authorized"}` with `WWW-Authenticate: Bearer`. Methods
-`GET` and `HEAD`; any other → `405 {ok:false, code:"E_METHOD", e:"<M> is not allowed here"}` with
-`Allow: GET, HEAD`. Every other path under `/updates/v1`, and `/updates/v1` itself, → `404 {ok:false,
-code:"E_NOTFOUND", e:"not found"}` (after the authorization). Query strings are ignored.
+with a failure limiter of its own (10 failures per address in 10 minutes, the address as for `/agent`). First the
+method: `GET` and `HEAD`; any other → `405 {ok:false, code:"E_METHOD", e:"<M> is not allowed here"}` with
+`Allow: GET, HEAD` (before the key is looked at, so it never counts as a failure). Then, in this order: the address
+is blocked → `429 {ok:false, code:"E_RATE", e:"too many failed attempts from this address: wait 10 minutes"}`; any
+other `Authorization` → the failure counts, the relay logs `WARN updates: bad relay key from <ip>`, and answers
+`401 {ok:false, code:"E_AUTH", e:"not authorized"}` with `WWW-Authenticate: Bearer`. Every other path under
+`/updates/v1`, and `/updates/v1` itself, → `404 {ok:false, code:"E_NOTFOUND", e:"not found"}` (after the
+authorization). Query strings are ignored.
 
 **`GET /updates/v1/<target>/<arch>/<current_version>`** (Tauri's dynamic update server format):
 
@@ -2631,8 +2633,9 @@ code:"E_NOTFOUND", e:"not found"}` (after the authorization). Query strings are 
 - `url` = `https://<host>/updates/v1/files/<encodeURIComponent(version)>/<encodeURIComponent(file)>`. `<host>` is
   the first comma-separated value of `X-Forwarded-Host`, trimmed, only when the socket peer is loopback (the rule
   of `X-Forwarded-For`), else `Host`. It must match `^(?:[A-Za-z0-9-]{1,63}\.)*[A-Za-z0-9-]{1,63}(?::\d{1,5})?$` or
-  `^\[[0-9A-Fa-f:.]{2,45}\](?::\d{1,5})?$`, else `400 {ok:false, code:"E_HOST", e:"bad request: host"}`. Always
-  `https://` (the relay always runs behind an HTTPS proxy). The desktop does not use this host (below).
+  `^\[[0-9A-Fa-f:.]{2,45}\](?::\d{1,5})?$`, else `400 {ok:false, code:"E_HOST", e:"bad request: host"}` (looked
+  at only for a `200`: a `204` names no host). Always `https://` (the relay always runs behind an HTTPS proxy). The
+  desktop does not use this host (below).
 
 **`GET /updates/v1/files/<version>/<file>`** (the packages):
 

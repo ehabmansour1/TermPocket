@@ -18,7 +18,7 @@
 // At most two version folders exist: the mirrored one and one being downloaded. Only the version of the manifest
 // is served, and only the file names the manifest lists.
 //
-// Routes (PROTOCOL.md §10.17), only when the mirror is on, with Authorization: Bearer <RELAY_KEY>:
+// Routes (PROTOCOL.md §10.20), only when the mirror is on, with Authorization: Bearer <RELAY_KEY>:
 //
 //   GET|HEAD /updates/v1/<target>/<arch>/<current_version>   204, or 200 {version, notes, pub_date?, url, signature}
 //   GET|HEAD /updates/v1/files/<version>/<file>              the package

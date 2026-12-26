@@ -2005,8 +2005,10 @@ async function boot() {
     await prepareQuit(1200);
     await invoke('app_quit', { endTerminals: true });
   }, { category: 'TermPocket' });
-  // In-app updates (updates.js): status bar item, notice, Check for Updates... / Restart to Update.
-  try { installUpdates({ wb, invoke, listen }); } catch (err) { console.warn('[termpocket] updates', err); }
+  // In-app updates (updates.js): status bar item, notice, Check for Updates... / Update TermPocket....
+  // "Update by itself" asks first: it installs only when no unsaved editor would be lost.
+  const backupForUpdate = async () => !dirtyCount() || backupAll(3000);
+  try { installUpdates({ wb, invoke, listen, backup: backupForUpdate }); } catch (err) { console.warn('[termpocket] updates', err); }
 
   /** Ctrl+K Ctrl+O (VS Code's Open Folder chord). Ctrl+K alone stays with the editor / terminal. */
   function installOpenFolderChord() {
