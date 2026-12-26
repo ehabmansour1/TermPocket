@@ -63,7 +63,8 @@ mod workspace;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
@@ -110,6 +111,8 @@ pub struct Services {
 struct Inner {
     core: Arc<Core>,
     rt: Mutex<Option<Runtime>>,
+    /// `flush_all` runs one at a time (2.4, C4.4).
+    flush: FlushGate,
 }
 
 impl Drop for Inner {
@@ -176,6 +179,7 @@ pub fn start(cfg: Config) -> Result<Services, String> {
     let inner = Inner {
         core,
         rt: Mutex::new(Some(rt)),
+        flush: FlushGate::default(),
     };
     Ok(Services {
         inner: Arc::new(inner),
@@ -324,18 +328,22 @@ impl Services {
 
     /// Every flush within `budget`, as at Quit (2.4, C4.4). Returns (done, left).
     #[allow(dead_code)] // h0 stub, removed at integration
-    pub fn flush_all(&self, budget: std::time::Duration) -> (u32, u32) {
+    pub fn flush_all(&self, budget: Duration) -> (u32, u32) {
         self.flush_all_kind(budget, FlushKind::Quit)
     }
 
-    /// Every flush within `budget`, for `kind` (2.4, C4.4). Returns (done, left). The stub runs
-    /// the 2.3 flushes: the terminal shelf, then the server copy with the time left.
+    /// Every flush within `budget`, for `kind` (2.4, C4.4): the active links' uploads, the
+    /// transcript tails and the shelf tails in parallel (not limited by the upload bucket
+    /// meanwhile), then at Quit and Exit with 3 s left the full scrollback and the server copy.
+    /// A second call while one runs waits for it and returns its result. Returns the links'
+    /// (done, left).
     #[allow(dead_code)] // h0 stub, removed at integration
-    pub fn flush_all_kind(&self, budget: std::time::Duration, _kind: FlushKind) -> (u32, u32) {
-        let started = std::time::Instant::now();
-        self.flush_shelf(budget);
-        self.flush_web(budget.saturating_sub(started.elapsed()));
-        (0, 0)
+    pub fn flush_all_kind(&self, budget: Duration, kind: FlushKind) -> (u32, u32) {
+        let core = &self.inner.core;
+        syncpace::flush_window(core, Some(Instant::now() + budget));
+        let out = run_flush(&self.inner.flush, budget, kind, flush_steps(core));
+        syncpace::flush_window(core, None);
+        out
     }
 
     /// Unseeded checkouts plus links with changes not uploaded yet (2.4, C2), for the Quit
@@ -412,10 +420,156 @@ fn opened(info: &Value) -> OpenedFolder {
     }
 }
 
+// ---- flush_all (2.4, C4.4) -------------------------------------------------------------------
+
+/// Full scrollback and the server copy need this much of the budget left.
+const FULL_MIN: Duration = Duration::from_secs(3);
+
+/// One flush step: gets the time left, returns (done, left).
+type Step = Box<dyn Fn(Duration) -> (u32, u32) + Send>;
+
+/// The steps of a flush.
+struct FlushSteps {
+    auto: Step,
+    claude: Step,
+    shelf: Step,
+    full: Step,
+    web: Step,
+}
+
+fn flush_steps(core: &Arc<Core>) -> FlushSteps {
+    let c = Arc::clone(core);
+    let auto: Step = Box::new(move |budget| syncauto::flush(&c, budget));
+    let c = Arc::clone(core);
+    let claude: Step = Box::new(move |budget| {
+        syncclaude::flush(&c, budget);
+        (0, 0)
+    });
+    let c = Arc::clone(core);
+    let shelf: Step = Box::new(move |budget| {
+        syncshelf::flush(&c, budget);
+        (0, 0)
+    });
+    let c = Arc::clone(core);
+    let full: Step = Box::new(move |budget| {
+        syncshelf::flush_full(&c, budget);
+        (0, 0)
+    });
+    let c = Arc::clone(core);
+    let web: Step = Box::new(move |budget| {
+        syncweb::flush(&c, budget);
+        (0, 0)
+    });
+    FlushSteps {
+        auto,
+        claude,
+        shelf,
+        full,
+        web,
+    }
+}
+
+/// One flush at a time: a second caller waits for the running one and gets its result.
+#[derive(Default)]
+struct FlushGate {
+    state: Mutex<GateState>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    running: bool,
+    /// Flushes finished, and the result of the last one.
+    round: u64,
+    last: (u32, u32),
+}
+
+/// What a flush that did not finish reports: nothing done, something left.
+const NOT_DONE: (u32, u32) = (0, 1);
+
+/// Runs `steps` within `budget` (C4.4), or waits for the flush that runs (at most `budget`)
+/// and returns its result.
+fn run_flush(gate: &FlushGate, budget: Duration, kind: FlushKind, steps: FlushSteps) -> (u32, u32) {
+    let deadline = Instant::now() + budget;
+    {
+        let mut g = lock(&gate.state);
+        if g.running {
+            let round = g.round;
+            while g.running && g.round == round {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return NOT_DONE;
+                }
+                let waited = gate.done.wait_timeout(g, left);
+                g = waited.unwrap_or_else(PoisonError::into_inner).0;
+            }
+            return g.last;
+        }
+        g.running = true;
+    }
+    let out = flush_now(deadline, kind, steps);
+    {
+        let mut g = lock(&gate.state);
+        g.running = false;
+        g.round += 1;
+        g.last = out;
+    }
+    gate.done.notify_all();
+    out
+}
+
+/// The links, transcripts and shelf workers in parallel (class Flush), each with the time left;
+/// then, at Quit and Exit with 3 s left, the full scrollback and the server copy. A worker still
+/// running at the deadline is left to finish on its own.
+fn flush_now(deadline: Instant, kind: FlushKind, steps: FlushSteps) -> (u32, u32) {
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let FlushSteps {
+        auto,
+        claude,
+        shelf,
+        full,
+        web,
+    } = steps;
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, (u32, u32))>();
+    let mut started = 0;
+    for (i, step) in [auto, claude, shelf].into_iter().enumerate() {
+        let tx = tx.clone();
+        let budget = left();
+        let spawned = std::thread::Builder::new()
+            .name("tp-flush".to_string())
+            .spawn(move || {
+                let out = syncpace::with_class(syncpace::Class::Flush, || step(budget));
+                let _ = tx.send((i, out));
+            });
+        if spawned.is_ok() {
+            started += 1;
+        }
+    }
+    drop(tx);
+    let mut links = NOT_DONE;
+    for _ in 0..started {
+        match rx.recv_timeout(left()) {
+            Ok((0, out)) => links = out,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let at_end = matches!(kind, FlushKind::Quit | FlushKind::Exit);
+    if at_end && left() >= FULL_MIN {
+        syncpace::with_class(syncpace::Class::Flush, || full(left()));
+        let rest = left();
+        if !rest.is_zero() {
+            syncpace::with_class(syncpace::Class::Flush, || web(rest));
+        }
+    }
+    links
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::svccore::TEST_MACHINE;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -563,6 +717,106 @@ mod tests {
         assert!(services.attach_local(opts).is_err());
         drop(link);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Fake flush steps: each sleeps `ms[i]` and counts its calls in `calls[i]` (auto, claude,
+    /// shelf, full, web); auto returns (3, 1).
+    fn fake_steps(ms: [u64; 5], calls: &Arc<[AtomicU32; 5]>) -> FlushSteps {
+        let step = |i: usize| -> Step {
+            let calls = Arc::clone(calls);
+            let wait = Duration::from_millis(ms[i]);
+            Box::new(move |_: Duration| {
+                calls[i].fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(wait);
+                match i {
+                    0 => (3, 1),
+                    _ => (0, 0),
+                }
+            })
+        };
+        FlushSteps {
+            auto: step(0),
+            claude: step(1),
+            shelf: step(2),
+            full: step(3),
+            web: step(4),
+        }
+    }
+
+    /// Five call counters at zero.
+    fn zeros() -> Arc<[AtomicU32; 5]> {
+        Arc::new(std::array::from_fn(|_| AtomicU32::new(0)))
+    }
+
+    fn counts(calls: &[AtomicU32; 5]) -> Vec<u32> {
+        calls.iter().map(|c| c.load(Ordering::SeqCst)).collect()
+    }
+
+    #[test]
+    fn flush_all_runs_three_workers_at_once_and_the_rest_only_at_quit() {
+        let calls = zeros();
+        let gate = FlushGate::default();
+        let started = Instant::now();
+        let steps = fake_steps([300, 300, 300, 0, 0], &calls);
+        let out = run_flush(&gate, Duration::from_secs(8), FlushKind::Quit, steps);
+        assert_eq!(out, (3, 1));
+        // In parallel.
+        assert!(started.elapsed() < Duration::from_millis(800));
+        assert_eq!(counts(&calls), vec![1, 1, 1, 1, 1]);
+        // Not at the end of a session, at a suspend or a sleep.
+        for kind in [FlushKind::EndSession, FlushKind::Suspend, FlushKind::Sleep] {
+            let steps = fake_steps([0; 5], &calls);
+            run_flush(&gate, Duration::from_secs(5), kind, steps);
+        }
+        assert_eq!(counts(&calls), vec![4, 4, 4, 1, 1]);
+        // At Exit, only with 3 s left.
+        let steps = fake_steps([0; 5], &calls);
+        run_flush(&gate, Duration::from_secs(2), FlushKind::Exit, steps);
+        assert_eq!(counts(&calls), vec![5, 5, 5, 1, 1]);
+        let steps = fake_steps([0; 5], &calls);
+        run_flush(&gate, Duration::from_secs(4), FlushKind::Exit, steps);
+        assert_eq!(counts(&calls), vec![6, 6, 6, 2, 2]);
+    }
+
+    #[test]
+    fn flush_all_keeps_its_deadline_and_a_second_call_joins() {
+        let calls = zeros();
+        let gate = FlushGate::default();
+        // A step that overruns (a seed, a slow relay): the flush returns at its deadline.
+        let started = Instant::now();
+        let steps = fake_steps([3000, 0, 0, 0, 0], &calls);
+        let out = run_flush(&gate, Duration::from_millis(400), FlushKind::Quit, steps);
+        assert_eq!(out, NOT_DONE);
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        let full = counts(&calls)[3];
+        assert_eq!(full, 0, "no full scrollback without 3 s left");
+        // Two at once: the second waits for the first and gets its result.
+        let calls = zeros();
+        let results = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let steps = fake_steps([400, 0, 0, 0, 0], &calls);
+                let out = run_flush(&gate, Duration::from_secs(2), FlushKind::Suspend, steps);
+                lock(&results).push(out);
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            s.spawn(|| {
+                let steps = fake_steps([0; 5], &calls);
+                let out = run_flush(&gate, Duration::from_secs(2), FlushKind::Suspend, steps);
+                lock(&results).push(out);
+            });
+        });
+        assert_eq!(*lock(&results), vec![(3, 1), (3, 1)]);
+        assert_eq!(counts(&calls)[0], 1, "the second call ran nothing");
+        // A joiner whose own budget ends first gives up.
+        let steps = fake_steps([800, 0, 0, 0, 0], &calls);
+        std::thread::scope(|s| {
+            s.spawn(|| run_flush(&gate, Duration::from_secs(2), FlushKind::Sleep, steps));
+            std::thread::sleep(Duration::from_millis(100));
+            let short = fake_steps([0; 5], &calls);
+            let out = run_flush(&gate, Duration::from_millis(100), FlushKind::Sleep, short);
+            assert_eq!(out, NOT_DONE);
+        });
     }
 
     #[test]

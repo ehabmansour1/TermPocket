@@ -12,8 +12,9 @@
 //! The unsaved editor buffers of a linked folder go along (`buffers` records): the peer restores
 //! them as another computer's buffers, never into a file and never over its own editors'.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -30,14 +31,15 @@ use crate::svccore::{Caller, Core, Workspace};
 use crate::syncget::{self, ApplyReq};
 use crate::syncgit::{self, HashMode, RepoRef};
 use crate::synckey::SyncKey;
-use crate::syncstore::{self, StreamState, UploadMark};
-use crate::syncup::{self, BufferUp, Cand, Op, UploadCtx, UploadReq};
+use crate::syncpace::{self, Class};
+use crate::syncstore::{self, LinkMaps, StreamState, UploadMark};
+use crate::syncup::{self, BufferUp, Cand, Listed, Op, UploadCtx, UploadReq};
 use crate::util::{atomic_write, display, hex, load_json, lock, now_ms, path_starts_with, sha256};
 use crate::workspace::valid_ws;
 
 const LINKS_FILE: &str = "links.json";
-/// Links per computer.
-const MAX_LINKS: usize = 128;
+/// Links per computer (publish links included).
+const MAX_LINKS: usize = 256;
 /// Paths per `sync.hold`.
 const MAX_HOLD_PATHS: usize = 1000;
 const MAX_PATH_LEN: usize = 4096;
@@ -71,8 +73,34 @@ const GONE: &str = "the folder is gone";
 const OTHER_REPO: &str = "the folder holds another repository now";
 const NO_TAGS: &str = "Upload needs a first commit or a remote";
 const NOT_LINKED: &str = "this folder is not linked to another computer";
-const TOO_MANY: &str = "too many linked folders (at most 128): stop syncing one first";
+const TOO_MANY: &str = "too many linked folders (at most 256): stop syncing one first";
 const OTHER_PEER: &str = "this repository is linked to another computer";
+const NOTHING_TO_FOLLOW: &str = "the other computer is not on another branch: nothing to follow";
+/// The kinds of link (2.4, C3): a pair link uploads and gets with one computer; a publish link
+/// only uploads (for whichever computer continues the work).
+const KIND_PAIR: &str = "pair";
+const KIND_PUBLISH: &str = "publish";
+/// The branch of a detached peer: never followed (C5.8).
+const DETACHED: &str = "(detached)";
+/// `Pause.code` of a branch pause whose commits went to a `<b>-from-<peer>` branch (C5.8).
+const FROM_BRANCH: &str = "frombranch";
+/// `git switch` of `sync.auto {follow:true}`, at most.
+const FOLLOW_WAIT: Duration = Duration::from_secs(60);
+/// After a start or a wake, a pair link's upload waits this long at most for its first Get.
+const GET_FIRST_MAX: Duration = Duration::from_secs(600);
+/// The persisted maps are saved this long after they changed (C5.5).
+const MAPS_SAVE: Duration = Duration::from_secs(2);
+/// `got` entries live this long, at most this many per link (C5.1b).
+const GOT_KEEP_MS: u64 = 30 * 24 * 3600 * 1000;
+const GOT_MAX: usize = 5000;
+/// Paths of an upload answer's `secret` list, at most.
+const SECRET_MAX: usize = 20;
+/// A flush uploads at most this many links (C4.4).
+const FLUSH_LINKS: usize = 8;
+/// `tp-seed` looks again this often while another checkout seeds.
+const SEED_RETRY: Duration = Duration::from_secs(5);
+/// Upload holds (`hold_upload`), at most.
+const UP_HOLDS_MAX: usize = 64;
 
 /// One linked repository of a workspace (`links.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,11 +128,43 @@ pub(crate) struct LinkRec {
     /// The peer's stream version (id, at) last taken or found to hold nothing new.
     #[serde(default)]
     pub last_stream: Option<(String, u64)>,
+    /// "pair" (also when empty: 2.3) or "publish" (2.4, C3).
+    #[serde(default)]
+    pub kind: String,
+    /// The peer's worktree and top whose stream this link takes (C6.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_wt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_top: Option<String>,
+    /// The worktree (machine, wt) this copy was made from: its tags stay as linked (C6.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<(String, String)>,
+    /// This checkout's worktree id and its records' path hash (noted at every look).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash: String,
 }
 
 impl LinkRec {
     fn key(&self) -> String {
         link_key(&self.ws, &self.repo_key)
+    }
+
+    fn is_publish(&self) -> bool {
+        self.kind == KIND_PUBLISH
+    }
+
+    /// The same checkout: the same repository and worktree id (the same top while either has
+    /// no worktree id yet).
+    fn same_checkout(&self, repo_key: &str, wt: &str, top: &str) -> bool {
+        if self.repo_key != repo_key {
+            return false;
+        }
+        if !self.wt.is_empty() && !wt.is_empty() {
+            return self.wt == wt;
+        }
+        crate::util::same_path(Path::new(&self.top), Path::new(top))
     }
 }
 
@@ -300,6 +360,19 @@ struct Runtime {
     bufs_got: Option<(String, u64)>,
     /// The peer HEAD a quiet fetch already ran for.
     fetched_for: Option<String>,
+    /// What the Get step received per path (rel → oid; 2.4, C5.1b) and when: uploads send it as
+    /// `prev` and never clear it.
+    got: HashMap<String, Option<String>>,
+    got_at: HashMap<String, u64>,
+    /// What the last set listed (C5.2), and the paths it held back as secrets.
+    listed: BTreeMap<String, Listed>,
+    secret: Vec<String>,
+    /// The persisted maps were loaded (`uploads.json`), and since when they changed unsaved.
+    maps_loaded: bool,
+    maps_dirty: Option<Instant>,
+    /// After a start or a wake: the upload waits for a Get after a fetch queued past this mark
+    /// (since when, the mark; C5.5).
+    get_first: Option<(Instant, u64)>,
 }
 
 impl Runtime {
@@ -389,7 +462,10 @@ impl Runtime {
     }
 
     fn mark_sent(&mut self, fp: &str) {
-        self.sent = Some(fp.to_string());
+        if self.sent.as_deref() != Some(fp) {
+            self.sent = Some(fp.to_string());
+            self.maps_changed();
+        }
         self.activity = None;
         self.burst = None;
     }
@@ -431,6 +507,135 @@ impl Runtime {
         list.is_some_and(|l| l.iter().any(|o| o.as_deref() == oid))
     }
 
+    /// A file the Get step wrote: it is no news to upload (`echo`), and its oid goes along as
+    /// `prev` (`got`) until it expires.
+    fn note_got(&mut self, rel: &str, oid: Option<String>, at: u64) {
+        if self.got.len() >= GOT_MAX && !self.got.contains_key(rel) {
+            let oldest = self.got_at.iter().min_by_key(|(_, t)| **t);
+            match oldest.map(|(r, _)| r.clone()) {
+                Some(r) => {
+                    self.got.remove(&r);
+                    self.got_at.remove(&r);
+                }
+                None => self.got.clear(),
+            }
+        }
+        self.echo.insert(rel.to_string(), oid.clone());
+        self.got.insert(rel.to_string(), oid);
+        self.got_at.insert(rel.to_string(), at);
+        self.uploaded.remove(rel);
+        self.maps_changed();
+    }
+
+    /// `got` entries older than 30 days go; so do the paths clean at HEAD now (not in
+    /// `dirty`) once an upload sent this computer's commits.
+    fn expire_got(&mut self, now: u64, dirty: Option<&[Oid]>) {
+        let at = &self.got_at;
+        let fresh = |rel: &String| {
+            let t = at.get(rel).copied().unwrap_or(0);
+            now.saturating_sub(t) < GOT_KEEP_MS
+        };
+        let kept = |rel: &String| dirty.is_none_or(|d| d.iter().any(|(r, _)| r == rel));
+        self.got.retain(|rel, _| fresh(rel) && kept(rel));
+        let got = &self.got;
+        self.got_at.retain(|rel, _| got.contains_key(rel));
+    }
+
+    /// `UploadReq.prev`: the oid last received per path (deletes have none).
+    fn prev(&self) -> HashMap<String, String> {
+        let some = |(rel, oid): (&String, &Option<String>)| Some((rel.clone(), oid.clone()?));
+        self.got.iter().filter_map(some).collect()
+    }
+
+    /// An upload went through: its fingerprint and paths are remembered and the echo goes
+    /// (`got` stays; `head`: the commits went too). The answer's `listed` and `secret` are
+    /// kept.
+    fn uploaded_now(&mut self, fp: &str, current: &[Oid], head: Option<&str>, answer: &Value) {
+        self.mark_sent(fp);
+        self.echo.clear();
+        self.echo_head = None;
+        let now = now_ms();
+        match head {
+            Some(head) => {
+                self.bundled = Some(head.to_string());
+                self.expire_got(now, Some(current));
+            }
+            None => self.expire_got(now, None),
+        }
+        self.uploaded = current.iter().cloned().collect();
+        for (rel, oid) in current {
+            self.remember_mine(rel.clone(), oid.clone());
+        }
+        let listed = answer.get("listed").cloned();
+        if let Some(listed) = listed.and_then(|v| serde_json::from_value(v).ok()) {
+            self.listed = listed;
+        }
+        if let Some(list) = answer.get("secret").and_then(Value::as_array) {
+            let names = list.iter().filter_map(Value::as_str).take(SECRET_MAX);
+            self.secret = names.map(str::to_string).collect();
+        }
+        self.maps_changed();
+    }
+
+    fn maps_changed(&mut self) {
+        if self.maps_dirty.is_none() {
+            self.maps_dirty = Some(Instant::now());
+        }
+    }
+
+    /// The maps `uploads.json` keeps (C5.5).
+    fn maps(&self) -> LinkMaps {
+        LinkMaps {
+            echo: self.echo.clone().into_iter().collect(),
+            got: self.got.clone().into_iter().collect(),
+            got_at: self.got_at.clone().into_iter().collect(),
+            mine: self.mine.clone().into_iter().collect(),
+            uploaded: self.uploaded.clone().into_iter().collect(),
+            listed: self.listed.clone(),
+            echo_head: self.echo_head.clone(),
+            sent: self.sent.clone(),
+            bundled: self.bundled.clone(),
+        }
+    }
+
+    fn load_maps(&mut self, m: LinkMaps) {
+        self.maps_loaded = true;
+        self.echo = m.echo.into_iter().collect();
+        self.got = m.got.into_iter().collect();
+        self.got_at = m.got_at.into_iter().collect();
+        self.mine = m.mine.into_iter().collect();
+        self.uploaded = m.uploaded.into_iter().collect();
+        self.listed = m.listed;
+        self.echo_head = m.echo_head;
+        self.sent = m.sent;
+        self.bundled = m.bundled;
+    }
+
+    /// The upload waits for the first Get after a start or a wake (C5.5), 10 minutes at most.
+    fn waits_for_get(&mut self, now: Instant) -> bool {
+        let Some((since, _)) = self.get_first else {
+            return false;
+        };
+        if now.saturating_duration_since(since) < GET_FIRST_MAX {
+            return true;
+        }
+        self.get_first = None;
+        false
+    }
+
+    /// The Get step looked at the newest peer stream after the fetch ticket `done` ended.
+    fn get_ran(&mut self, done: u64) {
+        if self.get_first.is_some_and(|(_, mark)| done > mark) {
+            self.get_first = None;
+        }
+    }
+
+    /// Changes not uploaded yet: activity, or a change seen and not sent.
+    fn pending(&self) -> bool {
+        let unsent = |(fp, _): &(String, Instant)| self.sent.as_deref() != Some(fp.as_str());
+        self.activity.is_some() || self.seen.as_ref().is_some_and(unsent)
+    }
+
     fn set(&mut self, p: &Pause) {
         self.state = p.state;
         self.code = p.code;
@@ -466,6 +671,22 @@ pub(crate) struct AutoState {
     holds: Holds,
     runtime: HashMap<String, Runtime>,
     wake: bool,
+    /// Upload holds (`hold_upload`): normalised path → reason (2.4, C11).
+    up_holds: BTreeMap<String, String>,
+    /// Bulk work for `tp-seed` (C4.1): the unseeded links in line, the one running, and whether
+    /// the thread runs (else unseeded links upload as any other).
+    seeds: VecDeque<String>,
+    seeding: Option<SeedRun>,
+    seeder: bool,
+}
+
+/// The seed upload running on `tp-seed`.
+#[derive(Debug)]
+struct SeedRun {
+    key: String,
+    cancel: Arc<AtomicBool>,
+    /// Preempted by edits of the same checkout (their upload comes next).
+    edited: bool,
 }
 
 // ---- storage ---------------------------------------------------------------------------------
@@ -511,7 +732,14 @@ fn load_links(core: &Core) -> Vec<LinkRec> {
 fn valid_rec(rec: &LinkRec) -> bool {
     // A repository key has the shape of a workspace id (16 lower-case hex digits).
     let ids_ok = valid_ws(&rec.ws) && valid_ws(&rec.repo_key);
-    ids_ok && crate::syncfmt::valid_machine(&rec.peer_machine) && !rec.top.is_empty()
+    let kind_ok = matches!(rec.kind.as_str(), "" | KIND_PAIR | KIND_PUBLISH);
+    // Only a publish link has no peer (2.3 drops it at load).
+    let peer_ok = if rec.is_publish() {
+        rec.peer_machine.is_empty()
+    } else {
+        crate::syncfmt::valid_machine(&rec.peer_machine)
+    };
+    ids_ok && kind_ok && peer_ok && !rec.top.is_empty()
 }
 
 /// Writes `links.json` (with the state lock held: the writes stay in order).
@@ -532,25 +760,63 @@ fn save(core: &Core, links: &[LinkRec]) {
     }
 }
 
-/// Adds `rec`, or updates the peer of the link with the same key. Returns its index.
-fn upsert(links: &mut Vec<LinkRec>, rec: LinkRec) -> Result<usize, SvcError> {
+/// Puts the pair link `rec` into `links` (C3): the link with its key, else the link of its
+/// checkout in another folder, is updated (one link per checkout: one stream writer); a publish
+/// link becomes the pair link and keeps its times and runtime, whatever its folder.
+/// `keep_other`: a link to another computer stays (`E_EXISTS`). (index, new: the checkout was
+/// not linked to that computer before).
+fn place_pair(
+    links: &mut Vec<LinkRec>,
+    runtime: &mut HashMap<String, Runtime>,
+    mut rec: LinkRec,
+    keep_other: bool,
+) -> Result<(usize, bool), SvcError> {
     let key = rec.key();
-    if let Some(i) = links.iter().position(|l| l.key() == key) {
-        if let Some(old) = links.get_mut(i) {
-            old.top = rec.top;
-            old.tags = rec.tags;
-            old.branch = rec.branch;
-            old.peer_machine = rec.peer_machine;
-            old.peer_name = rec.peer_name;
-            old.peer_ws = rec.peer_ws;
+    let by_key = links.iter().position(|l| l.key() == key);
+    let of_checkout = |l: &LinkRec| l.same_checkout(&rec.repo_key, &rec.wt, &rec.top);
+    let found = by_key.or_else(|| links.iter().position(of_checkout));
+    let Some(i) = found else {
+        if links.len() >= MAX_LINKS {
+            return Err(SvcError::new("E_LIMIT", TOO_MANY));
         }
-        return Ok(i);
+        links.push(rec);
+        return Ok((links.len() - 1, true));
+    };
+    if links.get(i).is_some_and(LinkRec::is_publish) {
+        let old = links.remove(i);
+        rec.since = old.since;
+        rec.last_up = old.last_up;
+        rec.last_get = old.last_get;
+        if let Some(rt) = runtime.remove(&old.key()) {
+            runtime.insert(key, rt);
+        }
+        links.insert(i, rec);
+        return Ok((i, true));
     }
-    if links.len() >= MAX_LINKS {
-        return Err(SvcError::new("E_LIMIT", TOO_MANY));
+    let old = links.get(i);
+    let new = old.is_none_or(|l| l.peer_machine != rec.peer_machine);
+    if keep_other && new {
+        return Err(SvcError::new("E_EXISTS", OTHER_PEER));
     }
-    links.push(rec);
-    Ok(links.len() - 1)
+    if let Some(old) = links.get_mut(i) {
+        old.top = rec.top;
+        old.tags = rec.tags;
+        old.branch = rec.branch;
+        old.peer_machine = rec.peer_machine;
+        old.peer_name = rec.peer_name;
+        old.peer_ws = rec.peer_ws;
+        old.kind = KIND_PAIR.to_string();
+        old.peer_wt = rec.peer_wt;
+        old.peer_top = rec.peer_top;
+        old.origin = rec.origin;
+        if !rec.wt.is_empty() {
+            old.wt = rec.wt;
+        }
+        if !rec.hash.is_empty() {
+            old.hash = rec.hash;
+        }
+    }
+    Ok((i, new))
 }
 
 /// The path as holds and stream files are compared: no trailing separator, native separators and
@@ -668,7 +934,7 @@ pub(crate) fn link(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     let w = core.workspace(p)?;
     let root = opt_str(p, "root")?.filter(|r| !r.is_empty());
     let peer = read_peer(p)?;
-    let made = make_link(core, &w, root, peer, false)?;
+    let made = make_link(core, &w, root, peer, false, LinkExtra::default())?;
     Ok(made.value)
 }
 
@@ -680,21 +946,28 @@ struct Made {
     new: bool,
 }
 
-/// Links the repository at `root` of folder `w` (its first one without `root`) with the peer.
-/// `keep_other`: a link of that repository to another computer stays (`E_EXISTS`).
+/// Links the repository at `root` of folder `w` (its first one without `root`) with the peer
+/// (C3: the link of that checkout in another folder is updated, its publish link replaced).
+/// `keep_other`: a link of that checkout to another computer stays (`E_EXISTS`).
 fn make_link(
     core: &Arc<Core>,
     w: &Workspace,
     root: Option<&str>,
     peer: Peer,
     keep_other: bool,
+    extra: LinkExtra,
 ) -> Result<Made, SvcError> {
     git::require_git()?;
     let loc = syncgit::pick_repo(w, root)?;
     let key = syncstore::key(core)?;
     let found = syncgit::scan(&loc.top, &loc.sub)?;
     let repo = syncgit::repo_from(&w.machine_id, &loc, &found.info, Some(&*key))?;
-    if repo.tags.is_empty() {
+    // A worktree copy keeps the tags it is linked with (C6.6).
+    let tags = match extra.tags {
+        Some(tags) if extra.origin.is_some() && !tags.is_empty() => tags,
+        _ => repo.tags.clone(),
+    };
+    if tags.is_empty() {
         return Err(SvcError::new("E_BADPARAM", NO_TAGS));
     }
     syncgit::remember(core, &repo, &w.ws);
@@ -702,7 +975,7 @@ fn make_link(
         ws: w.ws.clone(),
         top: display(&repo.top),
         repo_key: repo.repo_key.clone(),
-        tags: repo.tags.clone(),
+        tags,
         branch: repo.branch.clone(),
         peer_machine: peer.machine,
         peer_name: peer.name,
@@ -711,26 +984,34 @@ fn make_link(
         last_up: None,
         last_get: None,
         last_stream: None,
+        kind: KIND_PAIR.to_string(),
+        peer_wt: extra.peer_wt,
+        peer_top: extra.peer_top,
+        origin: extra.origin,
+        wt: repo.wt.clone(),
+        hash: repo.hash.clone(),
     };
-    let rec_key = rec.key();
-    let (value, new) = {
+    let mark = syncstore::fetch_mark(core);
+    let (value, rec_key, new) = {
         let mut st = state(core);
         let s = &mut *st;
-        let old = s.links.iter().find(|l| l.key() == rec_key);
-        let old_peer = old.map(|l| l.peer_machine.clone());
-        if keep_other && old_peer.as_ref().is_some_and(|m| *m != rec.peer_machine) {
-            return Err(SvcError::new("E_EXISTS", OTHER_PEER));
-        }
-        let new = old_peer.as_ref() != Some(&rec.peer_machine);
-        let i = upsert(&mut s.links, rec)?;
+        let (i, new) = place_pair(&mut s.links, &mut s.runtime, rec, keep_other)?;
         save(core, &s.links);
+        let saved = s.links.get(i).cloned();
+        let rec_key = saved.as_ref().map_or_else(String::new, LinkRec::key);
         let rt = s.runtime.entry(rec_key.clone()).or_default();
         rt.get_due = true;
         rt.touched(Instant::now());
+        if new && rt.get_first.is_none() {
+            // A new peer: what it has comes first (C5.5).
+            rt.get_first = Some((Instant::now(), mark));
+        }
         s.wake = true;
-        let saved = s.links.get(i);
-        (saved.map(|l| link_value(l, Some(&*rt))), new)
+        (saved.map(|l| link_value(&l, Some(&*rt))), rec_key, new)
     };
+    if new {
+        fetch_for_get(core);
+    }
     core.auto_wake.notify_all();
     core.log(&format!("sync-auto: linked {}", display(&repo.top)));
     Ok(Made {
@@ -751,28 +1032,15 @@ pub(crate) fn link_for_mirror(
     peer: (&str, &str),
     peer_ws: Option<&str>,
 ) -> Result<(String, bool), SvcError> {
-    let peer = Peer {
-        machine: peer.0.to_string(),
-        name: crate::syncfmt::clean_text(peer.1.trim(), NAME_MAX),
-        ws: peer_ws.filter(|ws| valid_ws(ws)).map(str::to_string),
-    };
-    // A pass comes every 10 minutes: a link that is already as the catalogue has it stays as it
-    // is (no status scan, no write, and its looks keep slowing down while it is idle).
-    let loc = syncgit::pick_repo(w, Some(root))?;
-    let key = link_key(&w.ws, &syncgit::repo_key(&loc.common));
-    {
-        let st = state(core);
-        if let Some(l) = st.links.iter().find(|l| l.key() == key) {
-            if l.peer_machine != peer.machine {
-                return Err(SvcError::new("E_EXISTS", OTHER_PEER));
-            }
-            if l.peer_name == peer.name && l.peer_ws == peer.ws {
-                return Ok((key, false));
-            }
-        }
-    }
-    let made = make_link(core, w, Some(root), peer, true)?;
-    Ok((made.key, made.new))
+    link_for_mirror_ex(core, w, root, peer, peer_ws, LinkExtra::default())
+}
+
+/// The link is as the catalogue has it already.
+fn as_listed(l: &LinkRec, peer: &Peer, extra: &LinkExtra) -> bool {
+    let tags = extra.origin.is_none() || extra.tags.as_ref().is_none_or(|t| *t == l.tags);
+    let same_peer = l.peer_name == peer.name && l.peer_ws == peer.ws;
+    let same_wt = l.peer_wt == extra.peer_wt && l.peer_top == extra.peer_top;
+    same_peer && same_wt && l.origin == extra.origin && tags
 }
 
 /// Removes the links with these keys (the mirror of a computer was turned off).
@@ -837,7 +1105,7 @@ pub(crate) fn links(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult 
     }
     let st = state(core);
     let mut list = Vec::new();
-    for l in &st.links {
+    for l in st.links.iter().filter(|l| !l.is_publish()) {
         if ws.is_none_or(|w| l.ws == w) {
             list.push(link_value(l, st.runtime.get(&l.key())));
         }
@@ -846,28 +1114,49 @@ pub(crate) fn links(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult 
 }
 
 /// `sync.auto {ws, root?, now:"upload"|"get"}` → `Link`: runs that step now (waits at most 60 s
-/// for a busy repository).
+/// for a busy repository). `{follow:true}` first switches to the branch the peer is on (C5.8).
 pub(crate) fn auto_now(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     let w = core.workspace(p)?;
-    let due = match req_str(p, "now")? {
-        "upload" => Due {
-            up: true,
-            get: false,
-        },
-        "get" => Due {
+    let follow = opt_bool(p, "follow", false);
+    let due = if follow {
+        Due {
             up: false,
             get: true,
-        },
-        _ => return Err(SvcError::bad_param("now")),
+        }
+    } else {
+        match req_str(p, "now")? {
+            "upload" => Due {
+                up: true,
+                get: false,
+            },
+            "get" => Due {
+                up: false,
+                get: true,
+            },
+            _ => return Err(SvcError::bad_param("now")),
+        }
     };
     git::require_git()?;
     let root = opt_str(p, "root")?.filter(|r| !r.is_empty());
     let loc = syncgit::pick_repo(&w, root)?;
-    let key = link_key(&w.ws, &syncgit::repo_key(&loc.common));
-    let found = state(core).links.iter().find(|l| l.key() == key).cloned();
+    let repo_key = syncgit::repo_key(&loc.common);
+    let key = link_key(&w.ws, &repo_key);
+    let top = display(&loc.top);
+    let found = {
+        let st = state(core);
+        let ours = |l: &&LinkRec| {
+            let same = l.key() == key || l.same_checkout(&repo_key, "", &top);
+            same && !l.is_publish()
+        };
+        st.links.iter().find(ours).cloned()
+    };
     let Some(rec) = found else {
         return Err(SvcError::new("E_NOTFOUND", NOT_LINKED));
     };
+    let key = rec.key();
+    if follow {
+        follow_now(core, &rec)?;
+    }
     if due.get {
         // The peer's newest upload first (a fetch, unless one ran in the last 15 s).
         syncstore::refresh(core);
@@ -1021,7 +1310,9 @@ fn touches(l: &LinkRec, w: &Workspace) -> bool {
 /// Every link as `links.json` holds it (the server copy lists a checkout's peers and decides who
 /// applies a website edit with them).
 pub(crate) fn links_snapshot(core: &Core) -> Vec<LinkRec> {
-    state(core).links.clone()
+    let st = state(core);
+    let pairs = st.links.iter().filter(|l| !l.is_publish());
+    pairs.cloned().collect()
 }
 
 /// A fetch ended (syncstore): every link looks for its peer's uploads.
@@ -1032,7 +1323,7 @@ pub(crate) fn after_fetch(core: &Core) {
         if s.links.is_empty() {
             return;
         }
-        for l in &s.links {
+        for l in s.links.iter().filter(|l| !l.is_publish()) {
             s.runtime.entry(l.key()).or_default().get_due = true;
         }
         s.wake = true;
@@ -1040,17 +1331,18 @@ pub(crate) fn after_fetch(core: &Core) {
     core.auto_wake.notify_all();
 }
 
-/// The tags of every link: the timer fetches them even without a window open on the folder (the
-/// push fetches find them in `repos.json`: every look at a link remembers its repository).
+/// The tags of every pair link: the timer fetches them even without a window open on the folder
+/// (the push fetches find them in `repos.json`: every look at a link remembers its repository).
 pub(crate) fn linked_tags(core: &Core) -> Vec<String> {
     let st = state(core);
-    let mut tags: Vec<String> = st.links.iter().flat_map(|l| l.tags.clone()).collect();
+    let pairs = st.links.iter().filter(|l| !l.is_publish());
+    let mut tags: Vec<String> = pairs.flat_map(|l| l.tags.clone()).collect();
     tags.sort();
     tags.dedup();
     tags
 }
 
-/// Starts the worker thread `sync-auto` once.
+/// Starts the worker thread `sync-auto` (and `tp-seed`) once.
 pub(crate) fn start(core: &Arc<Core>) {
     {
         let mut st = state(core);
@@ -1066,6 +1358,15 @@ pub(crate) fn start(core: &Arc<Core>) {
     if let Err(e) = spawned {
         lock(&core.auto).started = false;
         core.log(&format!("sync-auto: could not start: {e}"));
+        return;
+    }
+    let weak = Arc::downgrade(core);
+    let seeder = std::thread::Builder::new()
+        .name("tp-seed".to_string())
+        .spawn(move || seed_worker(&weak));
+    match seeder {
+        Ok(_) => lock(&core.auto).seeder = true,
+        Err(e) => core.log(&format!("sync-auto: could not start the seeding: {e}")),
     }
 }
 
@@ -1090,12 +1391,18 @@ fn worker(weak: &Weak<Core>) {
 
 /// Where in the tick a link's looks fall (from its key: stable, spread over 15 s).
 fn stagger(key: &str) -> Duration {
+    stagger_in(key, TICK)
+}
+
+/// [`stagger`] over `span`.
+fn stagger_in(key: &str, span: Duration) -> Duration {
     let digest = sha256(key.as_bytes());
     let mut n: u64 = 0;
     for b in digest.iter().take(8) {
         n = (n << 8) | u64::from(*b);
     }
-    Duration::from_millis(n % (TICK.as_secs() * 1000))
+    let span = u64::try_from(span.as_millis()).unwrap_or(u64::MAX).max(1);
+    Duration::from_millis(n % span)
 }
 
 /// Sleeps up to a second, or until woken.
@@ -1108,19 +1415,55 @@ fn wait_slice(core: &Core) {
     st.wake = false;
 }
 
-/// One look at every link whose steps are due.
+/// One look at every link whose steps are due. An unseeded link uploads on `tp-seed` (C4.1), a
+/// held one does not upload (C11), a publish link never Gets (C3), and a pair link uploads after
+/// its first Get (C5.5).
 fn pass(core: &Arc<Core>) {
     let now = Instant::now();
+    let watched = watched_ws(core);
+    let fetched = syncstore::fetches_done(core);
     let todo: Vec<(LinkRec, Due)> = {
         let mut st = state(core);
         let s = &mut *st;
         let mut out = Vec::new();
         for l in &s.links {
             let key = l.key();
-            let spread = stagger(&key);
-            let rt = s.runtime.entry(key).or_default();
+            // A publish link no watcher tells of changes looks every 5 minutes from the start.
+            let spread = if l.is_publish() && !watched.contains(&l.ws) {
+                stagger_in(&key, IDLE_TICK)
+            } else {
+                stagger(&key)
+            };
+            let held = upload_held(&s.up_holds, &l.top);
+            let rt = s.runtime.entry(key.clone()).or_default();
+            if rt.get_first.is_some_and(|(_, mark)| fetched > mark) {
+                rt.get_due = true;
+            }
             let tick = rt.tick_due(now, spread);
-            let due = rt.due(now, tick);
+            let mut due = allowed(rt.due(now, tick), l, held);
+            if !l.is_publish() && rt.waits_for_get(now) {
+                due.up = false;
+            }
+            let seeding = s.seeding.as_mut().filter(|r| r.key == key);
+            let unseeded = l.last_up.is_none() && rt.sent.is_none();
+            let active = rt.activity.is_some();
+            match route(s.seeder, due.up && unseeded, active, seeding.is_some()) {
+                Route::Here => {}
+                Route::Queue => {
+                    due.up = false;
+                    if !s.seeds.contains(&key) {
+                        s.seeds.push_back(key.clone());
+                    }
+                }
+                Route::Preempt => {
+                    if let Some(run) = seeding {
+                        run.cancel.store(true, Ordering::SeqCst);
+                        run.edited = true;
+                    }
+                    continue;
+                }
+                Route::Wait => continue,
+            }
             if due.get {
                 rt.get_due = false;
             }
@@ -1135,6 +1478,105 @@ fn pass(core: &Arc<Core>) {
             return;
         }
         run_link(core, &rec, due, false);
+    }
+    save_maps(core, false);
+}
+
+/// The folders whose file watcher runs (their links hear of changes at once).
+fn watched_ws(core: &Core) -> HashSet<String> {
+    let loaded = core.loaded();
+    let watched = loaded.iter().filter(|w| crate::watch::mode(w) != "none");
+    watched.map(|w| w.ws.clone()).collect()
+}
+
+/// The steps a link may run: a publish link never Gets (C3), a held one does not upload (C11).
+fn allowed(due: Due, rec: &LinkRec, held: bool) -> Due {
+    Due {
+        up: due.up && !held,
+        get: due.get && !rec.is_publish(),
+    }
+}
+
+/// Where a due upload runs (C4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// In this pass.
+    Here,
+    /// In line for `tp-seed`: an unseeded link without activity.
+    Queue,
+    /// The link's seed runs: edits here preempt it (their upload comes next) …
+    Preempt,
+    /// … else the link waits for it.
+    Wait,
+}
+
+fn route(seeder: bool, unseeded: bool, active: bool, seeding: bool) -> Route {
+    match (seeding, active) {
+        (true, true) => Route::Preempt,
+        (true, false) => Route::Wait,
+        (false, _) if seeder && unseeded && !active => Route::Queue,
+        (false, _) => Route::Here,
+    }
+}
+
+/// Saves the persisted maps that changed 2 s ago or more (`all`: every changed one; C5.5).
+fn save_maps(core: &Core, all: bool) {
+    let now = Instant::now();
+    let list: Vec<(String, LinkMaps)> = {
+        let mut st = lock(&core.auto);
+        let s = &mut *st;
+        let mut out = Vec::new();
+        for l in s.links.iter().filter(|l| !l.wt.is_empty()) {
+            let Some(rt) = s.runtime.get_mut(&l.key()) else {
+                continue;
+            };
+            let old = |t: &Instant| now.saturating_duration_since(*t) >= MAPS_SAVE;
+            if rt.maps_dirty.as_ref().is_some_and(|t| all || old(t)) {
+                rt.maps_dirty = None;
+                out.push((l.wt.clone(), rt.maps()));
+            }
+        }
+        out
+    };
+    syncstore::save_link_maps(core, list);
+}
+
+/// Loads the link's persisted maps on its first look (C5.5); a pair link's upload then waits for
+/// its first Get, after a fetch.
+fn ensure_maps(core: &Arc<Core>, rec: &LinkRec, wt: &str) {
+    let key = rec.key();
+    let loaded = {
+        let st = lock(&core.auto);
+        st.runtime.get(&key).is_some_and(|r| r.maps_loaded)
+    };
+    if loaded {
+        return;
+    }
+    let maps = syncstore::link_maps(core, wt);
+    let mark = syncstore::fetch_mark(core);
+    let pair = !rec.is_publish();
+    {
+        let mut st = lock(&core.auto);
+        let rt = st.runtime.entry(key).or_default();
+        if rt.maps_loaded {
+            return;
+        }
+        rt.load_maps(maps);
+        if pair && rt.get_first.is_none() {
+            rt.get_first = Some((Instant::now(), mark));
+            rt.get_due = true;
+        }
+    }
+    if pair {
+        fetch_for_get(core);
+    }
+}
+
+/// A fetch for the Get that a link's upload waits for (C5.5); the relay's return brings one
+/// otherwise.
+fn fetch_for_get(core: &Arc<Core>) {
+    if crate::syncnet::net_state(core).state == "ok" {
+        syncstore::request_fetch(core, "link");
     }
 }
 
@@ -1159,12 +1601,17 @@ fn open_link(core: &Arc<Core>, rec: &LinkRec) -> Result<Opened, Stop> {
     let key = syncstore::key(core).map_err(|e| Stop::of(&e))?;
     let found = syncgit::scan(&loc.top, &loc.sub).map_err(|e| Stop::of(&e))?;
     let made = syncgit::repo_from(&w.machine_id, &loc, &found.info, Some(&*key));
-    let repo = made.map_err(|e| Stop::of(&e))?;
+    let mut repo = made.map_err(|e| Stop::of(&e))?;
+    if rec.origin.is_some() && !rec.tags.is_empty() {
+        // A worktree copy: its stream keeps the tags it was linked with (C6.6).
+        repo.tags = rec.tags.clone();
+    }
     if repo.tags.is_empty() {
         return Err(Stop::Pause(Pause::error(NO_TAGS)));
     }
     syncgit::remember(core, &repo, &rec.ws);
     refresh_rec(core, rec, &repo);
+    ensure_maps(core, rec, &repo.wt);
     Ok(Opened {
         w,
         repo,
@@ -1173,9 +1620,10 @@ fn open_link(core: &Arc<Core>, rec: &LinkRec) -> Result<Opened, Stop> {
     })
 }
 
-/// Keeps the link's tags (a rotated key) and branch current.
+/// Keeps the link's tags (a rotated key), branch, worktree id and path hash current.
 fn refresh_rec(core: &Core, rec: &LinkRec, repo: &RepoRef) {
-    if rec.tags == repo.tags && rec.branch == repo.branch {
+    let same = rec.tags == repo.tags && rec.branch == repo.branch;
+    if same && rec.wt == repo.wt && rec.hash == repo.hash {
         return;
     }
     let key = rec.key();
@@ -1184,18 +1632,28 @@ fn refresh_rec(core: &Core, rec: &LinkRec, repo: &RepoRef) {
     if let Some(l) = s.links.iter_mut().find(|l| l.key() == key) {
         l.tags = repo.tags.clone();
         l.branch = repo.branch.clone();
+        l.wt = repo.wt.clone();
+        l.hash = repo.hash.clone();
         save(core, &s.links);
     }
 }
 
 /// Runs the due steps of a link and announces the result. True when the repository was busy.
 fn run_link(core: &Arc<Core>, rec: &LinkRec, due: Due, force: bool) -> bool {
+    run_steps(core, rec, due, force).0
+}
+
+/// [`run_link`]: (the repository was busy, the upload step went through). A publish link runs
+/// only the upload step (C3); a held one uploads nothing (C11).
+fn run_steps(core: &Arc<Core>, rec: &LinkRec, due: Due, force: bool) -> (bool, bool) {
+    let due = allowed(due, rec, false);
     let (up, get) = match open_link(core, rec) {
         Ok(o) => {
             let mut up = Ok(None);
             if due.up {
                 up = upload_step(core, rec, &o, force);
-                if !matches!(up, Err(Stop::Pause(_))) {
+                let held = upload_held(&lock(&core.auto).up_holds, &rec.top);
+                if !held && !matches!(up, Err(Stop::Pause(_))) {
                     buffers_up(core, rec, &o);
                 }
             }
@@ -1214,8 +1672,9 @@ fn run_link(core: &Arc<Core>, rec: &LinkRec, due: Due, force: bool) -> bool {
         }
     };
     let busy = matches!(up, Err(Stop::Busy)) || matches!(get, Err(Stop::Busy));
+    let up_ok = due.up && up.is_ok();
     finish(core, rec, &up, &get);
-    busy
+    (busy, up_ok)
 }
 
 // ---- the Upload step -------------------------------------------------------------------------
@@ -1265,13 +1724,28 @@ fn commits_to_send(repo: &RepoRef) -> u64 {
 }
 
 /// Uploads the folder's changes (all files, and the commits) once they are stable. The number of
-/// files uploaded, or `None` when nothing was sent.
+/// files uploaded, or `None` when nothing was sent. Nothing goes while the uploads are held
+/// (C11), or before the first Get after a start or a wake (C5.5; unless forced, and a seed
+/// waits too); the files of a Get conflict stay out until it is resolved.
 fn upload_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> UpResult {
+    let key = rec.key();
+    let gated = !force || syncpace::current().class == Class::Bulk;
+    let conflicts = {
+        let mut st = lock(&core.auto);
+        let s = &mut *st;
+        let held = upload_held(&s.up_holds, &rec.top);
+        let rt = s.runtime.entry(key.clone()).or_default();
+        let first = gated && !rec.is_publish() && rt.waits_for_get(Instant::now());
+        if held || first {
+            return Ok(None);
+        }
+        conflict_rels(&o.repo.top, &rt.conflicts)
+    };
     let none = HashSet::new();
     let found = syncup::candidates(&o.repo, &o.entries, None, &none);
-    let cands = found.map_err(|e| Stop::of(&e))?;
+    let mut cands = found.map_err(|e| Stop::of(&e))?;
+    let only = keep_out(&mut cands.list, &conflicts);
     let fp = fingerprint(&o.repo, &cands.list);
-    let key = rec.key();
     let plan = {
         let mut st = lock(&core.auto);
         let rt = st.runtime.entry(key.clone()).or_default();
@@ -1282,7 +1756,7 @@ fn upload_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> UpRe
     }
     let current = current_oids(&o.repo, &cands.list).map_err(|e| Stop::of(&e))?;
     let commits = commits_to_send(&o.repo);
-    let (skip, bundle) = {
+    let (skip, bundle, prev, listed) = {
         let mut st = lock(&core.auto);
         let rt = st.runtime.entry(key.clone()).or_default();
         // What the Get step wrote (files, commits) is not sent back.
@@ -1294,7 +1768,10 @@ fn upload_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> UpRe
         if skip {
             rt.mark_sent(&fp);
         }
-        (skip, bundle)
+        // A conflicted path is no restore either (C5.4).
+        let mut listed = rt.listed.clone();
+        listed.retain(|rel, _| !conflicts.contains(rel));
+        (skip, bundle, rt.prev(), listed)
     };
     if skip {
         return Ok(None);
@@ -1306,14 +1783,15 @@ fn upload_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> UpRe
     running(core, rec, State::Uploading);
     syncgit::clean_tmp(&repo.common);
     let req = UploadReq {
-        only: None,
+        only,
         single: None,
         all: true,
         commits: bundle,
         force: HashSet::new(),
-        prev: HashMap::new(),
-        listed: None,
-        store_blobs: false,
+        prev,
+        listed: Some(listed),
+        // A peer may send these oids back as `prev`: they go into the object store (C5.2).
+        store_blobs: !rec.is_publish(),
     };
     let result = syncgit::scan(&repo.top, &repo.sub).and_then(|now| {
         // A commit or a branch switch since the first look: look again (the bundle and the
@@ -1342,16 +1820,8 @@ fn upload_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> UpRe
         let mut st = lock(&core.auto);
         let s = &mut *st;
         let rt = s.runtime.entry(key.clone()).or_default();
-        rt.mark_sent(&fp);
-        rt.echo.clear();
-        rt.echo_head = None;
-        if bundle {
-            rt.bundled = o.repo.head.clone();
-        }
-        rt.uploaded = current.iter().cloned().collect();
-        for (rel, oid) in current {
-            rt.remember_mine(rel, oid);
-        }
+        let head = o.repo.head.as_deref().filter(|_| bundle);
+        rt.uploaded_now(&fp, &current, head, &v);
         if let Some(l) = s.links.iter_mut().find(|l| l.key() == key) {
             l.last_up = Some(now_ms());
         }
@@ -1360,6 +1830,26 @@ fn upload_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> UpRe
     syncstore::emit_changed(core, &rec.ws, "upload");
     core.log(&format!("sync-auto: uploaded {n} files of {}", rec.top));
     Ok(Some(n))
+}
+
+/// The top-relative paths of a Get conflict's files (absolute, as the windows show them).
+fn conflict_rels(top: &Path, paths: &[String]) -> HashSet<String> {
+    paths.iter().filter_map(|p| rel_in(top, p)).collect()
+}
+
+/// Leaves the conflicted paths out of the candidates (C5.5). The paths left, as
+/// `UploadReq.only`, when one went.
+fn keep_out(cands: &mut Vec<Cand>, out: &HashSet<String>) -> Option<HashSet<String>> {
+    if out.is_empty() {
+        return None;
+    }
+    let before = cands.len();
+    let kept = |c: &Cand| {
+        let orig = c.orig.as_ref().is_none_or(|o| !out.contains(o));
+        orig && !out.contains(&c.rel)
+    };
+    cands.retain(kept);
+    (cands.len() != before).then(|| cands.iter().map(|c| c.rel.clone()).collect())
 }
 
 // ---- unsaved buffers -------------------------------------------------------------------------
@@ -1769,9 +2259,29 @@ struct Plan {
     commits: bool,
 }
 
-/// Takes the peer's newest upload when nothing is in the way.
+/// Takes the peer's newest upload when nothing is in the way. Once it looked at the stream after
+/// a fetch, a waiting upload may go (C5.5).
 fn get_step(core: &Arc<Core>, rec: &LinkRec, o: &Opened, force: bool) -> Result<GetDone, Stop> {
-    get_from(core, rec, o, force, true)
+    let done = syncstore::fetches_done(core);
+    let result = get_from(core, rec, o, force, true);
+    let looked = match &result {
+        Ok(_) => true,
+        Err(Stop::Pause(p)) => p.state.get_pause(),
+        Err(_) => false,
+    };
+    if looked {
+        let mut st = lock(&core.auto);
+        if let Some(rt) = st.runtime.get_mut(&rec.key()) {
+            rt.get_ran(done);
+        }
+    }
+    result
+}
+
+/// The peer's streams a link takes (C6.5): only its worktree's when the link names one.
+fn peer_streams(streams: Vec<StreamState>, machine: &str, wt: Option<&str>) -> Vec<StreamState> {
+    let theirs = |s: &StreamState| s.machine == machine && wt.is_none_or(|w| s.wt == w);
+    streams.into_iter().filter(theirs).collect()
 }
 
 /// [`get_step`]; `may_fetch`: when the upload is based on commits this computer lacks, a quiet
@@ -1785,8 +2295,7 @@ fn get_from(
 ) -> Result<GetDone, Stop> {
     let repo = &o.repo;
     let streams = syncstore::streams_for(core, &repo.tags, &repo.hash);
-    let peer = rec.peer_machine.as_str();
-    let theirs: Vec<StreamState> = streams.into_iter().filter(|s| s.machine == peer).collect();
+    let theirs = peer_streams(streams, &rec.peer_machine, rec.peer_wt.as_deref());
     restore_buffers(core, rec, o, &theirs);
     let Some(stream) = theirs.into_iter().max_by_key(|s| s.at) else {
         return Ok(GetDone::NotRun);
@@ -1828,6 +2337,9 @@ fn get_from(
             Ok(GetDone::Clear)
         }
         Decision::Check => Err(Stop::Same),
+        // The peer's branch is followed when nothing here is in the way (C5.8); a detached peer
+        // never is.
+        Decision::Branch(b) if may_fetch && b != DETACHED => follow(core, rec, o, &stream, &b),
         Decision::Branch(b) => pause(State::Branch, Some(b), Vec::new()),
         Decision::Conflict(paths) => pause(State::Conflict, None, paths),
         Decision::Held(paths) => pause(State::Held, None, paths),
@@ -1874,8 +2386,10 @@ fn needs_fetch(repo: &RepoRef, stream: &StreamState, value: &Value, branch: &str
     base_commits || base_files || missing
 }
 
-/// A quiet `git fetch` and a fast-forward of the branch (only the fetch while an editor of the
-/// repository has unsaved changes), once per version of the peer's stream. True when it ran.
+/// A quiet `git fetch` and a fast-forward of the branch, once per version of the peer's stream.
+/// True when it ran. Only the fetch while an editor of the repository has unsaved changes, or
+/// while a file here is in the way of the fast-forward (C5.6: `ff_prep` stages what is the same
+/// and lists the rest).
 fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState) -> bool {
     let version = format!("{}\n{}", stream.id, stream.at);
     let repo = &o.repo;
@@ -1894,9 +2408,27 @@ fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState
     };
     let auth = |url: &str| crate::github::token_auth(core, url);
     let p = json!({"root": display(&repo.top)});
-    let pulled = !held && crate::gitnet::pull_in(&o.w, &p, &auth).is_ok();
-    let fetched = pulled || crate::gitnet::fetch_in(&o.w, &p, &auth).is_ok();
+    let fetched = crate::gitnet::fetch_in(&o.w, &p, &auth).is_ok();
+    let ready = if fetched && !held {
+        ff_ready(core, rec, o, stream)
+    } else {
+        Ok(None)
+    };
+    let mut pulled = false;
+    if fetched && !held && may_pull(&ready) {
+        pulled = crate::gitnet::pull_in(&o.w, &p, &auth).is_ok();
+    }
     drop(guard);
+    let in_way = match &ready {
+        Ok(Some(prep)) => prep.conflicts.len(),
+        _ => 0,
+    };
+    if in_way > 0 {
+        let top = &rec.top;
+        core.log(&format!(
+            "sync-auto: {in_way} files here are in the way of the fast-forward of {top}"
+        ));
+    }
     if fetched {
         git::on_activity_now(core, &o.w);
         let how = if pulled {
@@ -1910,6 +2442,166 @@ fn quiet_fetch(core: &Arc<Core>, rec: &LinkRec, o: &Opened, stream: &StreamState
         ));
     }
     fetched
+}
+
+/// Readies the work tree for the fast-forward to the upstream just fetched (C5.6): `None` when
+/// there is nothing to fast-forward.
+fn ff_ready(
+    core: &Arc<Core>,
+    rec: &LinkRec,
+    o: &Opened,
+    stream: &StreamState,
+) -> Result<Option<syncget::FfPrep>, SvcError> {
+    let top = &o.repo.top;
+    let from = syncgit::rev_parse(top, "HEAD")?;
+    let to = syncgit::rev_parse(top, "@{u}")?;
+    let (Some(from), Some(to)) = (from, to) else {
+        return Ok(None);
+    };
+    if from == to {
+        return Ok(None);
+    }
+    let got = syncstore::stream_got(core, &stream.id);
+    let mine = {
+        let st = lock(&core.auto);
+        let rt = st.runtime.get(&rec.key());
+        rt.map(|r| r.mine.clone()).unwrap_or_default()
+    };
+    let uploaded = |rel: &str, oid: &str| uploaded_oid(&mine, rel, oid);
+    syncget::ff_prep(core, &o.repo, &from, &to, &got, &uploaded).map(Some)
+}
+
+/// The fast-forward may run: nothing here is in the way of it (and its prep worked).
+fn may_pull(ready: &Result<Option<syncget::FfPrep>, SvcError>) -> bool {
+    match ready {
+        Ok(Some(prep)) => prep.conflicts.is_empty(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+/// `oid` is one this computer uploaded for `rel`.
+fn uploaded_oid(mine: &HashMap<String, Vec<Option<String>>>, rel: &str, oid: &str) -> bool {
+    let list = mine.get(rel);
+    list.is_some_and(|l| l.iter().any(|o| o.as_deref() == Some(oid)))
+}
+
+/// The peer's branch may be followed (C5.8): nothing is held, and every dirty path here is what
+/// the Get step wrote (`echo`), or what this computer uploaded and the record says the peer got.
+fn may_follow(
+    held: bool,
+    dirty: &[Oid],
+    echo: &HashMap<String, Option<String>>,
+    mine: &HashMap<String, Vec<Option<String>>>,
+    got: &BTreeMap<String, String>,
+) -> bool {
+    let fine = |(rel, oid): &Oid| {
+        if echo.get(rel) == Some(oid) {
+            return true;
+        }
+        let Some(oid) = oid else {
+            return false;
+        };
+        uploaded_oid(mine, rel, oid) && got.get(rel) == Some(oid)
+    };
+    !held && dirty.iter().all(fine)
+}
+
+/// The peer switched to `branch` (C5.8): this copy follows it when nothing here is in the way,
+/// else the link pauses (its action Follow switches with the changes).
+fn follow(
+    core: &Arc<Core>,
+    rec: &LinkRec,
+    o: &Opened,
+    stream: &StreamState,
+    branch: &str,
+) -> Result<GetDone, Stop> {
+    let repo = &o.repo;
+    let key = rec.key();
+    let none = HashSet::new();
+    let found = syncup::candidates(repo, &o.entries, None, &none).map_err(|e| Stop::of(&e))?;
+    let blocking = |why: &&str| !matches!(*why, "unchanged" | "submodule");
+    let odd = found.skipped.iter().any(|(_, why)| blocking(why));
+    let dirty = current_oids(repo, &found.list).map_err(|e| Stop::of(&e))?;
+    let got = syncstore::stream_got(core, &stream.id);
+    let (echo, mine, held) = {
+        let st = lock(&core.auto);
+        let editing = !held_in(&st.holds, &repo.top).is_empty();
+        let held = editing || odd || upload_held(&st.up_holds, &rec.top);
+        let rt = st.runtime.get(&key);
+        let echo = rt.map(|r| r.echo.clone()).unwrap_or_default();
+        let mine = rt.map(|r| r.mine.clone()).unwrap_or_default();
+        (echo, mine, held)
+    };
+    let paused = |code: &'static str, detail: &str| {
+        let mut p = Pause::new(State::Branch, Some(detail.to_string()), Vec::new());
+        p.code = code;
+        Err(Stop::Pause(p))
+    };
+    if !may_follow(held, &dirty, &echo, &mine, &got) {
+        return paused("", branch);
+    }
+    let guard = crate::sync::lock_repo(&repo.repo_key, "get", &repo.top);
+    let guard = guard.map_err(|e| Stop::of(&e))?;
+    running(core, rec, State::Getting);
+    let uploaded = |rel: &str, oid: &str| uploaded_oid(&mine, rel, oid);
+    let cx = syncget::FollowCx {
+        core,
+        key: &o.key,
+        repo,
+        stream,
+        echo: &echo,
+        got: &got,
+        mine: &uploaded,
+        peer_name: &rec.peer_name,
+    };
+    let result = syncget::follow_branch(&cx);
+    drop(guard);
+    match result {
+        Ok(f) if f.how == FROM_BRANCH => paused(FROM_BRANCH, &f.branch),
+        Ok(f) => {
+            git::on_activity_now(core, &o.w);
+            core.log(&format!("sync-auto: {} follows {}", rec.top, f.branch));
+            let again = open_link(core, rec)?;
+            get_from(core, rec, &again, true, false)
+        }
+        Err(e) => paused(e.code, branch),
+    }
+}
+
+/// `sync.auto {follow:true}` (C5.8): `git switch` to the branch the peer is on, with the changes
+/// here (git refuses when they overlap).
+fn follow_now(core: &Core, rec: &LinkRec) -> Result<(), SvcError> {
+    let branch = {
+        let st = lock(&core.auto);
+        let rt = st.runtime.get(&rec.key());
+        let paused = rt.filter(|r| r.state == State::Branch && r.code != FROM_BRANCH);
+        paused.and_then(|r| r.detail.clone())
+    };
+    let Some(b) = branch.filter(|b| b != DETACHED && !b.starts_with('-')) else {
+        return Err(SvcError::new("E_CONFLICT", NOTHING_TO_FOLLOW));
+    };
+    let top = Path::new(&rec.top);
+    if !syncgit::ref_format_ok(top, &format!("refs/heads/{b}"))? {
+        return Err(SvcError::new("E_CONFLICT", NOTHING_TO_FOLLOW));
+    }
+    let guard = crate::sync::lock_repo(&rec.repo_key, "get", top)?;
+    let out = syncgit::sgit(top, &["switch", b.as_str()], None, FOLLOW_WAIT);
+    drop(guard);
+    let out = out?;
+    if out.code != 0 {
+        return Err(SvcError::new("E_CONFLICT", switch_failed(&b, &out.stderr)));
+    }
+    core.log(&format!("sync-auto: switched {} to {b}", rec.top));
+    Ok(())
+}
+
+/// What a refused `git switch` says.
+fn switch_failed(branch: &str, stderr: &str) -> String {
+    if stderr.contains("would be overwritten") {
+        return format!("your changes here overlap {branch}: commit or stash them first");
+    }
+    format!("could not switch to {branch}")
 }
 
 /// `sync.apply` of the chosen files (and commits), then the echo and the version are noted.
@@ -1959,14 +2651,15 @@ fn take(core: &Arc<Core>, rec: &LinkRec, o: &Opened, plan: Plan) -> Result<GetDo
     {
         let mut st = lock(&core.auto);
         let rt = st.runtime.entry(rec.key()).or_default();
+        let at = now_ms();
         for f in &plan.files.files {
             if done.contains(&norm_path(&f.path)) {
-                rt.echo.insert(f.rel.clone(), f.oid.clone());
-                rt.uploaded.remove(&f.rel);
+                rt.note_got(&f.rel, f.oid.clone(), at);
             }
         }
         if how == "ff" {
             rt.echo_head = tip;
+            rt.maps_changed();
         }
     }
     // A version with files left over is looked at again next time.
@@ -2103,18 +2796,111 @@ fn finish(core: &Core, rec: &LinkRec, up: &UpResult, get: &GetResult) {
 
 // ---- handoff (2.4): publish links, link views, flush ------------------------------------------
 
-/// The publish link of a checkout (C3).
+/// The publish link of a checkout (C3): it uploads for whichever computer continues the work and
+/// never Gets. Nothing changes when a pair link has the checkout.
 #[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn ensure_publish(
-    _core: &Arc<Core>,
-    _ck: &crate::syncwt::CheckoutEntry,
+    core: &Arc<Core>,
+    ck: &crate::syncwt::CheckoutEntry,
 ) -> Result<(), SvcError> {
+    if !valid_ws(&ck.ws) || !valid_ws(&ck.repo_key) || ck.top.is_empty() {
+        return Err(SvcError::bad_param("checkout"));
+    }
+    if ck.tags.is_empty() {
+        return Err(SvcError::new("E_BADPARAM", NO_TAGS));
+    }
+    let rec = LinkRec {
+        ws: ck.ws.clone(),
+        top: ck.top.clone(),
+        repo_key: ck.repo_key.clone(),
+        tags: ck.tags.clone(),
+        branch: ck.branch.clone(),
+        peer_machine: String::new(),
+        peer_name: String::new(),
+        peer_ws: None,
+        since: now_ms(),
+        last_up: None,
+        last_get: None,
+        last_stream: None,
+        kind: KIND_PUBLISH.to_string(),
+        peer_wt: None,
+        peer_top: None,
+        origin: ck.origin.clone(),
+        wt: ck.wt.clone(),
+        hash: ck.hash.clone(),
+    };
+    let changed = {
+        let mut st = state(core);
+        let s = &mut *st;
+        let changed = place_publish(&mut s.links, &mut s.runtime, rec)?;
+        if changed {
+            save(core, &s.links);
+            s.wake = true;
+        }
+        changed
+    };
+    if changed {
+        core.auto_wake.notify_all();
+    }
     Ok(())
+}
+
+/// Puts the publish link `rec` into `links`: nothing when a pair link has its checkout; the
+/// publish link of the checkout is updated (its folder, top and origin; the looks keep its tags,
+/// branch and hash current), else it is added. True when something changed.
+fn place_publish(
+    links: &mut Vec<LinkRec>,
+    runtime: &mut HashMap<String, Runtime>,
+    rec: LinkRec,
+) -> Result<bool, SvcError> {
+    let key = rec.key();
+    let ours = |l: &LinkRec| l.key() == key || l.same_checkout(&rec.repo_key, &rec.wt, &rec.top);
+    let Some(i) = links.iter().position(ours) else {
+        if links.len() >= MAX_LINKS {
+            return Err(SvcError::new("E_LIMIT", TOO_MANY));
+        }
+        links.push(rec);
+        return Ok(true);
+    };
+    let Some(old) = links.get_mut(i).filter(|l| l.is_publish()) else {
+        return Ok(false);
+    };
+    let tags = rec.origin.is_none() || old.tags == rec.tags;
+    let wt = rec.wt.is_empty() || old.wt == rec.wt;
+    let same = old.ws == rec.ws && old.top == rec.top && old.origin == rec.origin;
+    if same && tags && wt {
+        return Ok(false);
+    }
+    let old_key = old.key();
+    old.ws = rec.ws;
+    old.top = rec.top;
+    if rec.origin.is_some() {
+        old.tags = rec.tags;
+    }
+    old.origin = rec.origin;
+    if !rec.wt.is_empty() {
+        old.wt = rec.wt;
+    }
+    if old.hash.is_empty() {
+        old.hash = rec.hash;
+    }
+    let new_key = old.key();
+    if new_key != old_key {
+        if let Some(rt) = runtime.remove(&old_key) {
+            runtime.insert(new_key, rt);
+        }
+    }
+    Ok(true)
 }
 
 /// Removes the publish link of worktree `wt` (C3).
 #[allow(dead_code)] // h0 stub, removed at integration
-pub(crate) fn drop_publish(_core: &Arc<Core>, _wt: &str) {}
+pub(crate) fn drop_publish(core: &Arc<Core>, wt: &str) {
+    if wt.is_empty() {
+        return;
+    }
+    drop_links(core, |l| l.is_publish() && l.wt == wt);
+}
 
 /// A link as the handoff status shows it (C3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2136,13 +2922,76 @@ pub(crate) struct LinkView {
 
 /// Every link, as [`LinkView`]s.
 #[allow(dead_code)] // h0 stub, removed at integration
-pub(crate) fn link_views(_core: &Core) -> Vec<LinkView> {
-    Vec::new()
+pub(crate) fn link_views(core: &Core) -> Vec<LinkView> {
+    let rows: Vec<(LinkRec, LinkView)> = {
+        let st = state(core);
+        let row = |l: &LinkRec| (l.clone(), view_of(l, st.runtime.get(&l.key())));
+        st.links.iter().map(row).collect()
+    };
+    let fetching = syncstore::fetch_pending(core);
+    let mut out = Vec::with_capacity(rows.len());
+    for (l, mut v) in rows {
+        let newest = if l.is_publish() {
+            None
+        } else {
+            newest_of(core, &l)
+        };
+        v.caught_up = link_caught_up(&l, newest.as_ref(), fetching);
+        out.push(v);
+    }
+    out
+}
+
+/// A link's view, `caught_up` aside. `seeded`: it uploaded once, or found nothing to send;
+/// `state` "frombranch" for a branch pause whose commits went to a `<b>-from-<peer>` branch.
+fn view_of(l: &LinkRec, rt: Option<&Runtime>) -> LinkView {
+    let state = match rt {
+        Some(r) if r.state == State::Branch && r.code == FROM_BRANCH => FROM_BRANCH,
+        Some(r) => r.state.as_str(),
+        None => State::Idle.as_str(),
+    };
+    let seeded = l.last_up.is_some() || rt.is_some_and(|r| r.sent.is_some());
+    let kind = if l.is_publish() {
+        KIND_PUBLISH
+    } else {
+        KIND_PAIR
+    };
+    LinkView {
+        ws: l.ws.clone(),
+        wt: l.wt.clone(),
+        kind: kind.to_string(),
+        peer_machine: l.peer_machine.clone(),
+        peer_top: l.peer_top.clone(),
+        peer_wt: l.peer_wt.clone(),
+        state: state.to_string(),
+        last_up: l.last_up,
+        caught_up: false,
+        seeded,
+        pending: !seeded || rt.is_some_and(Runtime::pending),
+        secret: rt.map(|r| r.secret.clone()).unwrap_or_default(),
+    }
+}
+
+/// The peer's newest stream for a pair link (as its Get step picks it).
+fn newest_of(core: &Core, l: &LinkRec) -> Option<(String, u64)> {
+    let wt = l.peer_wt.as_deref();
+    syncstore::newest_stream(core, &l.tags, &l.hash, &l.peer_machine, wt)
+}
+
+/// The link has what its peer announced (C11.7): a publish link always; a pair link once its Get
+/// step took (or found nothing in) the peer's newest stream, and no fetch is running.
+fn link_caught_up(rec: &LinkRec, newest: Option<&(String, u64)>, fetching: bool) -> bool {
+    if rec.is_publish() {
+        return true;
+    }
+    if fetching {
+        return false;
+    }
+    newest.is_none_or(|n| rec.last_stream.as_ref() == Some(n))
 }
 
 /// What a mirror link knows beyond [`link_for_mirror`]'s arguments (C6.5).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) struct LinkExtra {
     pub peer_wt: Option<String>,
     pub peer_top: Option<String>,
@@ -2150,33 +2999,260 @@ pub(crate) struct LinkExtra {
     pub tags: Option<Vec<String>>,
 }
 
-/// [`link_for_mirror`] plus `extra` (C6.5). The stub makes the 2.3 link and ignores `extra`.
-#[allow(dead_code)] // h0 stub, removed at integration
+/// [`link_for_mirror`] plus `extra` (C6.5): the peer's worktree and top whose stream the link
+/// takes, and for a worktree copy its origin and tags.
 pub(crate) fn link_for_mirror_ex(
     core: &Arc<Core>,
     w: &Workspace,
     root: &str,
     peer: (&str, &str),
     peer_ws: Option<&str>,
-    _extra: LinkExtra,
+    extra: LinkExtra,
 ) -> Result<(String, bool), SvcError> {
-    link_for_mirror(core, w, root, peer, peer_ws)
+    let peer = Peer {
+        machine: peer.0.to_string(),
+        name: crate::syncfmt::clean_text(peer.1.trim(), NAME_MAX),
+        ws: peer_ws.filter(|ws| valid_ws(ws)).map(str::to_string),
+    };
+    // A pass comes every 10 minutes: a link that is already as the catalogue has it stays as it
+    // is (no status scan, no write, and its looks keep slowing down while it is idle). A publish
+    // link of the checkout is replaced.
+    let loc = syncgit::pick_repo(w, Some(root))?;
+    let repo_key = syncgit::repo_key(&loc.common);
+    let key = link_key(&w.ws, &repo_key);
+    let top = display(&loc.top);
+    {
+        let st = state(core);
+        let ours = |l: &&LinkRec| l.key() == key || l.same_checkout(&repo_key, "", &top);
+        if let Some(l) = st.links.iter().filter(|l| !l.is_publish()).find(ours) {
+            if l.peer_machine != peer.machine {
+                return Err(SvcError::new("E_EXISTS", OTHER_PEER));
+            }
+            if as_listed(l, &peer, &extra) {
+                return Ok((l.key(), false));
+            }
+        }
+    }
+    let made = make_link(core, w, Some(root), peer, true, extra)?;
+    Ok((made.key, made.new))
 }
 
-/// The flush's upload step (C4.4): (done, left).
-#[allow(dead_code)] // h0 stub, removed at integration
-pub(crate) fn flush(_core: &Arc<Core>, _budget: Duration) -> (u32, u32) {
-    (0, 0)
+/// The flush's upload step (C4.4): the links with changes not uploaded yet (at most 8, the
+/// newest activity first) upload now, without the quiet wait; a seed stops for it. (done, left).
+pub(crate) fn flush(core: &Arc<Core>, budget: Duration) -> (u32, u32) {
+    let deadline = Instant::now() + budget;
+    let todo: Vec<LinkRec> = {
+        let st = state(core);
+        if let Some(run) = &st.seeding {
+            run.cancel.store(true, Ordering::SeqCst);
+        }
+        let picked = flush_scope(&st.links, &st.runtime, &st.up_holds);
+        let rec = |i: usize| st.links.get(i).cloned();
+        picked.into_iter().filter_map(rec).collect()
+    };
+    let total = u32::try_from(todo.len()).unwrap_or(u32::MAX);
+    let due = Due {
+        up: true,
+        get: false,
+    };
+    let mut done: u32 = 0;
+    for rec in &todo {
+        if Instant::now() >= deadline || core.is_stopping() {
+            break;
+        }
+        if run_steps(core, rec, due, true).1 {
+            done += 1;
+        }
+    }
+    save_maps(core, true);
+    (done, total.saturating_sub(done))
 }
 
-/// Holds (`on`) or releases the uploads of the checkout at `top` (C11).
-#[allow(dead_code)] // h0 stub, removed at integration
-pub(crate) fn hold_upload(_core: &Core, _top: &Path, _reason: &str, _on: bool) {}
+/// The links a flush uploads (C4.4): with activity or a change seen and not sent, not held, the
+/// newest first, at most 8. Idle links are not looked at.
+fn flush_scope(
+    links: &[LinkRec],
+    runtime: &HashMap<String, Runtime>,
+    holds: &BTreeMap<String, String>,
+) -> Vec<usize> {
+    let mut list: Vec<(Option<Instant>, usize)> = Vec::new();
+    for (i, l) in links.iter().enumerate() {
+        let Some(rt) = runtime.get(&l.key()) else {
+            continue;
+        };
+        if rt.pending() && !upload_held(holds, &l.top) {
+            let seen = rt.seen.as_ref().map(|(_, at)| *at);
+            list.push((rt.activity.or(seen), i));
+        }
+    }
+    list.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    list.into_iter().take(FLUSH_LINKS).map(|p| p.1).collect()
+}
 
-/// Whether folder `ws` has everything its peer announced (C11.7); `None`: not known.
+/// Holds (`on`) or releases the uploads of the checkout at `top` (C11): its links (and those
+/// inside it) upload nothing meanwhile; their Get goes on.
 #[allow(dead_code)] // h0 stub, removed at integration
-pub(crate) fn caught_up(_core: &Core, _ws: &str) -> Option<bool> {
-    None
+pub(crate) fn hold_upload(core: &Core, top: &Path, reason: &str, on: bool) {
+    let key = norm_path(&display(top));
+    let full = {
+        let mut st = lock(&core.auto);
+        let s = &mut *st;
+        if !on {
+            s.up_holds.remove(&key);
+            s.wake = true;
+            false
+        } else if s.up_holds.len() >= UP_HOLDS_MAX && !s.up_holds.contains_key(&key) {
+            true
+        } else {
+            s.up_holds.insert(key, reason.to_string());
+            false
+        }
+    };
+    if full {
+        core.log("sync-auto: too many upload holds: one was not kept");
+    } else if !on {
+        core.auto_wake.notify_all();
+    }
+}
+
+/// The uploads of the checkout at `top` are held: a hold on it or on a folder around it.
+fn upload_held(holds: &BTreeMap<String, String>, top: &str) -> bool {
+    if holds.is_empty() {
+        return false;
+    }
+    let top = norm_path(top);
+    let around = |h: &String| {
+        let rest = top.strip_prefix(h.as_str());
+        rest.is_some_and(|r| r.is_empty() || r.starts_with(['/', '\\']))
+    };
+    holds.keys().any(around)
+}
+
+/// Whether folder `ws` has everything its peer announced (C11.7); `None`: no pair link there.
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn caught_up(core: &Core, ws: &str) -> Option<bool> {
+    let pairs: Vec<LinkRec> = {
+        let st = state(core);
+        let ours = |l: &&LinkRec| l.ws == ws && !l.is_publish();
+        st.links.iter().filter(ours).cloned().collect()
+    };
+    if pairs.is_empty() {
+        return None;
+    }
+    let fetching = syncstore::fetch_pending(core);
+    let all = |l: &LinkRec| link_caught_up(l, newest_of(core, l).as_ref(), fetching);
+    Some(pairs.iter().all(all))
+}
+
+/// The relay is back after more than 30 s away (a wake, C5.5): the pair links' uploads wait for
+/// their Get after the next fetch.
+pub(crate) fn after_away(core: &Core) {
+    let mark = syncstore::fetch_mark(core);
+    {
+        let mut st = lock(&core.auto);
+        let s = &mut *st;
+        let now = Instant::now();
+        for l in s.links.iter().filter(|l| !l.is_publish()) {
+            let rt = s.runtime.entry(l.key()).or_default();
+            rt.get_first = Some((now, mark));
+            rt.get_due = true;
+        }
+        s.wake = true;
+    }
+    core.auto_wake.notify_all();
+}
+
+// ---- tp-seed (C4.1) --------------------------------------------------------------------------
+
+/// `tp-seed`: the unseeded links upload here, one at a time, as Bulk work that edits and
+/// flushes preempt, so the `sync-auto` pass never waits behind a first upload.
+fn seed_worker(weak: &Weak<Core>) {
+    loop {
+        let Some(core) = weak.upgrade() else {
+            return;
+        };
+        if core.is_stopping() {
+            return;
+        }
+        if let Some(key) = next_seed(&core) {
+            seed_one(&core, &key);
+        }
+    }
+}
+
+/// The next link in line to seed (waits up to a second for one).
+fn next_seed(core: &Core) -> Option<String> {
+    let mut st = lock(&core.auto);
+    if st.seeds.is_empty() {
+        let waited = core.auto_wake.wait_timeout(st, SLICE);
+        st = waited.unwrap_or_else(PoisonError::into_inner).0;
+    }
+    st.seeds.front().cloned()
+}
+
+/// Seeds the link `key` (its first upload) when the seed gate lets it (S3: one checkout at a
+/// time, in priority order).
+fn seed_one(core: &Arc<Core>, key: &str) {
+    let Some(_turn) = crate::syncpub::seed_gate(core) else {
+        rest(core, SEED_RETRY);
+        return;
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let found = {
+        let mut st = state(core);
+        let s = &mut *st;
+        s.seeds.retain(|k| k != key);
+        let found = s.links.iter().find(|l| l.key() == key).cloned();
+        if found.is_some() {
+            s.seeding = Some(SeedRun {
+                key: key.to_string(),
+                cancel: Arc::clone(&cancel),
+                edited: false,
+            });
+        }
+        found
+    };
+    let Some(rec) = found else {
+        return;
+    };
+    let due = Due {
+        up: true,
+        get: false,
+    };
+    let flag = Arc::clone(&cancel);
+    let seed = || syncpace::with_cancel(flag, || run_steps(core, &rec, due, true));
+    syncpace::with_class(Class::Bulk, seed);
+    {
+        let mut st = lock(&core.auto);
+        let s = &mut *st;
+        let edited = s.seeding.take().is_some_and(|r| r.edited);
+        if edited {
+            // The edits' upload comes next, in the pass.
+            let rt = s.runtime.entry(key.to_string()).or_default();
+            let now = Instant::now();
+            rt.activity = Some(now);
+            if rt.burst.is_none() {
+                rt.burst = Some(now);
+            }
+        } else if cancel.load(Ordering::SeqCst) && !s.seeds.iter().any(|k| k == key) {
+            // A flush stopped it: it seeds again later.
+            s.seeds.push_back(key.to_string());
+        }
+        s.wake = true;
+    }
+    core.auto_wake.notify_all();
+}
+
+/// Sleeps `total` in slices (a stop is noticed).
+fn rest(core: &Core, total: Duration) {
+    let end = Instant::now() + total;
+    while !core.is_stopping() {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(SLICE));
+    }
 }
 
 #[cfg(test)]
@@ -2221,6 +3297,23 @@ mod tests {
             last_up: None,
             last_get: None,
             last_stream: None,
+            kind: String::new(),
+            peer_wt: None,
+            peer_top: None,
+            origin: None,
+            wt: String::new(),
+            hash: String::new(),
+        }
+    }
+
+    /// A publish link of worktree `wt` in folder `ws`.
+    fn publish(ws: &str, wt: &str) -> LinkRec {
+        LinkRec {
+            kind: KIND_PUBLISH.to_string(),
+            peer_machine: String::new(),
+            peer_name: String::new(),
+            wt: wt.to_string(),
+            ..rec(ws)
         }
     }
 
@@ -2237,17 +3330,24 @@ mod tests {
     fn links_round_trip_and_limit() {
         // The limit and the update of an existing link (pure).
         let mut list: Vec<LinkRec> = Vec::new();
+        let mut runtime = HashMap::new();
+        let numbered = |i: usize| LinkRec {
+            top: format!("/r{i}"),
+            ..rec(&format!("{i:016x}"))
+        };
         for i in 0..MAX_LINKS {
-            let made = upsert(&mut list, rec(&format!("{i:016x}")));
-            assert_eq!(made.unwrap(), i);
+            let made = place_pair(&mut list, &mut runtime, numbered(i), false);
+            assert_eq!(made.unwrap(), (i, true));
         }
-        let more = upsert(&mut list, rec("ffffffffffffffff"));
+        let more = place_pair(&mut list, &mut runtime, numbered(MAX_LINKS), false);
         assert_eq!(more.unwrap_err().code, "E_LIMIT");
-        let mut again = rec(&format!("{:016x}", 3));
+        let mut again = numbered(3);
         again.peer_name = "MACBOOK".to_string();
-        assert_eq!(upsert(&mut list, again).unwrap(), 3);
+        let made = place_pair(&mut list, &mut runtime, again, true);
+        assert_eq!(made.unwrap(), (3, false));
         assert_eq!(list.len(), MAX_LINKS);
         assert_eq!(list[3].peer_name, "MACBOOK");
+        assert_eq!(list[3].kind, KIND_PAIR);
         // A real link: made, listed, saved, loaded again, removed.
         let Some(dir) = test_repo("syncauto-link", &["a.txt"]) else {
             return;
@@ -2618,5 +3718,418 @@ mod tests {
         let no_base = json!({"files": [{"reason": syncget::NO_BASE}]});
         assert!(needs_fetch(&repo, &theirs, &no_base, &main));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_records_read_2_3_files_and_keep_publish_links() {
+        // A 2.3 links.json: a pair link, nothing new written back.
+        let old = json!({"v": 1, "links": [{
+            "ws": KEY, "top": "/r", "repoKey": KEY, "tags": ["t"], "branch": "main",
+            "peerMachine": PEER, "peerName": "WINDOWS-PC", "since": 1, "lastUp": 5,
+        }]});
+        let file: LinksFile = serde_json::from_value(old).unwrap();
+        let first = &file.links[0];
+        assert!(!first.is_publish() && valid_rec(first));
+        assert_eq!((first.kind.as_str(), first.last_up), ("", Some(5)));
+        let v = serde_json::to_value(first).unwrap();
+        assert!(v.get("peerWt").is_none() && v.get("origin").is_none() && v.get("wt").is_none());
+        // Only a publish link has no peer.
+        let open = publish(KEY, "wt1");
+        assert!(valid_rec(&open));
+        let lost = LinkRec {
+            peer_machine: String::new(),
+            ..rec(KEY)
+        };
+        assert!(!valid_rec(&lost));
+        let odd = LinkRec {
+            kind: "other".to_string(),
+            ..rec(KEY)
+        };
+        assert!(!valid_rec(&odd));
+        let with_peer = LinkRec {
+            peer_machine: PEER.to_string(),
+            ..open.clone()
+        };
+        assert!(!valid_rec(&with_peer));
+        // Saved and loaded again: the publish link and the times stay.
+        let (core, base) = test_core("syncauto-publish-load");
+        let _ = std::fs::create_dir_all(syncstore::sync_dir(&core));
+        let kept = LinkRec {
+            last_up: Some(9),
+            ..open
+        };
+        let pair = LinkRec {
+            ws: "1111111111111111".to_string(),
+            last_up: Some(5),
+            ..rec(KEY)
+        };
+        save(&core, &[kept.clone(), pair.clone()]);
+        assert_eq!(load_links(&core), vec![kept, pair]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn publish_links_never_get_and_held_links_do_not_upload() {
+        let both = Due {
+            up: true,
+            get: true,
+        };
+        let up_only = Due {
+            up: true,
+            get: false,
+        };
+        let get_only = Due {
+            up: false,
+            get: true,
+        };
+        let open = publish(KEY, "wt1");
+        assert_eq!(allowed(both, &open, false), up_only);
+        assert_eq!(allowed(both, &rec(KEY), false), both);
+        assert_eq!(allowed(both, &rec(KEY), true), get_only);
+        // A hold on the checkout or a folder around it.
+        let mut holds = BTreeMap::new();
+        assert!(!upload_held(&holds, "/r"));
+        holds.insert(norm_path("/work/r"), "continued".to_string());
+        assert!(upload_held(&holds, "/work/r"));
+        assert!(upload_held(&holds, "/work/r/sub"));
+        assert!(!upload_held(&holds, "/work/r2"));
+        assert!(!upload_held(&holds, "/work"));
+        let (core, base) = test_core("syncauto-hold-upload");
+        hold_upload(&core, Path::new("/work/x"), "continued", true);
+        assert!(upload_held(&lock(&core.auto).up_holds, "/work/x"));
+        hold_upload(&core, Path::new("/work/x/"), "continued", false);
+        assert!(lock(&core.auto).up_holds.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_mirror_link_takes_over_the_publish_link() {
+        let mut links = Vec::new();
+        let mut runtime: HashMap<String, Runtime> = HashMap::new();
+        let hidden = "1111111111111111";
+        let open = LinkRec {
+            since: 3,
+            last_up: Some(7),
+            ..publish(hidden, "wt1")
+        };
+        assert!(place_publish(&mut links, &mut runtime, open.clone()).unwrap());
+        assert!(!place_publish(&mut links, &mut runtime, open.clone()).unwrap());
+        runtime.entry(open.key()).or_default().sent = Some("fp".to_string());
+        // The mirror links the same checkout from a window's folder.
+        let window = "2222222222222222";
+        let pair = LinkRec {
+            since: 9,
+            wt: "wt1".to_string(),
+            ..rec(window)
+        };
+        let made = place_pair(&mut links, &mut runtime, pair, true).unwrap();
+        assert_eq!((made, links.len()), ((0, true), 1));
+        let l = &links[0];
+        assert_eq!((l.ws.as_str(), l.since, l.last_up), (window, 3, Some(7)));
+        assert!(!l.is_publish());
+        let moved = runtime.get(&l.key()).and_then(|r| r.sent.clone());
+        assert_eq!(moved.as_deref(), Some("fp"));
+        assert!(!runtime.contains_key(&open.key()));
+        // The checkout keeps one link: no publish link next to it, no second pair link.
+        assert!(!place_publish(&mut links, &mut runtime, open).unwrap());
+        let other_folder = LinkRec {
+            wt: "wt1".to_string(),
+            ..rec("3333333333333333")
+        };
+        let made = place_pair(&mut links, &mut runtime, other_folder.clone(), false).unwrap();
+        assert_eq!((made, links.len()), ((0, false), 1));
+        let stranger = LinkRec {
+            peer_machine: "01OTHERMACHINE000000000000".to_string(),
+            ..other_folder
+        };
+        let refused = place_pair(&mut links, &mut runtime, stranger, true);
+        assert_eq!(refused.unwrap_err().code, "E_EXISTS");
+        // A worktree copy's link as the catalogue has it.
+        let peer = Peer {
+            machine: PEER.to_string(),
+            name: "WINDOWS-PC".to_string(),
+            ws: None,
+        };
+        let extra = LinkExtra {
+            peer_wt: Some("pw".to_string()),
+            ..LinkExtra::default()
+        };
+        assert!(as_listed(&links[0], &peer, &LinkExtra::default()));
+        assert!(!as_listed(&links[0], &peer, &extra));
+    }
+
+    #[test]
+    fn the_link_takes_its_peer_worktree_stream() {
+        let st = |id: &str, machine: &str, wt: &str, at: u64| StreamState {
+            id: id.to_string(),
+            machine: machine.to_string(),
+            wt: wt.to_string(),
+            at,
+            ..StreamState::default()
+        };
+        let all = vec![
+            st("main", PEER, "w-main", 5),
+            st("feature", PEER, "w-feature", 9),
+            st("other", "01OTHERMACHINE000000000000", "w-main", 20),
+        ];
+        let newest = |wt: Option<&str>| {
+            let theirs = peer_streams(all.clone(), PEER, wt);
+            theirs.into_iter().max_by_key(|s| s.at).map(|s| s.id)
+        };
+        assert_eq!(newest(None).as_deref(), Some("feature"));
+        assert_eq!(newest(Some("w-main")).as_deref(), Some("main"));
+        assert_eq!(newest(Some("w-gone")), None);
+    }
+
+    #[test]
+    fn maps_are_kept_and_an_unchanged_tree_is_not_uploaded_again() {
+        let o = |s: &str| Some(s.to_string());
+        let mut rt = Runtime::default();
+        rt.note_got("a.txt", o("o1"), now_ms());
+        rt.mark_sent("fp1");
+        rt.remember_mine("b.txt".to_string(), o("o2"));
+        rt.bundled = o("h1");
+        let listed = Listed {
+            oid: o("o2"),
+            size: Some(3),
+            ..Listed::default()
+        };
+        rt.listed.insert("b.txt".to_string(), listed);
+        assert!(rt.maps_dirty.is_some());
+        let maps = rt.maps();
+        let (core, base) = test_core("syncauto-maps");
+        syncstore::save_link_maps(&core, vec![("wt1".to_string(), maps.clone())]);
+        // After a restart.
+        let mut again = Runtime::default();
+        again.load_maps(syncstore::link_maps(&core, "wt1"));
+        assert!(again.maps_loaded);
+        assert_eq!(again.maps(), maps);
+        let plan = again.plan_upload("fp1", Instant::now(), false);
+        assert_eq!(plan, UpPlan::Nothing);
+        assert_eq!(again.prev().get("a.txt").map(String::as_str), Some("o1"));
+        assert!(again.is_mine("b.txt", Some("o2")));
+        assert!(again.nothing_new(&oids(&[("a.txt", "o1")])));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn got_goes_along_as_prev_until_it_expires() {
+        let o = |s: &str| Some(s.to_string());
+        let mut rt = Runtime::default();
+        // Get X, edit, upload, edit, upload again: the newest set still names X.
+        rt.note_got("a.txt", o("X"), now_ms());
+        assert_eq!(rt.echo.get("a.txt"), Some(&o("X")));
+        let answer = json!({"listed": {"a.txt": {"oid": "E1", "size": 2}}, "secret": [".env"]});
+        rt.uploaded_now("fp1", &oids(&[("a.txt", "E1")]), None, &answer);
+        assert!(rt.echo.is_empty());
+        assert_eq!(rt.prev().get("a.txt").map(String::as_str), Some("X"));
+        let listed = rt.listed.get("a.txt").and_then(|l| l.oid.as_deref());
+        assert_eq!(listed, Some("E1"));
+        assert_eq!(rt.secret, vec![".env".to_string()]);
+        rt.uploaded_now("fp2", &oids(&[("a.txt", "E2")]), None, &json!({}));
+        assert_eq!(rt.prev().get("a.txt").map(String::as_str), Some("X"));
+        assert!(rt.is_mine("a.txt", Some("E1")) && rt.is_mine("a.txt", Some("E2")));
+        // Clean at HEAD after this computer's commits went: it goes.
+        rt.note_got("b.txt", o("Y"), now_ms());
+        rt.uploaded_now("fp3", &oids(&[("b.txt", "E3")]), Some("h1"), &json!({}));
+        assert_eq!(rt.bundled.as_deref(), Some("h1"));
+        assert!(!rt.got.contains_key("a.txt"));
+        assert!(rt.got.contains_key("b.txt"));
+        // After 30 days.
+        let later = now_ms() + GOT_KEEP_MS + 1;
+        rt.expire_got(later, None);
+        assert!(rt.got.is_empty() && rt.got_at.is_empty());
+        // A delete has no oid to send.
+        rt.note_got("c.txt", None, now_ms());
+        assert!(!rt.prev().contains_key("c.txt"));
+    }
+
+    #[test]
+    fn uploads_wait_for_the_first_get_and_leave_conflicts_out() {
+        let t0 = Instant::now();
+        let mut rt = Runtime::default();
+        assert!(!rt.waits_for_get(t0));
+        rt.get_first = Some((t0, 4));
+        assert!(rt.waits_for_get(t0 + Duration::from_secs(60)));
+        // A Get after an older fetch does not count; one after a newer fetch does.
+        rt.get_ran(4);
+        assert!(rt.waits_for_get(t0 + Duration::from_secs(61)));
+        rt.get_ran(5);
+        assert!(!rt.waits_for_get(t0 + Duration::from_secs(62)));
+        // At most 10 minutes.
+        rt.get_first = Some((t0, 9));
+        assert!(rt.waits_for_get(t0 + GET_FIRST_MAX - Duration::from_secs(1)));
+        assert!(!rt.waits_for_get(t0 + GET_FIRST_MAX));
+        assert!(rt.get_first.is_none());
+        // The files of a Get conflict stay out of the upload.
+        let top = std::env::temp_dir().join("tp-s1-conflicts");
+        let paths = [
+            display(&top.join("a.txt")),
+            display(&top.join("src").join("b.txt")),
+        ];
+        let out = conflict_rels(&top, &paths);
+        let want = HashSet::from(["a.txt".to_string(), "src/b.txt".to_string()]);
+        assert_eq!(out, want);
+        let cand = |rel: &str, orig: Option<&str>| Cand {
+            rel: rel.to_string(),
+            op: Op::Put,
+            orig: orig.map(str::to_string),
+            base: None,
+            mode: "100644".to_string(),
+        };
+        let renamed = cand("d.txt", Some("src/b.txt"));
+        let mut list = vec![cand("a.txt", None), cand("c.txt", None), renamed];
+        let only = keep_out(&mut list, &out);
+        assert_eq!(list.len(), 1);
+        assert_eq!(only, Some(HashSet::from(["c.txt".to_string()])));
+        let mut list = vec![cand("c.txt", None)];
+        assert_eq!(keep_out(&mut list, &out), None);
+        assert_eq!(keep_out(&mut list, &HashSet::new()), None);
+    }
+
+    #[test]
+    fn follow_and_fast_forward_only_over_own_changes() {
+        let o = |s: &str| Some(s.to_string());
+        let mut echo = HashMap::new();
+        echo.insert("got.txt".to_string(), o("g1"));
+        echo.insert("gone.txt".to_string(), None);
+        let mut mine = HashMap::new();
+        mine.insert("up.txt".to_string(), vec![o("u0"), o("u1")]);
+        let got = BTreeMap::from([("up.txt".to_string(), "u1".to_string())]);
+        let may = |dirty: &[Oid], held: bool| may_follow(held, dirty, &echo, &mine, &got);
+        assert!(may(&[], false), "a clean tree");
+        let gone: Oid = ("gone.txt".to_string(), None);
+        let own = [oids(&[("got.txt", "g1"), ("up.txt", "u1")]), vec![gone]].concat();
+        assert!(may(&own, false));
+        assert!(!may(&own, true), "an unsaved editor");
+        let changed = oids(&[("got.txt", "g2")]);
+        assert!(!may(&changed, false), "changed since the Get");
+        let older = oids(&[("up.txt", "u0")]);
+        assert!(!may(&older, false), "the peer did not build on it");
+        let new = oids(&[("new.txt", "n1")]);
+        assert!(!may(&new, false), "a change of this computer");
+        // The fast-forward waits for files in its way.
+        let ready = |conflicts: &[&str]| syncget::FfPrep {
+            conflicts: conflicts.iter().map(|c| c.to_string()).collect(),
+            ..syncget::FfPrep::default()
+        };
+        assert!(may_pull(&Ok(None)));
+        assert!(may_pull(&Ok(Some(ready(&[])))));
+        assert!(!may_pull(&Ok(Some(ready(&["a.txt"])))));
+        assert!(!may_pull(&Err(SvcError::new("E_GIT", "failed"))));
+        let refused = "error: Your local changes to the following files would be overwritten";
+        assert!(switch_failed("feature-x", refused).contains("overlap feature-x"));
+        assert_eq!(switch_failed("x", "fatal"), "could not switch to x");
+    }
+
+    #[test]
+    fn caught_up_states() {
+        let newest = ("s1".to_string(), 5);
+        let mut l = rec(KEY);
+        assert!(link_caught_up(&l, None, false), "the peer has no stream");
+        assert!(!link_caught_up(&l, Some(&newest), false));
+        l.last_stream = Some(newest.clone());
+        assert!(link_caught_up(&l, Some(&newest), false));
+        assert!(!link_caught_up(&l, Some(&newest), true), "a fetch runs");
+        assert!(!link_caught_up(&l, Some(&("s1".to_string(), 6)), false));
+        assert!(link_caught_up(&publish(KEY, "wt1"), Some(&newest), true));
+        // The views: a branch pause whose commits went to another branch, an unseeded link.
+        let mut rt = Runtime::default();
+        let detail = Some("main-from-mac".to_string());
+        let mut p = Pause::new(State::Branch, detail, Vec::new());
+        p.code = FROM_BRANCH;
+        rt.set(&p);
+        let v = view_of(&l, Some(&rt));
+        assert_eq!(v.state, "frombranch");
+        assert_eq!(v.kind, "pair");
+        assert!(!v.seeded && v.pending);
+        rt.set(&Pause::default());
+        rt.mark_sent("fp");
+        let v = view_of(&l, Some(&rt));
+        assert_eq!(v.state, "idle");
+        assert!(v.seeded && !v.pending);
+        let v = view_of(&publish(KEY, "wt1"), None);
+        assert_eq!((v.kind.as_str(), v.wt.as_str()), ("publish", "wt1"));
+        // A folder without pair links: not known.
+        let (core, base) = test_core("syncauto-caught-up");
+        assert_eq!(caught_up(&core, KEY), None);
+        lock(&core.auto).loaded = true;
+        lock(&core.auto).links.push(rec(KEY));
+        assert_eq!(caught_up(&core, KEY), Some(true));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn seeds_run_aside_and_edits_preempt_them() {
+        // An unseeded link without activity waits for tp-seed; with activity it uploads here.
+        assert_eq!(route(true, true, false, false), Route::Queue);
+        assert_eq!(route(true, true, true, false), Route::Here);
+        assert_eq!(route(true, false, false, false), Route::Here);
+        // No tp-seed thread.
+        assert_eq!(route(false, true, false, false), Route::Here);
+        // Its seed runs: edits preempt it, else the link waits.
+        assert_eq!(route(true, true, true, true), Route::Preempt);
+        assert_eq!(route(true, false, false, true), Route::Wait);
+        // An idle publish link spreads its first look over the idle tick.
+        let late = stagger_in(&link_key(KEY, KEY), IDLE_TICK);
+        assert!(late < IDLE_TICK);
+        assert_eq!(stagger_in("k", Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_flush_takes_the_active_links_first() {
+        let t0 = Instant::now();
+        let mut links = Vec::new();
+        let mut runtime: HashMap<String, Runtime> = HashMap::new();
+        for i in 0..12u64 {
+            let l = LinkRec {
+                top: format!("/r{i}"),
+                ..rec(&format!("{i:016x}"))
+            };
+            let rt = runtime.entry(l.key()).or_default();
+            match i {
+                // Idle.
+                0 | 1 => rt.sent = Some("fp".to_string()),
+                // A change seen and not sent.
+                2 => rt.seen = Some(("fp2".to_string(), t0)),
+                _ => rt.activity = Some(t0 + Duration::from_secs(i)),
+            }
+            links.push(l);
+        }
+        let none = BTreeMap::new();
+        let picked = flush_scope(&links, &runtime, &none);
+        assert_eq!(picked, vec![11, 10, 9, 8, 7, 6, 5, 4]);
+        let holds = BTreeMap::from([(norm_path("/r11"), "continued".to_string())]);
+        let picked = flush_scope(&links, &runtime, &holds);
+        assert_eq!(picked.first(), Some(&10));
+        assert!(!picked.contains(&11));
+    }
+
+    #[test]
+    fn the_upload_lock_is_per_worktree() {
+        let key = "5151515151515151";
+        let a = std::env::temp_dir().join("tp-s1-lock-a");
+        let b = std::env::temp_dir().join("tp-s1-lock-b");
+        // Two worktrees of one repository upload at once; one worktree does not twice.
+        let up_a = crate::sync::lock_repo(key, "upload", &a).unwrap();
+        let up_b = crate::sync::lock_repo(key, "upload", &b).unwrap();
+        let again = crate::sync::lock_repo(key, "upload", &a);
+        assert_eq!(again.err().map(|e| e.code), Some("E_BUSY"));
+        // A Get of a worktree waits for that worktree's upload …
+        let started = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(up_a);
+            });
+            let get = crate::sync::lock_repo(key, "get", &a);
+            assert!(get.is_ok());
+        });
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        // … for a while only.
+        let get = crate::sync::lock_repo(key, "get", &b);
+        assert_eq!(get.err().map(|e| e.code), Some("E_BUSY"));
+        drop(up_b);
+        assert!(crate::sync::lock_repo(key, "get", &b).is_ok());
     }
 }

@@ -92,8 +92,6 @@ const SPACING: Duration = Duration::from_secs(60);
 const SLOW_PASS: Duration = Duration::from_secs(1800);
 const ERROR_WAIT: Duration = Duration::from_secs(900);
 const WRITES_PER_MIN: usize = 20;
-/// Upload speed of the content (bytes per second).
-const RATE: u64 = 150 * 1024;
 /// At least this long between two object PUTs of a normal pass: the relay counts requests per
 /// device, and Upload/Get and the mirror use the same one.
 const PUT_GAP: Duration = Duration::from_millis(250);
@@ -2423,9 +2421,9 @@ fn send(cx: &Ctx, o: &str, bytes: &[u8], missing: &HashSet<String>) -> Result<bo
         let sealed = syncfmt::seal_chunk(cx.key, &plan, i, raw)
             .map_err(|e| SvcError::new("E_IO", format!("a copy could not be sealed: {e}")))?;
         cx.vault.put_obj(id, &sealed)?;
+        // The speed cap is the pacer's in `syncnet` now (2.4, C4.3).
         if cx.mode == Mode::Normal {
-            let ms = (sealed.len() as u64).saturating_mul(1000) / RATE;
-            std::thread::sleep(Duration::from_millis(ms).max(PUT_GAP));
+            std::thread::sleep(PUT_GAP);
         }
     }
     Ok(true)

@@ -129,6 +129,8 @@ pub struct Core {
     /// lock), and the worker's wake-up.
     pub(crate) auto: Mutex<crate::syncauto::AutoState>,
     pub(crate) auto_wake: Condvar,
+    /// The speed caps (syncpace.rs, 2.4): the upload and download buckets, the proxy's port.
+    pub(crate) pace: crate::syncpace::Pacer,
 }
 
 impl Core {
@@ -158,6 +160,7 @@ impl Core {
             github: crate::github::GhState::default(),
             auto: Mutex::default(),
             auto_wake: Condvar::new(),
+            pace: crate::syncpace::Pacer::default(),
         };
         if let Some(line) = warning {
             core.log(&line);
@@ -474,6 +477,8 @@ pub fn test_core(name: &str) -> (Arc<Core>, PathBuf) {
     let base = dunce::canonicalize(&base).unwrap();
     let log: LogFn = Arc::new(|_: &str| {});
     let core = Core::new(base.join("config"), base.join("data"), "0".into(), log);
+    // Tests are not paced (the pacer's own tests set rates).
+    core.pace.set_rates(None, None);
     (Arc::new(core), base)
 }
 

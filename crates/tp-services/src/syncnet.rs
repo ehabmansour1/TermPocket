@@ -467,10 +467,19 @@ pub(crate) fn have(core: &Core, ids: &[String]) -> Result<Vec<String>, SvcError>
     Ok(missing)
 }
 
-/// `PUT /sync/v1/obj/<id>`; a busy relay (503) is retried 3 times, 2 s apart.
+/// `PUT /sync/v1/obj/<id>`; a busy relay (503) is retried 3 times, 2 s apart. The bytes pass the
+/// upload bucket first; preempted (Bulk) work stops here, between objects (2.4, C4.1): its
+/// records are posted only after their objects.
 pub(crate) fn put_obj(core: &Core, id: &str, bytes: &[u8]) -> Result<(), SvcError> {
     if !valid_obj_id(id) {
         return Err(SvcError::bad_param("id"));
+    }
+    if crate::syncpace::cancelled() {
+        return Err(preempted());
+    }
+    crate::syncpace::pace(core, bytes.len());
+    if crate::syncpace::cancelled() {
+        return Err(preempted());
     }
     let path = format!("/sync/v1/obj/{id}");
     let mut retries = 0;
@@ -489,7 +498,13 @@ pub(crate) fn put_obj(core: &Core, id: &str, bytes: &[u8]) -> Result<(), SvcErro
     }
 }
 
-/// `GET /sync/v1/obj/<id>` → the ciphertext; `None` when the relay no longer has it (404).
+/// Preempted (Bulk) work: it is tried again later.
+fn preempted() -> SvcError {
+    SvcError::new("E_BUSY", "the upload was preempted: next time")
+}
+
+/// `GET /sync/v1/obj/<id>` → the ciphertext; `None` when the relay no longer has it (404). The
+/// bytes pass the download bucket.
 pub(crate) fn get_obj(core: &Core, id: &str) -> Result<Option<Vec<u8>>, SvcError> {
     if !valid_obj_id(id) {
         return Err(SvcError::bad_param("id"));
@@ -498,7 +513,10 @@ pub(crate) fn get_obj(core: &Core, id: &str) -> Result<Option<Vec<u8>>, SvcError
     let res = call(core, "GET", &path, None, None, None);
     match res.status {
         200 => match res.bytes {
-            Some(bytes) => Ok(Some(bytes)),
+            Some(bytes) => {
+                crate::syncpace::pace_down(core, bytes.len());
+                Ok(Some(bytes))
+            }
             None => Err(bad_answer()),
         },
         404 => Ok(None),
@@ -521,6 +539,8 @@ pub(crate) fn post_log(core: &Core, recs: &[Sealed]) -> Result<Vec<u64>, SvcErro
         .map(|r| json!({"dseq": r.dseq, "tags": r.tags, "objs": r.objs, "body": r.body}))
         .collect();
     let body = json!({"records": records});
+    let bytes: usize = recs.iter().map(|r| r.body.len()).sum();
+    crate::syncpace::pace(core, bytes);
     let answer = json_call(core, "POST", "/sync/v1/log", None, Some(body))?;
     let Some(list) = answer.get("seqs").and_then(Value::as_array) else {
         return Err(bad_answer());
@@ -809,7 +829,9 @@ pub(crate) fn vault_get(core: &Core, tag: &str) -> Result<Option<VaultRef>, SvcE
         return Err(vault_error(core, &res));
     }
     let parsed = res.json.as_ref().and_then(|v| parse_ref(tag, v));
-    parsed.map(Some).ok_or_else(bad_answer)
+    let found = parsed.ok_or_else(bad_answer)?;
+    crate::syncpace::pace_down(core, found.body.len());
+    Ok(Some(found))
 }
 
 /// A list of object (or pin set) ids; absent is empty.
@@ -869,6 +891,7 @@ pub(crate) fn vault_put(
     }
     let path = format!("/sync/v1/vault/{tag}");
     let encoded = URL_SAFE_NO_PAD.encode(body);
+    crate::syncpace::pace(core, encoded.len());
     let json = json!({"expect": expect, "body": encoded, "objs": objs, "pins": pins});
     let res = call(core, "PUT", &path, None, Some(json), None);
     if (200..300).contains(&res.status) {
@@ -910,6 +933,7 @@ pub(crate) fn put_pins(core: &Core, ids: &[String]) -> Result<String, SvcError> 
         return Err(SvcError::bad_param("ids"));
     };
     let id = hex(&sha256(text.as_bytes()));
+    crate::syncpace::pace(core, text.len());
     let path = format!("/sync/v1/pins/{id}");
     let res = call(core, "PUT", &path, None, None, Some(text.as_bytes()));
     if (200..300).contains(&res.status) {
@@ -1236,5 +1260,19 @@ mod tests {
         let old = parse_listing(&json!({"refs": [], "machines": [{"machineId": "01PC"}]}));
         assert!(!old.web);
         assert_eq!(old.dev_of("01PC"), None);
+    }
+
+    #[test]
+    fn preempted_work_puts_no_object() {
+        let (core, base) = test_core("syncnet-preempt");
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let id = "a".repeat(64);
+        // No engine is attached: the request would fail as offline if it were sent.
+        let e = crate::syncpace::with_cancel(flag, || put_obj(&core, &id, b"x")).unwrap_err();
+        assert_eq!(e.code, "E_BUSY");
+        assert!(e.message.contains("preempted"));
+        let e = put_obj(&core, &id, b"x").unwrap_err();
+        assert_ne!(e.code, "E_BUSY");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

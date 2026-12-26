@@ -66,6 +66,11 @@ const NO_KEY: &str = "Upload and Get need the sync key on this computer: turn th
 const LOCKED: &str = "the sync key is locked: allow TermPocket in the keychain";
 const KEY_DAMAGED: &str =
     "the sync key on this computer is damaged: enter the sync code from your other PC";
+/// Back after the relay was unreachable this long (a wake): the links Get first (2.4, C5.5).
+const AWAY_GET_FIRST: Duration = Duration::from_secs(30);
+/// A stream's record-level `got` (C5.1c), and the persisted link maps, at most.
+const STREAM_GOT_MAX: usize = 2000;
+const LINK_MAPS_MAX: usize = 512;
 
 // ---- the shared state -----------------------------------------------------------------------
 
@@ -92,6 +97,8 @@ pub(crate) struct SyncCore {
     /// other computers uploaded while this one was off).
     cold_fetch: AtomicBool,
     pub(crate) mirror: Mutex<crate::syncmirror::MirrorState>,
+    /// Since when the relay is unreachable (2.4: a wake brings a Get first).
+    away: Mutex<Option<Instant>>,
 }
 
 impl SyncCore {
@@ -114,6 +121,7 @@ impl SyncCore {
             page_limit: AtomicU64::new(PAGE_LIMIT),
             cold_fetch: AtomicBool::new(false),
             mirror: Mutex::new(crate::syncmirror::MirrorState::default()),
+            away: Mutex::new(None),
         }
     }
 }
@@ -240,6 +248,9 @@ struct InboxFile {
     #[serde(rename = "pendingSets")]
     pending_sets: BTreeMap<String, PendingSet>,
     dismissed: BTreeMap<String, Dismissed>,
+    /// Per stream id: the record-level `got` of its records (path → oid; 2.4, C5.1c).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    got: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// What this worktree uploaded for one path (`uploads.json`). `seen_by` is filled by
@@ -262,6 +273,26 @@ pub(crate) struct UploadMark {
 struct UploadsFile {
     v: u32,
     wt: BTreeMap<String, BTreeMap<String, UploadMark>>,
+    /// Per worktree: what its link remembers across restarts (2.4, C5.5).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    maps: BTreeMap<String, LinkMaps>,
+}
+
+/// What a link remembers across restarts (`uploads.json` `maps`, per worktree; 2.4, C5.5): the
+/// echo of its Gets, what it received (`got`, and when), the oids it uploaded per path
+/// (`mine`), what its last set listed and sent, the HEADs of the last Get and bundle.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct LinkMaps {
+    pub echo: BTreeMap<String, Option<String>>,
+    pub got: BTreeMap<String, Option<String>>,
+    pub got_at: BTreeMap<String, u64>,
+    pub mine: BTreeMap<String, Vec<Option<String>>>,
+    pub uploaded: BTreeMap<String, Option<String>>,
+    pub listed: BTreeMap<String, crate::syncup::Listed>,
+    pub echo_head: Option<String>,
+    pub sent: Option<String>,
+    pub bundled: Option<String>,
 }
 
 #[derive(Default)]
@@ -780,6 +811,81 @@ pub(crate) fn put_streams(core: &Core, streams: BTreeMap<String, StreamState>) {
     let _ = save_inbox(core, &s);
 }
 
+/// The persisted maps of worktree `wt`'s link (empty when there are none).
+pub(crate) fn link_maps(core: &Core, wt: &str) -> LinkMaps {
+    let s = store(core);
+    s.uploads.maps.get(wt).cloned().unwrap_or_default()
+}
+
+/// Saves the maps of these worktrees' links (one write). Past 512 worktrees, the ones this
+/// computer no longer knows go.
+pub(crate) fn save_link_maps(core: &Core, list: Vec<(String, LinkMaps)>) {
+    if list.is_empty() {
+        return;
+    }
+    let mut s = store(core);
+    let st = &mut *s;
+    for (wt, maps) in list {
+        st.uploads.maps.insert(wt, maps);
+    }
+    if st.uploads.maps.len() > LINK_MAPS_MAX {
+        let known = &st.repos.wts;
+        st.uploads.maps.retain(|wt, _| known.contains_key(wt));
+    }
+    let _ = save_uploads(core, st);
+}
+
+/// The record-level `got` of stream `id` (path → oid; C5.1c).
+pub(crate) fn stream_got(core: &Core, id: &str) -> BTreeMap<String, String> {
+    let s = store(core);
+    s.inbox.got.get(id).cloned().unwrap_or_default()
+}
+
+/// Keeps a record's `got` for its stream (the newer entries win; at most 2000 per stream), and
+/// drops those of streams that are gone.
+fn keep_got(inbox: &mut InboxFile, id: &str, got: BTreeMap<String, String>) {
+    let streams = &inbox.streams;
+    inbox.got.retain(|k, _| streams.contains_key(k));
+    if got.is_empty() || !streams.contains_key(id) {
+        return;
+    }
+    let mine = inbox.got.entry(id.to_string()).or_default();
+    if mine.len() + got.len() > STREAM_GOT_MAX {
+        mine.clear();
+    }
+    mine.extend(got.into_iter().take(STREAM_GOT_MAX));
+}
+
+/// The newest stream of computer `machine` (only worktree `wt` when given) for a repository
+/// with these tags (and this hash when known), whole-stream dismissals applied: (id, at)
+/// (C11.7).
+pub(crate) fn newest_stream(
+    core: &Core,
+    tags: &[String],
+    hash: &str,
+    machine: &str,
+    wt: Option<&str>,
+) -> Option<(String, u64)> {
+    let s = store(core);
+    let mut best: Option<(String, u64)> = None;
+    for st in s.inbox.streams.values() {
+        let ours = st.machine == machine && wt.is_none_or(|w| st.wt == w);
+        let tagged = st.tags.iter().any(|t| tags.contains(t));
+        let repo = tagged && (hash.is_empty() || st.hash == hash);
+        if !ours || !repo {
+            continue;
+        }
+        let dismissed = s.inbox.dismissed.get(&st.id);
+        if dismissed.is_some_and(|d| d.dseq.is_some_and(|r| rev(st) <= r)) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(_, at)| st.at > *at) {
+            best = Some((st.id.clone(), st.at));
+        }
+    }
+    best
+}
+
 /// What worktree `wt` uploaded, with `seen_by` filled in.
 pub(crate) fn uploads_for(core: &Core, wt: &str) -> BTreeMap<String, UploadMark> {
     let s = store(core);
@@ -1077,6 +1183,11 @@ fn refresh_usage(core: &Core) {
 /// two reports handled out of order still end right).
 pub(crate) fn on_net_change(core: &Arc<Core>, dev_changed: bool, changed: bool) {
     let next = syncnet::net_state(core);
+    if note_away(core, next.state == "ok", Instant::now()) {
+        // Before the fetch: the links' uploads wait for the Get after it.
+        crate::syncauto::after_away(core);
+        request_fetch(core, "wake");
+    }
     if dev_changed && !next.dev.is_empty() {
         {
             let mut s = store(core);
@@ -1095,6 +1206,21 @@ pub(crate) fn on_net_change(core: &Arc<Core>, dev_changed: bool, changed: bool) 
             request_fetch(core, "server");
         }
     }
+}
+
+/// Notes since when the relay is unreachable. True when it is back after more than 30 s.
+fn note_away(core: &Core, ok: bool, now: Instant) -> bool {
+    let mut away = lock(&core.sync.away);
+    if !ok {
+        if away.is_none() {
+            *away = Some(now);
+        }
+        return false;
+    }
+    let Some(since) = away.take() else {
+        return false;
+    };
+    now.saturating_duration_since(since) > AWAY_GET_FIRST
 }
 
 /// `{"op":"sync.push",…}` from the engine: the relay's `{t:"sync"}` (tags of new records),
@@ -1171,6 +1297,22 @@ fn emit_rooms(core: &Arc<Core>, reason: &str) {
 /// Asks the fetch thread to run (never blocks).
 pub(crate) fn request_fetch(core: &Arc<Core>, reason: &str) {
     queue_fetch(core, None, reason);
+}
+
+/// A fetch is queued or running (C11.7: not caught up yet).
+pub(crate) fn fetch_pending(core: &Core) -> bool {
+    let f = lock(&core.sync.fetch);
+    f.running || f.finished < f.queued
+}
+
+/// The fetches queued so far: a fetch queued later ends past this mark (C5.5).
+pub(crate) fn fetch_mark(core: &Core) -> u64 {
+    lock(&core.sync.fetch).queued
+}
+
+/// The newest ticket of a finished fetch.
+pub(crate) fn fetches_done(core: &Core) -> u64 {
+    lock(&core.sync.fetch).finished
 }
 
 /// `sync.status {refresh:true}` (§4.4): when the last fetch started more than 15 s ago, fetches
@@ -1473,6 +1615,7 @@ fn apply_page(
             let name = body.stream.name.clone();
             st.state.names.insert(line.dev.clone(), name);
         }
+        let got = body.got.clone();
         let rec = Incoming {
             dev: line.dev,
             dseq: line.dseq,
@@ -1483,6 +1626,7 @@ fn apply_page(
         let changed = apply_record(streams, pending, rec, "server", now);
         done.records += 1;
         if let Some(id) = changed {
+            keep_got(&mut st.inbox, &id, got);
             if dropped > 0 {
                 if let Some(stream) = st.inbox.streams.get_mut(&id) {
                     let text = "some uploaded files were not valid and were skipped";
@@ -2224,6 +2368,83 @@ mod tests {
             st.files.insert(f.path.clone(), f);
         }
         assert_eq!(stream_objs(&st), body_objs(&body));
+    }
+
+    #[test]
+    fn link_maps_and_record_got_are_kept() {
+        let (core, base) = test_core("syncstore-maps");
+        let mut maps = LinkMaps::default();
+        let o1 = Some("o1".to_string());
+        maps.got.insert("a.txt".to_string(), o1);
+        maps.got_at.insert("a.txt".to_string(), 5);
+        maps.sent = Some("fp".to_string());
+        save_link_maps(&core, vec![("wt1".to_string(), maps.clone())]);
+        assert_eq!(link_maps(&core, "wt1"), maps);
+        assert_eq!(link_maps(&core, "wt2"), LinkMaps::default());
+        // On disk: loaded again after a restart; a 2.3 file has none.
+        lock(&core.sync.store).loaded = false;
+        assert_eq!(link_maps(&core, "wt1"), maps);
+        let old: UploadsFile = serde_json::from_value(json!({"v": 1, "wt": {}})).unwrap();
+        assert!(old.maps.is_empty());
+        // The record-level got of a stream; a stream that is gone loses it.
+        let mut inbox = InboxFile::default();
+        let fresh = StreamState::default();
+        inbox.streams.insert("s1".to_string(), fresh);
+        let got = BTreeMap::from([("a.txt".to_string(), "o1".to_string())]);
+        keep_got(&mut inbox, "s1", got.clone());
+        keep_got(&mut inbox, "s9", got.clone());
+        assert_eq!(inbox.got.get("s1"), Some(&got));
+        assert!(!inbox.got.contains_key("s9"));
+        inbox.streams.clear();
+        keep_got(&mut inbox, "s1", BTreeMap::new());
+        assert!(inbox.got.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_newest_peer_stream_and_the_way_back() {
+        let (core, base) = test_core("syncstore-newest");
+        let tags = vec!["t1".to_string()];
+        let stream = |id: &str, machine: &str, wt: &str, at: u64| StreamState {
+            id: id.to_string(),
+            machine: machine.to_string(),
+            wt: wt.to_string(),
+            hash: "h".to_string(),
+            tags: tags.clone(),
+            at,
+            ..StreamState::default()
+        };
+        {
+            let mut s = store(&core);
+            for st in [
+                stream("a", "PEER", "w1", 5),
+                stream("b", "PEER", "w2", 9),
+                stream("c", "OTHER", "w1", 20),
+            ] {
+                s.inbox.streams.insert(st.id.clone(), st);
+            }
+        }
+        let newest = |wt: Option<&str>| newest_stream(&core, &tags, "h", "PEER", wt);
+        assert_eq!(newest(None), Some(("b".to_string(), 9)));
+        assert_eq!(newest(Some("w1")), Some(("a".to_string(), 5)));
+        assert_eq!(newest(Some("w3")), None);
+        let any_hash = newest_stream(&core, &tags, "", "PEER", None);
+        assert_eq!(any_hash.map(|v| v.1), Some(9));
+        assert_eq!(newest_stream(&core, &tags, "x", "PEER", None), None);
+        // Fetch tickets.
+        assert!(!fetch_pending(&core));
+        assert_eq!((fetch_mark(&core), fetches_done(&core)), (0, 0));
+        lock(&core.sync.fetch).queued = 1;
+        assert!(fetch_pending(&core));
+        // Back after 30 s away, not after a short drop.
+        let t0 = Instant::now();
+        assert!(!note_away(&core, false, t0));
+        assert!(!note_away(&core, false, t0 + Duration::from_secs(20)));
+        assert!(note_away(&core, true, t0 + Duration::from_secs(31)));
+        assert!(!note_away(&core, true, t0 + Duration::from_secs(40)));
+        assert!(!note_away(&core, false, t0 + Duration::from_secs(50)));
+        assert!(!note_away(&core, true, t0 + Duration::from_secs(60)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
