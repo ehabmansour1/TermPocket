@@ -678,7 +678,9 @@ fn valid_key16(s: &str) -> bool {
 
 // handoff: S2 begin
 /// Remembers a repository (`repos.json`, ≤ 128 by last use). The file is written when something
-/// changed, or at most every 10 minutes for `lastSeen`.
+/// changed, or at most every 10 minutes for `lastSeen`. The entry names the main checkout: a
+/// linked worktree replaces its folder, worktree, workspace and branch only when the stored
+/// folder is gone (2.4, C6.2: no flipping between the checkouts of one repository).
 pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
     if !valid_key16(repo_key) {
         return;
@@ -688,6 +690,14 @@ pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
     let prev = s.repos.repos.get(repo_key).cloned();
     if entry.root.is_none() {
         entry.root = prev.as_ref().and_then(|p| p.root.clone());
+    }
+    // The workspace and worktree that showed it are still listed (`wss`, `wts`).
+    let (shown_ws, shown_wt) = (entry.ws.clone(), entry.wt.clone());
+    if let Some(p) = prev.as_ref().filter(|p| keeps_main(p, &entry)) {
+        entry.top.clone_from(&p.top);
+        entry.wt.clone_from(&p.wt);
+        entry.ws.clone_from(&p.ws);
+        entry.branch.clone_from(&p.branch);
     }
     entry.last_seen = now;
     let unchanged = prev.as_ref().is_some_and(|p| {
@@ -705,8 +715,7 @@ pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
         .as_ref()
         .is_some_and(|p| now.saturating_sub(p.last_seen) < 600_000);
     let same = recent && unchanged;
-    let ws = entry.ws.clone();
-    let wt = entry.wt.clone();
+    let (ws, wt) = (shown_ws, shown_wt);
     s.repos.repos.insert(repo_key.to_string(), entry);
     let list = s.repos.wss.entry(repo_key.to_string()).or_default();
     let known_ws = list.first() == Some(&ws);
@@ -730,6 +739,16 @@ pub(crate) fn note_repo(core: &Core, repo_key: &str, mut entry: RepoEntry) {
     if !unchanged {
         crate::syncmirror::catalog_dirty(core);
     }
+}
+
+/// The stored entry stays: `new` is a linked worktree, and the stored folder is another one
+/// that is still there.
+fn keeps_main(stored: &RepoEntry, new: &RepoEntry) -> bool {
+    let (old_top, new_top) = (Path::new(&stored.top), Path::new(&new.top));
+    if stored.top.is_empty() || crate::util::same_path(old_top, new_top) || !old_top.is_dir() {
+        return false;
+    }
+    !crate::syncwt::is_main_checkout(new_top, Path::new(&new.common))
 }
 // handoff: S2 end
 

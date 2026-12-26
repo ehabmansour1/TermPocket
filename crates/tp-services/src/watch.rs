@@ -4,6 +4,7 @@
 // folder, safe-save temp files, .git internals) and also drive `git.changed`. When no watcher can
 // be created the workspace runs in mode "none": no fs.changed, git status polled every 5 s.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +20,7 @@ use serde_json::{json, Value};
 use crate::error::SvcResult;
 use crate::search::rel_after;
 use crate::svccore::{Caller, Core, Workspace};
-use crate::util::{display, lock, path_starts_with};
+use crate::util::{display, lock, path_starts_with, same_path};
 
 type EventResult = notify::Result<Event>;
 
@@ -30,6 +31,8 @@ const OVERFLOW_GAP: Duration = Duration::from_secs(2);
 const POLL_EVERY: Duration = Duration::from_secs(5);
 const POLL_STEP: Duration = Duration::from_millis(250);
 const MAX_CHANGES: usize = 200;
+/// Nested worktrees a filter remembers.
+const NESTED_MAX: usize = 256;
 
 /// Files in .git whose change means the status, a branch or HEAD may have changed.
 const GIT_STATE: [&str; 5] = [
@@ -163,16 +166,28 @@ impl Kind {
     }
 }
 
-/// The roots to keep events for, and the folders to drop events from.
+/// The roots to keep events for, and the folders to drop events from. 2.4 (C6.8): the git files
+/// of a root that is a linked worktree (its git dir is outside it), and the linked worktrees
+/// inside a main root.
+#[derive(Default)]
 struct Filter {
     roots: Vec<PathBuf>,
     skip: Vec<PathBuf>,
+    git_files: Vec<PathBuf>,
+    git_dirs: Vec<PathBuf>,
+    nested: RefCell<Vec<PathBuf>>,
 }
 
 enum Place {
     Dropped,
     GitInternal,
     Change(PathBuf),
+    /// `.git/worktrees/<name>` of a main root (a worktree was added or removed).
+    Worktrees(PathBuf),
+    /// The `.git` file of a worktree inside a root: its folder.
+    Nested(PathBuf),
+    /// A change inside a nested worktree (the change, the worktree).
+    Inside(PathBuf, PathBuf),
 }
 
 impl Filter {
@@ -181,6 +196,7 @@ impl Filter {
         Filter {
             roots: w.roots.clone(),
             skip,
+            ..Filter::default()
         }
     }
 
@@ -188,6 +204,11 @@ impl Filter {
         let path = dunce::simplified(raw);
         if self.skip.iter().any(|dir| path_starts_with(path, dir)) {
             return Place::Dropped;
+        }
+        // A linked worktree's HEAD, index and branches are outside its folder.
+        let in_dirs = self.git_dirs.iter().any(|d| path_starts_with(path, d));
+        if in_dirs || self.git_files.iter().any(|f| same_path(f, path)) {
+            return Place::GitInternal;
         }
         let root = match self.roots.iter().find(|r| path_starts_with(path, r)) {
             Some(root) => root,
@@ -201,10 +222,62 @@ impl Filter {
         if rel == ".git" || git_state {
             return Place::GitInternal;
         }
+        let admin = rel.strip_prefix(".git/worktrees/");
+        if admin.is_some_and(|name| !name.is_empty() && !name.contains('/')) {
+            return Place::Worktrees(root.clone());
+        }
         if rel.starts_with(".git/") {
             return Place::Dropped;
         }
-        Place::Change(path.to_path_buf())
+        // A worktree's `.git` is a file (a nested repository's is a folder).
+        let is_worktree = rel.ends_with("/.git") && !path.is_dir();
+        if let Some(folder) = path.parent().filter(|_| is_worktree) {
+            return Place::Nested(folder.to_path_buf());
+        }
+        let nested = self.nested.borrow();
+        let hit = nested.iter().find(|n| path_starts_with(path, n));
+        match hit {
+            Some(n) => Place::Inside(path.to_path_buf(), n.clone()),
+            None => Place::Change(path.to_path_buf()),
+        }
+    }
+}
+
+/// C6.8: a root whose git dir is outside it (a linked worktree) also has its HEAD, its index and
+/// the repository's branches watched, as git internals; a main root knows the linked worktrees
+/// inside it.
+fn watch_git_dirs(w: &Workspace, filter: &mut Filter) {
+    let mut extra: Vec<(PathBuf, RecursiveMode)> = Vec::new();
+    for root in &w.roots {
+        let crate::git::RepoProbe::Repo(loc) = crate::git::repo_loc(root) else {
+            continue;
+        };
+        if path_starts_with(&loc.git_dir, root) {
+            let inside = |t: &crate::syncgit::Wt| !t.main && path_starts_with(&t.path, root);
+            let listed = crate::syncgit::worktrees(&loc.top).unwrap_or_default();
+            let nested = listed.into_iter().filter(inside).map(|t| t.path);
+            filter.nested.get_mut().extend(nested);
+            continue;
+        }
+        filter.git_files.push(loc.git_dir.join("HEAD"));
+        filter.git_files.push(loc.git_dir.join("index"));
+        filter.git_files.push(loc.common.join("packed-refs"));
+        let heads = loc.common.join("refs").join("heads");
+        filter.git_dirs.push(heads.clone());
+        extra.push((loc.git_dir.clone(), RecursiveMode::NonRecursive));
+        extra.push((loc.common.clone(), RecursiveMode::NonRecursive));
+        extra.push((heads, RecursiveMode::Recursive));
+    }
+    if extra.is_empty() {
+        return;
+    }
+    let mut slot = lock(&w.watch);
+    let Some(watcher) = slot.as_mut().and_then(|s| s.watcher.as_mut()) else {
+        return;
+    };
+    for (dir, mode) in extra {
+        // One that cannot be watched: the root's own events still come.
+        let _ = watcher.watch(&dir, mode);
     }
 }
 
@@ -248,6 +321,11 @@ struct Classified {
     changes: Vec<(PathBuf, Kind)>,
     git_internal: bool,
     overflow: bool,
+    /// A change of the root's own checkout (not one inside a nested worktree).
+    main_change: bool,
+    /// Folders whose worktrees to look at (C6.1), and whether soon (a worktree was added or
+    /// removed) or within 10 minutes (activity in it).
+    worktrees: Vec<(PathBuf, bool)>,
 }
 
 fn classify(filter: &Filter, event: &Event) -> Classified {
@@ -260,11 +338,28 @@ fn classify(filter: &Filter, event: &Event) -> Classified {
         Some(kind) => kind,
         None => return out,
     };
+    let structural = kind != Kind::Changed;
     for path in &event.paths {
         match filter.place(path) {
             Place::Dropped => {}
             Place::GitInternal => out.git_internal = true,
-            Place::Change(p) => out.changes.push((p, kind)),
+            Place::Change(p) => {
+                out.changes.push((p, kind));
+                out.main_change = true;
+            }
+            Place::Worktrees(root) if structural => out.worktrees.push((root, true)),
+            Place::Worktrees(_) => {}
+            Place::Nested(folder) => {
+                let mut nested = filter.nested.borrow_mut();
+                if structural && nested.len() < NESTED_MAX && !nested.contains(&folder) {
+                    nested.push(folder.clone());
+                }
+                out.worktrees.push((folder, true));
+            }
+            Place::Inside(p, folder) => {
+                out.changes.push((p, kind));
+                out.worktrees.push((folder, false));
+            }
         }
     }
     out
@@ -276,17 +371,25 @@ struct Pending {
     changes: BTreeMap<PathBuf, Kind>,
     overflow: bool,
     git_internal: bool,
+    main_change: bool,
+    worktrees: BTreeMap<PathBuf, bool>,
     first: Option<Instant>,
     last: Option<Instant>,
 }
 
 impl Pending {
     fn add(&mut self, c: Classified) {
-        if !c.overflow && !c.git_internal && c.changes.is_empty() {
+        let nothing = c.changes.is_empty() && c.worktrees.is_empty();
+        if !c.overflow && !c.git_internal && nothing {
             return;
         }
         self.overflow = self.overflow || c.overflow;
         self.git_internal = self.git_internal || c.git_internal;
+        self.main_change = self.main_change || c.main_change;
+        for (folder, soon) in c.worktrees {
+            let slot = self.worktrees.entry(folder).or_insert(soon);
+            *slot = *slot || soon;
+        }
         if !self.overflow {
             for (path, kind) in c.changes {
                 let slot = self.changes.entry(path).or_insert(kind);
@@ -336,7 +439,10 @@ impl Pending {
     }
 }
 
-fn run_native(ctx: Ctx, rx: Receiver<EventResult>, filter: Filter) {
+fn run_native(ctx: Ctx, rx: Receiver<EventResult>, mut filter: Filter) {
+    if let Some(w) = ctx.ws.upgrade() {
+        watch_git_dirs(&w, &mut filter);
+    }
     let mut pending = Pending::default();
     let mut last_overflow: Option<Instant> = None;
     loop {
@@ -388,8 +494,16 @@ fn flush(ctx: &Ctx, batch: &Pending) -> bool {
             lock(&w.index).mark_dirty();
         }
     }
-    if changed || batch.git_internal {
+    // A change inside a nested worktree is not one of the main checkout (C6.8).
+    let main_changed = changed && (batch.overflow || batch.main_change);
+    if main_changed || batch.git_internal {
         crate::git::on_activity(&core, &w);
+    }
+    // Worktree discovery at once (C6.1), while handoff is on.
+    if !batch.worktrees.is_empty() && crate::syncpub::flags(&core).on {
+        for (folder, soon) in &batch.worktrees {
+            crate::syncwt::trigger(&core, folder, *soon);
+        }
     }
     true
 }
@@ -434,7 +548,66 @@ mod tests {
         Filter {
             roots: vec![root.to_path_buf()],
             skip: vec![data.to_path_buf()],
+            ..Filter::default()
         }
+    }
+
+    #[test]
+    fn worktree_git_files_and_nested_worktrees() {
+        let tmp = std::env::temp_dir();
+        let data = tmp.join("tp-svc-classify-data3");
+        // A root that is a linked worktree: its git files are elsewhere.
+        let main = tmp.join("tp-svc-classify-main");
+        let dot_git = main.join(".git");
+        let git_dir = dot_git.join("worktrees").join("wt");
+        let heads = dot_git.join("refs").join("heads");
+        let mut f = filter(&tmp.join("tp-svc-classify-wt"), &data);
+        f.git_files = vec![
+            git_dir.join("HEAD"),
+            git_dir.join("index"),
+            dot_git.join("packed-refs"),
+        ];
+        f.git_dirs = vec![heads.clone()];
+        let kind = EventKind::Modify(ModifyKind::Any);
+        let watched = [
+            git_dir.join("HEAD"),
+            git_dir.join("index"),
+            dot_git.join("packed-refs"),
+            heads.join("feature").join("x"),
+        ];
+        for p in watched {
+            let got = one(&f, kind, p.clone());
+            assert!(got.git_internal && got.changes.is_empty(), "{p:?}");
+        }
+        let other = one(&f, kind, git_dir.join("ORIG_HEAD"));
+        assert!(!other.git_internal && other.changes.is_empty());
+        // A main root: its worktrees' admin folders, a new `.git` file, a nested worktree.
+        let m = filter(&main, &data);
+        let made = EventKind::Create(CreateKind::Folder);
+        let file = EventKind::Create(CreateKind::File);
+        let admin = one(&m, made, git_dir.clone());
+        assert_eq!(admin.worktrees, vec![(main.clone(), true)]);
+        assert!(one(&m, kind, git_dir.clone()).worktrees.is_empty());
+        assert!(one(&m, made, git_dir.join("index")).worktrees.is_empty());
+        let nested = main.join(".claude").join("worktrees").join("x");
+        let added = one(&m, file, nested.join(".git"));
+        assert_eq!(added.worktrees, vec![(nested.clone(), true)]);
+        assert!(added.changes.is_empty() && !added.main_change);
+        // A change inside it is listed, but it is not a change of the main checkout.
+        let inside = one(&m, kind, nested.join("a.txt"));
+        assert_eq!(inside.worktrees, vec![(nested.clone(), false)]);
+        assert_eq!(inside.changes.len(), 1);
+        assert!(!inside.main_change);
+        let outside = one(&m, kind, main.join("b.txt"));
+        assert!(outside.worktrees.is_empty() && outside.main_change);
+        // Coalesced: soon wins.
+        let mut pending = Pending::default();
+        pending.add(inside);
+        pending.add(added);
+        assert_eq!(pending.worktrees.get(&nested), Some(&true));
+        assert!(pending.has_changes() && !pending.main_change);
+        pending.add(outside);
+        assert!(pending.main_change);
     }
 
     fn one(f: &Filter, kind: EventKind, path: PathBuf) -> Classified {

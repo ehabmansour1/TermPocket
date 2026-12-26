@@ -8,8 +8,14 @@
 //! after a change (on start, and again every 7 days), and runs a pass over the mirrored computers
 //! on `sync.mirror.set`, on a vault push for one of their catalogues and every 10 minutes; a pass
 //! works on one repository at a time. The lock `SyncCore::mirror` is a leaf.
+//!
+//! 2.4 (handoff, C6.4-C6.6): the catalogue lists its entries in priority order and adds the
+//! published worktrees (`wts`) and the removed ones (`gone`); a pass copies only active entries
+//! (unless `copyAll` or [Copy]), one clone a minute, makes the peer's worktrees in the copies and
+//! removes a copy only on a tombstone, when it holds nothing the peer lacks.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -19,15 +25,20 @@ use serde_json::{json, Value};
 
 use crate::error::{SvcError, SvcResult};
 use crate::fs::set_field;
-use crate::gitclone;
+use crate::gitclone::{self, WtSpec};
 use crate::params::opt_str;
 use crate::svccore::{Caller, Core};
+use crate::syncauto::{link_for_mirror_ex, LinkExtra, LinkView};
 use crate::syncfmt::{self, clean_text, valid_machine, VAULT_BODY_MAX};
-use crate::syncgit;
+use crate::syncgit::{self, Wt};
 use crate::synckey::SyncKey;
 use crate::syncnet;
 use crate::syncstore::{self, RepoEntry};
-use crate::util::{atomic_write, display, hex, load_json, lock, now_ms, sha256, str_of};
+use crate::syncwt::{self, CheckoutEntry, Gone, Slot};
+use crate::util::{
+    atomic_write, display, hex, load_json, lock, now_ms, path_starts_with, same_path, sha256,
+    str_of,
+};
 use crate::workspace::valid_ws;
 
 const MIRROR_FILE: &str = "mirror.json";
@@ -57,6 +68,18 @@ const NO_REMOTE: &str = "it has no remote to clone from";
 const SELF: &str = "this computer cannot mirror itself";
 const NO_HOME: &str = "give the folder for the copies (parent)";
 const DAMAGED: &str = "the catalogue on your server cannot be read";
+const NOT_COPIED: &str = "not copied yet";
+const NO_COMMIT: &str = "the worktree's commit is not here yet";
+/// Worktrees and tombstones per catalogue (C6.4), entries asked for with [Copy].
+const WTS_MAX: usize = 64;
+const GONE_MAX: usize = 128;
+const WANTED_MAX: usize = 256;
+/// Without `copyAll`, entries used in the last 14 days are copied (and active ones, C6.6).
+const ACTIVE_MS: u64 = 14 * 24 * 3600 * 1000;
+/// Catalogue times are days: a repository in use does not change the catalogue every 10 minutes.
+const DAY_MS: u64 = 24 * 3600 * 1000;
+/// Clones (and the fetches of new worktrees) wait this long after each other (C6.6).
+const CLONE_GAP: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 60 });
 
 /// One repository of the mirror's last pass (`sync.mirror.get`).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -73,6 +96,16 @@ struct RepoStatus {
     peer_top: String,
     /// The key of the link this pass made.
     link: Option<String>,
+    /// The peer's worktree id (`repos[].wt`, `wts[].wt`) and HEAD as last read.
+    peer_wt: Option<String>,
+    head: Option<String>,
+    /// The key of the copy's link (also one made before).
+    key: Option<String>,
+    /// A problem row (C14): its kind, text, action and since when.
+    problem: Option<String>,
+    note: Option<String>,
+    action: Option<String>,
+    at: u64,
 }
 
 impl RepoStatus {
@@ -82,6 +115,8 @@ impl RepoStatus {
             remote: repo.remote.clone(),
             state: state.to_string(),
             peer_top: repo.top.clone(),
+            peer_wt: repo.wt.clone(),
+            head: repo.head.clone(),
             ..RepoStatus::default()
         }
     }
@@ -89,6 +124,46 @@ impl RepoStatus {
     fn failed(mut self, e: &SvcError) -> RepoStatus {
         self.state = state_of(e).to_string();
         self.error = Some(e.message.clone());
+        let name = self.name.clone();
+        match self.state.as_str() {
+            "needs-token" => {
+                let text = format!("{name}: not copied, it needs a GitHub sign-in.");
+                self.problem("token", text, Some("signin"))
+            }
+            "error" => {
+                let text = format!("{name}: not copied: {}", e.message);
+                self.problem("clone", text, Some("retry"))
+            }
+            _ if e.message == NO_REMOTE => {
+                let text = format!("{name}: not copied, it has no remote.");
+                self.problem("noremote", text, None)
+            }
+            _ => self,
+        }
+    }
+
+    /// "Not copied yet · [Copy]" (C6.6).
+    fn not_copied(mut self) -> RepoStatus {
+        self.state = "skipped".to_string();
+        self.error = Some(NOT_COPIED.to_string());
+        let text = format!("{}: not copied yet.", self.name);
+        self.problem("notcopied", text, Some("copy"))
+    }
+
+    fn problem(mut self, kind: &str, text: String, action: Option<&str>) -> RepoStatus {
+        self.problem = Some(kind.to_string());
+        self.note = Some(text);
+        self.action = action.map(str::to_string);
+        self.at = now_ms();
+        self
+    }
+
+    /// The same problem as on the last pass keeps its time (no change to save).
+    fn since(mut self, prev: Option<&RepoStatus>) -> RepoStatus {
+        let same = |p: &&RepoStatus| p.problem == self.problem && p.note == self.note;
+        if let Some(p) = prev.filter(same) {
+            self.at = p.at;
+        }
         self
     }
 }
@@ -118,6 +193,10 @@ struct PeerRec {
     repos: Vec<RepoStatus>,
     /// Why its catalogue could not be read on the last pass.
     error: Option<String>,
+    /// Its worktrees (C6.6) and tombstone rows, as the last pass left them.
+    wts: Vec<RepoStatus>,
+    /// The entries asked for with [Copy] (peer top folders, worktree ids).
+    wanted: Vec<String>,
 }
 
 /// This computer's catalogue as last put.
@@ -155,6 +234,8 @@ pub(crate) struct MirrorState {
     /// The relay keeps no copies (E_RELAY_OLD): why, and when to ask again.
     relay_note: Option<String>,
     old_until: Option<Instant>,
+    /// When the last clone or fetch of a pass ended (they are 60 s apart, C6.6).
+    last_download: Option<Instant>,
 }
 
 /// One repository of a catalogue.
@@ -173,6 +254,36 @@ struct CatRepo {
     top: String,
     /// `[rootTag?, remoteTag?]`.
     tags: Vec<String>,
+    /// 2.4: the main checkout's worktree id, its last upload, its last use (a day) and whether a
+    /// terminal or a window has it open now.
+    wt: Option<String>,
+    last_up: Option<u64>,
+    at: Option<u64>,
+    active: bool,
+}
+
+/// One published worktree of a catalogue (C6.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CatWt {
+    wt: String,
+    origin: (String, String),
+    wt_tag: String,
+    main_wt: String,
+    name: String,
+    top: String,
+    /// `/`-separated, relative to the main top, when nested.
+    rel: Option<String>,
+    branch: Option<String>,
+    head: Option<String>,
+    detached: bool,
+    /// The merge-base with the upstream (or `origin/HEAD`) when commits are unpushed.
+    base: Option<String>,
+    unpushed: u32,
+    changes: u32,
+    ws: Option<String>,
+    at: u64,
+    last_up: Option<u64>,
+    active: bool,
 }
 
 /// A computer's catalogue of repositories.
@@ -183,6 +294,10 @@ struct Catalog {
     os: String,
     at: u64,
     repos: Vec<CatRepo>,
+    wts: Vec<CatWt>,
+    gone: Vec<Gone>,
+    /// The worktrees skipped for an unsafe `rel` (their names, for a problem row).
+    bad: Vec<String>,
 }
 
 /// The vault label of a computer's catalogue.
@@ -367,6 +482,7 @@ pub(crate) fn set(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
         if !on {
             removed = std::mem::take(&mut rec.links);
             rec.repos.clear();
+            rec.wts.clear();
             rec.error = None;
         }
         rec.on = on;
@@ -469,6 +585,7 @@ fn worker(weak: &Weak<Core>) {
     let mut next_key = started + START_DELAY;
     let mut next_pass = started + START_DELAY;
     let mut next_put = started + START_DELAY;
+    let mut next_sweep = started + START_DELAY;
     let mut first_put = true;
     loop {
         std::thread::sleep(SLICE);
@@ -479,6 +596,11 @@ fn worker(weak: &Weak<Core>) {
             return;
         }
         let now = Instant::now();
+        // Worktree discovery every 10 minutes while handoff is on (C6.1).
+        if now >= next_sweep && crate::syncpub::flags(&core).on {
+            next_sweep = now + PASS_EVERY;
+            syncwt::spawn_sweep(&core);
+        }
         if now < started + START_DELAY || syncnet::net_state(&core).state != "ok" {
             continue;
         }
@@ -611,17 +733,73 @@ fn run_pass(weak: &Weak<Core>, key: &SyncKey) {
 
 // ---- this computer's catalogue ---------------------------------------------------------------
 
-/// This computer's catalogue: its known repositories that are still there, newest first.
+/// The folders in use here, for the C3 priority.
+struct InUse {
+    terminals: Vec<PathBuf>,
+    windows: Vec<PathBuf>,
+    claude: Vec<PathBuf>,
+}
+
+impl InUse {
+    fn of(core: &Core) -> InUse {
+        InUse {
+            terminals: syncwt::terminal_folders(core),
+            windows: syncwt::window_roots(core),
+            claude: crate::syncclaude::last_cwds(core),
+        }
+    }
+
+    /// The C3 rank of the checkout at `top` (`copy`: a mirror copy, linked to a peer).
+    fn rank(&self, top: &Path, copy: bool) -> u8 {
+        let inside = |list: &[PathBuf]| list.iter().any(|p| path_starts_with(p, top));
+        let terminal = inside(&self.terminals);
+        priority(terminal, inside(&self.windows), copy, inside(&self.claude))
+    }
+}
+
+/// C3 priority, the lowest first: a live terminal folder, an open window, a mirror copy,
+/// Claude's last folder, then the rest (by last use).
+fn priority(terminal: bool, window: bool, copy: bool, claude: bool) -> u8 {
+    let order = [terminal, window, copy, claude];
+    let first = order.iter().position(|&hit| hit).unwrap_or(order.len());
+    u8::try_from(first).unwrap_or(u8::MAX)
+}
+
+/// The day of a time (ms).
+fn day(ms: u64) -> u64 {
+    ms - ms % DAY_MS
+}
+
+/// The newest upload of the checkout `wt` in folder `ws` (its links).
+fn last_up_of(views: &[LinkView], ws: &str, wt: &str) -> Option<u64> {
+    let mine = views.iter().filter(|v| v.ws == ws && v.wt == wt);
+    mine.filter_map(|v| v.last_up).max()
+}
+
+/// The checkout `wt` is a mirror copy (a pair link, not a publish link).
+fn is_copy(views: &[LinkView], wt: &str) -> bool {
+    views.iter().any(|v| v.wt == wt && v.kind != "publish")
+}
+
+/// This computer's catalogue: its known repositories that are still there, in C3 priority order
+/// (then the most recently used first); with handoff on, also its published worktrees and
+/// tombstones.
 fn build_catalog(core: &Core) -> Result<Catalog, SvcError> {
+    build_catalog_with(core, crate::syncpub::flags(core).on)
+}
+
+fn build_catalog_with(core: &Core, worktrees: bool) -> Result<Catalog, SvcError> {
     let machine = core.machine_id()?;
     let mut name = core.engine_host();
     if name.is_empty() {
         name = machine.clone();
     }
     let heads = lock(&core.sync.mirror).heads.clone();
-    let mut repos = Vec::new();
+    let in_use = InUse::of(core);
+    let views = crate::syncauto::link_views(core);
+    let mut ranked: Vec<(u8, u64, CatRepo)> = Vec::new();
     for e in syncstore::known_repos(core) {
-        if repos.len() >= REPOS_MAX {
+        if ranked.len() >= REPOS_MAX {
             break;
         }
         let top = Path::new(&e.top);
@@ -640,7 +818,8 @@ fn build_catalog(core: &Core) -> Result<Catalog, SvcError> {
         };
         let raw = syncgit::remote_url(top, branch.as_deref()).ok().flatten();
         let remote = raw.map(|url| catalog_remote(&url));
-        repos.push(CatRepo {
+        let rank = in_use.rank(top, is_copy(&views, &e.wt));
+        let repo = CatRepo {
             name: folder,
             remote: remote.unwrap_or_default(),
             root: e.root.clone(),
@@ -649,15 +828,90 @@ fn build_catalog(core: &Core) -> Result<Catalog, SvcError> {
             ws: Some(e.ws.clone()).filter(|ws| valid_ws(ws)),
             top: e.top.clone(),
             tags: e.tags.clone(),
-        });
+            wt: Some(e.wt.clone()).filter(|wt| syncwt::valid_id(wt)),
+            last_up: last_up_of(&views, &e.ws, &e.wt),
+            at: Some(day(e.last_seen)),
+            active: rank < 2,
+        };
+        ranked.push((rank, e.last_seen, repo));
     }
+    ranked.sort_by_key(|(rank, seen, _)| (*rank, Reverse(*seen)));
+    let repos = ranked.into_iter().map(|(_, _, r)| r).collect();
+    let (wts, gone) = if worktrees {
+        let wts = catalog_wts(core, &in_use, &views);
+        (wts, syncwt::tombstones(core))
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Ok(Catalog {
         machine,
         name: clean_text(&name, NAME_MAX),
         os: std::env::consts::OS.to_string(),
         at: now_ms(),
         repos,
+        wts,
+        gone,
+        bad: Vec::new(),
     })
+}
+
+/// The published worktrees of the catalogue (C6.4): at most 8 a repository and 64 in all, in C3
+/// priority order (then the newest activity first).
+fn catalog_wts(core: &Core, in_use: &InUse, views: &[LinkView]) -> Vec<CatWt> {
+    let mut per_repo: HashMap<String, usize> = HashMap::new();
+    let mut ranked: Vec<(u8, u64, CatWt)> = Vec::new();
+    for (ck, at) in syncwt::published(core) {
+        let (Some(origin), Some(wt_tag)) = (ck.origin.clone(), ck.wt_tag.clone()) else {
+            continue;
+        };
+        let top = Path::new(&ck.top);
+        let Some(name) = top.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let count = per_repo.entry(ck.repo_key.clone()).or_insert(0);
+        if *count >= syncwt::PER_REPO || ranked.len() >= WTS_MAX || !top.is_dir() {
+            continue;
+        }
+        *count += 1;
+        let base = (ck.unpushed > 0).then(|| merge_base(top)).flatten();
+        let rank = in_use.rank(top, is_copy(views, &ck.wt));
+        let entry = CatWt {
+            last_up: last_up_of(views, &ck.ws, &ck.wt),
+            ws: Some(ck.ws).filter(|ws| valid_ws(ws)),
+            wt: ck.wt,
+            origin,
+            wt_tag,
+            main_wt: ck.main_wt,
+            name,
+            top: ck.top.clone(),
+            rel: ck.rel,
+            branch: ck.branch,
+            head: ck.head,
+            detached: ck.detached,
+            base,
+            unpushed: ck.unpushed,
+            changes: ck.changes,
+            at: day(at),
+            active: rank < 2,
+        };
+        ranked.push((rank, at, entry));
+    }
+    ranked.sort_by_key(|(rank, at, _)| (*rank, Reverse(*at)));
+    ranked.into_iter().map(|(_, _, w)| w).collect()
+}
+
+/// The merge-base of HEAD with its upstream, else with `origin/HEAD` (C6.4 `base`).
+fn merge_base(top: &Path) -> Option<String> {
+    for other in ["@{u}", "origin/HEAD"] {
+        let Ok(out) = crate::git::git_op(top, &["merge-base", "HEAD", other]) else {
+            continue;
+        };
+        let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.code == 0 && syncgit::valid_oid(&oid) {
+            return Some(oid);
+        }
+    }
+    None
 }
 
 /// A remote URL as the catalogue carries it: never a password, and no user name except in an
@@ -684,40 +938,122 @@ pub(crate) fn catalog_remote(url: &str) -> String {
     format!("{scheme}://{user}@{host}")
 }
 
+/// A repository's JSON: the 2.3 fields as before, plus `wt`, `lastUp`, `at` and `active` (2.4).
 fn repo_json(r: &CatRepo) -> Value {
-    json!({
+    let mut v = json!({
         "name": r.name, "remote": r.remote, "root": r.root, "branch": r.branch, "head": r.head,
         "ws": r.ws, "top": r.top, "tags": r.tags,
-    })
+    });
+    if let Some(wt) = &r.wt {
+        set_field(&mut v, "wt", Value::from(wt.as_str()));
+    }
+    for (k, x) in [("lastUp", r.last_up), ("at", r.at)] {
+        if let Some(x) = x {
+            set_field(&mut v, k, Value::from(x));
+        }
+    }
+    if r.active {
+        set_field(&mut v, "active", Value::Bool(true));
+    }
+    v
+}
+
+/// A worktree's JSON (C6.4): `{wt, origin:{machine, wt}, wtTag, mainWt, name, top, rel?,
+/// branch?, head?, detached, base?, unpushed, changes, ws?, at, lastUp?, active?}`.
+fn wt_json(w: &CatWt) -> Value {
+    let mut v = json!({
+        "wt": w.wt, "origin": syncwt::origin_json(&w.origin), "wtTag": w.wt_tag,
+        "mainWt": w.main_wt, "name": w.name, "top": w.top, "detached": w.detached,
+        "unpushed": w.unpushed, "changes": w.changes, "at": w.at,
+    });
+    let texts = [
+        ("rel", &w.rel),
+        ("branch", &w.branch),
+        ("head", &w.head),
+        ("base", &w.base),
+        ("ws", &w.ws),
+    ];
+    for (k, x) in texts {
+        if let Some(x) = x {
+            set_field(&mut v, k, Value::from(x.as_str()));
+        }
+    }
+    if let Some(at) = w.last_up {
+        set_field(&mut v, "lastUp", Value::from(at));
+    }
+    if w.active {
+        set_field(&mut v, "active", Value::Bool(true));
+    }
+    v
 }
 
 /// The catalogue's JSON: `{v:1, machine:{id, name, os}, at, repos:[{name, remote, root, branch,
-/// head, ws, top, tags}]}`.
+/// head, ws, top, tags, wt?, lastUp?, at?, active?}], wts?:[…], gone?:[{wt, origin, at}]}`.
 fn catalog_json(c: &Catalog) -> Value {
     let repos: Vec<Value> = c.repos.iter().map(repo_json).collect();
     let machine = json!({"id": c.machine, "name": c.name, "os": c.os});
-    json!({"v": 1, "machine": machine, "at": c.at, "repos": repos})
+    let mut v = json!({"v": 1, "machine": machine, "at": c.at, "repos": repos});
+    if !c.wts.is_empty() {
+        let wts: Vec<Value> = c.wts.iter().map(wt_json).collect();
+        set_field(&mut v, "wts", Value::Array(wts));
+    }
+    if !c.gone.is_empty() {
+        let gone: Vec<Value> = c.gone.iter().map(syncwt::gone_json).collect();
+        set_field(&mut v, "gone", Value::Array(gone));
+    }
+    v
 }
 
-/// The sealed catalogue (repositories dropped from the end until it fits in a vault ref) and its
-/// fingerprint (without the time, and without the order: the most recently used repository
-/// coming first is no change to put on the relay).
+/// The sealed catalogue and its fingerprint. Until it fits in a vault ref, worktrees go first
+/// (the oldest `at` first), then repositories from the end; tombstones always stay.
 fn seal_catalog(key: &SyncKey, tag: &str, mut c: Catalog) -> Result<(Vec<u8>, String), SvcError> {
     loop {
         let value = catalog_json(&c);
         let sealed = syncfmt::seal_vault(key, tag, value.to_string().as_bytes())?;
-        if sealed.len() <= VAULT_BODY_MAX || c.repos.is_empty() {
-            let mut timeless = value;
-            set_field(&mut timeless, "at", Value::from(0));
-            if let Some(list) = timeless.get_mut("repos").and_then(Value::as_array_mut) {
-                list.sort_by_key(|r| str_of(r, "top").to_string());
-            }
-            let fp = hex(&sha256(timeless.to_string().as_bytes()));
-            return Ok((sealed, fp));
+        let fits = sealed.len() <= VAULT_BODY_MAX;
+        if fits || (c.repos.is_empty() && c.wts.is_empty()) {
+            return Ok((sealed, fingerprint(value)));
         }
-        let keep = c.repos.len() * 3 / 4;
-        c.repos.truncate(keep);
+        if c.wts.is_empty() {
+            let keep = c.repos.len() * 3 / 4;
+            c.repos.truncate(keep);
+        } else {
+            drop_oldest(&mut c.wts);
+        }
     }
+}
+
+/// Drops the quarter (at least one) of the worktrees with the oldest `at`; the others keep
+/// their order.
+fn drop_oldest(wts: &mut Vec<CatWt>) {
+    let cut = (wts.len() / 4).max(1);
+    let mut order: Vec<(u64, usize)> = wts.iter().enumerate().map(|(i, w)| (w.at, i)).collect();
+    order.sort_unstable();
+    let gone: BTreeSet<usize> = order.into_iter().take(cut).map(|(_, i)| i).collect();
+    let mut i = 0;
+    wts.retain(|_| {
+        let keep = !gone.contains(&i);
+        i += 1;
+        keep
+    });
+}
+
+/// The fingerprint of a catalogue: without its time, the upload times and the order of its
+/// entries (the most recently used repository coming first is no change to put on the relay).
+fn fingerprint(mut timeless: Value) -> String {
+    set_field(&mut timeless, "at", Value::from(0));
+    for (list, by) in [("repos", "top"), ("wts", "wt")] {
+        let Some(items) = timeless.get_mut(list).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in items.iter_mut() {
+            if let Some(o) = item.as_object_mut() {
+                o.remove("lastUp");
+            }
+        }
+        items.sort_by_key(|r| str_of(r, by).to_string());
+    }
+    hex(&sha256(timeless.to_string().as_bytes()))
 }
 
 /// Puts the catalogue when it changed since the last put, when that is 7 days old, or `force`.
@@ -798,6 +1134,7 @@ fn parse_repo(v: &Value) -> Option<CatRepo> {
     }
     let oid = |k: &str| plain_text(v, k, 64).filter(|o| syncgit::valid_oid(o));
     let ws = Some(str_of(v, "ws")).filter(|ws| valid_ws(ws));
+    let wt = Some(str_of(v, "wt")).filter(|wt| syncwt::valid_id(wt));
     Some(CatRepo {
         name,
         remote: plain_text(v, "remote", TEXT_MAX).unwrap_or_default(),
@@ -807,10 +1144,59 @@ fn parse_repo(v: &Value) -> Option<CatRepo> {
         ws: ws.map(str::to_string),
         top,
         tags,
+        wt: wt.map(str::to_string),
+        last_up: v.get("lastUp").and_then(Value::as_u64),
+        at: v.get("at").and_then(Value::as_u64),
+        active: v.get("active").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
-/// A catalogue as `machine` put it (`None`: not one, or another computer's).
+/// One read worktree of a catalogue: `None` when dropped, `Err(name)` when its `rel` is not a
+/// safe relative path (a problem row, C6.4).
+fn parse_wt(v: &Value) -> Option<Result<CatWt, String>> {
+    let wt = str_of(v, "wt");
+    let main_wt = str_of(v, "mainWt");
+    let wt_tag = str_of(v, "wtTag");
+    let ids = syncwt::valid_id(wt) && syncwt::valid_id(main_wt);
+    if !ids || !syncnet::valid_tag(wt_tag) {
+        return None;
+    }
+    let origin = v.get("origin").and_then(syncwt::parse_origin)?;
+    let name = folder_name(str_of(v, "name"))?;
+    let top = plain_text(v, "top", TEXT_MAX)?;
+    let rel = plain_text(v, "rel", TEXT_MAX);
+    if rel.as_deref().is_some_and(|r| !syncwt::valid_rel(r)) {
+        return Some(Err(name));
+    }
+    let oid = |k: &str| plain_text(v, k, 64).filter(|o| syncgit::valid_oid(o));
+    let count = |k: &str| {
+        let n = v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        u32::try_from(n).unwrap_or(u32::MAX)
+    };
+    let ws = Some(str_of(v, "ws")).filter(|ws| valid_ws(ws));
+    Some(Ok(CatWt {
+        wt: wt.to_string(),
+        origin,
+        wt_tag: wt_tag.to_string(),
+        main_wt: main_wt.to_string(),
+        name,
+        top,
+        rel,
+        branch: plain_text(v, "branch", BRANCH_MAX),
+        head: oid("head"),
+        detached: v.get("detached").and_then(Value::as_bool).unwrap_or(false),
+        base: oid("base"),
+        unpushed: count("unpushed"),
+        changes: count("changes"),
+        ws: ws.map(str::to_string),
+        at: v.get("at").and_then(Value::as_u64).unwrap_or(0),
+        last_up: v.get("lastUp").and_then(Value::as_u64),
+        active: v.get("active").and_then(Value::as_bool).unwrap_or(false),
+    }))
+}
+
+/// A catalogue as `machine` put it (`None`: not one, or another computer's). A 2.3 catalogue
+/// has no `wts` and no `gone`.
 fn parse_catalog(v: &Value, machine: &str) -> Option<Catalog> {
     if v.get("v").and_then(Value::as_u64) != Some(1) {
         return None;
@@ -821,12 +1207,27 @@ fn parse_catalog(v: &Value, machine: &str) -> Option<Catalog> {
     }
     let list = v.get("repos")?.as_array()?;
     let repos = list.iter().filter_map(parse_repo).take(REPOS_MAX).collect();
+    let empty = Vec::new();
+    let (mut wts, mut bad) = (Vec::new(), Vec::new());
+    let listed = v.get("wts").and_then(Value::as_array).unwrap_or(&empty);
+    for item in listed.iter().take(WTS_MAX) {
+        match parse_wt(item) {
+            Some(Ok(w)) => wts.push(w),
+            Some(Err(name)) => bad.push(name),
+            None => {}
+        }
+    }
+    let gone_list = v.get("gone").and_then(Value::as_array).unwrap_or(&empty);
+    let gone = gone_list.iter().filter_map(syncwt::gone_of).take(GONE_MAX);
     Some(Catalog {
         machine: machine.to_string(),
         name: clean_text(str_of(m, "name"), NAME_MAX),
         os: clean_text(str_of(m, "os"), 16),
         at: v.get("at").and_then(Value::as_u64).unwrap_or(0),
         repos,
+        wts,
+        gone: gone.collect(),
+        bad,
     })
 }
 
@@ -884,7 +1285,85 @@ fn note_peer(core: &Core, machine: &str, change: impl FnOnce(&mut PeerRec)) {
     }
 }
 
-/// Mirrors one computer: reads its catalogue, then works through its repositories one at a time.
+/// What one pass over a mirrored computer shares.
+struct PassCtx<'a> {
+    peer: &'a PeerRec,
+    known: &'a [RepoEntry],
+    views: &'a [LinkView],
+    /// This computer's id, `copyAll` (C6.6) and the time of the pass.
+    me: String,
+    copy_all: bool,
+    now: u64,
+}
+
+impl PassCtx<'_> {
+    /// The download policy for an entry (`what`: its peer top folder or worktree id).
+    fn wants(&self, active: bool, at: Option<u64>, what: &str) -> bool {
+        let asked = self.peer.wanted.iter().any(|w| w == what);
+        wanted(self.copy_all, active, at, asked, self.now)
+    }
+
+    /// The peer's name as the problem rows show it.
+    fn peer_name(&self) -> &str {
+        if self.peer.name.is_empty() {
+            &self.peer.machine_id
+        } else {
+            &self.peer.name
+        }
+    }
+}
+
+/// The download policy (C6.6): everything with `copyAll`; else the entries with a terminal or a
+/// window, those used in the last 14 days, those asked for with [Copy], and those of a 2.3
+/// catalogue (no `at`).
+fn wanted(copy_all: bool, active: bool, at: Option<u64>, asked: bool, now: u64) -> bool {
+    let recent = at.is_none_or(|at| now.saturating_sub(at) < ACTIVE_MS);
+    copy_all || active || asked || recent
+}
+
+/// How long a download still waits (C6.6): `gap` after the last one, and while uploads wait for
+/// the speed limit (`busy`).
+fn download_wait(
+    last: Option<Instant>,
+    now: Instant,
+    gap: Duration,
+    busy: bool,
+) -> Option<Duration> {
+    if busy {
+        return Some(SLICE);
+    }
+    let left = gap.saturating_sub(now.saturating_duration_since(last?));
+    (!left.is_zero()).then_some(left)
+}
+
+/// The upload pacer waits for the speed limit (`busyMs > 0`, C4.2). Not readable from here yet:
+/// syncpace has no accessor for it (reported for integration).
+fn uploads_busy(_core: &Core) -> bool {
+    false
+}
+
+/// Waits for this pass's turn to download; false when TermPocket stops meanwhile.
+fn wait_turn(core: &Core) -> bool {
+    loop {
+        let last = state(core).last_download;
+        let busy = uploads_busy(core);
+        let Some(left) = download_wait(last, Instant::now(), CLONE_GAP, busy) else {
+            return true;
+        };
+        if core.is_stopping() {
+            return false;
+        }
+        std::thread::sleep(left.min(SLICE));
+    }
+}
+
+/// A download ended (the next one waits 60 s).
+fn downloaded(core: &Core) {
+    state(core).last_download = Some(Instant::now());
+}
+
+/// Mirrors one computer: reads its catalogue, then works through its repositories one at a time
+/// (in the catalogue's priority order), then its worktrees and tombstones.
 fn pass_peer(
     core: &Arc<Core>,
     key: &SyncKey,
@@ -906,6 +1385,15 @@ fn pass_peer(
         }
     };
     let known = syncstore::known_repos(core);
+    let views = crate::syncauto::link_views(core);
+    let cx = PassCtx {
+        peer: &peer,
+        known: &known,
+        views: &views,
+        me: core.machine_id().unwrap_or_default(),
+        copy_all: crate::syncpub::flags(core).copy_all,
+        now: now_ms(),
+    };
     let pairs = peer.repos.iter().map(|r| (r.peer_top.as_str(), r));
     let before: HashMap<&str, &RepoStatus> = pairs.collect();
     let mut list: Vec<RepoStatus> = Vec::with_capacity(catalog.repos.len());
@@ -925,7 +1413,9 @@ fn pass_peer(
             return;
         }
         let cloning = || note_peer(core, machine, |p| set_state(p, i, "cloning"));
-        let status = mirror_repo(core, &peer, repo, &known, list.get(i), &cloning);
+        let prev = before.get(repo.top.as_str()).copied();
+        let status = mirror_repo(core, &cx, repo, list.get(i), &cloning);
+        let status = status.since(prev);
         if let Some(slot) = list.get_mut(i) {
             slot.clone_from(&status);
         }
@@ -950,6 +1440,33 @@ fn pass_peer(
             return;
         }
     }
+    if core.is_stopping() {
+        return;
+    }
+    let mut rows = mirror_wts(core, &cx, &catalog, &list);
+    let (buried, unlinked) = bury(core, &cx, &catalog);
+    rows.extend(buried);
+    if !unlinked.is_empty() {
+        crate::syncauto::unlink_keys(core, &unlinked);
+    }
+    let mut orphans: Vec<String> = Vec::new();
+    note_peer(core, machine, |p| {
+        let made = rows.iter().filter_map(|r| r.link.clone());
+        if !p.on {
+            orphans = made.collect();
+            return;
+        }
+        for link in made {
+            if !p.links.contains(&link) {
+                p.links.push(link);
+            }
+        }
+        p.links.retain(|k| !unlinked.contains(k));
+        p.wts = rows;
+    });
+    if !orphans.is_empty() {
+        crate::syncauto::unlink_keys(core, &orphans);
+    }
 }
 
 fn set_state(p: &mut PeerRec, i: usize, state: &str) {
@@ -959,13 +1476,18 @@ fn set_state(p: &mut PeerRec, i: usize, state: &str) {
     }
 }
 
-/// A copy of the repository here: a known repository with one of its tags (the same root commit
-/// or remote), else the folder this mirror made last time. (top, the folder that showed it).
+/// A copy of the repository here: the copy linked to the peer's checkout (`linked`, C6.6), a
+/// known repository with one of its tags (the same root commit or remote), else the folder this
+/// mirror made last time. (top, the folder that showed it).
 fn local_copy(
+    linked: Option<(PathBuf, Option<String>)>,
     repo: &CatRepo,
     known: &[RepoEntry],
     prev: Option<&RepoStatus>,
 ) -> Option<(PathBuf, Option<String>)> {
+    if linked.is_some() {
+        return linked;
+    }
     let same = |e: &&RepoEntry| e.tags.iter().any(|t| repo.tags.contains(t));
     let there = |e: &&RepoEntry| same(e) && Path::new(&e.top).is_dir();
     let hit = known.iter().find(there);
@@ -978,64 +1500,114 @@ fn local_copy(
     Some((PathBuf::from(top), prev.ws.clone()))
 }
 
-/// One repository of the peer's catalogue: a copy here (one found by its tags, the one made last
-/// time, or a new clone on the peer's branch), linked to the peer.
+/// The copy here whose link takes the peer's checkout `peer_wt` (C6.6): (top, its folder).
+fn linked_copy(
+    core: &Core,
+    cx: &PassCtx,
+    peer_wt: Option<&str>,
+) -> Option<(PathBuf, Option<String>)> {
+    let peer_wt = peer_wt?;
+    let theirs = |v: &&LinkView| v.peer_machine == cx.peer.machine_id;
+    let mut found = cx.views.iter().filter(theirs);
+    let hit = found.find(|v| v.peer_wt.as_deref() == Some(peer_wt))?;
+    let top = local_top(core, cx.known, &hit.wt)?;
+    Some((top, Some(hit.ws.clone()).filter(|ws| valid_ws(ws))))
+}
+
+/// The folder of the checkout `wt` here (checkouts.json, else repos.json), when it is there.
+fn local_top(core: &Core, known: &[RepoEntry], wt: &str) -> Option<PathBuf> {
+    let noted = syncwt::checkout(core, wt).map(|c| c.top);
+    let repo = || known.iter().find(|e| e.wt == wt).map(|e| e.top.clone());
+    let top = PathBuf::from(noted.or_else(repo)?);
+    top.is_dir().then_some(top)
+}
+
+/// One repository of the peer's catalogue: a copy here (its linked copy, one found by its tags,
+/// the one made last time, or a new clone on the peer's branch when the download policy wants
+/// it), linked to the peer.
 fn mirror_repo(
     core: &Arc<Core>,
-    peer: &PeerRec,
+    cx: &PassCtx,
     repo: &CatRepo,
-    known: &[RepoEntry],
     prev: Option<&RepoStatus>,
     cloning: &dyn Fn(),
 ) -> RepoStatus {
     let out = RepoStatus::of(repo, "waiting");
-    let (top, ws) = match local_copy(repo, known, prev) {
+    let linked = linked_copy(core, cx, repo.wt.as_deref());
+    let (top, ws) = match local_copy(linked, repo, cx.known, prev) {
         Some(found) => found,
         None if repo.remote.is_empty() => {
             let e = SvcError::new("E_BADPARAM", NO_REMOTE);
             return out.failed(&e);
         }
+        None if !cx.wants(repo.active, repo.at, &repo.top) => return out.not_copied(),
         None => {
+            if !wait_turn(core) {
+                return out;
+            }
             cloning();
-            let parent = Path::new(&peer.parent);
+            let parent = Path::new(&cx.peer.parent);
+            let (name, remote) = (&repo.name, &repo.remote);
             let branch = repo.branch.as_deref();
-            let made = gitclone::clone_for_mirror(core, parent, &repo.name, &repo.remote, branch);
+            let proxy = crate::syncpace::proxy_port(core);
+            let made = gitclone::clone_for_mirror(core, parent, name, remote, branch, proxy);
+            downloaded(core);
             match made {
                 Ok(top) => (top, None),
                 Err(e) => return out.failed(&e),
             }
         }
     };
-    match link_in(core, ws.as_deref(), &top, peer, repo) {
-        Ok((ws, key, new)) => RepoStatus {
-            state: "copied".to_string(),
-            ws: Some(ws),
-            top: Some(display(&top)),
-            link: new.then_some(key),
-            ..out
-        },
+    let extra = LinkExtra {
+        peer_wt: repo.wt.clone(),
+        peer_top: Some(repo.top.clone()),
+        ..LinkExtra::default()
+    };
+    let peer_ws = repo.ws.as_deref();
+    let place = (top.as_path(), ws.as_deref());
+    link_status(core, cx, out, place, peer_ws, extra)
+}
+
+/// Links the copy at `top` (in its folder `ws`) to the peer and says so in `out`.
+fn link_status(
+    core: &Arc<Core>,
+    cx: &PassCtx,
+    mut out: RepoStatus,
+    (top, ws): (&Path, Option<&str>),
+    peer_ws: Option<&str>,
+    extra: LinkExtra,
+) -> RepoStatus {
+    match link_in(core, ws, top, cx.peer, peer_ws, extra) {
+        Ok((ws, key, new)) => {
+            out.state = "copied".to_string();
+            out.ws = Some(ws);
+            out.top = Some(display(top));
+            out.link = new.then(|| key.clone());
+            out.key = Some(key);
+            out
+        }
         Err(e) => {
             let mut failed = out.failed(&e);
-            failed.top = Some(display(&top));
+            failed.top = Some(display(top));
             failed
         }
     }
 }
 
-/// Links the copy at `top` to the peer, in the folder `ws` that showed it (else the copy is
-/// opened as a folder of its own). (folder, link key, new).
+/// Links the copy at `top` to the peer (C6.5), in the folder `ws` that showed it (else the copy
+/// is opened as a folder of its own). (folder, link key, new).
 fn link_in(
     core: &Arc<Core>,
     ws: Option<&str>,
     top: &Path,
     peer: &PeerRec,
-    repo: &CatRepo,
+    peer_ws: Option<&str>,
+    extra: LinkExtra,
 ) -> Result<(String, String, bool), SvcError> {
     let root = display(top);
     let them = (peer.machine_id.as_str(), peer.name.as_str());
-    let peer_ws = repo.ws.as_deref();
     if let Some(w) = ws.and_then(|ws| core.workspace_by_id(ws).ok()) {
-        match crate::syncauto::link_for_mirror(core, &w, &root, them, peer_ws) {
+        match link_for_mirror_ex(core, &w, &root, them, peer_ws, extra.clone()) {
             Ok((key, new)) => return Ok((w.ws.clone(), key, new)),
             Err(e) if e.code == "E_EXISTS" => return Err(e),
             Err(_) => {}
@@ -1043,16 +1615,351 @@ fn link_in(
     }
     let info = crate::workspace::open_folder(core, top)?;
     let w = core.workspace_by_id(str_of(&info, "ws"))?;
-    let (key, new) = crate::syncauto::link_for_mirror(core, &w, &root, them, peer_ws)?;
+    let (key, new) = link_for_mirror_ex(core, &w, &root, them, peer_ws, extra)?;
     Ok((w.ws.clone(), key, new))
+}
+
+// ---- the peer's worktrees (C6.6) -------------------------------------------------------------
+
+/// The status row of one of the peer's worktrees.
+fn wt_status(w: &CatWt, state: &str) -> RepoStatus {
+    RepoStatus {
+        name: w.name.clone(),
+        state: state.to_string(),
+        peer_top: w.top.clone(),
+        peer_wt: Some(w.wt.clone()),
+        head: w.head.clone(),
+        ..RepoStatus::default()
+    }
+}
+
+/// The link of a worktree copy: the peer's worktree, its tag and origin (C6.5).
+fn wt_extra(w: &CatWt) -> LinkExtra {
+    LinkExtra {
+        peer_wt: Some(w.wt.clone()),
+        peer_top: Some(w.top.clone()),
+        origin: Some(w.origin.clone()),
+        tags: Some(vec![w.wt_tag.clone()]),
+    }
+}
+
+/// The copy here of the repository whose main checkout is the peer's `main_wt` (this pass's
+/// statuses of the catalogue's repositories).
+fn main_copy(catalog: &Catalog, repos: &[RepoStatus], main_wt: &str) -> Option<PathBuf> {
+    let same = |r: &CatRepo| r.wt.as_deref() == Some(main_wt);
+    let i = catalog.repos.iter().position(same)?;
+    let s = repos.get(i).filter(|s| s.state == "copied")?;
+    s.top.as_deref().map(PathBuf::from)
+}
+
+/// The peer's worktrees, in the catalogue's order: one made here first is linked to its
+/// checkout here (or reported gone); the others get a copy in the main copy of their
+/// repository, when that is linked and the download policy wants them.
+fn mirror_wts(
+    core: &Arc<Core>,
+    cx: &PassCtx,
+    catalog: &Catalog,
+    repos: &[RepoStatus],
+) -> Vec<RepoStatus> {
+    let mut rows = Vec::new();
+    let before = &cx.peer.wts;
+    for w in &catalog.wts {
+        if core.is_stopping() {
+            break;
+        }
+        let prev = before.iter().find(|s| s.peer_wt.as_ref() == Some(&w.wt));
+        let home = w.origin.0 == cx.me;
+        let here = syncwt::checkout(core, &w.origin.1).filter(|c| Path::new(&c.top).is_dir());
+        let status = match (home, here) {
+            (true, Some(ck)) => {
+                let out = wt_status(w, "waiting");
+                let ws = Some(ck.ws.as_str()).filter(|ws| valid_ws(ws));
+                let place = (Path::new(&ck.top), ws);
+                link_status(core, cx, out, place, w.ws.as_deref(), wt_extra(w))
+            }
+            (true, None) if !cx.peer.wanted.contains(&w.wt) => {
+                let (peer, name) = (cx.peer_name(), &w.name);
+                let text = format!("{peer} has a copy of worktree {name}, which is gone here.");
+                wt_status(w, "skipped").problem("worktree", text, Some("copy"))
+            }
+            _ => match main_copy(catalog, repos, &w.main_wt) {
+                Some(main_top) => mirror_wt(core, cx, w, &main_top, prev),
+                None => wt_status(w, "waiting"),
+            },
+        };
+        rows.push(status.since(prev));
+    }
+    for name in &catalog.bad {
+        let peer = cx.peer_name();
+        let text = format!("Worktree {name} of {peer} was not copied: its folder is not safe.");
+        let row = RepoStatus {
+            name: name.clone(),
+            state: "skipped".to_string(),
+            ..RepoStatus::default()
+        };
+        let same = |s: &&RepoStatus| s.peer_wt.is_none() && s.name == *name;
+        let prev = before.iter().find(same);
+        rows.push(row.problem("worktree", text, None).since(prev));
+    }
+    rows
+}
+
+/// What is at `p` for a new worktree on `branch`: free (missing or empty), a listed worktree on
+/// that branch (reused), or taken.
+fn slot_of(listed: &[Wt], p: &Path, branch: Option<&str>) -> Slot {
+    if let Some(l) = listed.iter().find(|l| same_path(&l.path, p)) {
+        let same = branch.is_some() && l.branch.as_deref() == branch;
+        return if same { Slot::Ours } else { Slot::Taken };
+    }
+    let empty = std::fs::read_dir(p).map(|mut entries| entries.next().is_none());
+    match empty {
+        Ok(true) => Slot::Free,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Slot::Free,
+        _ => Slot::Taken,
+    }
+}
+
+/// The copy here of the peer's worktree `w`: by its link, by its origin (checkouts.json), or
+/// the folder of the last pass.
+fn wt_copy(
+    core: &Core,
+    cx: &PassCtx,
+    w: &CatWt,
+    prev: Option<&RepoStatus>,
+) -> Option<(PathBuf, Option<String>)> {
+    if let Some(found) = linked_copy(core, cx, Some(&w.wt)) {
+        return Some(found);
+    }
+    let same = |c: &CheckoutEntry| !c.main && c.origin.as_ref() == Some(&w.origin);
+    let there = |c: &CheckoutEntry| same(c) && Path::new(&c.top).is_dir();
+    if let Some(c) = syncwt::known_checkouts(core).into_iter().find(there) {
+        let ws = Some(c.ws).filter(|ws| valid_ws(ws));
+        return Some((PathBuf::from(c.top), ws));
+    }
+    let prev = prev?;
+    let top = prev.top.as_ref().filter(|t| Path::new(t).is_dir())?;
+    Some((PathBuf::from(top), prev.ws.clone()))
+}
+
+/// One of the peer's worktrees (C6.6): its copy here, else a new worktree of the main copy at
+/// `main_top` (nested at `rel`, else beside the main copy), linked to the peer.
+fn mirror_wt(
+    core: &Arc<Core>,
+    cx: &PassCtx,
+    w: &CatWt,
+    main_top: &Path,
+    prev: Option<&RepoStatus>,
+) -> RepoStatus {
+    let out = wt_status(w, "waiting");
+    if let Some((top, ws)) = wt_copy(core, cx, w, prev) {
+        let place = (top.as_path(), ws.as_deref());
+        return link_status(core, cx, out, place, w.ws.as_deref(), wt_extra(w));
+    }
+    if !cx.wants(w.active, Some(w.at), &w.wt) {
+        return out.not_copied();
+    }
+    let listed = match syncgit::worktrees(main_top) {
+        Ok(listed) => listed,
+        Err(e) => return out.failed(&e),
+    };
+    let branch = w.branch.as_deref().filter(|_| !w.detached);
+    let slot = |p: &Path| slot_of(&listed, p, branch);
+    let Some((path, reuse)) = syncwt::plan_path(main_top, w.rel.as_deref(), &w.name, &slot) else {
+        let e = SvcError::new("E_EXISTS", "no free folder for the worktree here");
+        return out.failed(&e);
+    };
+    let in_use = |b: &&str| listed.iter().any(|l| l.branch.as_deref() == Some(*b));
+    if let Some(b) = branch.filter(in_use).filter(|_| !reuse) {
+        let text = format!("Waiting: branch {b} is in use in another folder here.");
+        return out.problem("worktree", text, None);
+    }
+    if !reuse {
+        if !wait_turn(core) {
+            return out;
+        }
+        let spec = wt_spec(core, main_top, w);
+        downloaded(core);
+        let made = spec.and_then(|spec| gitclone::worktree_add(main_top, &path, &spec));
+        if let Err(e) = made {
+            return out.failed(&e);
+        }
+    }
+    let noted = syncwt::note_copy(core, &path, &w.origin, &w.wt_tag, w.rel.as_deref());
+    if let Err(e) = noted {
+        return out.failed(&e);
+    }
+    let place = (path.as_path(), None);
+    let done = link_status(core, cx, out, place, w.ws.as_deref(), wt_extra(w));
+    if reuse || done.state != "copied" {
+        return done;
+    }
+    let peer = cx.peer_name();
+    let text = match branch {
+        Some(b) => format!("Made worktree {} on branch {b}, like on {peer}.", w.name),
+        None => format!("Made worktree {}, like on {peer}.", w.name),
+    };
+    core.log(&format!("sync-mirror: {text}"));
+    done.problem("worktree", text, Some("open"))
+}
+
+/// How to make the peer's worktree here (C6.6): its branch when it is here or on the remote
+/// (after a quiet fetch), else a new branch at `base` (Get brings the commits), else its commit
+/// detached.
+fn wt_spec(core: &Arc<Core>, main_top: &Path, w: &CatWt) -> Result<WtSpec, SvcError> {
+    let commit = |oid: &str| {
+        let spec = format!("{oid}^{{commit}}");
+        matches!(syncgit::rev_parse(main_top, &spec), Ok(Some(_)))
+    };
+    if let Some(b) = w.branch.clone().filter(|_| !w.detached) {
+        let proxy = crate::syncpace::proxy_port(core);
+        let on_remote = match gitclone::fetch_quiet(core, main_top, &b, proxy) {
+            Ok(found) => found,
+            Err(e) if e.code == "E_GIT_NOREMOTE" => false,
+            Err(e) => return Err(e),
+        };
+        let local = format!("refs/heads/{b}");
+        if matches!(syncgit::rev_parse(main_top, &local), Ok(Some(_))) {
+            return Ok(WtSpec::Local(b));
+        }
+        if on_remote {
+            return Ok(WtSpec::Track(b));
+        }
+        if let Some(base) = w.base.clone().filter(|o| commit(o.as_str())) {
+            return Ok(WtSpec::FromBase { branch: b, base });
+        }
+    }
+    match w.head.clone().filter(|o| commit(o.as_str())) {
+        Some(head) => Ok(WtSpec::Detached(head)),
+        None => Err(SvcError::new("E_GIT", NO_COMMIT)),
+    }
+}
+
+/// The peer's tombstones (C6.6): a copy here of a worktree the peer removed goes when it holds
+/// nothing the peer lacks; else it is kept, with a problem row. A worktree missing from the
+/// catalogue is never a reason. (rows, the keys of the links that went).
+fn bury(core: &Core, cx: &PassCtx, catalog: &Catalog) -> (Vec<RepoStatus>, Vec<String>) {
+    let (mut rows, mut unlinked) = (Vec::new(), Vec::new());
+    let before = &cx.peer.wts;
+    let peer = cx.peer_name();
+    for g in &catalog.gone {
+        let theirs = g.origin.0 == cx.peer.machine_id && g.origin.1 == g.wt;
+        if !theirs || g.origin.0 == cx.me {
+            continue;
+        }
+        let prev = before.iter().find(|s| s.peer_wt.as_ref() == Some(&g.wt));
+        let copies = syncwt::known_checkouts(core);
+        let ours = |c: &&CheckoutEntry| !c.main && c.origin.as_ref() == Some(&g.origin);
+        for ck in copies.iter().filter(ours) {
+            let top = PathBuf::from(&ck.top);
+            let name = display(Path::new(top.file_name().unwrap_or_default()));
+            match remove_copy(core, ck, &top, prev.and_then(|s| s.head.as_deref())) {
+                Ok(true) => {
+                    unlinked.extend(prev.and_then(|s| s.key.clone()));
+                    core.log(&format!("sync-mirror: removed worktree {name} ({peer})"));
+                }
+                Ok(false) => {
+                    let text = format!(
+                        "{peer} removed worktree {name}. The copy here has files that are not \
+                         on {peer}, so it was kept."
+                    );
+                    let row = RepoStatus {
+                        name,
+                        state: "copied".to_string(),
+                        top: Some(ck.top.clone()),
+                        peer_wt: Some(g.wt.clone()),
+                        ws: Some(ck.ws.clone()).filter(|ws| valid_ws(ws)),
+                        ..RepoStatus::default()
+                    };
+                    rows.push(row.problem("worktree", text, Some("remove")).since(prev));
+                }
+                Err(e) => {
+                    let why = e.message;
+                    core.log(&format!("sync-mirror: {name} was not removed: {why}"));
+                }
+            }
+        }
+    }
+    (rows, unlinked)
+}
+
+/// Removes the copy at `top` when it holds nothing the peer lacks (its last HEAD there:
+/// `peer_head`). False: kept.
+fn remove_copy(
+    core: &Core,
+    ck: &CheckoutEntry,
+    top: &Path,
+    peer_head: Option<&str>,
+) -> Result<bool, SvcError> {
+    if !top.is_dir() {
+        syncwt::forget(core, &ck.wt);
+        return Ok(true);
+    }
+    if !syncwt::safe_to_remove(top, peer_head)? {
+        return Ok(false);
+    }
+    // `git worktree list` names the main checkout first.
+    let listed = syncgit::worktrees(top)?;
+    let Some(main) = listed.iter().find(|w| w.main && !w.bare) else {
+        return Ok(false);
+    };
+    gitclone::worktree_remove(&main.path, top)?;
+    syncwt::forget(core, &ck.wt);
+    Ok(true)
+}
+
+// ---- for sync.handoff (S3) -------------------------------------------------------------------
+
+/// The mirror's problem rows (C14) for `sync.handoff.get`: `{kind, project?:{name, ws, top},
+/// text, action?, at}`.
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn problems(core: &Core) -> Vec<Value> {
+    let st = state(core);
+    let mut rows = Vec::new();
+    for p in st.peers.iter().filter(|p| p.on) {
+        for r in p.repos.iter().chain(&p.wts) {
+            rows.extend(problem_row(r));
+        }
+    }
+    rows
+}
+
+fn problem_row(r: &RepoStatus) -> Option<Value> {
+    let kind = r.problem.as_deref()?;
+    let text = r.note.as_deref()?;
+    let mut v = json!({"kind": kind, "text": text, "at": r.at});
+    let mut project = json!({"name": r.name});
+    for (k, x) in [("ws", &r.ws), ("top", &r.top)] {
+        if let Some(x) = x {
+            set_field(&mut project, k, Value::from(x.as_str()));
+        }
+    }
+    set_field(&mut v, "project", project);
+    if let Some(action) = &r.action {
+        set_field(&mut v, "action", Value::from(action.as_str()));
+    }
+    Some(v)
+}
+
+/// [Copy] (and [Make it again]) on a row of computer `machine`: the next pass copies the entry
+/// (`what`: its peer top folder or worktree id) whatever the download policy says.
+#[allow(dead_code)] // h0 stub, removed at integration
+pub(crate) fn want_copy(core: &Core, machine: &str, what: &str) {
+    note_peer(core, machine, |p| {
+        if !p.wanted.iter().any(|w| w == what) {
+            p.wanted.push(what.to_string());
+        }
+        if p.wanted.len() > WANTED_MAX {
+            p.wanted.remove(0);
+        }
+    });
+    state(core).pass_due = true;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::svccore::{test_core, TEST_MACHINE};
-    use crate::syncgit::test_pushed;
-    use crate::util::same_path;
+    use crate::syncgit::{test_pushed, tgit, twrite};
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
     use std::sync::Mutex;
@@ -1155,11 +2062,25 @@ mod tests {
         assert!(lock(&core.sync.mirror).dirty.is_some());
         // Its own repository is found here by its tags.
         let known = syncstore::known_repos(&core);
-        let hit = local_copy(&back.repos[0], &known, None).unwrap();
+        let hit = local_copy(None, &back.repos[0], &known, None).unwrap();
         assert_eq!(hit, (repo.top.clone(), Some(ws.clone())));
         let mut other = back.repos[0].clone();
         other.tags = vec!["ab".repeat(16)];
-        assert!(local_copy(&other, &known, None).is_none());
+        assert!(local_copy(None, &other, &known, None).is_none());
+        // The copy linked to the peer's checkout comes first.
+        let linked = Some((base.join("linked"), None));
+        let first = local_copy(linked.clone(), &back.repos[0], &known, None);
+        assert_eq!(first, linked);
+        // 2.4 fields travel; a 2.3 reader finds its fields as they were.
+        assert_eq!(back.repos[0].wt.as_deref(), Some(repo.wt.as_str()));
+        assert_eq!(back.repos[0].at, Some(day(back.repos[0].at.unwrap())));
+        let listed = v["repos"][0].as_object().unwrap();
+        let old_keys = "name remote root branch head ws top tags";
+        for k in old_keys.split(' ') {
+            assert!(listed.contains_key(k), "{k}");
+        }
+        // Handoff is off: no worktrees, no tombstones.
+        assert!(v.get("wts").is_none() && v.get("gone").is_none());
         // Entries are checked and folder names made safe.
         let odd = json!({"v": 1, "machine": {"id": PEER, "name": "PC\u{7}"}, "repos": [
             {"name": "a/b:c", "top": "/x/a", "tags": [tag], "ws": "bad", "head": "xyz"},
@@ -1305,5 +2226,291 @@ mod tests {
         for (raw, want) in cases {
             assert_eq!(catalog_remote(raw), want, "{raw}");
         }
+    }
+
+    /// A worktree of the peer's catalogue.
+    fn cat_wt(wt: &str, at: u64, top: &str) -> CatWt {
+        CatWt {
+            wt: wt.to_string(),
+            origin: (PEER.to_string(), wt.to_string()),
+            wt_tag: "cd".repeat(16),
+            main_wt: "a".repeat(16),
+            name: "feat".to_string(),
+            top: top.to_string(),
+            rel: Some(".claude/worktrees/feat".to_string()),
+            branch: Some("feat".to_string()),
+            at,
+            ..CatWt::default()
+        }
+    }
+
+    fn pass_ctx<'a>(
+        peer: &'a PeerRec,
+        known: &'a [RepoEntry],
+        views: &'a [LinkView],
+    ) -> PassCtx<'a> {
+        PassCtx {
+            peer,
+            known,
+            views,
+            me: TEST_MACHINE.to_string(),
+            copy_all: false,
+            now: now_ms(),
+        }
+    }
+
+    #[test]
+    fn catalogue_worktrees_order_and_sealing() {
+        // C3 priority.
+        assert_eq!(priority(true, true, true, true), 0);
+        assert_eq!(priority(false, true, false, true), 1);
+        assert_eq!(priority(false, false, true, true), 2);
+        assert_eq!(priority(false, false, false, true), 3);
+        assert_eq!(priority(false, false, false, false), 4);
+        // The oldest quarter of the worktrees goes; the others keep their order.
+        let make = |at: u64| cat_wt(&format!("{at:016x}"), at, "/p");
+        let mut wts: Vec<CatWt> = [5, 1, 3, 2, 4, 0, 7, 6].into_iter().map(make).collect();
+        drop_oldest(&mut wts);
+        let left: Vec<u64> = wts.iter().map(|w| w.at).collect();
+        assert_eq!(left, vec![5, 3, 2, 4, 7, 6]);
+        // A catalogue with a repository, a worktree and a tombstone, sealed and read back.
+        let key = crate::synckey::test_key();
+        let tag = key.vault_tag(&catalog_label(PEER));
+        let repo = CatRepo {
+            name: "app".to_string(),
+            top: "/src/app".to_string(),
+            tags: vec!["ab".repeat(16)],
+            wt: Some("a".repeat(16)),
+            last_up: Some(7),
+            at: Some(DAY_MS),
+            active: true,
+            ..CatRepo::default()
+        };
+        let gone = Gone {
+            wt: "e".repeat(16),
+            origin: (PEER.to_string(), "e".repeat(16)),
+            at: 9,
+        };
+        let mut c = Catalog {
+            machine: PEER.to_string(),
+            name: "WINDOWS-PC".to_string(),
+            os: "windows".to_string(),
+            at: 1,
+            repos: vec![repo],
+            wts: vec![cat_wt(&"b".repeat(16), 3, "/src/feat")],
+            gone: vec![gone],
+            bad: Vec::new(),
+        };
+        if let Some(w) = c.wts.first_mut() {
+            w.base = Some("c".repeat(40));
+            w.unpushed = 2;
+        }
+        let (sealed, fp) = seal_catalog(&key, &tag, c.clone()).unwrap();
+        let plain = syncfmt::open_vault(&key, &tag, &sealed).unwrap();
+        let v: Value = serde_json::from_slice(&plain).unwrap();
+        let origin = json!({"machine": PEER, "wt": "b".repeat(16)});
+        assert_eq!(v["wts"][0]["origin"], origin);
+        assert_eq!(v["repos"][0]["active"], true);
+        let back = parse_catalog(&v, PEER).unwrap();
+        assert_eq!(back, c, "read back as it was put");
+        // A 2.3 catalogue: the same repositories, no worktrees.
+        let mut old = v.clone();
+        if let Some(o) = old.as_object_mut() {
+            o.remove("wts");
+            o.remove("gone");
+        }
+        let read = parse_catalog(&old, PEER).unwrap();
+        assert_eq!(read.repos, c.repos);
+        assert!(read.wts.is_empty() && read.gone.is_empty());
+        // An unsafe `rel` skips the worktree with a problem row.
+        let mut odd = v.clone();
+        odd["wts"][0]["rel"] = json!("../x");
+        let read = parse_catalog(&odd, PEER).unwrap();
+        assert!(read.wts.is_empty());
+        assert_eq!(read.bad, vec!["feat".to_string()]);
+        // Uploads, the time and the order of the worktrees are no change.
+        let mut later = c.clone();
+        later.repos[0].last_up = Some(99);
+        later.at = 50;
+        let (_, same) = seal_catalog(&key, &tag, later).unwrap();
+        assert_eq!(same, fp);
+        let mut two = c.clone();
+        two.wts.push(cat_wt(&"d".repeat(16), 4, "/src/other"));
+        let (_, ab) = seal_catalog(&key, &tag, two.clone()).unwrap();
+        two.wts.reverse();
+        let (_, ba) = seal_catalog(&key, &tag, two).unwrap();
+        assert_eq!(ab, ba);
+        assert_ne!(ab, fp);
+        // Too large (folder names that do not compress): the oldest worktrees go first;
+        // repositories and tombstones stay.
+        let noise = |i: u64| -> String {
+            let part = |j: u32| hex(&sha256(format!("{i} {j}").as_bytes()));
+            (0..62).map(part).collect()
+        };
+        let big = |i: u64| cat_wt(&format!("{i:016x}"), i, &format!("/src/{}", noise(i)));
+        c.wts = (0..64u64).map(big).collect();
+        let (sealed, _) = seal_catalog(&key, &tag, c.clone()).unwrap();
+        assert!(sealed.len() <= VAULT_BODY_MAX);
+        let plain = syncfmt::open_vault(&key, &tag, &sealed).unwrap();
+        let cut = parse_catalog(&serde_json::from_slice(&plain).unwrap(), PEER).unwrap();
+        assert_eq!(cut.repos, c.repos);
+        assert_eq!(cut.gone, c.gone);
+        let kept = u64::try_from(cut.wts.len()).unwrap();
+        assert!((1..64).contains(&kept), "{kept}");
+        let oldest = cut.wts.iter().map(|w| w.at).min().unwrap();
+        assert_eq!(oldest + kept, 64, "the newest stay");
+    }
+
+    #[test]
+    fn only_active_entries_are_copied_one_a_minute() {
+        let now = 100 * DAY_MS;
+        assert!(wanted(false, false, None, false, now), "a 2.3 catalogue");
+        assert!(wanted(false, false, Some(now - DAY_MS), false, now));
+        assert!(!wanted(false, false, Some(now - 15 * DAY_MS), false, now));
+        assert!(wanted(false, true, Some(1), false, now), "active");
+        assert!(wanted(false, false, Some(1), true, now), "[Copy]");
+        assert!(wanted(true, false, Some(1), false, now), "copyAll");
+        let t = Instant::now();
+        let gap = Duration::from_secs(60);
+        assert_eq!(download_wait(None, t, gap, false), None);
+        let left = download_wait(Some(t), t + Duration::from_secs(20), gap, false);
+        assert_eq!(left, Some(Duration::from_secs(40)));
+        let done = t + Duration::from_secs(61);
+        assert_eq!(download_wait(Some(t), done, gap, false), None);
+        let busy = download_wait(None, t, gap, true);
+        assert_eq!(busy, Some(SLICE), "uploads wait for the speed limit");
+        assert_eq!(CLONE_GAP, Duration::ZERO, "no gap in the tests");
+    }
+
+    #[test]
+    fn worktrees_are_made_linked_and_removed_on_tombstones() {
+        let Some((bare, src)) = test_pushed("mirror-wt") else {
+            return;
+        };
+        let (core, base) = test_core("mirror-wt-core");
+        syncstore::test_set_key(&core);
+        let key = syncstore::key(&core).unwrap();
+        let parent = base.join("copies");
+        let url = file_url(&bare);
+        let copy = gitclone::clone_for_mirror(&core, &parent, "app", &url, None, None).unwrap();
+        tgit(&src, &["checkout", "-q", "-b", "feat"]);
+        twrite(&src, "f.txt", b"f\n");
+        tgit(&src, &["add", "-A"]);
+        tgit(&src, &["commit", "-q", "-m", "feat"]);
+        tgit(&src, &["push", "-q", "origin", "feat"]);
+        let head = tgit(&src, &["rev-parse", "HEAD"]);
+        // A worktree made here (the peer has a copy of it in a folder of another name).
+        let mine = parent.join("mine");
+        let mine_s = display(&mine);
+        let add = ["worktree", "add", "-q", "-b", "mine", mine_s.as_str()];
+        tgit(&copy, &add);
+        syncwt::discover(&core, &mine).unwrap();
+        let noted = syncwt::known_checkouts(&core);
+        let is_mine = |c: &&CheckoutEntry| c.branch.as_deref() == Some("mine");
+        let mine_ck = noted.iter().find(is_mine).unwrap();
+        // The peer's catalogue: its main checkout (copied here) and three worktrees.
+        let peer_wt = "b".repeat(16);
+        let origin = (PEER.to_string(), peer_wt.clone());
+        let mut feat = cat_wt(&peer_wt, now_ms(), "C:\\src\\app\\feat");
+        feat.wt_tag = syncwt::wt_tag(&key, &origin);
+        feat.head = Some(head);
+        let mut renamed = cat_wt(&"c".repeat(16), now_ms(), "C:\\elsewhere\\renamed");
+        renamed.origin = (TEST_MACHINE.to_string(), mine_ck.wt.clone());
+        renamed.name = "renamed".to_string();
+        let mut lost = cat_wt(&"d".repeat(16), now_ms(), "C:\\elsewhere\\old");
+        lost.origin = (TEST_MACHINE.to_string(), "f".repeat(16));
+        lost.name = "old".to_string();
+        let repo = CatRepo {
+            name: "app".to_string(),
+            top: "C:\\src\\app".to_string(),
+            tags: vec!["ab".repeat(16)],
+            wt: Some("a".repeat(16)),
+            ..CatRepo::default()
+        };
+        let mut catalog = Catalog {
+            machine: PEER.to_string(),
+            repos: vec![repo],
+            wts: vec![feat.clone(), renamed, lost],
+            ..Catalog::default()
+        };
+        let copied = RepoStatus {
+            state: "copied".to_string(),
+            top: Some(display(&copy)),
+            ..RepoStatus::default()
+        };
+        let statuses = std::slice::from_ref(&copied);
+        let mut peer = PeerRec {
+            machine_id: PEER.to_string(),
+            name: "WINDOWS-PC".to_string(),
+            on: true,
+            parent: display(&parent),
+            ..PeerRec::default()
+        };
+        let known = syncstore::known_repos(&core);
+        let views: Vec<LinkView> = Vec::new();
+        let cx = pass_ctx(&peer, &known, &views);
+        let rows = mirror_wts(&core, &cx, &catalog, statuses);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        // Made nested, as on the peer, on its branch from the remote.
+        let made = copy.join(".claude").join("worktrees").join("feat");
+        assert_eq!(rows[0].state, "copied", "{:?}", rows[0]);
+        let top = PathBuf::from(rows[0].top.clone().unwrap());
+        assert!(same_path(&top, &made), "{}", display(&top));
+        let note = "Made worktree feat on branch feat, like on WINDOWS-PC.";
+        assert_eq!(rows[0].note.as_deref(), Some(note));
+        assert_eq!(tgit(&made, &["symbolic-ref", "--short", "HEAD"]), "feat");
+        assert!(made.join("f.txt").is_file());
+        let noted = syncwt::known_checkouts(&core);
+        let ours = |c: &&CheckoutEntry| c.origin.as_ref() == Some(&origin);
+        let copy_ck = noted.iter().find(ours).unwrap();
+        assert_eq!(copy_ck.wt_tag.as_deref(), Some(feat.wt_tag.as_str()));
+        // Made here first: linked to the checkout here, whatever its folder is called there.
+        assert_eq!(rows[1].state, "copied", "{:?}", rows[1]);
+        let top = PathBuf::from(rows[1].top.clone().unwrap());
+        assert!(same_path(&top, &mine));
+        // Made here first and gone here.
+        let gone = "WINDOWS-PC has a copy of worktree old, which is gone here.";
+        assert_eq!(rows[2].note.as_deref(), Some(gone));
+        assert_eq!(rows[2].action.as_deref(), Some("copy"));
+        // The next pass finds the copy by its origin: no second worktree.
+        peer.wts = rows;
+        let cx = pass_ctx(&peer, &known, &views);
+        let again = mirror_wts(&core, &cx, &catalog, statuses);
+        assert_eq!(again[0].state, "copied", "{:?}", again[0]);
+        assert_eq!(again[0].note, None);
+        stop_watchers(&core);
+        // Missing from the catalogue is no reason to remove it.
+        catalog.wts.clear();
+        peer.wts = again;
+        let cx = pass_ctx(&peer, &known, &views);
+        let (rows, _) = bury(&core, &cx, &catalog);
+        assert!(rows.is_empty() && made.is_dir());
+        // A tombstone: a copy with an ignored file of its own is kept …
+        catalog.gone = vec![Gone {
+            wt: peer_wt.clone(),
+            origin: origin.clone(),
+            at: now_ms(),
+        }];
+        twrite(&copy, ".git/info/exclude", b".env\n");
+        twrite(&made, ".env", b"TOKEN=synthetic\n");
+        let (rows, _) = bury(&core, &cx, &catalog);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let kept = "WINDOWS-PC removed worktree feat. The copy here has files that are not on \
+                    WINDOWS-PC, so it was kept.";
+        assert_eq!(rows[0].note.as_deref(), Some(kept));
+        assert_eq!(rows[0].action.as_deref(), Some("remove"));
+        assert!(made.join("f.txt").is_file());
+        // … a clean one goes; its branch stays.
+        std::fs::remove_file(made.join(".env")).unwrap();
+        let (rows, _) = bury(&core, &cx, &catalog);
+        assert!(rows.is_empty(), "{rows:?}");
+        assert!(!made.exists());
+        assert!(tgit(&copy, &["branch", "--list", "feat"]).contains("feat"));
+        let left = syncwt::known_checkouts(&core);
+        assert!(!left.iter().any(|c| c.origin.as_ref() == Some(&origin)));
+        stop_watchers(&core);
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

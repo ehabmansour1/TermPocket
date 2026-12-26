@@ -335,6 +335,7 @@ pub(crate) fn remember(core: &Core, repo: &RepoRef, ws: &str) {
         last_seen: 0,
     };
     crate::syncstore::note_repo(core, &repo.repo_key, entry);
+    crate::syncwt::note_ref(core, repo, ws);
     let (branch, head) = (repo.branch.as_deref(), repo.head.as_deref());
     crate::syncmirror::note_head(core, &display(&repo.top), branch, head);
 }
@@ -564,29 +565,22 @@ pub(crate) fn delete_ref(top: &Path, name: &str, old: &str) -> Result<(), SvcErr
 
 /// The branches checked out in the repository's worktrees: (worktree folder, `refs/heads/…`).
 pub(crate) fn worktree_branches(top: &Path) -> Result<Vec<(PathBuf, String)>, SvcError> {
-    let args = ["worktree", "list", "--porcelain"];
-    let out = sgit_ok(top, "worktree", &args, None, SHORT)?;
-    Ok(parse_worktrees(&String::from_utf8_lossy(&out)))
+    let listed = worktrees(top)?;
+    Ok(listed.into_iter().filter_map(branch_ref).collect())
 }
 
-fn parse_worktrees(listing: &str) -> Vec<(PathBuf, String)> {
-    let mut out = Vec::new();
-    let mut current: Option<PathBuf> = None;
-    for line in listing.lines() {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            current = Some(PathBuf::from(path));
-        } else if let Some(branch) = line.strip_prefix("branch ") {
-            if let Some(dir) = &current {
-                out.push((dir.clone(), branch.to_string()));
-            }
-        }
+/// (folder, `refs/heads/<branch>`) of a worktree on a branch.
+fn branch_ref(w: Wt) -> Option<(PathBuf, String)> {
+    let branch = w.branch?;
+    if branch.starts_with("refs/") {
+        return Some((w.path, branch));
     }
-    out
+    Some((w.path, format!("refs/heads/{branch}")))
 }
 
 /// One entry of `git worktree list --porcelain -z` (2.4, C6.1); `main` = the first entry.
+/// `branch` is the short name (`refs/heads/` taken off).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) struct Wt {
     pub path: PathBuf,
     pub head: Option<String>,
@@ -598,10 +592,90 @@ pub(crate) struct Wt {
     pub main: bool,
 }
 
-/// The worktrees of the repository at `top` (C6.1).
-#[allow(dead_code)] // h0 stub, removed at integration
-pub(crate) fn worktrees(_top: &Path) -> Result<Vec<Wt>, SvcError> {
-    Ok(Vec::new())
+/// The worktrees of the repository at `top` (C6.1): `git worktree list --porcelain -z`, or the
+/// line form on git before 2.36 (it has no `-z` there). The main worktree comes first.
+pub(crate) fn worktrees(top: &Path) -> Result<Vec<Wt>, SvcError> {
+    let args = ["worktree", "list", "--porcelain", "-z"];
+    let out = sgit(top, &args, None, SHORT)?;
+    if out.code == 0 {
+        return Ok(parse_worktree_list(&out.stdout, true));
+    }
+    let args = ["worktree", "list", "--porcelain"];
+    let raw = sgit_ok(top, "worktree", &args, None, SHORT)?;
+    Ok(parse_worktree_list(&raw, false))
+}
+
+/// The records of `worktree list --porcelain` (`z`: NUL-separated fields, else lines); a record
+/// ends at an empty field. Unknown attributes are skipped.
+fn parse_worktree_list(raw: &[u8], z: bool) -> Vec<Wt> {
+    let sep = if z { 0u8 } else { b'\n' };
+    let mut out: Vec<Wt> = Vec::new();
+    let mut current: Option<Wt> = None;
+    for field in raw.split(|b| *b == sep) {
+        let field = String::from_utf8_lossy(field);
+        let line: &str = if z {
+            &field
+        } else {
+            field.trim_end_matches('\r')
+        };
+        if line.is_empty() {
+            out.extend(current.take());
+            continue;
+        }
+        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        if word == "worktree" {
+            out.extend(current.take());
+            current = Some(Wt {
+                path: listed_path(rest),
+                ..Wt::default()
+            });
+            continue;
+        }
+        let Some(w) = current.as_mut() else {
+            continue;
+        };
+        match word {
+            "HEAD" => w.head = Some(rest.to_string()).filter(|o| real_oid(o)),
+            "branch" => {
+                let short = rest.strip_prefix("refs/heads/").unwrap_or(rest);
+                w.branch = Some(short.to_string()).filter(|b| !b.is_empty());
+            }
+            "detached" => w.detached = true,
+            "bare" => w.bare = true,
+            "locked" => w.locked = true,
+            "prunable" => w.prunable = true,
+            _ => {}
+        }
+    }
+    out.extend(current.take());
+    if let Some(first) = out.first_mut() {
+        first.main = true;
+    }
+    out
+}
+
+/// A valid oid that is not all zeros (an unborn HEAD lists the zero oid).
+fn real_oid(oid: &str) -> bool {
+    valid_oid(oid) && oid.bytes().any(|b| b != b'0')
+}
+
+/// git prints '/'-separated paths (also on Windows): native separators.
+fn listed_path(text: &str) -> PathBuf {
+    if cfg!(windows) {
+        return PathBuf::from(text.replace('/', "\\"));
+    }
+    PathBuf::from(text)
+}
+
+/// Commits of `rev` that are on no remote (`rev-list --count <rev> --not --remotes`); 0 when
+/// `rev` does not resolve (no commit yet).
+pub(crate) fn unpushed_count(top: &Path, rev: &str) -> Result<u64, SvcError> {
+    let args = ["rev-list", "--count", rev, "--not", "--remotes"];
+    let out = sgit(top, &args, None, LONG)?;
+    if out.code != 0 {
+        return Ok(0);
+    }
+    Ok(text(&out.stdout).parse::<u64>().unwrap_or(0))
 }
 
 // ---- blobs -----------------------------------------------------------------------------------
@@ -1389,10 +1463,64 @@ mod tests {
         assert_eq!(parsed[0], ("aaaa".to_string(), b"abc".to_vec()));
         assert_eq!(parsed[1], ("cccc".to_string(), Vec::new()));
         assert!(parse_batch(b"aaaa blob 10\nabc").is_none());
-        let wt = "worktree /a\nHEAD 1\nbranch refs/heads/main\n\nworktree /b\nHEAD 2\ndetached\n";
-        let listed = parse_worktrees(wt);
+    }
+
+    /// A '/'-separated form of a listed path, whatever the platform.
+    fn slashed(p: &Path) -> String {
+        display(p).replace('\\', "/")
+    }
+
+    #[test]
+    fn worktree_listings_in_both_forms() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let zero = "0".repeat(40);
+        let lines = format!(
+            "worktree E:/projects/app\nHEAD {a}\nbranch refs/heads/main\n\n\
+             worktree E:/projects/app/.claude/worktrees/x y\nHEAD {b}\ndetached\n\
+             locked reason here\n\nworktree /gone\nHEAD {b}\nbranch refs/heads/old\n\
+             prunable gitdir file points to non-existent location\n\nworktree /new\nHEAD {zero}\n\
+             branch refs/heads/fresh\nlocked\n\n"
+        );
+        let z = lines.replace('\n', "\0");
+        let crlf = lines.replace('\n', "\r\n");
+        for (raw, is_z) in [
+            (lines.as_str(), false),
+            (z.as_str(), true),
+            (crlf.as_str(), false),
+        ] {
+            let listed = parse_worktree_list(raw.as_bytes(), is_z);
+            assert_eq!(listed.len(), 4, "{listed:?}");
+            let (main, x, gone, new) = (&listed[0], &listed[1], &listed[2], &listed[3]);
+            assert!(main.main && !x.main && !gone.main);
+            assert_eq!(slashed(&main.path), "E:/projects/app");
+            assert_eq!(main.branch.as_deref(), Some("main"));
+            assert_eq!(main.head.as_deref(), Some(a.as_str()));
+            assert!(!main.detached && !main.locked);
+            assert!(!main.prunable && !main.bare);
+            assert_eq!(slashed(&x.path), "E:/projects/app/.claude/worktrees/x y");
+            assert!(x.detached && x.locked && x.branch.is_none());
+            assert!(gone.prunable && !gone.locked);
+            assert_eq!(gone.branch.as_deref(), Some("old"));
+            // An unborn HEAD has no oid.
+            assert!(new.locked && new.head.is_none());
+        }
+        // A bare main repository, and a listing without the closing empty field.
+        let bare = format!("worktree /srv/r.git\0bare\0\0worktree /w\0HEAD {a}\0detached");
+        let listed = parse_worktree_list(bare.as_bytes(), true);
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].bare && listed[0].main);
+        assert!(listed[1].detached && !listed[1].main);
+        let refs: Vec<_> = listed.into_iter().filter_map(branch_ref).collect();
+        assert!(refs.is_empty());
+        let on_main = Wt {
+            path: PathBuf::from("/a"),
+            branch: Some("main".to_string()),
+            ..Wt::default()
+        };
         let want = (PathBuf::from("/a"), "refs/heads/main".to_string());
-        assert_eq!(listed, vec![want]);
+        assert_eq!(branch_ref(on_main), Some(want));
+        assert!(parse_worktree_list(b"", true).is_empty());
     }
 
     #[test]

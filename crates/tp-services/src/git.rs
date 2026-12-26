@@ -972,6 +972,51 @@ pub fn status(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     Ok(status_value(&w))
 }
 
+/// `git.worktrees {ws, root?}` (C6.7) → `{repo:{top, main}, list:[{path, name, branch?, head,
+/// detached, locked, prunable, main, current, changes, ahead, ws?}]}`: the worktrees of the
+/// folder's repository (`main`: the main checkout's folder). `changes` stops at 999, `ahead`
+/// counts the commits on no remote, `ws` is there when the folder is a known workspace.
+#[allow(dead_code)] // h0 stub, removed at integration
+pub fn worktrees(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
+    let w = core.workspace(p)?;
+    let loc = pick_repo(&w, p, false)?;
+    worktrees_value(core, &loc)
+}
+
+fn worktrees_value(core: &Core, loc: &RepoLoc) -> SvcResult {
+    let listed = crate::syncgit::worktrees(&loc.top)?;
+    let main = listed.iter().find(|t| t.main);
+    let main_top = main.map_or_else(|| loc.top.clone(), |t| t.path.clone());
+    let mut list: Vec<Value> = Vec::new();
+    for t in listed.iter().filter(|t| !t.bare) {
+        let there = t.path.is_dir() && !t.prunable;
+        let (changes, ahead) = if there { counts(&t.path) } else { (0, 0) };
+        let name = display(Path::new(t.path.file_name().unwrap_or_default()));
+        let mut v = json!({
+            "path": display(&t.path), "name": name, "head": t.head, "detached": t.detached,
+            "locked": t.locked, "prunable": t.prunable, "main": t.main,
+            "current": same_path(&t.path, &loc.top), "changes": changes, "ahead": ahead,
+        });
+        if let Some(b) = &t.branch {
+            set_field(&mut v, "branch", Value::from(b.as_str()));
+        }
+        let ws = crate::syncwt::ws_of(core, &t.path);
+        if !ws.is_empty() {
+            set_field(&mut v, "ws", Value::from(ws));
+        }
+        list.push(v);
+    }
+    let repo = json!({"top": display(&loc.top), "main": display(&main_top)});
+    Ok(json!({"repo": repo, "list": list}))
+}
+
+/// The changes (at most 999) and the commits on no remote of a checkout.
+fn counts(top: &Path) -> (usize, u64) {
+    let changes = crate::syncgit::scan(top, "").map_or(0, |f| f.entries.len().min(999));
+    let ahead = crate::syncgit::unpushed_count(top, "HEAD").unwrap_or(0);
+    (changes, ahead)
+}
+
 /// `git.show {ws, path, ref?}`: HEAD by default; `~`/`:0` is the index.
 pub fn show(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     let w = core.workspace(p)?;
@@ -1740,5 +1785,54 @@ mod tests {
         assert_eq!(e.code, "E_REFUSED");
         assert!(e.message.contains("outside.txt"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worktrees_list_the_checkouts_of_the_repository() {
+        let Some((dir, _w)) = repo("git-wts", &["a.txt"]) else {
+            return;
+        };
+        let (core, base) = crate::svccore::test_core("git-wts-core");
+        let linked = temp_root("git-wts-feat");
+        std::fs::remove_dir(&linked).unwrap();
+        let linked_s = display(&linked);
+        let add = ["worktree", "add", "-q", "-b", "feat", linked_s.as_str()];
+        git(&dir, &add);
+        write(&linked, "b.txt", "new\n");
+        git(&linked, &["commit", "-q", "--allow-empty", "-m", "second"]);
+        let RepoProbe::Repo(loc) = repo_loc(&linked) else {
+            panic!("not a repository");
+        };
+        let v = worktrees_value(&core, &loc).unwrap();
+        let path_of = |x: &Value| PathBuf::from(x.as_str().unwrap_or_default());
+        assert!(same_path(&path_of(&v["repo"]["top"]), &linked));
+        assert!(same_path(&path_of(&v["repo"]["main"]), &dir));
+        let list = v["list"].as_array().unwrap();
+        assert_eq!(list.len(), 2, "{v}");
+        // The main checkout comes first.
+        let main = &list[0];
+        assert!(same_path(&path_of(&main["path"]), &dir));
+        assert_eq!(main["main"], true);
+        assert_eq!(main["current"], false);
+        assert!(main["branch"].is_string());
+        let main_counts = (main["changes"].as_u64(), main["ahead"].as_u64());
+        assert_eq!(main_counts, (Some(0), Some(1)));
+        let feat = &list[1];
+        assert!(same_path(&path_of(&feat["path"]), &linked));
+        let name = linked.file_name().unwrap().to_str().unwrap();
+        assert_eq!(feat["name"], name);
+        assert_eq!(feat["branch"], "feat");
+        assert_eq!(feat["main"], false);
+        assert_eq!(feat["current"], true);
+        assert_eq!(feat["detached"], false);
+        assert_eq!(feat["locked"], false);
+        assert_eq!(feat["prunable"], false);
+        assert_eq!(feat["head"].as_str().map(str::len), Some(40));
+        let feat_counts = (feat["changes"].as_u64(), feat["ahead"].as_u64());
+        assert_eq!(feat_counts, (Some(1), Some(2)));
+        assert!(feat.get("ws").is_none());
+        let _ = std::fs::remove_dir_all(&linked);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
