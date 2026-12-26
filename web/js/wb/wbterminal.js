@@ -37,8 +37,22 @@
 // under "Terminals on <PC>" from the shelf (sync.shelf.list on this computer: the last output each one
 // left on the relay, "WINDOWS-PC (offline) · last output 14:02"); one opens read-only (termview.js
 // readOnly, sync.shelf.get). The list goes when the PC is back.
+// Handoff (2.4, desktop app only, when this computer's engine lists the feature `handoff`): every other
+// computer's shelf terminals (sync.handoff.get peers, off or on). This folder's are listed under
+// "Terminals on WINDOWS-PC (off)" / "Running on MACBOOK": a shelf terminal of this folder on that
+// computer, or one whose folder (Claude's last folder first) maps into this folder or one of its worktree
+// copies (sync.handoff.map); without a folder, all of them. The others only with Show Other Terminals on
+// This PC, as the collapsed group "Other terminals on WINDOWS-PC (off)" (the user's decision of
+// 2026-12-26). A tab "build · from WINDOWS-PC" stays read only (disableStdin); Enter on it, Continue here
+// or Continue all start it here (sync.handoff.continue, its progress and notes); a row whose Claude
+// conversation a terminal here holds shows "Continue in your terminal <title>" (Take back on it). This
+// computer's Claude terminals show the lease banners (sync.handoff.leases: Continued on MACBOOK at
+// 14:05 · Take back, the hand-over request), and a tab whose folder is inside a linked worktree says
+// " · worktree app-fix" (git.worktrees). The website keeps the 2.3 read-only rows.
 
-import { h, store, clamp, resizer, debounce, VSCODE_TERM_THEME, VSCODE_TERM_LOOK, OS, termFont, termFontSize, termFontKey } from '../ui.js';
+import {
+  h, store, clamp, resizer, debounce, banner, btn, VSCODE_TERM_THEME, VSCODE_TERM_LOOK, OS, termFont, termFontSize, termFontKey,
+} from '../ui.js';
 import { openTermView, hasFeature } from '../termview.js';
 import {
   endedText, isRestorable, sessionLabel, renamePrefill, canResetName, shellChoices, newTerminalItems, defaultShellPicks,
@@ -50,7 +64,16 @@ import {
   notify, reportError, confirm,
   once,
 } from './c-common.js';
-import { shelfRowText, shelfBannerText } from './alwayson.js';
+import {
+  shelfRowText, shelfBannerText,
+  hasHandoff, splitShelf, shelfPaths, claudeSid, mergeBySid, mapOk, otherWorktrees, worktreeTabSuffix,
+  readContinued, addContinued, CONTINUED_KEY, SELECT_KEY,
+  shelfTabTitle, shelfTabBanner, shelfSectionText, shelfOthersText, shelfRowDesc, carryPreview,
+  continueText, noteTexts, isDivergedNote, leaseText, takeBackText, askText, newVersionText,
+  CONTINUE_TIMEOUT_MS, LEASE_POLL_MS, ASK_WAIT_MS, TERMINALS_OFF_TEXT,
+  CONTINUE_HERE_TEXT, CONTINUE_ALL_TEXT, START_COPY_TEXT, CONTINUE_ANYWAY_TEXT, TAKE_BACK_TEXT, KEEP_BOTH_TEXT,
+  HAND_OVER_TEXT, KEEP_HERE_TEXT, CANCEL_TEXT, KEEP_MINE_TEXT, SHOW_EARLIER_TEXT,
+} from './alwayson.js';
 
 const TABS_W_KEY = 'wbTermTabsW';
 const MIRROR_TIP_KEY = 'wbTermMirrorTip'; // the one-time "make new terminals phone-visible" tip was shown
@@ -80,6 +103,17 @@ const SHOW_OTHERS_LABEL = 'Show Other Terminals on This PC';
 const NARROW_W = 80;
 const SHELLS_TIMEOUT_MS = 5000;
 const SHELLS_TTL_MS = 60000; // the PC's shells are asked again after this long (or after Set Default Shell)
+const SHELF_OTHERS_KEY = 'wbTermShelfOthersCollapsed'; // handoff: "Other terminals on <PC>" is collapsed (default)
+const MAP_TTL_MS = 60000;    // handoff: sync.handoff.map answers and the folder's scope are asked again after this long
+const SELECT_MAX_AGE_MS = 5 * 60 * 1000;
+const WS_ID_RE = /^[0-9a-f]{16}$/;
+/** The window's sessionStorage (null in Node or when blocked). */
+function session0() { try { return globalThis.sessionStorage || null; } catch { return null; } }
+function ssJson(key) { try { const s = session0(); return s ? JSON.parse(s.getItem(key) || 'null') : null; } catch { return null; } }
+function ssSet(key, v) { try { const s = session0(); if (s) s.setItem(key, JSON.stringify(v)); } catch { /* storage unavailable */ } }
+function ssDel(key) { try { const s = session0(); if (s) s.removeItem(key); } catch { /* storage unavailable */ } }
+/** A timer that never keeps Node alive (tests); a plain one in the browser. */
+function laterUnref(fn, ms) { const t = setTimeout(fn, ms); if (t && typeof t.unref === 'function') t.unref(); return t; }
 
 /** VS Code "Dark Modern" terminal colours (panel background #181818) — shared with the Terminals tab. */
 export { VSCODE_TERM_THEME };
@@ -129,6 +163,30 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   let shelfPc = null;      // {engineId, name, ws}: the offline PC they are of
   let shelfSeq = 0;
   let shelfWatch = null;   // {id, off}: sync.shelf.changed of that PC (this computer's engine)
+  // Handoff (see the header): the feature, the other computers' sections, Continue and the leases.
+  let handoff = false;     // this computer's engine continues terminals (desktop app, feature `handoff`)
+  let handoffKnown = false;
+  let shelfGroups = [];    // [{key, pc: {engineId, name, online}, mine: [items], rest: [items]}], off computers first
+  let shelfHeld = new Map(); // shelf tid → {id, title}: a terminal here holds its Claude conversation
+  let shelfOthersCollapsed = store.get(SHELF_OTHERS_KEY, true) !== false;
+  let claudeLaunch = {};   // sync.handoff.get claudeLaunch: config dir name → the command that starts Claude here
+  let shelfStatus = null;  // sync.shelf.status state of this computer ('on', 'off', 'consent', …)
+  let scopeCache = null;   // the folder's scope (folderScope), asked again after MAP_TTL_MS
+  const mapCache = new Map(); // `${machineId}\n${path}` → {at, ans}: sync.handoff.map
+  let worktrees = [];      // git.worktrees list of this folder (tab suffixes)
+  let worktreesAt = 0;
+  let worktreesP = null;   // the git.worktrees on its way
+  const busy = new Map();  // shelf tid → its Continue on the way
+  let continuingAll = false;
+  let progressTid = null;  // the shelf tab whose Continue shows sync.handoff.progress
+  let progressTerm = null; // the terminal whose Take back shows it
+  const asked = new Map(); // shelf tid of a computer that is on → when "Ask … to hand it over" was sent
+  let leases = new Map();  // this computer's Claude terminals: pty id → sync.handoff.leases entry
+  const leaseUi = new Map(); // pty id → the banner of its Take back on the way, or its answer
+  const keptBoth = new Set();
+  const waitingBack = new Map(); // pty id → {at, name}: Take back waits for the holder to hand it over
+  const tbBusy = new Set();
+  let leaseTimer = 0;
   let termState = null;    // wb.state 'terminals' {order, active} last read or written
   let stateReady = false;
   let lastSavedState = '';
@@ -231,7 +289,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       row.title = tabTooltip(t);
       row.append(
         h('span', { class: 'wbc-term-ico' }, cicon(t.isMirror ? 'remote' : 'terminal', { size: 16 })),
-        h('span', { class: 'wbc-label', dir: 'auto' }, labelOf(t)),
+        h('span', { class: 'wbc-label', dir: 'auto' }, `${labelOf(t)}${wtSuffix(t)}`),
         termDesc(t) ? h('span', { class: ['wbc-term-desc', t.dormant && 'dormant'] }, termDesc(t)) : null,
         v && v.state ? h('span', { class: ['wbc-term-dot', v.state === 'err' ? 'err' : 'warn'], title: v.state === 'err' ? 'Disconnected' : 'Needs attention' }) : null,
         h('span', { class: 'wbc-row-end wbc-hover-actions' },
@@ -310,6 +368,11 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   shelfTree.el.classList.add('wbc-term-list', 'wbc-term-others-list');
   const shelfBox = h('div', { class: 'wbc-term-others wbc-term-shelf-box', hidden: true }, shelfHead, shelfTree.el);
   tabsScroll.append(shelfBox);
+  // Handoff: one section per other computer (this folder's terminals), each with its collapsed "Other
+  // terminals on <PC>" group (only with Show Other Terminals on This PC).
+  const shelfArea = h('div', { class: 'wbc-term-shelf-area' });
+  tabsScroll.append(shelfArea);
+  const groupViews = new Map(); // engineId → {box, head, label, count, tree, items, restBox, …}
 
   /** A folder is open (the PC's file services): this panel shows that folder's terminals only. */
   const folderMode = () => !vsc && !!wb.windowId;
@@ -347,14 +410,15 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   function setOthersShown(on) {
     othersShown = !!on;
     store.set(SHOW_OTHERS_KEY, othersShown);
-    if (othersShown) { loadOthers(); return; }
+    if (othersShown) { if (handoff) applyShelf(); loadOthers(); return; }
     othersSeq++; // a terminals.others still on its way is dropped
     loadOthersSoon.cancel();
     const ae = document.activeElement;
-    const inGroup = !!ae && othersBox.contains(ae);
-    const v = activeTid && others.some((t) => t.tid === activeTid) ? views.get(activeTid) : null;
+    const inGroup = !!ae && (othersBox.contains(ae) || [...groupViews.values()].some((g) => g.restBox.contains(ae)));
+    const v = activeTid && (others.some((t) => t.tid === activeTid) || isRestShelf(activeTid)) ? views.get(activeTid) : null;
     const inView = !!ae && !!v && v.pane.contains(ae);
     setOthers([]);
+    if (handoff) applyShelf({ quiet: true }); // the other computers' other terminals go too
     render();
     if (inGroup) tree.focus();
     else if (inView) requestAnimationFrame(() => { if (!disposed) api.focus(); });
@@ -409,6 +473,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       setTerms(Array.isArray(list) ? list : []);
       listError = null;
       loadOthers();
+      loadWorktrees();
     } catch (err) {
       if (my !== seq || disposed) return;
       listError = errText(err);
@@ -475,6 +540,15 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   async function loadShelf() {
     if (!ao || disposed) return;
     const my = ++shelfSeq;
+    if (!handoffKnown) {
+      const on = await checkHandoff();
+      if (my !== shelfSeq || disposed) return;
+      if (on !== null) {
+        handoffKnown = true;
+        if (on) startHandoff();
+      }
+    }
+    if (handoff) { await loadHandoffShelf(my); return; }
     let pc = null;
     try { pc = ao.offlinePc(); } catch { pc = null; }
     if (!pc || typeof pc.engineId !== 'string' || !pc.engineId || typeof pc.ws !== 'string' || !pc.ws) { setShelf(null, []); return; }
@@ -516,6 +590,830 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     closeStaleViews();
     if (activeTid && !findTerm(activeTid)) activeTid = (terms[0] || {}).tid || null;
     render();
+  }
+
+  /* ---------------------------------------------------------------- handoff (2.4) */
+
+  /** The feature `handoff` of this computer's engine (desktop app only): true / false, null when it cannot tell. */
+  async function checkHandoff() {
+    if (!ao || vsc || app.desktop !== true || typeof app.thisComputer.features !== 'function') return false;
+    try { return hasHandoff(await app.thisComputer.features()); } catch { return null; }
+  }
+  /** Handoff on: the events of this computer's engine, the leases and the shelf's status. */
+  function startHandoff() {
+    if (handoff) return;
+    handoff = true;
+    if (shelfWatch) { try { shelfWatch.off(); } catch { /* ignore */ } shelfWatch = null; }
+    const on = (ev, fn) => {
+      try { const off = app.thisComputer.on(ev, fn); if (typeof off === 'function') offs.push(off); } catch { /* ignore */ }
+    };
+    on('sync.shelf.changed', () => { loadShelfSoon(); });
+    on('sync.handoff.changed', () => { scopeCache = null; loadShelfSoon(); loadLeasesSoon(); retryWaiting(); });
+    on('sync.handoff.progress', (p) => onProgress(p));
+    loadLeases();
+    loadStatus();
+  }
+  /** The other computer this window's folder is of (workbench.js app.alwaysOn.pcOfFolder), or null. */
+  function pcOfFolder() {
+    try {
+      const p = typeof ao.pcOfFolder === 'function' ? ao.pcOfFolder() : null;
+      return p && typeof p.engineId === 'string' && p.engineId ? p : null;
+    } catch { return null; }
+  }
+  const pcLabel = () => (typeof app.thisComputerLabel === 'function' ? app.thisComputerLabel() : 'this computer');
+
+  /**
+   * The other computers whose terminals are listed: sync.handoff.get peers, the window's own computer and
+   * the offline PC; never this computer, nor the computer a window shows while it is on (its terminals
+   * are the window's own). Computers that are off first.
+   */
+  function peersOf(get) {
+    const out = new Map();
+    const add = (id, name, online) => {
+      if (typeof id !== 'string' || !id) return;
+      const prev = out.get(id);
+      out.set(id, { engineId: id, name: (typeof name === 'string' && name.trim()) || (prev && prev.name) || 'The PC', online: !!online });
+    };
+    for (const p of get && Array.isArray(get.peers) ? get.peers : []) if (p && typeof p === 'object') add(p.machineId, p.name, p.online === true);
+    const own = pcOfFolder();
+    if (own) add(own.engineId, own.name, own.online !== false);
+    let off = null;
+    try { off = ao.offlinePc(); } catch { off = null; }
+    if (off && typeof off.engineId === 'string') add(off.engineId, off.name, false);
+    const self = typeof app.thisEngineId === 'function' ? app.thisEngineId() : null;
+    return [...out.values()]
+      .filter((p) => p.engineId !== self && !(own && own.remote && own.engineId === p.engineId && p.online))
+      .sort((a, b) => Number(a.online) - Number(b.online));
+  }
+
+  /** sync.handoff.map of a path of another computer (cached MAP_TTL_MS), or null. */
+  async function mapOf(machineId, path) {
+    const k = `${machineId}\n${path}`;
+    const hit = mapCache.get(k);
+    if (hit && Date.now() - hit.at < MAP_TTL_MS) return hit.ans;
+    let ans = null;
+    try { ans = await app.thisComputer.call('sync.handoff.map', { machineId, path }, { timeout: CALL_TIMEOUT_MS }); } catch { ans = null; }
+    mapCache.set(k, { at: Date.now(), ans });
+    while (mapCache.size > 512) mapCache.delete(mapCache.keys().next().value);
+    return ans;
+  }
+  async function mapAll(machineId, paths) {
+    const out = new Map();
+    for (let i = 0; i < paths.length; i += 6) {
+      const part = paths.slice(i, i + 6);
+      const answers = await Promise.all(part.map((p) => mapOf(machineId, p)));
+      part.forEach((p, k) => { if (answers[k]) out.set(p, answers[k]); });
+    }
+    return out;
+  }
+
+  /** git.worktrees of this folder (desktop app; cached MAP_TTL_MS): the tab suffixes and the folder's scope. */
+  async function loadWorktrees({ force = false } = {}) {
+    if (vsc || !folderMode() || app.desktop !== true) { worktrees = []; return []; }
+    if (worktreesP) return worktreesP; // one git.worktrees at a time: a caller meanwhile gets its answer
+    if (!force && worktreesAt && Date.now() - worktreesAt < MAP_TTL_MS) return otherWorktrees({ list: worktrees });
+    const wid = wb.windowId;
+    const p = (async () => {
+      let list = [];
+      try {
+        const res = await callT(wb, 'git.worktrees', {});
+        list = res && Array.isArray(res.list) ? res.list.filter((w) => w && typeof w === 'object') : [];
+      } catch { list = []; } // not a repository, or an older PC
+      if (disposed || wid !== wb.windowId) return [];
+      worktreesAt = Date.now();
+      const changed = JSON.stringify(list.map((w) => [w.path, w.name])) !== JSON.stringify(worktrees.map((w) => [w.path, w.name]));
+      worktrees = list;
+      if (changed) renderTabs();
+      return otherWorktrees({ list });
+    })();
+    worktreesP = p;
+    try { return await p; } finally { if (worktreesP === p) worktreesP = null; }
+  }
+  /** " · worktree app-fix" for a terminal of this computer inside a linked worktree (D7), else ''. */
+  function wtSuffix(t) {
+    if (!worktrees.length || !t || !t.pty) return '';
+    const s = sessions.find((x) => x.id === (t.ptyId || t.tid));
+    const paths = [s && s.cwdNow, t.dormant && t.dormant.lastCwd, t.cwd].filter((p) => typeof p === 'string' && p);
+    return worktreeTabSuffix(paths, worktrees);
+  }
+
+  /**
+   * This folder as the shelf split reads it (splitShelf): the other computers' folder ids of it (this
+   * computer's sync.links), its roots on the computer a window shows, and its copies here with their
+   * worktrees (the folder itself in a window of this computer; sync.handoff.map of the roots in a window
+   * of another one). Cached MAP_TTL_MS.
+   */
+  async function folderScope() {
+    const key = `${wb.windowId || ''}|${app.local ? 1 : 0}`;
+    if (scopeCache && scopeCache.key === key && Date.now() - scopeCache.at < MAP_TTL_MS) return scopeCache;
+    const sc = { key, at: Date.now(), folder: folderMode(), roots: windowFolders(wb).filter((r) => typeof r === 'string' && r), localWs: [], localPaths: [], pcWs: new Map(), own: pcOfFolder() };
+    if (sc.folder) {
+      if (app.local) {
+        sc.localWs.push(wb.windowId);
+        sc.localPaths.push(...sc.roots);
+        for (const w of await loadWorktrees()) { if (typeof w.ws === 'string' && w.ws) sc.localWs.push(w.ws); sc.localPaths.push(w.path); }
+        try {
+          const r = await app.thisComputer.call('sync.links', { ws: wb.windowId }, { timeout: CALL_TIMEOUT_MS });
+          for (const l of r && Array.isArray(r.links) ? r.links : []) {
+            if (l && l.ws === wb.windowId && l.peer && typeof l.peer.machineId === 'string' && typeof l.peer.ws === 'string' && l.peer.ws) sc.pcWs.set(l.peer.machineId, l.peer.ws);
+          }
+        } catch { /* no links: paths and maps only */ }
+      } else if (sc.own) {
+        for (const root of sc.roots.slice(0, 8)) {
+          const ans = await mapOf(sc.own.engineId, root);
+          if (!mapOk(ans)) continue;
+          sc.localWs.push(ans.ws);
+          sc.localPaths.push(ans.path);
+          try {
+            const res = await app.thisComputer.call('git.worktrees', { ws: ans.ws }, { timeout: CALL_TIMEOUT_MS });
+            for (const w of otherWorktrees(res)) { if (typeof w.ws === 'string' && w.ws) sc.localWs.push(w.ws); sc.localPaths.push(w.path); }
+          } catch { /* the copy itself only */ }
+        }
+      }
+      if (sc.own && typeof sc.own.ws === 'string' && sc.own.ws && !sc.pcWs.has(sc.own.engineId)) sc.pcWs.set(sc.own.engineId, sc.own.ws);
+    }
+    scopeCache = sc;
+    return sc;
+  }
+  const scopeFor = (sc, pc) => ({
+    folder: sc.folder,
+    pcWs: sc.pcWs.get(pc.engineId) || null,
+    remoteRoots: sc.own && sc.own.remote && sc.own.engineId === pc.engineId ? sc.roots : [],
+    localWs: sc.localWs,
+    localPaths: sc.localPaths,
+  });
+
+  /** This computer's terminals by the Claude conversation they hold: sid → {id, title} (pty.list, leases). */
+  async function loadHolders() {
+    const out = new Map();
+    let list = [];
+    try { list = await app.thisComputer.call('pty.list', {}, { timeout: CALL_TIMEOUT_MS }); } catch { list = []; }
+    const all = Array.isArray(list) ? list.filter((s) => s && typeof s.id === 'string') : [];
+    for (const s of all) {
+      const sid = s.claude && typeof s.claude.sessionId === 'string' ? s.claude.sessionId.toLowerCase() : '';
+      if (sid) out.set(sid, { id: s.id, title: sessionLabel(s) });
+    }
+    for (const l of leases.values()) {
+      const sid = typeof l.sid === 'string' ? l.sid.toLowerCase() : '';
+      if (!sid || out.has(sid)) continue;
+      const s = all.find((x) => x.id === l.id);
+      out.set(sid, { id: l.id, title: s ? sessionLabel(s) : 'Terminal' });
+    }
+    return out;
+  }
+
+  /** The terminals this window continued (sessionStorage), and one more. */
+  function continuedList() {
+    try { const s = session0(); return s ? readContinued(s.getItem(CONTINUED_KEY)) : []; } catch { return []; }
+  }
+  function rememberContinued(rec) { ssSet(CONTINUED_KEY, addContinued(continuedList(), rec)); }
+
+  /** One computer's shelf terminals (sync.shelf.list) as rows; the ones continued here are left out. */
+  function shelfItems(pc, r) {
+    const done = continuedList();
+    return (r && Array.isArray(r.terms) ? r.terms : [])
+      .filter((t) => t && typeof t.id === 'string' && t.id)
+      .filter((t) => !done.some((c) => c.from === pc.engineId && c.id === t.id && (Number(t.at) || 0) <= c.at))
+      .map((t) => ({
+        tid: `shelf:${pc.engineId}:${t.id}`, shelf: true, id: t.id, ws: typeof t.ws === 'string' ? t.ws : null,
+        name: (typeof t.title === 'string' && t.title.trim()) || 'Terminal', cwd: typeof t.cwd === 'string' ? t.cwd : '',
+        cols: t.cols, rows: t.rows, at: Number(t.at) || 0, pc, online: pc.online,
+        claude: t.claude && typeof t.claude === 'object' ? t.claude : null, trusted: t.trusted !== false,
+        hasFull: t.hasFull === true, conv: t.conv && typeof t.conv === 'object' ? t.conv : null,
+      }))
+      .sort((a, b) => b.at - a.at);
+  }
+
+  /** Handoff: every other computer's shelf terminals, split into this folder's and the rest. */
+  async function loadHandoffShelf(my) {
+    const stale = () => my !== shelfSeq || disposed;
+    let get = null;
+    try { get = await app.thisComputer.call('sync.handoff.get', {}, { timeout: CALL_TIMEOUT_MS }); } catch (err) { console.warn('[wb] sync.handoff.get failed', err && err.message); }
+    if (stale()) return;
+    claudeLaunch = get && get.claudeLaunch && typeof get.claudeLaunch === 'object' ? get.claudeLaunch : {};
+    const peers = peersOf(get);
+    const [scope, holders] = await Promise.all([folderScope(), loadHolders()]);
+    if (stale()) return;
+    const groups = [];
+    for (const pc of peers) {
+      let r = null;
+      try { r = await app.thisComputer.call('sync.shelf.list', { machineId: pc.engineId }, { timeout: CALL_TIMEOUT_MS }); } catch (err) {
+        console.warn('[wb] sync.shelf.list failed', err && err.message);
+      }
+      if (stale()) return;
+      const items = shelfItems(pc, r);
+      if (!items.length) continue;
+      const sc = scopeFor(scope, pc);
+      let split = splitShelf(items, sc);
+      if (split.rest.length && sc.folder) {
+        const paths = [...new Set(split.rest.flatMap((t) => shelfPaths(t)))].slice(0, 96);
+        const maps = await mapAll(pc.engineId, paths);
+        if (stale()) return;
+        split = splitShelf(items, { ...sc, maps });
+      }
+      groups.push({ key: pc.engineId, pc, mine: split.mine, rest: split.rest });
+    }
+    setHandoffShelf(groups, holders);
+  }
+
+  function setHandoffShelf(groups, holders) {
+    shelfGroups = groups;
+    shelfHeld = new Map();
+    for (const g of groups) {
+      for (const [id, hold] of mergeBySid([...g.mine, ...g.rest], holders)) shelfHeld.set(`shelf:${g.key}:${id}`, hold);
+    }
+    applyShelf();
+    // A computer that is on handed a conversation over ("Ask … to hand it over"): continue it now.
+    for (const [tid, at] of [...asked]) {
+      const t = findTerm(tid);
+      if (Date.now() - at > ASK_WAIT_MS) { asked.delete(tid); if (t) setShelfBanner(t, null); continue; }
+      if (t && t.conv && t.conv.live === false) { asked.delete(tid); continueShelf(t, { force: true }); }
+    }
+  }
+
+  /** The rows listed (this folder's, plus the rest while shown); views of rows that went are closed. */
+  function applyShelf({ quiet = false } = {}) {
+    const restOn = othersOn();
+    shelf = shelfGroups.flatMap((g) => [...g.mine, ...(restOn ? g.rest : [])]);
+    shelfPc = null;
+    for (const [tid, v] of [...views]) {
+      if (v.kind !== 'shelf') continue;
+      const t = shelf.find((x) => x.tid === tid);
+      if (!t || (t.at !== v.at && !busy.has(tid))) closeView(tid, v);
+      else renderShelfBanner(t);
+    }
+    closeStaleViews();
+    if (activeTid && !findTerm(activeTid)) activeTid = (terms[0] || {}).tid || null;
+    if (!quiet) render();
+  }
+  const isRestShelf = (tid) => shelfGroups.some((g) => g.rest.some((t) => t.tid === tid));
+  /** This folder's section of a row's computer (Continue all), or [] for a row of the rest. */
+  function sectionOf(t) {
+    const g = t ? shelfGroups.find((x) => x.mine.some((m) => m.tid === t.tid)) : null;
+    return g ? g.mine : [];
+  }
+  /** A shelf row Continue can start here: handoff, its computer is off (or handed it over), trusted, not held here. */
+  function canContinue(t, { force = false } = {}) {
+    if (!handoff || !t || !t.shelf || t.trusted === false || shelfHeld.has(t.tid)) return false;
+    return !t.online || force;
+  }
+
+  /* ------------------------------------------------------------ handoff: the sections */
+
+  function shelfTreeOf(getItems, label) {
+    const tr = createTree({
+      label,
+      roots: () => getItems().map((t) => ({ id: t.tid, t })),
+      twistieless: true,
+      rowClass: (n) => ['wbc-term-tab', 'wbc-term-other', 'wbc-term-shelf', n.t.tid === activeTid && 'active-term', narrow() && 'narrow'],
+      renderRow: (n, row) => {
+        const t = n.t;
+        const held = shelfHeld.get(t.tid) || null;
+        row.title = [t.name,
+          t.online ? `${t.pc.name} is on: open it to read its last output (read only).` : `${t.pc.name} is off: open it to read its last output, press Enter to continue it here.`,
+          t.cwd ? `Started in: ${t.cwd}` : ''].filter(Boolean).join('\n');
+        row.append(
+          h('span', { class: 'wbc-term-ico' }, cicon(t.online ? 'remote' : 'terminal', { size: 16 })),
+          h('span', { class: 'wbc-label', dir: 'auto' }, t.name),
+          h('span', { class: 'wbc-term-desc' }, ` ${shelfRowDesc(t, { pcName: t.pc.name, online: t.online, held })}`));
+      },
+      onOpen: (n) => select(n.t.tid, { focus: true }),
+      onContext: (n, e) => shelfMenu(n.t, e.clientX, e.clientY),
+      onKey: (n, e) => {
+        if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return false;
+        select(n.t.tid, { focus: true });
+        return true;
+      },
+    });
+    tr.el.classList.add('wbc-term-list', 'wbc-term-others-list');
+    return tr;
+  }
+  function groupView(key) {
+    let g = groupViews.get(key);
+    if (g) return g;
+    g = { key, items: [], restItems: [] };
+    g.label = h('span', { class: 'wbc-label' });
+    g.count = h('span', { class: 'wbc-term-others-count' });
+    g.head = h('div', { class: 'wbc-term-others-head wbc-term-shelf-head' },
+      h('span', { class: 'wbc-term-others-chevron', 'aria-hidden': 'true' }, cicon('debug-disconnect', { size: 16 })), g.label, g.count);
+    g.tree = shelfTreeOf(() => g.items, 'Terminals of another computer');
+    g.box = h('div', { class: 'wbc-term-others wbc-term-shelf-box', hidden: true, 'data-pc': key }, g.head, g.tree.el);
+    g.restChevron = h('span', { class: 'wbc-term-others-chevron', 'aria-hidden': 'true' }, cicon('chevronRight', { size: 16 }));
+    g.restLabel = h('span', { class: 'wbc-label' });
+    g.restCount = h('span', { class: 'wbc-term-others-count' });
+    g.restHead = h('div', { class: 'wbc-term-others-head', role: 'button', tabindex: '0' }, g.restChevron, g.restLabel, g.restCount);
+    g.restHead.addEventListener('click', () => setShelfOthersCollapsed(!shelfOthersCollapsed));
+    g.restHead.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setShelfOthersCollapsed(!shelfOthersCollapsed); }
+    });
+    g.restTree = shelfTreeOf(() => (shelfOthersCollapsed ? [] : g.restItems), 'Other terminals of another computer');
+    g.restBox = h('div', { class: 'wbc-term-others wbc-term-shelf-box wbc-term-shelf-rest', hidden: true, 'data-pc': key }, g.restHead, g.restTree.el);
+    groupViews.set(key, g);
+    return g;
+  }
+  function setShelfOthersCollapsed(on) {
+    shelfOthersCollapsed = !!on;
+    store.set(SHELF_OTHERS_KEY, shelfOthersCollapsed);
+    renderShelfGroups();
+  }
+  function renderShelfGroups() {
+    const restOn = othersOn();
+    const want = [];
+    const keep = new Set();
+    for (const grp of shelfGroups) {
+      const g = groupView(grp.key);
+      keep.add(grp.key);
+      const name = grp.pc.name;
+      g.items = grp.mine;
+      g.restItems = restOn ? grp.rest : [];
+      g.box.hidden = !g.items.length;
+      g.label.textContent = shelfSectionText(name, grp.pc.online);
+      g.head.title = grp.pc.online ? `${name} is on: the last output of its terminals of this folder (read only)`
+        : `${name} is off: the last output of its terminals of this folder. Open one and press Enter to continue it here.`;
+      g.count.textContent = String(g.items.length);
+      g.tree.render();
+      if (g.items.some((t) => t.tid === activeTid) && g.tree.selectedId !== activeTid) g.tree.setFocus(activeTid, { reveal: true });
+      g.restBox.hidden = !g.restItems.length;
+      g.restLabel.textContent = shelfOthersText(name, grp.pc.online);
+      g.restHead.title = `${name}'s terminals of other folders, or of no folder`;
+      g.restHead.setAttribute('aria-expanded', String(!shelfOthersCollapsed));
+      g.restChevron.classList.toggle('open', !shelfOthersCollapsed);
+      g.restCount.textContent = String(g.restItems.length);
+      g.restTree.render();
+      if (g.restItems.some((t) => t.tid === activeTid) && g.restTree.selectedId !== activeTid) g.restTree.setFocus(activeTid, { reveal: true });
+      want.push(g.box, g.restBox);
+    }
+    for (const [key, g] of [...groupViews]) if (!keep.has(key)) { g.box.remove(); g.restBox.remove(); groupViews.delete(key); }
+    const kids = shelfArea.children;
+    if (kids.length !== want.length || want.some((el, i) => kids[i] !== el)) shelfArea.replaceChildren(...want);
+  }
+
+  /* ------------------------------------------------------------ handoff: a shelf tab */
+
+  /** What a Claude resume here carries of the other computer's flags (--add-dir mapped), and its command. */
+  async function carryOf(t, snap) {
+    const c = (snap && snap.claude && typeof snap.claude === 'object' ? snap.claude : t.claude) || null;
+    if (!c || !claudeSid(t)) return null;
+    const args = Array.isArray(c.args) ? c.args.filter((a) => typeof a === 'string').slice(0, 32) : [];
+    const dirs = [];
+    args.forEach((a, i) => {
+      if (a === '--add-dir' && typeof args[i + 1] === 'string') dirs.push(args[i + 1]);
+      else if (a.startsWith('--add-dir=')) dirs.push(a.slice(10));
+    });
+    const mapped = {};
+    for (const d of dirs.slice(0, 8)) { const ans = await mapOf(t.pc.engineId, d); if (mapOk(ans)) mapped[d] = ans.path; }
+    const { kept, dropped } = carryPreview(args, mapped);
+    const cfg = typeof c.cfgName === 'string' ? c.cfgName : '';
+    let cmd = '';
+    if (Array.isArray(claudeLaunch)) {
+      const hit = claudeLaunch.find((x) => x && (x.cfgName === cfg || x.cfg === cfg || x.name === cfg));
+      cmd = hit && typeof (hit.cmd || hit.command) === 'string' ? (hit.cmd || hit.command) : '';
+    } else if (cfg && typeof claudeLaunch[cfg] === 'string') cmd = claudeLaunch[cfg];
+    return { kept, dropped, cmd };
+  }
+  /** The banner of a shelf tab (lines and buttons); a Continue on its way or its answer wins. */
+  function shelfBannerOf(t, v) {
+    if (v && v.banner) return v.banner;
+    const c = (v && v.carry) || {};
+    if (!handoff) return { note: shelfBannerText(t.pc ? t.pc.name : '', t.at), tone: 'info', actions: [] };
+    return {
+      note: shelfTabBanner(t, { pcName: t.pc.name, online: t.online, cmd: c.cmd, kept: c.kept, dropped: c.dropped }),
+      tone: 'info',
+      actions: shelfActions(t, v),
+    };
+  }
+  function shelfActions(t, v) {
+    const acts = [];
+    const held = shelfHeld.get(t.tid);
+    if (held && t.trusted !== false) acts.push({ label: continueText('sameHere', { title: held.title }), primary: true, run: () => continueInLocal(held, t) });
+    else if (canContinue(t)) {
+      acts.push({ label: CONTINUE_HERE_TEXT, primary: true, run: () => continueShelf(t) });
+      if (sectionOf(t).filter((x) => canContinue(x)).length > 1) acts.push({ label: CONTINUE_ALL_TEXT, run: () => continueAll(t) });
+    } else if (t.online && t.trusted !== false && claudeSid(t) && !asked.has(t.tid)) {
+      acts.push({ label: askText(t.pc.name), run: () => askHandOver(t) });
+    }
+    if (v && v.hasFull && !v.full) acts.push({ label: SHOW_EARLIER_TEXT, run: () => showEarlier(t) });
+    return acts;
+  }
+  /** A shelf tab's banner: b (progress, an error), or null for its own again. */
+  function setShelfBanner(t, b) {
+    const v = views.get(t.tid);
+    if (!v || v.kind !== 'shelf') return;
+    v.banner = b || null;
+    renderShelfBanner(t);
+  }
+  function renderShelfBanner(t) {
+    const v = views.get(t.tid);
+    if (!v || !v.api || typeof v.api.setBanner !== 'function') return;
+    try { v.api.setBanner(shelfBannerOf(t, v)); } catch (err) { console.error(err); }
+  }
+  /** "Show earlier output": the whole kept output (sync.shelf.get full). */
+  async function showEarlier(t) {
+    const v = views.get(t.tid);
+    if (!v || v.kind !== 'shelf') return;
+    try {
+      const s = await app.thisComputer.call('sync.shelf.get', { machineId: t.pc.engineId, id: t.id, full: true }, { timeout: CALL_TIMEOUT_MS });
+      if (views.get(t.tid) !== v || !v.api || typeof v.api.setVt !== 'function') return;
+      v.full = true;
+      v.api.setVt(s && typeof s.vt === 'string' ? s.vt : '');
+      renderShelfBanner(t);
+    } catch (err) { reportError(err, SHOW_EARLIER_TEXT); }
+  }
+  /** Enter on a shelf tab (no modifiers): Continue (caught before the read-only xterm sees it). */
+  function onShelfKey(tid, e) {
+    if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+    const t = findTerm(tid);
+    if (!t || !t.shelf) return;
+    const held = shelfHeld.get(t.tid);
+    if (!held && !canContinue(t)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (held) continueInLocal(held, t);
+    else continueShelf(t);
+  }
+  function shelfMenu(t, x, y) {
+    const held = shelfHeld.get(t.tid);
+    const items = [{ label: 'Open', onSelect: () => select(t.tid, { focus: true }) }];
+    if (handoff) {
+      if (held && t.trusted !== false) items.push({ label: continueText('sameHere', { title: held.title }), onSelect: () => continueInLocal(held, t) });
+      else if (canContinue(t)) {
+        items.push({ label: CONTINUE_HERE_TEXT, onSelect: () => { select(t.tid); continueShelf(t); } });
+        if (sectionOf(t).filter((s) => canContinue(s)).length > 1) items.push({ label: CONTINUE_ALL_TEXT, onSelect: () => continueAll(t) });
+      } else if (t.online && t.trusted !== false && claudeSid(t)) items.push({ label: askText(t.pc.name), disabled: asked.has(t.tid), onSelect: () => askHandOver(t) });
+    }
+    items.push(...othersItems());
+    contextMenu(x, y, items);
+  }
+
+  /* ------------------------------------------------------------ handoff: Continue */
+
+  /** Continue a shelf terminal here (sync.handoff.continue): → {ans} or {err}; one at a time per row. */
+  function continueShelf(t, opts = {}) {
+    if (!canContinue(t, { force: !!opts.force })) return Promise.resolve(null);
+    if (busy.has(t.tid)) return busy.get(t.tid);
+    const p = runContinue(t, opts).finally(() => { busy.delete(t.tid); });
+    busy.set(t.tid, p);
+    return p;
+  }
+  async function runContinue(t, { anyway = false, fork = false, all = false } = {}) {
+    const p = { machineId: t.pc.engineId, id: t.id };
+    const size = paneSize();
+    if (size) { p.cols = size.cols; p.rows = size.rows; }
+    if (app.local && folderMode() && sectionOf(t).some((x) => x.tid === t.tid)) p.ws = wb.windowId;
+    if (anyway) p.anyway = true;
+    if (fork) p.fork = true;
+    progressTid = t.tid;
+    const v = views.get(t.tid);
+    if (v) setShelfBanner(t, { ...shelfBannerOf(t, { ...v, banner: null }), actions: [] });
+    let ans;
+    try {
+      ans = await app.thisComputer.call('sync.handoff.continue', p, { timeout: CONTINUE_TIMEOUT_MS });
+    } catch (err) {
+      if (progressTid === t.tid) progressTid = null;
+      if (disposed) return { err };
+      return { err, banner: continueFailed(t, err) };
+    }
+    if (progressTid === t.tid) progressTid = null;
+    if (disposed) return { ans };
+    const done = await afterContinue(t, ans, { all });
+    return { ans, done };
+  }
+  /** The banner of a Continue that failed (spec C14), shown on its tab. */
+  function continueFailed(t, err) {
+    const d = err && err.data && typeof err.data === 'object' ? err.data : {};
+    const name = (typeof d.name === 'string' && d.name) || t.pc.name;
+    let b;
+    switch (err && err.code) {
+      case 'E_MAYBE_RUNNING':
+        b = { note: continueText('maybeRunning', { name }), tone: 'warn', actions: [
+          { label: START_COPY_TEXT, primary: true, run: () => continueShelf(t, { fork: true }) },
+          { label: CONTINUE_ANYWAY_TEXT, run: () => continueShelf(t, { anyway: true }) }] };
+        break;
+      case 'E_TX_LOCAL': {
+        const hold = localHolder(d.term);
+        b = { note: continueText('sameHere', { title: hold.title }), tone: 'info', actions: hold.id ? [
+          { label: TAKE_BACK_TEXT, primary: true, run: () => continueInLocal(hold, t) }] : [] };
+        break;
+      }
+      case 'E_TX_BUSY': b = { note: continueText('busy'), tone: 'warn', actions: [] }; break;
+      case 'E_LEASE': b = { note: continueText('lease', { name: d.name || 'another computer', at: d.at }), tone: 'info', actions: [] }; break;
+      case 'E_UNTRUSTED': b = { note: continueText('untrusted', { name: t.pc.name }), tone: 'warn', actions: [] }; break;
+      case 'E_TX_DIVERGED': b = { note: continueText('diverged'), tone: 'warn', actions: [] }; break;
+      default:
+        b = { note: `Could not continue ${t.name}: ${errText(err)}`, tone: 'err', actions: [
+          { label: CONTINUE_HERE_TEXT, primary: true, run: () => continueShelf(t) }] };
+    }
+    setShelfBanner(t, b);
+    return b;
+  }
+  /** A terminal here (E_TX_LOCAL term: its id or {id, title}) → {id, title}. */
+  function localHolder(term) {
+    const id = typeof term === 'string' ? term : term && typeof term === 'object' && typeof term.id === 'string' ? term.id : '';
+    const lt = id ? findTerm(id) : null;
+    const title = (term && typeof term === 'object' && typeof term.title === 'string' && term.title) || (lt ? labelOf(lt) : '') || 'Terminal';
+    return { id, title };
+  }
+  /**
+   * After a Continue: remember it (the row goes), then show the new terminal — here, or (a window of
+   * another computer) in the copy on this computer the window switches to; the notes say what to know.
+   * → {id, ws, notes, diverged}.
+   */
+  async function afterContinue(t, ans, { all = false } = {}) {
+    const a = ans && typeof ans === 'object' ? ans : {};
+    const id = typeof a.id === 'string' && a.id ? a.id : null;
+    const ws = typeof a.ws === 'string' && WS_ID_RE.test(a.ws) ? a.ws : null;
+    if (id) rememberContinued({ from: t.pc.engineId, id: t.id, term: id, at: t.at });
+    const notes = noteTexts(a.note, { here: pcLabel(), name: t.pc.name, cfg: t.claude && typeof t.claude.cfgName === 'string' ? t.claude.cfgName : '' });
+    const diverged = id && isDivergedNote(a.note) ? { id, name: t.pc.name } : null;
+    const done = { id, ws, notes, diverged };
+    for (const g of shelfGroups) { g.mine = g.mine.filter((x) => x.tid !== t.tid); g.rest = g.rest.filter((x) => x.tid !== t.tid); }
+    if (all) return done;
+    if (!app.local && ws && await switchToCopy(done)) return done;
+    showContinueNotes(notes, diverged);
+    await showContinued([done]);
+    return done;
+  }
+  /** A window of another computer: switch to the copy on this computer that holds the continued terminal(s). */
+  async function switchToCopy(done) {
+    if (typeof app.switchTo !== 'function' || !done.ws) return false;
+    ssSet(SELECT_KEY, { id: done.id, notes: done.notes, diverged: done.diverged, at: Date.now() });
+    let ok = false;
+    try { ok = (await app.switchTo('local', done.ws, {})) !== false; } catch { ok = false; }
+    if (!ok) ssDel(SELECT_KEY);
+    return ok;
+  }
+  /** The continued terminals in this panel: the list again, the first one selected. */
+  async function showContinued(list) {
+    applyShelf({ quiet: true });
+    const first = list.find((d) => d && d.id);
+    if (!app.local) { render(); loadShelfSoon(); return; }
+    if (first) pendingSelect = first.id;
+    await refresh({ quiet: true });
+    await loadOthers();
+    if (first && findTerm(first.id)) select(first.id, { focus: true });
+    else render();
+    loadShelfSoon();
+  }
+  function showContinueNotes(notes, diverged) {
+    const div = continueText('diverged');
+    for (const n of notes) if (!(diverged && n === div)) notify(n, 'info', { timeout: 20000 });
+    if (diverged) {
+      notify(div, 'warning', {
+        timeout: 120000,
+        actions: [
+          { label: newVersionText(diverged.name), run: () => takeBack(diverged.id, { fromSaved: true }, { name: diverged.name }) },
+          { label: KEEP_MINE_TEXT, run: () => takeBack(diverged.id, { keepLocal: true }, { name: diverged.name }) },
+        ],
+      });
+    }
+  }
+  /** Continue all: this folder's section of that computer, in order, once each; failures are told after. */
+  async function continueAll(from) {
+    if (continuingAll) return;
+    const list = sectionOf(from).filter((t) => canContinue(t));
+    if (!list.length) return;
+    continuingAll = true;
+    const done = [];
+    const failed = [];
+    try {
+      for (const t of list) {
+        if (disposed) return;
+        const r = await continueShelf(t, { all: true });
+        if (r && r.err) failed.push({ t, b: r.banner });
+        else if (r && r.done) done.push(r.done);
+      }
+    } finally { continuingAll = false; }
+    if (disposed) return;
+    const notes = [...new Set(done.flatMap((d) => d.notes))];
+    const diverged = done.find((d) => d.diverged);
+    const first = done.find((d) => d.id && d.ws);
+    if (!app.local && first && await switchToCopy({ ...first, notes, diverged: diverged ? diverged.diverged : null })) return;
+    showContinueNotes(notes, diverged ? diverged.diverged : null);
+    for (const f of failed) {
+      const n = f.b && (Array.isArray(f.b.note) ? f.b.note[0] : f.b.note);
+      notify(`${f.t.name}: ${n || 'not continued'}`, 'warning', { timeout: 20000 });
+    }
+    if (done.length) await showContinued(done);
+  }
+  /** A row whose conversation a terminal here holds: that terminal, and Take back on it. */
+  async function continueInLocal(hold, t) {
+    const lt = hold && hold.id ? findTerm(hold.id) : null;
+    if (lt && !lt.shelf) select(lt.tid, { focus: true });
+    if (hold && hold.id) await takeBack(hold.id, {}, { name: t ? t.pc.name : '' });
+  }
+  /** "Ask MACBOOK to hand it over" on a row of a computer that is on (sync.handoff.ask). */
+  async function askHandOver(t) {
+    const sid = claudeSid(t);
+    if (!sid || asked.has(t.tid)) return;
+    try {
+      await app.thisComputer.call('sync.handoff.ask', { machineId: t.pc.engineId, sid }, { timeout: CALL_TIMEOUT_MS });
+      asked.set(t.tid, Date.now());
+      setShelfBanner(t, { note: takeBackText('waiting', { name: t.pc.name }), tone: 'info', actions: [
+        { label: CANCEL_TEXT, run: () => { asked.delete(t.tid); setShelfBanner(t, null); } }] });
+      renderTabs();
+    } catch (err) { reportError(err, askText(t.pc.name)); }
+  }
+  /** sync.handoff.progress: the Continue (or Take back) on its way shows it. */
+  function onProgress(p) {
+    if (!p || typeof p !== 'object') return;
+    const text = p.phase === 'catchup' ? continueText('catchup', p) : p.phase === 'conversation' ? continueText('conversation', p) : '';
+    if (!text) return;
+    const sid = typeof p.sid === 'string' ? p.sid.toLowerCase() : '';
+    const t = progressTid ? findTerm(progressTid) : null;
+    if (t && (!sid || claudeSid(t) === sid)) setShelfBanner(t, { note: text, tone: 'info', actions: [] });
+    if (progressTerm) {
+      const l = leases.get(progressTerm);
+      if (!sid || !l || typeof l.sid !== 'string' || l.sid.toLowerCase() === sid) setLeaseUi(progressTerm, { note: text, tone: 'info', actions: [] });
+    }
+  }
+  /** sync.shelf.status of this computer ("Terminals off" in the empty panel). */
+  async function loadStatus() {
+    try {
+      const r = await app.thisComputer.call('sync.shelf.status', {}, { timeout: CALL_TIMEOUT_MS });
+      shelfStatus = r && typeof r.state === 'string' ? r.state : null;
+    } catch { shelfStatus = null; }
+    if (!disposed) render();
+  }
+  /** The terminal a Continue in a window of another computer switched here for (sessionStorage), once. */
+  function takeSelect() {
+    const rec = ssJson(SELECT_KEY);
+    if (!rec) return;
+    ssDel(SELECT_KEY);
+    if (typeof rec !== 'object' || !(Date.now() - Number(rec.at) < SELECT_MAX_AGE_MS)) return;
+    if (typeof rec.id === 'string' && rec.id) pendingSelect = rec.id;
+    const notes = Array.isArray(rec.notes) ? rec.notes.filter((n) => typeof n === 'string' && n).slice(0, 8).map((n) => n.slice(0, 300)) : [];
+    const d = rec.diverged && typeof rec.diverged === 'object' && typeof rec.diverged.id === 'string' ? { id: rec.diverged.id, name: String(rec.diverged.name || '').slice(0, 64) } : null;
+    setTimeout(() => { if (!disposed) showContinueNotes(notes, d); }, 0);
+  }
+
+  /* ------------------------------------------------------------ handoff: leases and Take back */
+
+  /** The lease banners are shown in windows of this computer (its own Claude terminals). */
+  const leasesOn = () => handoff && app.local === true;
+  async function loadLeases() {
+    clearTimeout(leaseTimer);
+    leaseTimer = 0;
+    if (!leasesOn() || disposed) return;
+    let r = null;
+    try { r = await app.thisComputer.call('sync.handoff.leases', {}, { timeout: CALL_TIMEOUT_MS }); } catch (err) {
+      console.warn('[wb] sync.handoff.leases failed', err && err.message);
+    }
+    if (disposed) return;
+    if (r && Array.isArray(r.terms)) {
+      leases = new Map(r.terms.filter((l) => l && typeof l === 'object' && typeof l.id === 'string' && l.id).map((l) => [l.id, l]));
+      for (const id of [...keptBoth]) { const l = leases.get(id); if (!l || l.state === 'mine') keptBoth.delete(id); }
+      renderLeases();
+    }
+    if (visible && !leaseTimer) leaseTimer = laterUnref(() => { leaseTimer = 0; loadLeases(); }, LEASE_POLL_MS);
+  }
+  const loadLeasesSoon = debounce(() => { loadLeases(); }, 300);
+  /** A terminal's lease banner: a Take back on its way, else its lease (leaseText), else none. */
+  function leaseBannerOf(t) {
+    const id = t.ptyId || t.tid;
+    if (leaseUi.has(id)) return leaseUi.get(id);
+    const l = leases.get(id);
+    if (!l) return null;
+    const s = sessions.find((x) => x.id === id);
+    const lt = leaseText(l, { running: !!(s && s.claude && s.claude.running === true), kept: keptBoth.has(id) });
+    if (!lt) return null;
+    return { note: lt.text, tone: lt.tone, actions: lt.actions.map((k) => leaseAction(k, id, l)).filter(Boolean) };
+  }
+  function leaseAction(kind, id, l) {
+    const name = (typeof l.name === 'string' && l.name) || 'the other computer';
+    switch (kind) {
+      case 'takeBack': return { label: TAKE_BACK_TEXT, primary: true, run: () => takeBack(id, {}, { name }) };
+      case 'continueHere': return { label: CONTINUE_HERE_TEXT, primary: true, run: () => takeBack(id, {}, { name }) };
+      case 'keepBoth': return { label: KEEP_BOTH_TEXT, run: () => keepBoth(id) };
+      case 'handOver': return { label: HAND_OVER_TEXT, primary: true, run: () => handOver(l, true) };
+      case 'keepHere': return { label: KEEP_HERE_TEXT, run: () => handOver(l, false) };
+      default: return null;
+    }
+  }
+  function bannerNode(b) {
+    const lines = (Array.isArray(b.note) ? b.note : [b.note]).filter((x) => typeof x === 'string' && x);
+    const text = lines.length > 1 ? h('div', { class: 'banner-lines' }, lines.map((l) => h('div', { dir: 'auto' }, l))) : (lines[0] || '');
+    const acts = (b.actions || []).map((a) => btn(a.label, { small: true, variant: a.primary ? 'primary' : 'ghost', onClick: () => { try { a.run(); } catch (err) { console.error(err); } } }));
+    return banner(text, { tone: b.tone === 'warn' || b.tone === 'err' ? b.tone : 'info', actions: acts });
+  }
+  function renderLeaseSlot(t, v) {
+    if (!v || !v.leaseSlot) return;
+    const b = leasesOn() ? leaseBannerOf(t) : null;
+    const key = b ? JSON.stringify([b.note, b.tone, (b.actions || []).map((a) => a.label)]) : '';
+    if (key === v.leaseKey) return;
+    v.leaseKey = key;
+    v.leaseSlot.replaceChildren(...(b ? [bannerNode(b)] : []));
+  }
+  function renderLeases() {
+    for (const [tid, v] of views) {
+      if (v.kind !== 'pty') continue;
+      const t = findTerm(tid);
+      if (t) renderLeaseSlot(t, v);
+    }
+  }
+  /** A Take back's banner on its terminal (null: its lease again); told as a notification when it is not shown here. */
+  function setLeaseUi(id, b) {
+    if (b) leaseUi.set(id, b); else leaseUi.delete(id);
+    const shown = [...views.entries()].some(([tid, v]) => v.kind === 'pty' && (v.ptyId === id || tid === id) && v.leaseSlot);
+    if (!shown && b && b.actions && b.actions.length) {
+      notify(Array.isArray(b.note) ? b.note.join(' ') : b.note, b.tone === 'warn' ? 'warning' : 'info', {
+        timeout: 120000, actions: b.actions.map((a) => ({ label: a.label, run: a.run })),
+      });
+    }
+    renderLeases();
+  }
+  /** Take back (sync.handoff.takeBack {id, fork?, keepLocal?, fromSaved?}) and its answers (spec C14). */
+  async function takeBack(id, opts = {}, { name = '' } = {}) {
+    if (!id || tbBusy.has(id)) return;
+    tbBusy.add(id);
+    const l = leases.get(id) || {};
+    const who = name || (typeof l.name === 'string' && l.name) || 'the other computer';
+    setLeaseUi(id, { note: takeBackText('getting', { name: who }), tone: 'info', actions: [] });
+    progressTerm = id;
+    try {
+      const r = await app.thisComputer.call('sync.handoff.takeBack', { id, ...opts }, { timeout: CONTINUE_TIMEOUT_MS });
+      waitingBack.delete(id);
+      setLeaseUi(id, null);
+      for (const n of noteTexts(r && r.note, { here: pcLabel(), name: who })) notify(n, 'info', { timeout: 20000 });
+      loadLeasesSoon();
+    } catch (err) {
+      if (!disposed) takeBackFailed(id, err, who, opts);
+    } finally {
+      tbBusy.delete(id);
+      if (progressTerm === id) progressTerm = null;
+    }
+  }
+  function takeBackFailed(id, err, who, opts) {
+    const d = err && err.data && typeof err.data === 'object' ? err.data : {};
+    const name = (typeof d.name === 'string' && d.name) || who;
+    const cancel = { label: CANCEL_TEXT, run: () => { waitingBack.delete(id); setLeaseUi(id, null); } };
+    const copy = { label: START_COPY_TEXT, run: () => { waitingBack.delete(id); takeBack(id, { fork: true }, { name }); } };
+    switch (err && err.code) {
+      case 'E_HOLDER_LIVE':
+        if (waitingBack.has(id)) {
+          if (d.answer === 'keep' || d.kept === true) {
+            waitingBack.delete(id);
+            setLeaseUi(id, { note: takeBackText('kept', { name }), tone: 'info', actions: [copy] });
+          } else setLeaseUi(id, { note: takeBackText('waiting', { name }), tone: 'info', actions: [cancel] });
+          return;
+        }
+        setLeaseUi(id, { note: takeBackText('holderLive', { name }), tone: 'warn', actions: [
+          { label: askText(name), primary: true, run: () => askBack(id, d.machineId, name) }, copy, cancel] });
+        return;
+      case 'E_CLAUDE_RUNNING':
+        setLeaseUi(id, { note: takeBackText('exitFirst'), tone: 'warn', actions: [{ label: TAKE_BACK_TEXT, primary: true, run: () => takeBack(id, opts, { name }) }] });
+        return;
+      case 'E_TX_DIVERGED':
+        setLeaseUi(id, { note: continueText('diverged'), tone: 'warn', actions: [
+          { label: newVersionText(name), primary: true, run: () => takeBack(id, { fromSaved: true }, { name }) },
+          { label: KEEP_MINE_TEXT, run: () => takeBack(id, { keepLocal: true }, { name }) }] });
+        return;
+      case 'E_UNTRUSTED':
+        setLeaseUi(id, { note: continueText('untrusted', { name }), tone: 'warn', actions: [] });
+        return;
+      default:
+        waitingBack.delete(id);
+        setLeaseUi(id, null);
+        reportError(err, `Could not take back ${termTitle(id)}`);
+    }
+  }
+  const termTitle = (id) => { const t = findTerm(id); return t ? labelOf(t) : 'the terminal'; };
+  /** "Ask MACBOOK to hand it over" on Take back: sync.handoff.ask; the Take back goes on once it is given. */
+  async function askBack(id, machineId, name) {
+    const l = leases.get(id) || {};
+    const mid = typeof machineId === 'string' && machineId ? machineId : l.holder;
+    if (typeof l.sid !== 'string' || !l.sid || typeof mid !== 'string' || !mid) { setLeaseUi(id, null); return; }
+    try {
+      await app.thisComputer.call('sync.handoff.ask', { machineId: mid, sid: l.sid }, { timeout: CALL_TIMEOUT_MS });
+      waitingBack.set(id, { at: Date.now(), name });
+      setLeaseUi(id, { note: takeBackText('waiting', { name }), tone: 'info', actions: [
+        { label: CANCEL_TEXT, run: () => { waitingBack.delete(id); setLeaseUi(id, null); } }] });
+    } catch (err) {
+      setLeaseUi(id, null);
+      reportError(err, askText(name));
+    }
+  }
+  /** sync.handoff.changed while a Take back waits for the hand-over: try it again (≤ 10 min). */
+  function retryWaiting() {
+    for (const [id, w] of [...waitingBack]) {
+      if (Date.now() - w.at > ASK_WAIT_MS) { waitingBack.delete(id); setLeaseUi(id, null); continue; }
+      takeBack(id, {}, { name: w.name });
+    }
+  }
+  /** Keep both: the hold is released, this copy's conversation stays here only (assumed sync.handoff.keepBoth {id}). */
+  async function keepBoth(id) {
+    try {
+      await app.thisComputer.call('sync.handoff.keepBoth', { id }, { timeout: CALL_TIMEOUT_MS });
+      keptBoth.add(id);
+      renderLeases();
+    } catch (err) { reportError(err, KEEP_BOTH_TEXT); }
+  }
+  /** On the holder: Hand over / Keep here (sync.handoff.handOver {sid, give}). */
+  async function handOver(l, give) {
+    if (!l || typeof l.sid !== 'string' || !l.sid) return;
+    try {
+      await app.thisComputer.call('sync.handoff.handOver', { sid: l.sid, give: !!give }, { timeout: 60000 });
+      loadLeasesSoon();
+    } catch (err) { reportError(err, give ? HAND_OVER_TEXT : KEEP_HERE_TEXT); }
   }
 
   /* ---------------------------------------------------------------- order (wb.state) */
@@ -605,6 +1503,11 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       const next = tone === 'err' || tone === 'warn' ? tone : null;
       if (next !== v.state) { v.state = next; renderTabs(); }
     };
+    // Handoff: the lease banner of a terminal of this computer (empty until sync.handoff.leases says more).
+    if (ao && t.pty) {
+      v.leaseSlot = h('div', { class: 'banner-slot wbc-term-lease' });
+      pane.append(v.leaseSlot);
+    }
     try {
       if (v.kind === 'pty') {
         v.api = openTermView(ctx, {
@@ -616,6 +1519,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
         if (fitOnOpen.delete(t.tid) && v.api && v.api.fit) {
           setTimeout(() => { if (views.get(t.tid) === v && !v.pane.hidden) v.api.fit({ quiet: true }); }, 700);
         }
+        if (v.leaseSlot) renderLeaseSlot(t, v);
       } else {
         v.api = openVsTermView(ctx, {
           windowId, tid: t.tid, name: t.name, hasShellIntegration: t.hasShellIntegration,
@@ -642,18 +1546,28 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     views.set(t.tid, v);
     const msg = h('div', { class: 'wbc-message dim' }, 'Reading its last output…');
     pane.append(msg);
-    const pc = shelfPc || { engineId: '', name: 'The PC' };
+    const pc = t.pc || shelfPc || { engineId: '', name: 'The PC' };
     const view = v;
-    app.thisComputer.call('sync.shelf.get', { machineId: pc.engineId, id: t.id }, { timeout: CALL_TIMEOUT_MS }).then((snap) => {
+    // Handoff: Enter continues it here (the xterm stays read only, so the key is caught on its pane first).
+    if (handoff) pane.addEventListener('keydown', (e) => onShelfKey(t.tid, e), true);
+    app.thisComputer.call('sync.shelf.get', { machineId: pc.engineId, id: t.id }, { timeout: CALL_TIMEOUT_MS }).then(async (snap) => {
       if (views.get(t.tid) !== view || disposed) return;
       const s = snap && typeof snap === 'object' ? snap : {};
       const at = Number(s.at) || t.at;
+      let ro = { cols: Number(s.cols) || t.cols, rows: Number(s.rows) || t.rows, vt: typeof s.vt === 'string' ? s.vt : '', at, note: shelfBannerText(pc.name, at) };
+      if (handoff) {
+        try { view.carry = await carryOf(t, s); } catch { view.carry = null; }
+        if (views.get(t.tid) !== view || disposed) return;
+        view.hasFull = s.hasFull === true || t.hasFull === true;
+        const cur = findTerm(t.tid) || t;
+        ro = { ...ro, ...shelfBannerOf(cur, view) };
+      }
       msg.remove();
       try {
         view.api = openTermView(ctx, {
-          id: t.tid, title: t.name,
+          id: t.tid, title: handoff ? shelfTabTitle(t.name, pc.name) : t.name,
           embed: { host: pane, onClosed: () => { if (views.get(t.tid) === view) { views.delete(t.tid); pane.remove(); } } },
-          readOnly: { cols: Number(s.cols) || t.cols, rows: Number(s.rows) || t.rows, vt: typeof s.vt === 'string' ? s.vt : '', at, note: shelfBannerText(pc.name, at) },
+          readOnly: ro,
         });
       } catch (err) {
         console.error('[wb] read-only terminal view failed', err);
@@ -724,6 +1638,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   }
 
   function renderShelf() {
+    if (handoff) { shelfBox.hidden = true; renderShelfGroups(); return; }
     const show = !!shelfPc && shelf.length > 0;
     shelfBox.hidden = !show;
     if (!show) return;
@@ -767,6 +1682,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       if (shelfPc && shelf.length) {
         kids.push(h('div', { class: 'wbc-term-shelf-note' }, `${shelfPc.name || 'The PC'} is offline. Its terminals of this folder are listed on the right: open one to read its last output.`));
       }
+      if (handoff && (shelfStatus === 'off' || shelfStatus === 'consent')) kids.push(h('div', { class: 'wbc-term-shelf-note' }, TERMINALS_OFF_TEXT));
       empty.replaceChildren(...kids);
       return;
     }
@@ -1222,6 +2138,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     if (p && Array.isArray(p.sessions)) sessions = p.sessions;
     // VS Code mode: mirrored terminals take their session's name (no terminals.changed follows).
     if (vsc && !disposed && terms.some((t) => t.isMirror)) renderTabs();
+    // Handoff: Claude started or ended here (the sleep-case text of a lease banner).
+    if (!disposed && leasesOn() && leases.size) renderLeases();
   }));
   offs.push(onVsc(wb, 'terminals.changed', (p) => {
     if (!p || !Array.isArray(p.terminals)) { refresh({ quiet: true }); return; }
@@ -1253,13 +2171,19 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       restoreTid = (wb.windowId && lastActive.get(wb.windowId)) || null;
       loaded = false;
       listError = null;
+      scopeCache = null; // handoff: the new folder's sections
+      worktrees = [];
+      worktreesAt = 0;
+      worktreesP = null;
       refresh();
+      if (handoff) loadShelf();
     });
     if (typeof off === 'function') offs.push(off);
   } catch { /* shell without onWindowChange */ }
   const onResize = debounce(() => { if (visible) renderTabs(); }, 100);
   window.addEventListener('resize', onResize);
 
+  if (ao) takeSelect(); // a Continue in a window of another computer switched here for a terminal
   refresh();
   if (!vsc) loadShells();
   loadShelf();
@@ -1271,7 +2195,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       hooks.onShown(true);
       render();
       if (!loaded && !loading) refresh();
-      if (shelfPc) loadShelfSoon();
+      if (shelfPc || handoff) loadShelfSoon();
+      if (leasesOn()) loadLeasesSoon();
       if (o && o.focus) requestAnimationFrame(() => requestAnimationFrame(() => api.focus()));
     },
     hide() {
@@ -1307,6 +2232,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       window.removeEventListener('resize', onResize);
       loadOthersSoon.cancel && loadOthersSoon.cancel();
       loadShelfSoon.cancel && loadShelfSoon.cancel();
+      loadLeasesSoon.cancel && loadLeasesSoon.cancel();
+      clearTimeout(leaseTimer);
+      leaseTimer = 0;
       closeAll();
       tabsBar.remove();
       root.remove();

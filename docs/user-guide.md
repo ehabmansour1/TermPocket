@@ -663,7 +663,58 @@ the copies of your projects stay on both computers.
 
 ### Continue a terminal on your other computer
 
-New in 2.4. This section is written with the feature.
+New in 2.4, in the desktop app. Your computers keep the last output of their terminals on your server
+(Welcome › Keep working when a computer is off). When one of them is off, you can go on with its terminals
+and its Claude conversations on the computer in front of you.
+
+In the TERMINAL panel:
+
+- **Terminals on WINDOWS-PC (off)** lists that computer's terminals of the folder you have open: the ones
+  started in it, and the ones whose folder (or Claude's last folder) is in your copy of it or in one of its
+  worktrees here. A window without a folder lists all of them.
+- To see that computer's other terminals too, turn on **Show Other Terminals on This PC** (in the panel's
+  **…** menu). They come in a collapsed group, **Other terminals on WINDOWS-PC (off)**, and you can
+  continue them as well.
+- Open a row: the tab *"build · from WINDOWS-PC"* shows its last output, read only. Press **Enter** (or
+  **Continue here**) to continue it here. A new terminal starts in the same folder of your copy, with that
+  output above it. A Claude terminal resumes the same conversation; the banner shows the command it runs
+  and the settings that are not carried, such as `--mcp-config`.
+- **Continue all** continues every terminal of that section, one after another.
+- **Show earlier output** shows all the output that was kept, not only the last part.
+- Short notes tell you what to know afterwards, for example *"There is no copy of this folder on this Mac.
+  The terminal starts in your home folder."* or *"This copy may be missing the last changes."*
+
+When the other computer is on:
+
+- Its section is **Running on MACBOOK**, read only. A Claude row has **Ask MACBOOK to hand it over**.
+  MACBOOK then shows *"WINDOWS-PC asks to continue this conversation."* with **Hand over** and **Keep
+  here**. Once it is handed over, the conversation continues here.
+- A row whose conversation already runs in a terminal here says *"Continue in your terminal build"*.
+
+Back on the first computer:
+
+- A Claude terminal whose conversation went on elsewhere shows *"Continued on MACBOOK at 14:05"* and
+  **Take back**. Take back gets the newer conversation and resumes it here. If MACBOOK still runs it, you
+  can ask MACBOOK to hand it over, or start a copy.
+- If Claude still runs here, exit it first (type `/exit`), then press **Take back**: typing in both places
+  makes two versions. If the conversation changed on both computers, you choose which version to keep.
+- When WINDOWS-PC comes back while you work in the copy with terminals you continued there, the window
+  does not move: choose **Stay here**, or **Open WINDOWS-PC in a new window**. The continued terminals keep
+  running either way.
+
+Worktrees:
+
+- Source Control lists **Other worktrees of this repository**, each with its branch, its changes and its
+  commits not pushed. **Open** shows that worktree in this window.
+- A terminal inside a linked worktree has a tab name like *"server · worktree app-fix"*.
+
+Good to know:
+
+- Continue, Take back and the hand-over are in the desktop app only. The website shows the last output,
+  read only.
+- Terminal output is kept only while that setting is on. When it is off, the empty panel says so.
+- A row from a device that is not one of your TermPocket computers says *"Not from WINDOWS-PC's
+  TermPocket"* and cannot be continued.
 
 ## Screen and Remote Desktop mode
 

@@ -5,8 +5,10 @@
 // terminals (sync.shelf.list: their last output, read only). Used by apps/desktop/ui/workbench.js and
 // switcher.js, pcs.js and wbterminal.js; the website's Code tab (web/js/code.js, step 2) uses the
 // helpers at the end, and the texts of the server copy (step 3: code.js, scm.js, srvterm.js,
-// source-server.js) close the file. No DOM access at module level (agent/test/alwayson.test.mjs and
-// alwayson-web.test.mjs import it in Node).
+// source-server.js), then the helpers and texts of the handoff (2.4: continue the other computer's
+// terminals and Claude conversations, worktrees, the back offer) close the file. No DOM access at
+// module level (agent/test/alwayson.test.mjs, alwayson-web.test.mjs and handoff-term.test.mjs import
+// it in Node).
 
 /** A window on the PC's folder moves to the copy here once the PC has been offline this long. */
 export const OFFLINE_MOVE_MS = 30000;
@@ -138,15 +140,20 @@ export function updatedAt(link) {
  *               while the PC was online (null: not known)
  *   localLinks  this computer's sync.links
  *   pcEngineId, thisEngineId, pcWs, roots (the folder's roots on the PC)
+ *   maps        2.4 (handoff): this computer's sync.handoff.map answers of the roots, {<root>: answer}
+ *               or a Map ({ws, path, top, how, caughtUp}; how 'none' = no copy). They place the files
+ *               the PC's links cannot (after a reload with the PC off, aoPcLinks is empty) and give the
+ *               target when no copy names the PC's folder.
  * → {target, puts: [{path, ws, to}], left: [path]}: target = the copy to switch to (the one holding the
  * folder's first root, else the one most files go to, else the first), null when there is no copy;
  * each put = the copy's ws and the path there; left = files with no place (no copy, or the PC's top
  * folder for them is not known — the window then must not move without asking).
  */
-export function planMove({ paths = [], pcLinks = null, localLinks = [], pcEngineId = null, thisEngineId = null, pcWs = null, roots = [] } = {}) {
+export function planMove({ paths = [], pcLinks = null, localLinks = [], pcEngineId = null, thisEngineId = null, pcWs = null, roots = [], maps = null } = {}) {
   const files = (Array.isArray(paths) ? paths : []).filter((p) => typeof p === 'string' && p);
   const copies = copiesOf(localLinks, pcEngineId, pcWs);
-  if (!copies.length) return { target: null, puts: [], left: files };
+  const mapped = mappedRoots(maps, roots, localLinks);
+  if (!copies.length && !mapped.length) return { target: null, puts: [], left: files };
   // Each copy with the PC's top folder of the same repository (the PC's link of this folder whose peer
   // is this computer and that shares a tag with the copy's link).
   const pairs = [];
@@ -170,17 +177,58 @@ export function planMove({ paths = [], pcLinks = null, localLinks = [], pcEngine
       done = true;
       break;
     }
+    // The PC's top is not known: the innermost root holding the file, as the services mapped it.
+    for (const m of done ? [] : mapped) {
+      const to = mapPath(path, m.root, m.ans.path);
+      if (!to) continue;
+      puts.push({ path, ws: m.copy.ws, to });
+      counts.set(m.copy, (counts.get(m.copy) || 0) + 1);
+      done = true;
+      break;
+    }
     if (!done) left.push(path);
   }
   const root0 = (Array.isArray(roots) ? roots : []).find((r) => typeof r === 'string' && r) || null;
   let target = null;
   if (root0) {
-    // The innermost repository holding the root, else one inside the folder.
+    // The innermost repository holding the root, else one inside the folder, else the root's map.
     const hit = pairs.find((pr) => mapPath(root0, pr.top, pr.copy.root)) || pairs.find((pr) => mapPath(pr.top, root0, pr.top));
     if (hit) target = hit.copy;
+    else {
+      const m = mapped.find((x) => samePath(x.root, root0));
+      if (m) target = m.copy;
+    }
   }
   if (!target && counts.size) target = [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
-  return { target: target || copies[0], puts, left };
+  return { target: target || copies[0] || mapped[0].copy, puts, left };
+}
+
+/** A sync.handoff.map answer that names a folder of a copy here (not how 'none'). */
+export function mapOk(ans) {
+  return !!ans && typeof ans === 'object' && ans.how !== 'none' && WS_ID_RE.test(str(ans.ws)) && !!splitPath(ans.path);
+}
+
+/**
+ * The roots with a map answer → [{root, ans, copy}], the innermost root first. copy = this computer's
+ * link of that ws (its times), else {ws, root: the copy's top (or the mapped folder)}; one object per ws.
+ */
+function mappedRoots(maps, roots, localLinks) {
+  if (!maps || typeof maps !== 'object') return [];
+  const get = (r) => (maps instanceof Map ? maps.get(r) : maps[r]);
+  const byWs = new Map();
+  const out = [];
+  for (const root of (Array.isArray(roots) ? roots : []).filter((r) => typeof r === 'string' && splitPath(r))) {
+    const ans = get(root);
+    if (!mapOk(ans)) continue;
+    let copy = byWs.get(ans.ws);
+    if (!copy) {
+      copy = listOf(localLinks).find((l) => l && typeof l === 'object' && l.ws === ans.ws && str(l.root))
+        || { ws: ans.ws, root: splitPath(ans.top) ? ans.top : ans.path };
+      byWs.set(ans.ws, copy);
+    }
+    out.push({ root, ans, copy });
+  }
+  return out.sort((a, b) => splitPath(b.root).segs.length - splitPath(a.root).segs.length);
 }
 
 /* ------------------------------------------------------------------ texts */
@@ -681,4 +729,458 @@ export function srvStatusText(st, info = {}, now = Date.now()) {
     default: text = '$(cloud) Server copy';
   }
   return { text, tooltip };
+}
+
+/* ------------------------------------------------------------------ handoff (2.4) */
+// The desktop app continues the other computer's terminals and Claude conversations (feature
+// `handoff`, sync.handoff.*): wbterminal.js lists that computer's shelf terminals of the open folder
+// ("Terminals on WINDOWS-PC (off)", "Running on MACBOOK"; the rest only with "Show Other Terminals on
+// This PC"), opens them read only (termview.js) until Enter, Continue here or Continue all, and shows
+// the lease banners of this computer's Claude terminals (Take back, the hand-over). workbench.js maps the
+// folder for the move (sync.handoff.map, planMove maps) and makes the back offer; scm.js lists the other
+// worktrees of the repository. The website never shows Continue, leases or Take back. Plain, short
+// English (spec C14); remote strings are rendered as text only.
+
+/** sync.handoff.continue and takeBack are waited for this long (the services wait ≤ 120 s for the catch-up). */
+export const CONTINUE_TIMEOUT_MS = 150000;
+/** The window move waits this long while the copy is still catching up from the server. */
+export const CATCHUP_WAIT_MS = 60000;
+/** The lease banners are asked again this often while the panel is shown (and on sync.handoff.changed). */
+export const LEASE_POLL_MS = 30000;
+/** A hand-over request is waited for this long (the asker deletes it after 10 min). */
+export const ASK_WAIT_MS = 10 * 60 * 1000;
+/** sessionStorage (per window): the terminals this window continued [{from, id, term, at}] (readContinued). */
+export const CONTINUED_KEY = 'termpocket.handoff.continued';
+/** sessionStorage: the terminal the TERMINAL panel selects once (a continue that switched the window here). */
+export const SELECT_KEY = 'termpocket.handoff.select';
+const CONTINUED_MAX = 64;
+const SID_RE = /^[0-9a-f-]{36}$/;
+
+export const CONTINUE_HERE_TEXT = 'Continue here';
+export const CONTINUE_ALL_TEXT = 'Continue all';
+export const START_COPY_TEXT = 'Start a copy';
+export const CONTINUE_ANYWAY_TEXT = 'Continue anyway';
+export const TAKE_BACK_TEXT = 'Take back';
+export const KEEP_BOTH_TEXT = 'Keep both';
+export const HAND_OVER_TEXT = 'Hand over';
+export const KEEP_HERE_TEXT = 'Keep here';
+export const CANCEL_TEXT = 'Cancel';
+export const KEEP_MINE_TEXT = "Keep this computer's version";
+export const STAY_HERE_TEXT = 'Stay here';
+export const SHOW_EARLIER_TEXT = 'Show earlier output';
+export const KEPT_BOTH_TEXT = "This copy's conversation stays on this computer only.";
+export const TERMINALS_OFF_TEXT = 'Terminal output is not kept on your server. Turn it on in Welcome › Keep working when a computer is off.';
+/** [Ask MACBOOK to hand it over] */
+export const askText = (name) => `Ask ${nameOr(name, 'the other computer')} to hand it over`;
+/** [Continue WINDOWS-PC's version as a new conversation] */
+export const newVersionText = (name) => `Continue ${nameOr(name, 'the other computer')}'s version as a new conversation`;
+/** [Open WINDOWS-PC in a new window] (the back offer) */
+export const openInNewWindowText = (name) => `Open ${nameOr(name, 'the PC')} in a new window`;
+
+/** This computer's engine continues terminals: it lists the feature `handoff` (a features array). */
+export const hasHandoff = (features) => Array.isArray(features) && features.includes('handoff');
+
+const objOf = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+/** "at 14:05" today, else "yesterday 14:05" / "Mon 14:05" / "Dec 3" ('' without a time). */
+function atWhen(ms, now) {
+  const w = whenText(ms, now);
+  if (!w) return '';
+  return /^\d/.test(w) ? `at ${w}` : w;
+}
+const sp = (s) => (s ? ` ${s}` : '');
+
+/** The shelf item's Claude conversation id (Claude's UUID), or null. */
+export function claudeSid(item) {
+  const c = objOf(objOf(item).claude);
+  const sid = str(c.sessionId).toLowerCase();
+  return SID_RE.test(sid) ? sid : null;
+}
+
+/**
+ * The folders a shelf terminal was in, the one that counts first: Claude's last folder (a worktree after
+ * EnterWorktree), Claude's start folder, the shell's folder. Only absolute paths, each once.
+ */
+export function shelfPaths(item) {
+  const t = objOf(item);
+  const c = objOf(t.claude);
+  const out = [];
+  for (const p of [c.lastCwd, c.cwd, t.cwd]) if (splitPath(p) && !out.some((x) => samePath(x, p))) out.push(p);
+  return out;
+}
+
+/** The folder Continue maps (sync.handoff.continue maps the same one), or null. */
+export const shelfPath = (item) => shelfPaths(item)[0] || null;
+
+/**
+ * Splits one computer's shelf terminals into this folder's (`mine`) and the rest (the user's decision of
+ * 2026-12-26: the panel lists the terminals of the open folder; the others only with "Show Other
+ * Terminals on This PC"). A terminal belongs here when its folder id is this folder's on that computer
+ * (scope.pcWs, the 2.3 rule), or one of its folders is inside a root of this folder on that computer
+ * (scope.remoteRoots: a window that shows that computer), or one of them maps (sync.handoff.map, in
+ * scope.maps by path) into this folder or one of its worktree copies (scope.localWs, scope.localPaths).
+ * Without a folder (scope.folder false) every terminal is this window's.
+ * → {mine, rest}, each in the given order.
+ */
+export function splitShelf(items, scope = {}) {
+  const list = (Array.isArray(items) ? items : []).filter((t) => t && typeof t === 'object');
+  const sc = objOf(scope);
+  if (!sc.folder) return { mine: list, rest: [] };
+  const remote = (Array.isArray(sc.remoteRoots) ? sc.remoteRoots : []).filter((r) => splitPath(r));
+  const localWs = new Set((Array.isArray(sc.localWs) ? sc.localWs : []).filter((w) => str(w)));
+  const localPaths = (Array.isArray(sc.localPaths) ? sc.localPaths : []).filter((r) => splitPath(r));
+  const maps = sc.maps instanceof Map ? sc.maps : new Map(Object.entries(objOf(sc.maps)));
+  const mine = [];
+  const rest = [];
+  for (const t of list) {
+    let here = !!str(sc.pcWs) && t.ws === sc.pcWs;
+    for (const p of here ? [] : shelfPaths(t)) {
+      if (remote.some((r) => within(p, r))) { here = true; break; }
+      const ans = maps.get(p);
+      if (mapOk(ans) && (localWs.has(ans.ws) || localPaths.some((r) => within(ans.path, r)))) { here = true; break; }
+    }
+    (here ? mine : rest).push(t);
+  }
+  return { mine, rest };
+}
+
+/**
+ * Rows merged by sessionId: the shelf items whose conversation a terminal here holds → Map item id →
+ * holder ({id, title}); holders = Map sid → {id, title} (this computer's terminals and leases).
+ */
+export function mergeBySid(items, holders) {
+  const out = new Map();
+  if (!(holders instanceof Map)) return out;
+  for (const t of Array.isArray(items) ? items : []) {
+    const sid = claudeSid(t);
+    const hold = sid ? holders.get(sid) : null;
+    if (hold && str(hold.id) && t && str(t.id)) out.set(t.id, hold);
+  }
+  return out;
+}
+
+/** The terminals this window continued (sessionStorage CONTINUED_KEY: a JSON text or the list). */
+export function readContinued(raw) {
+  let v = raw;
+  if (typeof v === 'string') { try { v = JSON.parse(v); } catch { return []; } }
+  return (Array.isArray(v) ? v : []).filter((r) => r && typeof r === 'object' && str(r.from) && str(r.id) && str(r.term))
+    .map((r) => ({ from: r.from, id: r.id, term: r.term, at: Number(r.at) || 0 })).slice(-CONTINUED_MAX);
+}
+
+/** The list with `rec` added ({from, id, term, at}; the same shelf terminal once, newest last, ≤ 64). */
+export function addContinued(list, rec) {
+  const r = objOf(rec);
+  const prev = readContinued(list).filter((x) => !(x.from === r.from && x.id === r.id) && x.term !== r.term);
+  return readContinued([...prev, r]);
+}
+
+/** How many continued terminals still run here (sessions: this computer's pty.list; dormant/exited ones do not). */
+export function continuedLive(list, sessions) {
+  const live = new Set((Array.isArray(sessions) ? sessions : [])
+    .filter((s) => s && typeof s === 'object' && str(s.id) && !s.exited && !s.dormant).map((s) => s.id));
+  return new Set(readContinued(list).filter((r) => live.has(r.term)).map((r) => r.term)).size;
+}
+
+/** A tab of the other computer's terminal: "build · from WINDOWS-PC". */
+export const shelfTabTitle = (title, pcName) => `${nameOr(title, 'Terminal')} · from ${nameOr(pcName, 'the PC')}`;
+
+/** The panel section: "Terminals on WINDOWS-PC (off)" · "Running on MACBOOK" (that computer is on). */
+export const shelfSectionText = (pcName, online = false) => (online
+  ? `Running on ${nameOr(pcName, 'the other computer')}`
+  : `Terminals on ${nameOr(pcName, 'the PC')} (off)`);
+
+/** The group of its other terminals (Show Other Terminals on This PC): "Other terminals on WINDOWS-PC (off)". */
+export const shelfOthersText = (pcName, online = false) => (online
+  ? `Other terminals running on ${nameOr(pcName, 'the other computer')}`
+  : `Other terminals on ${nameOr(pcName, 'the PC')} (off)`);
+
+/** A row of the other computer that is on (read only, ≤ 5 min old): "· last output 14:02 · Claude". */
+export function runningRowText(item, now = Date.now()) {
+  const when = whenText(objOf(item).at, now);
+  return `${when ? `· last output ${when}` : '· running'}${claudeSid(item) ? ' · Claude' : ''}`;
+}
+
+/**
+ * The description of a shelf row: "· from 14:02 · Claude" (the computer is off), runningRowText (on),
+ * "· Not from WINDOWS-PC's TermPocket" (written by another device: no Continue), or with a terminal
+ * here that holds the same conversation (o.held {title}): "· Continue in your terminal build".
+ */
+export function shelfRowDesc(item, { pcName = '', online = false, held = null, now = Date.now() } = {}) {
+  const t = objOf(item);
+  if (t.trusted === false) return `· ${continueText('untrusted', { name: pcName })}`;
+  if (held && typeof held === 'object') return `· ${continueText('sameHere', { title: held.title })}`;
+  if (online) return runningRowText(t, now);
+  const when = whenText(t.at, now);
+  return `${when ? `· from ${when}` : '· last output'}${claudeSid(t) ? ' · Claude' : ''}`;
+}
+
+// The flags ptyd carries (crates/ptyd/src/claude.rs CARRIED) and what crosses computers (spec C11.5).
+const FLAG_VALUE = new Set(['--model', '--permission-mode', '--add-dir', '--mcp-config', '--plugin-dir', '--agent',
+  '--allowedTools', '--allowed-tools', '--disallowedTools', '--disallowed-tools']);
+const FLAG_KEPT = new Set(['--model', '--permission-mode', '--dangerously-skip-permissions', '--agent',
+  '--allowedTools', '--allowed-tools', '--disallowedTools', '--disallowed-tools']);
+
+/**
+ * What a Claude resume on this computer carries of the other computer's flags (the banner's preview of
+ * the services' carry_args, C11.5): --mcp-config and --plugin-dir are dropped, --add-dir is kept only
+ * when its folder maps to a folder here (mapped: Map or {path: local path}; rewritten), other flags
+ * are dropped. → {kept: [tokens], dropped: [flag names, each once]}.
+ */
+export function carryPreview(args, mapped = null) {
+  const list = (Array.isArray(args) ? args : []).filter((s) => typeof s === 'string').slice(0, 32);
+  const look = (p) => (mapped instanceof Map ? mapped.get(p) : objOf(mapped)[p]);
+  const kept = [];
+  const dropped = [];
+  const drop = (f) => { if (!dropped.includes(f)) dropped.push(f); };
+  for (let i = 0; i < list.length; i++) {
+    const tok = list[i];
+    if (!tok.startsWith('--')) continue; // a value whose flag was not carried
+    const eq = tok.indexOf('=');
+    const flag = eq > 0 ? tok.slice(0, eq) : tok;
+    let value = eq > 0 ? tok.slice(eq + 1) : null;
+    if (value === null && FLAG_VALUE.has(flag) && i + 1 < list.length && !list[i + 1].startsWith('--')) value = list[++i];
+    if (flag === '--add-dir') {
+      const to = value !== null ? look(value) : null;
+      if (typeof to === 'string' && splitPath(to)) kept.push(flag, to);
+      else drop(flag);
+      continue;
+    }
+    if (!FLAG_KEPT.has(flag)) { drop(flag); continue; }
+    if (!FLAG_VALUE.has(flag)) kept.push(flag);
+    else if (value !== null) kept.push(flag, value);
+  }
+  return { kept, dropped };
+}
+
+/** "Not carried: --mcp-config, --plugin-dir" ('' when nothing was dropped). */
+export function carriedText(dropped) {
+  const l = listNames(dropped);
+  return l.length ? `Not carried: ${l.join(', ')}` : '';
+}
+
+/** The command line a Claude continue types: "claudea --resume … --model opus" (cmd: claudeLaunch, default claude). */
+export function launchLine(cmd, kept = []) {
+  const c = /^[A-Za-z0-9._-]{1,64}$/.test(str(cmd)) ? cmd : 'claude';
+  const q = (s) => (/[\s"']/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s);
+  const flags = (Array.isArray(kept) ? kept : []).filter((s) => typeof s === 'string' && s).map(q);
+  return `${c} --resume …${flags.length ? ` ${flags.join(' ')}` : ''}`;
+}
+
+/**
+ * The banner of a shelf terminal opened read only → its lines. o: {pcName, online, cmd (the launch
+ * command for its config dir), kept, dropped (carryPreview), now}.
+ *   shell:  "Last output from WINDOWS-PC at 14:02. Press Enter to continue here."
+ *   Claude: "Claude conversation from WINDOWS-PC. Press Enter to continue it here. Runs: claudea --resume …
+ *           --model opus" · "Not carried: --mcp-config" · "Claude may ask you to trust this folder the first time."
+ *   on:     "Last output from MACBOOK at 14:02. It still runs on MACBOOK: this is a read-only copy."
+ *   another device: "Not from WINDOWS-PC's TermPocket" and when the output is from.
+ */
+export function shelfTabBanner(item, { pcName = '', online = false, cmd = '', kept = [], dropped = [], now = Date.now() } = {}) {
+  const t = objOf(item);
+  const pc = nameOr(pcName, 'the PC');
+  const last = `Last output from ${pc}${sp(atWhen(t.at, now))}.`;
+  if (t.trusted === false) return [continueText('untrusted', { name: pc }), last];
+  if (online) return [`${last} It still runs on ${pc}: this is a read-only copy.`];
+  if (!claudeSid(t)) return [`${last} Press Enter to continue here.`];
+  return [
+    `Claude conversation from ${pc}. Press Enter to continue it here. Runs: ${launchLine(cmd, kept)}`,
+    carriedText(dropped),
+    'Claude may ask you to trust this folder the first time.',
+  ].filter(Boolean);
+}
+
+const mbText = (bytes, digits) => {
+  const v = Math.max(0, Number(bytes) || 0) / 1048576;
+  return String(digits ? Math.round(v * 10) / 10 : Math.round(v));
+};
+
+/**
+ * The texts of Continue (spec C14 U2) by kind: catchup {done, total} · conversation {done, total}
+ * (bytes) · noCopy {here} · noCfg {cfg, here} · stale · tail {n} · offLive {name} · maybeRunning {name}
+ * · sameHere {title} · busy · diverged · untrusted {name} · lease {name, at} · terminalsOff. '' for an
+ * unknown kind.
+ */
+export function continueText(kind, o = {}) {
+  const x = objOf(o);
+  const name = nameOr(x.name, 'the other computer');
+  switch (kind) {
+    case 'catchup': {
+      const total = Math.max(0, Math.floor(Number(x.total) || 0));
+      const done = Math.min(total, Math.max(0, Math.floor(Number(x.done) || 0)));
+      return total ? `Catching up from your server (${done} of ${total} project${total === 1 ? '' : 's'})…` : 'Catching up from your server…';
+    }
+    case 'conversation': {
+      const total = Number(x.total) || 0;
+      if (!(total > 0)) return 'Getting the conversation…';
+      const digits = total < 10 * 1048576 ? 1 : 0;
+      return `Getting the conversation (${mbText(Math.min(Number(x.done) || 0, total), digits)} of ${mbText(total, digits)} MB)…`;
+    }
+    case 'noCopy': return `There is no copy of this folder on ${inSentence(x.here)}. The terminal starts in your home folder.`;
+    case 'noCfg': return `The Claude settings folder ${nameOr(x.cfg, '.claude')} is not on ${inSentence(x.here)}. Using ~/.claude.`;
+    case 'stale': return 'This copy may be missing the last changes.';
+    case 'tail': {
+      const n = Math.max(1, Math.floor(Number(x.n) || 0));
+      return n === 1 ? 'The last line here never reached your server. It is saved as a copy.'
+        : `The last ${n} lines here never reached your server. They are saved as a copy.`;
+    }
+    case 'offLive': return `${name} went off while Claude was running there. Its last messages may be missing.`;
+    case 'maybeRunning': return `Claude may still be running on ${name}.`;
+    case 'sameHere': return `Continue in your terminal ${nameOr(x.title, 'Terminal')}`;
+    case 'busy': return 'Claude already runs this conversation in another terminal here.';
+    case 'diverged': return 'This conversation changed on both computers.';
+    case 'untrusted': return `Not from ${nameOr(x.name, 'the PC')}'s TermPocket`;
+    case 'lease': return `Continued on ${name}${sp(atWhen(x.at, x.now))}`;
+    case 'terminalsOff': return TERMINALS_OFF_TEXT;
+    default: return '';
+  }
+}
+
+// The note codes of sync.handoff.continue / takeBack answers (a code, a text, {code, …}, or a list).
+const NOTE_KINDS = {
+  NO_COPY: 'noCopy', NOCOPY: 'noCopy', NO_CFG: 'noCfg', NOCFG: 'noCfg', CFG: 'noCfg', STALE: 'stale', CATCHUP: 'stale',
+  TAIL: 'tail', SAVED: 'tail', OFF_LIVE: 'offLive', OFFLIVE: 'offLive', DIVERGED: 'diverged',
+};
+const noteParts = (note) => (Array.isArray(note) ? note : note == null ? [] : [note]).slice(0, 8);
+const noteKind = (n) => {
+  const code = typeof n === 'string' ? n : str(objOf(n).code);
+  return /^[A-Z][A-Z_]*$/.test(code) && Object.prototype.hasOwnProperty.call(NOTE_KINDS, code) ? NOTE_KINDS[code] : null;
+};
+
+/**
+ * The note of a continue / takeBack answer → its sentences (each once). A known code becomes the C14
+ * text (o: {here, name} fill in this computer's label and the other computer's name; an object note's
+ * own cfg / n / name win); any other text is kept as it is (≤ 300 characters).
+ */
+export function noteTexts(note, o = {}) {
+  const out = [];
+  for (const n of noteParts(note)) {
+    const kind = noteKind(n);
+    let text = '';
+    if (kind) {
+      const x = objOf(n);
+      text = continueText(kind, { ...objOf(o), ...x, cfg: x.cfg || x.cfgName || objOf(o).cfg, n: x.n || x.lines, name: x.name || objOf(o).name });
+    } else text = (typeof n === 'string' ? n : str(objOf(n).text)).trim().slice(0, 300);
+    if (text && !out.includes(text)) out.push(text);
+  }
+  return out;
+}
+
+/** The answer's note says the conversation changed on both computers (the Diverged choice follows). */
+export function isDivergedNote(note) {
+  return noteParts(note).some((n) => noteKind(n) === 'diverged'
+    || (typeof n === 'string' && n.startsWith(continueText('diverged'))));
+}
+
+/**
+ * The texts of Take back by kind: getting {name} · holderLive {name} · waiting {name} · kept {name} ·
+ * exitFirst · asks {name} (on the holder) · diverged.
+ */
+export function takeBackText(kind, o = {}) {
+  const name = nameOr(objOf(o).name, 'the other computer');
+  switch (kind) {
+    case 'getting': return `Getting the newer conversation from ${name}…`;
+    case 'holderLive': return `${name} is still running this conversation.`;
+    case 'waiting': return `Waiting for ${name} to hand it over…`;
+    case 'kept': return `${name} keeps this conversation.`;
+    case 'exitFirst': return 'Exit Claude here first (type /exit), then press Take back.';
+    case 'asks': return `${name} asks to continue this conversation.`;
+    case 'diverged': return continueText('diverged');
+    default: return '';
+  }
+}
+
+/**
+ * The banner of a terminal here whose conversation is held elsewhere (a sync.handoff.leases entry
+ * {id, sid, state, holder?, name?, at?, live?, ask?}) → null (mine, waiting, or nothing to say) or
+ * {text, actions: ['takeBack'|'continueHere'|'keepBoth'|'handOver'|'keepHere'], tone}. o.running: Claude
+ * still runs here (the sleep case); o.kept: Keep both was chosen. A hand-over request (ask: {from:
+ * {name}} or {name}) on the holder comes first.
+ */
+export function leaseText(lease, { now = Date.now(), running = false, kept = false } = {}) {
+  const l = objOf(lease);
+  const ask = objOf(l.ask || l.asked);
+  if ((l.state === 'mine' || !l.state) && (str(ask.name) || str(objOf(ask.from).name) || str(ask.machineId))) {
+    return { text: takeBackText('asks', { name: str(ask.name) || objOf(ask.from).name }), actions: ['handOver', 'keepHere'], tone: 'info' };
+  }
+  if (kept) return { text: KEPT_BOTH_TEXT, actions: [], tone: 'info' };
+  const name = nameOr(l.name, 'the other computer');
+  const w = sp(atWhen(l.at, now));
+  switch (l.state) {
+    case 'elsewhere':
+      if (running) {
+        return {
+          text: `This conversation continued on ${name}${w}. Typing here makes two versions. Exit Claude here (type /exit), then press Take back.`,
+          actions: ['takeBack'], tone: 'warn',
+        };
+      }
+      return { text: `Continued on ${name}${w}`, actions: ['takeBack'], tone: 'info' };
+    case 'held':
+      return { text: `This conversation continued on ${name}${w}. Claude here was stopped mid-step.`, actions: ['takeBack', 'keepBoth'], tone: 'warn' };
+    case 'unknown':
+      return { text: 'Could not check if this conversation continued on another computer.', actions: ['continueHere'], tone: 'warn' };
+    default: return null;
+  }
+}
+
+/** The worktrees of git.worktrees {ws} other than this folder's own (no bare or prunable ones). */
+export function otherWorktrees(res) {
+  const list = Array.isArray(objOf(res).list) ? res.list : [];
+  return list.filter((w) => w && typeof w === 'object' && !w.current && !w.bare && !w.prunable && splitPath(w.path));
+}
+
+const baseOf = (p) => { const s = splitPath(p); return s && s.segs.length ? s.segs[s.segs.length - 1] : ''; };
+
+/** The Source Control section's title (D7). */
+export const WORKTREES_TITLE = 'Other worktrees of this repository';
+
+/**
+ * A row of "Other worktrees of this repository": "app-fix · fix-login · 3 changes", "… · 2 commits not
+ * pushed", "app-old · detached" (git.worktrees list entry {path, name, branch?, detached, changes, ahead}).
+ */
+export function worktreeRowText(w) {
+  const x = objOf(w);
+  const parts = [nameOr(x.name, baseOf(x.path) || 'worktree')];
+  if (x.detached) parts.push('detached');
+  else if (str(x.branch)) parts.push(x.branch);
+  const ch = Math.max(0, Math.floor(Number(x.changes) || 0));
+  if (ch) parts.push(ch >= 999 ? '999+ changes' : ch === 1 ? '1 change' : `${ch} changes`);
+  const ah = Math.max(0, Math.floor(Number(x.ahead) || 0));
+  if (ah) parts.push(ah === 1 ? '1 commit not pushed' : `${ah} commits not pushed`);
+  return parts.join(' · ');
+}
+
+/** The linked worktree (not the main one, not this folder's own) that holds `path`, innermost first, or null. */
+export function worktreeOf(path, list) {
+  if (!splitPath(path)) return null;
+  const wts = (Array.isArray(list) ? list : []).filter((w) => w && typeof w === 'object' && !w.main && !w.current && !w.bare && splitPath(w.path));
+  const hits = wts.filter((w) => within(path, w.path)).sort((a, b) => depthOf(b.path) - depthOf(a.path));
+  return hits[0] || null;
+}
+
+/**
+ * A terminal tab's suffix (D7): " · worktree app-fix" when the first of `paths` (its folder, Claude's
+ * last folder) that is inside a linked worktree is; '' otherwise. list: git.worktrees list entries.
+ */
+export function worktreeTabSuffix(paths, list) {
+  for (const p of Array.isArray(paths) ? paths : [paths]) {
+    const w = worktreeOf(p, list);
+    if (w) return ` · worktree ${nameOr(w.name, baseOf(w.path) || 'worktree')}`;
+  }
+  return '';
+}
+
+/** "Made worktree app-fix on branch fix-login, like on WINDOWS-PC." (a worktree copy made here) */
+export const worktreeMadeText = (name, branch, pcName) => `Made worktree ${nameOr(name, 'worktree')} on branch ${nameOr(branch, 'main')}, like on ${nameOr(pcName, 'the PC')}.`;
+/** "Waiting: branch fix-login is in use in another folder here." */
+export const worktreeWaitText = (branch) => `Waiting: branch ${nameOr(branch, 'main')} is in use in another folder here.`;
+
+/**
+ * The back offer of a copy window that holds terminals continued here: "WINDOWS-PC is back. 2 terminals
+ * you continued here keep running on this Mac." ([Stay here] [Open WINDOWS-PC in a new window]); with
+ * none, backText. pc: a name or {name}; here: this computer's label ("This Mac").
+ */
+export function backOfferText(pc, n = 0, here = 'this computer') {
+  const name = typeof pc === 'object' && pc ? pc.name : pc;
+  const k = Math.max(0, Math.floor(Number(n) || 0));
+  if (!k) return backText(name);
+  return `${nameOr(name, 'The PC')} is back. ${k === 1 ? '1 terminal you continued here keeps' : `${k} terminals you continued here keep`} running on ${inSentence(here)}.`;
 }

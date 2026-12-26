@@ -294,3 +294,23 @@ test('alwayson web: the Code tab and app.js reach the server copy only through a
     assert.ok(lazy.includes(`'js/wb/${f}'`), `sw.js LAZY: ${f}`);
   }
 });
+
+test('alwayson web (2.4): the website keeps the 2.3 read-only shelf; Continue, leases and Take back are desktop only', () => {
+  const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
+  // The website's own terminal pages never continue, take back or ask for a conversation.
+  for (const p of ['web/js/code.js', 'web/js/wb/srvterm.js']) {
+    assert.ok(!/sync\.handoff\./.test(read(p)), `${p}: no sync.handoff.* call`);
+  }
+  // The TERMINAL panel turns the handoff on only in the desktop app (app.desktop) with the engine feature.
+  const term = read('web/js/wb/wbterminal.js');
+  assert.match(term, /app\.desktop !== true/, 'wbterminal.js: desktop only');
+  assert.match(term, /hasHandoff\(await app\.thisComputer\.features\(\)\)/, 'wbterminal.js: only with the feature `handoff`');
+  assert.ok(term.includes("'sync.handoff.continue'") && term.includes("'sync.handoff.leases'") && term.includes("'sync.handoff.takeBack'"));
+  // Source Control lists the other worktrees only in the desktop app (its Open switches the window).
+  const scm = read('web/js/wb/scm.js');
+  assert.match(scm, /wb\.app\.desktop === true && typeof wb\.app\.switchTo === 'function'/);
+  // No new web module: the helpers live in alwayson.js, and sw.js keeps its version.
+  const sw = read('web/sw.js');
+  assert.match(sw, /VERSION = 'v23'/);
+  assert.ok(!/'js\/wb\/handoff-term\.js'|'js\/wb\/worktrees\.js'/.test(sw));
+});

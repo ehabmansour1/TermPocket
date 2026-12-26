@@ -125,6 +125,10 @@ function coarsePointer() {
  * shelf, sync.shelf.get): reset, resize to the snapshot's cols × rows, write its vt. No input, no call
  * to any PC, no fit (the grid keeps the snapshot's size and the pane scrolls); a banner says when the
  * output is from (snap.note, else "Last output at 14:02"). The same API shape as openTermView's.
+ * 2.4 (handoff, desktop app): snap.note may be a list of lines, snap.actions [{label, run, primary?}]
+ * become the banner's buttons and snap.tone its tone; setBanner({note, tone, actions}) replaces the
+ * banner (Continue's progress and errors), setVt(vt) writes another snapshot (Show earlier output).
+ * Input stays off (disableStdin): the TERMINAL panel catches Enter on its pane.
  */
 function openReadOnlyView(ctx, { id, title, embed, onState, snap }) {
   const embedded = !!(embed && embed.host);
@@ -139,6 +143,17 @@ function openReadOnlyView(ctx, { id, title, embed, onState, snap }) {
   const pad = (n) => String(n).padStart(2, '0');
   const hm = Number.isFinite(at) && at > 0 ? `${pad(new Date(at).getHours())}:${pad(new Date(at).getMinutes())}` : '';
   const note = typeof snap.note === 'string' && snap.note ? snap.note : (hm ? `Last output at ${hm}` : 'Last output');
+  const noteLines = (n) => (Array.isArray(n) ? n : [n]).filter((x) => typeof x === 'string' && x).slice(0, 8).map((x) => x.slice(0, 600));
+  /** The banner: its lines (remote strings stay text), its buttons. */
+  const roBanner = ({ note: n, tone = 'info', actions = [] } = {}) => {
+    const lines = noteLines(n);
+    const text = lines.length > 1 ? h('div', { class: 'banner-lines' }, lines.map((l) => h('div', { dir: 'auto' }, l))) : (lines[0] || '');
+    const btns = (Array.isArray(actions) ? actions : []).filter((a) => a && typeof a.label === 'string' && a.label).slice(0, 4)
+      .map((a) => btn(a.label, { small: true, variant: a.primary ? 'primary' : 'ghost', onClick: () => { try { if (typeof a.run === 'function') a.run(); } catch (err) { console.error(err); } } }));
+    return banner(text, { tone: tone === 'warn' || tone === 'err' ? tone : 'info', actions: btns });
+  };
+  const bannerSlot = h('div', { class: 'banner-slot' },
+    roBanner({ note: noteLines(snap.note).length ? snap.note : note, tone: snap.tone, actions: snap.actions }));
 
   const host = h('div', { class: 'term-host' });
   const wrap = h('div', { class: ['term-wrap', 'fixed', 'read-only'] }, host);
@@ -151,7 +166,7 @@ function openReadOnlyView(ctx, { id, title, embed, onState, snap }) {
       h('div', { class: 'view-actions' },
         iconBtn('minus', 'Smaller font', () => setFont(fontSize - 1), { keepFocus: true }),
         iconBtn('plus', 'Larger font', () => setFont(fontSize + 1), { keepFocus: true }))),
-    h('div', { class: 'banner-slot' }, banner(note, { tone: 'info' })), wrap);
+    bannerSlot, wrap);
   const view = openView(root, { onClose: cleanup, embed });
 
   let term = null;
@@ -220,6 +235,14 @@ function openReadOnlyView(ctx, { id, title, embed, onState, snap }) {
     get fontSize() { return fontSize; },
     get gone() { return false; },
     get closed() { return view.closed; },
+    /** Replace the banner ({note: text or lines, tone, actions}); null: the snapshot's own banner again. */
+    setBanner: (b) => { if (!view.closed) setChildren(bannerSlot, roBanner(b && typeof b === 'object' ? b : { note: noteLines(snap.note).length ? snap.note : note, tone: snap.tone, actions: snap.actions })); },
+    /** Write another snapshot of the same terminal (its whole kept output). */
+    setVt: (next) => {
+      if (view.closed || typeof next !== 'string') return;
+      if (term) { try { term.reset(); if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows); term.write(next); } catch (err) { console.error(err); } }
+      else { const pre = host.querySelector('pre'); if (pre) renderAnsi(pre, next); }
+    },
   };
 }
 
@@ -232,7 +255,8 @@ function openReadOnlyView(ctx, { id, title, embed, onState, snap }) {
  *           onTitle?: (title: string, tip: string) => void, onState?: (tone: string|null) => void }} opts
  *   embed → desktop split view: the terminal lives in a tab pane, the physical keyboard goes straight
  *   into xterm, the extra-keys row and command line start hidden (toggle in the header / menu).
- *   readOnly → read-only mode (openReadOnlyView): {cols, rows, vt, at, note?}; no PC is called at all.
+ *   readOnly → read-only mode (openReadOnlyView): {cols, rows, vt, at, note? (text or lines), tone?, actions?};
+ *   no PC is called at all.
  */
 export function openTermView(ctx, { id, title, embed, onTitle, onState, readOnly }) {
   if (readOnly && typeof readOnly === 'object') return openReadOnlyView(ctx, { id, title, embed, onState, snap: readOnly });
