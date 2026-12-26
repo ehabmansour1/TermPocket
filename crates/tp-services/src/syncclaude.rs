@@ -10,12 +10,14 @@
 //!   and installed.
 //! - `"leasereq\n" + sid` asks the holder to hand a conversation over.
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
@@ -626,6 +628,8 @@ struct State {
     scans: BTreeMap<ScanKey, Scan>,
     sessions: usize,
     cwds: Vec<PathBuf>,
+    /// Flushes, takes, releases, installs, requests and answers waiting for the gate.
+    gate_waiting: usize,
 }
 
 #[derive(Default)]
@@ -634,6 +638,9 @@ struct Claude {
     wake: Condvar,
     /// One look, take, release, install, request or answer at a time.
     gate: Mutex<()>,
+    /// Set while something waits for the gate: the worker's pass stops between its objects
+    /// (C4.1) and goes on at its next look.
+    cancel: Arc<AtomicBool>,
 }
 
 type Slot = (Weak<Core>, Arc<Claude>);
@@ -693,12 +700,9 @@ pub(crate) fn status(core: &Arc<Core>) -> Value {
 }
 
 /// Quit, exit, end of session, sleep: the transcript tails, waiting at most `budget` (C4.4).
-pub(crate) fn flush(core: &Arc<Core>, budget: Duration) {
-    flush_as(core, budget, "quit");
-}
-
-/// [`flush`] for `why`: "quit", "exit" or "shutdown" write `live:false` with `closed`; "sleep"
-/// only `closed` (the processes survive it). It goes on in the background after `budget`.
+/// "quit", "exit" or "shutdown" write `live:false` with `closed`; "sleep" only `closed` (the
+/// processes survive it). A pass uploading now stops between its objects for it; it goes on in
+/// the background after `budget`.
 pub(crate) fn flush_as(core: &Arc<Core>, budget: Duration, why: &'static str) {
     if core.is_stopping() {
         return;
@@ -758,10 +762,26 @@ pub(crate) fn release(core: &Arc<Core>, sid: &str, back_to: &Conv) -> Result<(),
     with_live(core, true, |cx| release_in(cx, sid, back_to, look))
 }
 
+/// After a take that keeps this computer's own transcript (changed on both computers, "Keep this
+/// computer's version"; no install follows): its uploads go on at once.
+pub(crate) fn unhold(core: &Arc<Core>, sid: &str) {
+    let cl = claude_of(core);
+    lock(&cl.st).hold.remove(sid);
+}
+
+/// A fetched transcript that is not installed (the take or the install failed): its download
+/// and session files next to `target` go.
+pub(crate) fn discard(core: &Arc<Core>, f: &Fetched, target: &Path) {
+    let cl = claude_of(core);
+    lock(&cl.st).fetched.remove(&f.tmp);
+    let _ = std::fs::remove_file(&f.tmp);
+    let _ = std::fs::remove_dir_all(with_suffix(target, ".tp-files"));
+}
+
 /// Installs `f` as `target` (`E_TX_BUSY`, `E_TX_DIVERGED {saved}`).
 pub(crate) fn install(core: &Arc<Core>, f: &Fetched, target: &Path) -> Result<Installed, SvcError> {
     let cl = claude_of(core);
-    let _gate = lock(&cl.gate);
+    let _gate = gate_now(&cl);
     {
         let mut st = lock(&cl.st);
         load(core, &mut st);
@@ -875,7 +895,7 @@ fn with_live<T>(
     f: impl FnOnce(&Ctx) -> Result<T, SvcError>,
 ) -> Result<T, SvcError> {
     let cl = claude_of(core);
-    let _gate = gated.then(|| lock(&cl.gate));
+    let _gate = gated.then(|| gate_now(&cl));
     {
         let mut st = lock(&cl.st);
         load(core, &mut st);
@@ -895,8 +915,27 @@ fn with_live<T>(
         me: &me,
         name: &name,
         dev: &net.dev,
+        sent: Cell::new(0),
     };
     f(&cx)
+}
+
+/// Locks the gate for a flush, take, release, install, request or answer: a pass uploading now
+/// stops between its objects (C4.1) and goes on at its next look.
+fn gate_now(cl: &Claude) -> MutexGuard<'_, ()> {
+    {
+        let mut st = lock(&cl.st);
+        st.gate_waiting += 1;
+        cl.cancel.store(true, Ordering::SeqCst);
+    }
+    let gate = lock(&cl.gate);
+    let mut st = lock(&cl.st);
+    st.gate_waiting = st.gate_waiting.saturating_sub(1);
+    if st.gate_waiting == 0 {
+        cl.cancel.store(false, Ordering::SeqCst);
+    }
+    drop(st);
+    gate
 }
 
 /// This computer's name for the other computers.
@@ -940,9 +979,13 @@ fn wait_slice(cl: &Claude) -> bool {
     std::mem::take(&mut st.wake)
 }
 
-/// One look: the gates (C10 "which"), then a pass over the conversations.
+/// One look: the gates (C10 "which"), then a pass over the conversations. A flush gets the gate
+/// as soon as the worker's pass stops between its objects.
 fn tick(core: &Arc<Core>, cl: &Claude, flush: Option<&'static str>) {
-    let _gate = lock(&cl.gate);
+    let _gate = match flush {
+        Some(_) => gate_now(cl),
+        None => lock(&cl.gate),
+    };
     let look = Look::at_now(flush);
     let halted = {
         let mut st = lock(&cl.st);
@@ -994,9 +1037,14 @@ fn tick(core: &Arc<Core>, cl: &Claude, flush: Option<&'static str>) {
         me: &me,
         name: &name,
         dev: &net.dev,
+        sent: Cell::new(0),
     };
     usage_check(&cx, look.now);
-    let result = run_pass(&cx, look);
+    let result = match flush {
+        // The worker's pass gives way to a flush, a take or an install (C4.1).
+        None => syncpace::with_cancel(Arc::clone(&cl.cancel), || run_pass(&cx, look)),
+        Some(_) => run_pass(&cx, look),
+    };
     settle(core, cl, result);
 }
 
@@ -1119,14 +1167,21 @@ struct Ctx<'a> {
     name: &'a str,
     /// This computer's relay device id ("" until known).
     dev: &'a str,
+    /// The object bytes this pass sent (a look sends at most 4 MiB in all).
+    sent: Cell<u64>,
 }
 
 /// One pass: the conversations of this computer's terminals, then (not in a flush) the
-/// deletions, the requests and the answers. Err: the relay cannot be used now.
+/// deletions, the requests and the answers. Err: the relay cannot be used now. Preempted (a
+/// flush, a take or an install waits for the gate), it stops between two conversations.
 fn run_pass(cx: &Ctx, look: Look) -> Result<(), SvcError> {
+    cx.sent.set(0);
     let mut tracks = take_tracks(cx, look);
     let mut result = Ok(());
     for t in &mut tracks {
+        if syncpace::cancelled() {
+            break;
+        }
         if t.retry.is_some_and(|r| look.now < r) && look.flush.is_none() {
             continue;
         }
@@ -1146,7 +1201,7 @@ fn run_pass(cx: &Ctx, look: Look) -> Result<(), SvcError> {
     }
     put_back(cx, tracks);
     result?;
-    if look.flush.is_none() {
+    if look.flush.is_none() && !syncpace::cancelled() {
         housekeeping(cx, look)?;
     }
     Ok(())
@@ -1540,7 +1595,35 @@ fn plan_put(
         return Ok(Some(plan));
     }
     note_budget(cx, look.ms);
-    gated_plan(cx, t, path, base, plan.body)
+    if let Some(plan) = gated_plan(cx, t, path, base, plan.body)? {
+        return Ok(Some(plan));
+    }
+    lease_plan(cx, t, base, look)
+}
+
+/// Over a budget, with growth that does not fit: the ref as it is with the lease now (live,
+/// closed, the beat), so a quit, a shutdown or a hand-over still says so; the growth waits (the
+/// snapshot size stays).
+fn lease_plan(
+    cx: &Ctx,
+    t: &Track,
+    base: Option<&Body>,
+    look: Look,
+) -> Result<Option<Plan>, SvcError> {
+    let Some(b) = base else {
+        return Ok(None);
+    };
+    let live = live_of(t, look.flush);
+    let closed = closed_for(look.flush);
+    let was = b.closed.as_ref().map(|c| c.why.as_str());
+    if b.live == live && was == closed && !beat_due(t, look) {
+        return Ok(None);
+    }
+    let mut body = b.clone();
+    fill_header(&mut body, cx, t, base, look.ms);
+    body.live = live;
+    body.closed = closed.map(|why| closed_at(look.ms, why));
+    make_plan(cx, t, body, None).map(Some)
 }
 
 fn closed_at(at: u64, why: &str) -> Closed {
@@ -1776,15 +1859,15 @@ fn missing_of(vault: &dyn Vault, needs: Vec<Need>) -> Result<Vec<Need>, SvcError
     Ok(kept.collect())
 }
 
-/// Puts the objects the relay lacks (a look at most 4 MiB, a flush all of them). false: the
-/// rest waits for the next look.
+/// Puts the objects the relay lacks (a look at most 4 MiB in all, a flush all of them). false:
+/// the rest waits for the next look (also when a flush, a take or an install preempts the pass,
+/// C4.1: it stops between two objects).
 fn send(cx: &Ctx, t: &mut Track, path: &Path, plan: &Plan, look: Look) -> Result<bool, SvcError> {
     let class = class_of(t, look);
     let cap = look.flush.map_or(SEND_MAX, |_| u64::MAX);
     let dir = session_dir(path, &t.sid);
-    let mut sent = 0;
     for need in &plan.missing {
-        if sent >= cap {
+        if cx.sent.get() >= cap || syncpace::cancelled() {
             return Ok(false);
         }
         let source = match &need.file {
@@ -1798,8 +1881,12 @@ fn send(cx: &Ctx, t: &mut Track, path: &Path, plan: &Plan, look: Look) -> Result
             return Err(SvcError::new("E_IO", CHANGED_FILE));
         }
         let sealed = cx.vault.seal_obj(&need.o, &raw)?;
-        syncpace::with_class(class, || cx.vault.put_obj(&need.id, &sealed))?;
-        sent += need.len;
+        match syncpace::with_class(class, || cx.vault.put_obj(&need.id, &sealed)) {
+            Ok(()) => cx.sent.set(cx.sent.get().saturating_add(need.len)),
+            // Preempted while it waited for the speed limit: the rest goes at the next look.
+            Err(_) if syncpace::cancelled() => return Ok(false),
+            Err(e) => return Err(e),
+        }
     }
     Ok(true)
 }
@@ -3686,7 +3773,7 @@ mod tests {
     use crate::svccore::{test_core, TEST_MACHINE};
     use crate::synckey::test_key;
     use crate::syncnet::{VaultEntry, VaultMachine};
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::fs::OpenOptions;
 
     const SID: &str = "0123abcd-0000-4000-8000-00000000c1a0";
@@ -4002,6 +4089,7 @@ mod tests {
                 me: self.me,
                 name: self.name,
                 dev: self.dev,
+                sent: Cell::new(0),
             }
         }
 
@@ -4689,6 +4777,101 @@ mod tests {
     }
 
     #[test]
+    fn over_the_budget_a_quit_still_ends_the_lease() {
+        let me = Side::new("claude-budget-quit", TEST_MACHINE, "PC-1", DEV_ME);
+        let vault = Fake::new();
+        let cx = me.cx(&vault);
+        let path = tx_path(&me.cfg(), SID);
+        append(&path, &lines(0, 300, 1000));
+        me.set_terms(vec![me.runs("t1", SID, true)]);
+        let base = Instant::now();
+        run_pass(&cx, at(base, 0)).unwrap();
+        let first = vault.body(SID);
+        assert!(first.live);
+        let objs = vault.objs.borrow().len();
+        // over the budget, and the growth completes a chunk (no inline tail can carry it)
+        me.env.budget.set(false);
+        append(&path, &lines(300, 600, 1000));
+        // quit: live:false and closed all the same; the transcript stays as it was
+        run_pass(&cx, flushed(base, 40, "quit")).unwrap();
+        let body = vault.body(SID);
+        assert!(!body.live);
+        assert_eq!(body.closed.map(|c| c.why).as_deref(), Some("quit"));
+        assert_eq!(body.holder.machine, TEST_MACHINE);
+        assert_eq!(
+            (body.tx.size, body.tx.sha256),
+            (first.tx.size, first.tx.sha256)
+        );
+        assert_eq!(vault.objs.borrow().len(), objs);
+        let status = status_value(&lock(&me.cl.st), T0 + 40_000);
+        assert_eq!(status["state"], "budget");
+        // the budget allows it again: the growth goes
+        me.env.budget.set(true);
+        run_pass(&cx, flushed(base, 50, "quit")).unwrap();
+        assert_eq!(vault.body(SID).tx.size, len_of(&path));
+    }
+
+    #[test]
+    fn a_flush_or_a_take_waiting_for_the_gate_stops_the_pass() {
+        let me = Side::new("claude-preempt", TEST_MACHINE, "PC-1", DEV_ME);
+        let vault = Fake::new();
+        let cx = me.cx(&vault);
+        let path = tx_path(&me.cfg(), SID);
+        append(&path, &lines(0, 400, 900));
+        me.set_terms(vec![me.runs("t1", SID, true)]);
+        let base = Instant::now();
+        // something waits for the gate: the worker's pass puts nothing, and goes on next time
+        let flag = Arc::clone(&me.cl.cancel);
+        flag.store(true, Ordering::SeqCst);
+        syncpace::with_cancel(Arc::clone(&flag), || run_pass(&cx, at(base, 0))).unwrap();
+        assert!(vault.objs.borrow().is_empty());
+        assert!(vault.refs.borrow().is_empty());
+        flag.store(false, Ordering::SeqCst);
+        syncpace::with_cancel(Arc::clone(&flag), || run_pass(&cx, at(base, 5))).unwrap();
+        assert_eq!(vault.body(SID).tx.size, len_of(&path));
+        // a flush, take or install raises the flag while it waits, and lowers it once it is in
+        let cl = Arc::clone(&me.cl);
+        let gate = lock(&me.cl.gate);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(move || {
+                let _in = gate_now(&cl);
+            });
+            let raised = (0..500).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                flag.load(Ordering::SeqCst)
+            });
+            assert!(raised, "the pass is told to stop");
+            drop(gate);
+            waiter.join().unwrap();
+        });
+        assert!(!flag.load(Ordering::SeqCst));
+        assert_eq!(lock(&me.cl.st).gate_waiting, 0);
+    }
+
+    #[test]
+    fn a_look_sends_at_most_4_mib_in_all() {
+        let me = Side::new("claude-send-max", TEST_MACHINE, "PC-1", DEV_ME);
+        let vault = Fake::new();
+        let cx = me.cx(&vault);
+        // two first uploads of about 3 MiB each (12 chunks and one sub-chunk)
+        append(&tx_path(&me.cfg(), SID), &lines(0, 3200, 1000));
+        append(&tx_path(&me.cfg(), SID2), &lines(10_000, 13_200, 1000));
+        me.set_terms(vec![me.runs("t1", SID, true), me.runs("t2", SID2, true)]);
+        let base = Instant::now();
+        run_pass(&cx, at(base, 0)).unwrap();
+        // the first one all, the second one up to 4 MiB in all: its ref waits
+        let has_ref = |sid: &str| {
+            let tag = vault.tag(&conv_label(sid));
+            vault.refs.borrow().contains_key(&tag)
+        };
+        assert!(has_ref(SID) != has_ref(SID2), "one of the two");
+        assert_eq!(vault.objs.borrow().len(), 13 + 4);
+        run_pass(&cx, at(base, 5)).unwrap();
+        assert!(has_ref(SID) && has_ref(SID2));
+        assert_eq!(vault.objs.borrow().len(), 26);
+    }
+
+    #[test]
     fn fetch_take_and_release_are_compare_and_set() {
         let vault = Fake::new();
         let other = Side::new("claude-take-b", OTHER, "MACBOOK", DEV_OTHER);
@@ -4728,6 +4911,34 @@ mod tests {
         let e = take_in(&cx, SID, &conv, "t1", at(base, 60)).unwrap_err();
         assert_eq!(e.code, "E_LEASE");
         assert_eq!(e.data.unwrap()["holder"], THIRD);
+    }
+
+    #[test]
+    fn a_take_that_keeps_this_version_uploads_and_a_dropped_fetch_leaves_nothing() {
+        let vault = Fake::new();
+        let other = Side::new("claude-unhold-b", OTHER, "MACBOOK", DEV_OTHER);
+        let me = Side::new("claude-unhold-a", TEST_MACHINE, "PC-1", DEV_ME);
+        let base = Instant::now();
+        other_runs(&other, &vault, base);
+        let cx = me.cx(&vault);
+        let conv = read_conv(&cx, SID, at(base, 10)).unwrap().unwrap();
+        let target = tx_path(&me.cfg(), SID);
+        let f = fetch_in(&cx, SID, &target, at(base, 20)).unwrap();
+        let files = with_suffix(&target, ".tp-files");
+        write_file(&files.join("subagents").join("a.jsonl"), b"{}\n");
+        // the take holds the uploads until the install; keeping this computer's version (no
+        // install) lets them go at once
+        take_in(&cx, SID, &conv, "t1", at(base, 30)).unwrap();
+        assert!(held(&cx, SID, at(base, 31).now));
+        unhold(&me.core, SID);
+        assert!(!held(&cx, SID, at(base, 31).now));
+        // a fetch that is not installed: its download and files go
+        assert!(f.tmp.is_file());
+        assert!(lock(&me.cl.st).fetched.contains_key(&f.tmp));
+        discard(&me.core, &f, &target);
+        assert!(!f.tmp.exists() && !files.exists());
+        assert!(!lock(&me.cl.st).fetched.contains_key(&f.tmp));
+        assert!(!target.exists(), "nothing installed");
     }
 
     #[test]

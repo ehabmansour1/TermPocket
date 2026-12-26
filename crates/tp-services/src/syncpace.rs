@@ -4,9 +4,10 @@
 //!
 //! The rates are the handoff settings' (`syncpub::speed`: `kibps`, `dlKibps` of
 //! `<data>/sync/handoff.json`; 150 and 300 KiB/s by default), read again at most every 5 s. A
-//! thread's class and its preempt flag are thread-local
-//! ([`with_class`], [`with_cancel`]); helper threads start with the defaults unless they are
-//! given the caller's context ([`current`], [`with_ctx`]).
+//! thread's class, its preempt flag and whether the user waits for its downloads are thread-local
+//! ([`with_class`], [`with_cancel`], [`with_user`]); helper threads start with the defaults unless
+//! they are given the caller's context ([`current`], [`with_ctx`]). The download bucket serves its
+//! callers in turn, so a whole object never waits behind the proxy's small reads.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -74,11 +75,13 @@ impl Class {
 
 // ---- the thread's context -------------------------------------------------------------------
 
-/// The pace context of a thread: its class and the preempt flag of its work.
+/// The pace context of a thread: its class, the preempt flag of its work, and whether the user
+/// waits for it (its downloads are not limited).
 #[derive(Clone, Debug)]
 pub(crate) struct Ctx {
     pub class: Class,
     pub cancel: Option<Arc<AtomicBool>>,
+    pub user: bool,
 }
 
 impl Default for Ctx {
@@ -86,6 +89,7 @@ impl Default for Ctx {
         Ctx {
             class: Class::Normal,
             cancel: None,
+            user: false,
         }
     }
 }
@@ -142,6 +146,16 @@ pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T 
 /// The work of this thread was preempted.
 pub(crate) fn cancelled() -> bool {
     CTX.with_borrow(Ctx::cancelled)
+}
+
+/// Runs `f` as work the user waits for (Continue, Take back): its downloads do not wait for the
+/// download bucket, which caps the background work (a mirror's clones, the Gets).
+pub(crate) fn with_user<T>(f: impl FnOnce() -> T) -> T {
+    let cx = Ctx {
+        user: true,
+        ..current()
+    };
+    with_ctx(cx, f)
 }
 
 // ---- the buckets (pure: the clock is a parameter) ---------------------------------------------
@@ -207,6 +221,10 @@ struct PaceState {
     /// When the rates were read; `fixed`: never from the file (tests).
     rates_at: Option<Instant>,
     fixed: bool,
+    /// The download callers in turn (their tickets, the first one is served), and the next
+    /// ticket: a request waits only for the ones before it.
+    down_line: VecDeque<u64>,
+    down_next: u64,
 }
 
 impl PaceState {
@@ -220,7 +238,29 @@ impl PaceState {
             flush_until: None,
             rates_at: None,
             fixed: false,
+            down_line: VecDeque::new(),
+            down_next: 0,
         }
+    }
+
+    /// A download caller's turn (its ticket).
+    fn line_up(&mut self) -> u64 {
+        let ticket = self.down_next;
+        self.down_next = self.down_next.wrapping_add(1);
+        self.down_line.push_back(ticket);
+        ticket
+    }
+
+    /// May the download with `ticket` take `bytes` now? Only the first in line may.
+    fn try_down(&mut self, now: Instant, ticket: u64, bytes: u64) -> Result<(), Duration> {
+        if self.down_line.front() != Some(&ticket) {
+            return Err(WAIT_SLICE);
+        }
+        self.down.take(now, bytes)
+    }
+
+    fn leave_line(&mut self, ticket: u64) {
+        self.down_line.retain(|t| *t != ticket);
     }
 
     fn flushing(&self, now: Instant) -> bool {
@@ -378,23 +418,31 @@ pub(crate) fn pace(core: &Core, bytes: usize) {
     }
 }
 
-/// Blocks until `bytes` fit the download bucket.
+/// Blocks until `bytes` fit the download bucket, the callers in turn (the proxy's small reads
+/// never keep a whole object waiting). Work the user waits for ([`with_user`]) is not limited.
 pub(crate) fn pace_down(core: &Core, bytes: usize) {
+    if current().user {
+        return;
+    }
     refresh_rates(core);
     let bytes = bytes as u64;
     let p = &core.pace;
     let mut st = lock(&p.state);
+    let ticket = st.line_up();
     loop {
         if core.is_stopping() {
-            return;
+            break;
         }
-        let wait = match st.down.take(Instant::now(), bytes) {
-            Ok(()) => return,
+        let wait = match st.try_down(Instant::now(), ticket, bytes) {
+            Ok(()) => break,
             Err(wait) => wait,
         };
         let waited = p.changed.wait_timeout(st, wait.min(WAIT_SLICE));
         st = waited.unwrap_or_else(PoisonError::into_inner).0;
     }
+    st.leave_line(ticket);
+    drop(st);
+    p.changed.notify_all();
 }
 
 /// A flush runs until `until` (at most 8 s from now; `None` ends it): Flush work is not limited
@@ -792,6 +840,54 @@ mod tests {
         });
         assert_eq!(*lock(&order), vec!["normal", "bulk"]);
         assert!(busy_ms(&core) > 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_whole_object_gets_its_turn_while_the_proxy_pumps() {
+        // A line faster than the cap: the proxy reads 16 KiB at a time, with no pause between.
+        let (core, base) = test_core("pace-down-turns");
+        core.pace.set_rates(None, Some(1024 * KIB));
+        pace_down(&core, BURST as usize);
+        let stop = AtomicBool::new(false);
+        let took = std::thread::scope(|s| {
+            s.spawn(|| {
+                let started = Instant::now();
+                while !stop.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(10) {
+                    pace_down(&core, PUMP_CHUNK);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            let started = Instant::now();
+            pace_down(&core, BURST as usize);
+            let took = started.elapsed();
+            stop.store(true, Ordering::SeqCst);
+            took
+        });
+        // Its turn comes right after the read before it: one burst at 1 MiB/s (about 0.25 s).
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        assert!(lock(&core.pace.state).down_line.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn downloads_the_user_waits_for_are_not_limited() {
+        let (core, base) = test_core("pace-down-user");
+        core.pace.set_rates(None, Some(16 * KIB));
+        pace_down(&core, BURST as usize);
+        // Continue's transcript (1 MiB) at 16 KiB/s would wait about a minute.
+        let started = Instant::now();
+        with_user(|| {
+            assert!(current().user);
+            pace_down(&core, 4 * BURST as usize);
+        });
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!current().user, "only inside");
+        // A helper thread given the context counts too.
+        let cx = with_user(current);
+        std::thread::scope(|s| {
+            s.spawn(|| with_ctx(cx, || assert!(current().user)));
+        });
         let _ = std::fs::remove_dir_all(&base);
     }
 
