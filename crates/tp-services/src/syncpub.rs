@@ -460,6 +460,9 @@ struct PubState {
     discover: bool,
     /// Handoff was turned off: the worker forgets what it published.
     reset: bool,
+    /// Counts the times handoff was turned off: a discovery that began before stops
+    /// ([`still_on`]).
+    gen: u64,
     /// The published checkouts in priority order, and how many the cap left out.
     picks: Vec<PickInfo>,
     over: usize,
@@ -1002,7 +1005,8 @@ struct SetReq {
 }
 
 /// `sync.handoff.set {on?, terminals?, claude?, consent?, kibps?, dlKibps?, copyAll?,
-/// claudeLaunch?}` → as `sync.handoff.get` (C2). A paired computer may only send `on`.
+/// claudeLaunch?}` → as `sync.handoff.get` (C2). A paired computer may only send `on`. A local
+/// call with `consent:true` (the setup's decision) never turns handoff off.
 pub(crate) fn set(core: &Arc<Core>, p: &Value, caller: &Caller) -> SvcResult {
     let others = p.as_object().is_some_and(|m| m.keys().any(|k| k != "on"));
     if !caller.local && others {
@@ -1123,7 +1127,13 @@ fn apply_set(s: &mut Settings, req: &SetReq, local: bool, now: u64) -> Result<()
         s.claude = c;
     }
     if let Some(on) = req.on {
-        s.on = on;
+        // The setup's decision (a local call with the consent, C1) only stores the choice: run
+        // again while handoff is on, its on:false must not turn it off (that would end the
+        // copies, drop the publish links and delete the shelf).
+        let decision = local && req.consent == Some(true);
+        if on || !decision {
+            s.on = on;
+        }
     }
     if was_on && !s.on {
         s.terminals = false;
@@ -1155,13 +1165,14 @@ fn apply_set(s: &mut Settings, req: &SetReq, local: bool, now: u64) -> Result<()
 }
 
 /// Handoff went off: the publish links go, the shelf is turned off, the discovery's watchers
-/// stop. Pair links stay.
+/// stop. Pair links stay. A discovery that runs now stops at its next step ([`still_on`]).
 fn turned_off(core: &Arc<Core>, p: &Pub) {
-    for v in crate::syncauto::link_views(core) {
-        if v.kind == "publish" {
-            crate::syncauto::drop_publish(core, &v.wt);
-        }
+    {
+        let mut st = lock(&p.st);
+        st.gen = st.gen.wrapping_add(1);
+        st.reset = true;
     }
+    drop_publish_links(core);
     if let Err(e) = crate::syncshelf::set(core, &json!({"on": false})) {
         let why = e.message;
         let line = format!("handoff: the terminal shelf was not turned off: {why}");
@@ -1169,12 +1180,33 @@ fn turned_off(core: &Arc<Core>, p: &Pub) {
     }
     let watched = {
         let mut st = lock(&p.st);
-        st.reset = true;
         st.picks.clear();
         st.over = 0;
         std::mem::take(&mut st.watched)
     };
     stop_watchers(core, &watched);
+}
+
+/// Handoff is off, yet a discovery that ran when it went off (or a worktree found meanwhile)
+/// may have added publish links or watchers after [`turned_off`]: they go now.
+fn sweep_off(core: &Arc<Core>, p: &Pub) {
+    let watched = std::mem::take(&mut lock(&p.st).watched);
+    stop_watchers(core, &watched);
+    drop_publish_links(core);
+}
+
+fn drop_publish_links(core: &Arc<Core>) {
+    for v in crate::syncauto::link_views(core) {
+        if v.kind == "publish" {
+            crate::syncauto::drop_publish(core, &v.wt);
+        }
+    }
+}
+
+/// Handoff is on and was not turned off since generation `gen` began.
+fn still_on(core: &Core, p: &Pub, gen: u64) -> bool {
+    let same = lock(&p.st).gen == gen;
+    same && flags(core).on
 }
 
 fn stop_watchers(core: &Core, list: &BTreeSet<String>) {
@@ -2724,7 +2756,8 @@ fn publish(
 }
 
 /// Watchers for the first 64 picks in watch order; the discovery's other watchers stop (C3).
-fn watch(core: &Arc<Core>, p: &Pub, plan: &[Cand], picks: &[PickInfo]) {
+/// Nothing when handoff was turned off since generation `gen` began.
+fn watch(core: &Arc<Core>, p: &Pub, plan: &[Cand], picks: &[PickInfo], gen: u64) {
     let mut want = BTreeSet::new();
     for i in watch_order(plan) {
         let Some(c) = plan.get(i) else {
@@ -2736,6 +2769,9 @@ fn watch(core: &Arc<Core>, p: &Pub, plan: &[Cand], picks: &[PickInfo]) {
     }
     let before = {
         let mut st = lock(&p.st);
+        if st.gen != gen {
+            return;
+        }
         std::mem::replace(&mut st.watched, want.clone())
     };
     for ws in &want {
@@ -2776,8 +2812,12 @@ fn drop_left(core: &Arc<Core>, d: &mut Disc, picks: &[PickInfo], now: u64) {
 }
 
 /// One discovery: `full` reads the slow sources and the worktrees again (else the last ones are
-/// kept), and sets the watchers and the removals.
-fn discover(core: &Arc<Core>, p: &Pub, d: &mut Disc, quick: Vec<Source>, full: bool) {
+/// kept), and sets the watchers and the removals. It stops when handoff was turned off since
+/// generation `gen` (the worker's look) began: nothing is published or watched after that.
+fn discover(core: &Arc<Core>, p: &Pub, d: &mut Disc, quick: Vec<Source>, full: bool, gen: u64) {
+    if !still_on(core, p, gen) {
+        return;
+    }
     let Ok(machine) = core.machine_id() else {
         return;
     };
@@ -2805,7 +2845,7 @@ fn discover(core: &Arc<Core>, p: &Pub, d: &mut Disc, quick: Vec<Source>, full: b
     let plan = plan_picks(cands, &cx);
     let mut picks = Vec::new();
     for c in &plan.picks {
-        if core.is_stopping() {
+        if core.is_stopping() || !still_on(core, p, gen) {
             return;
         }
         if let Some(ws) = set_up(core, d, &key, &machine, c) {
@@ -2818,12 +2858,18 @@ fn discover(core: &Arc<Core>, p: &Pub, d: &mut Disc, quick: Vec<Source>, full: b
             });
         }
     }
+    if !still_on(core, p, gen) {
+        return;
+    }
     if full {
-        watch(core, p, &plan.picks, &picks);
+        watch(core, p, &plan.picks, &picks, gen);
         drop_left(core, d, &picks, now);
     }
     let changed = {
         let mut st = lock(&p.st);
+        if st.gen != gen {
+            return;
+        }
         let changed = st.picks != picks || st.over != plan.over;
         st.picks = picks;
         st.over = plan.over;
@@ -2846,6 +2892,8 @@ struct Worker {
     compared: Option<Instant>,
     claude_at: Option<Instant>,
     away_scan: Option<Instant>,
+    /// The last [`sweep_off`] while handoff is off.
+    swept: Option<Instant>,
     /// When the away journal opened (ms): the links' Gets are noted for 30 minutes.
     away_from: u64,
     keyed: bool,
@@ -2905,11 +2953,12 @@ fn due(last: Option<Instant>, every: Duration) -> bool {
 /// One look of the worker (see the module comment).
 fn look(core: &Arc<Core>, p: &Pub, w: &mut Worker) {
     let now = now_ms();
-    let (configured, last_run, reset) = {
+    let (configured, last_run, reset, gen) = {
         let mut st = lock(&p.st);
         load(core, &mut st);
         let last_run = st.file.as_ref().map_or(0, |s| s.last_run);
-        (st.file.is_some(), last_run, std::mem::take(&mut st.reset))
+        let reset = std::mem::take(&mut st.reset);
+        (st.file.is_some(), last_run, reset, st.gen)
     };
     if reset {
         w.disc = Disc::default();
@@ -2938,6 +2987,12 @@ fn look(core: &Arc<Core>, p: &Pub, w: &mut Worker) {
     let f = flags(core);
     refresh(core, p, w, f, now);
     if !f.on {
+        // Right after it went off, then every minute (also after a restart): nothing a
+        // discovery added back keeps uploading or watching while handoff is off.
+        if reset || due(w.swept, COMPARE_EVERY) {
+            w.swept = Some(Instant::now());
+            sweep_off(core, p);
+        }
         return;
     }
     let scanning = w.away_from > 0 && now < w.away_from.saturating_add(AWAY_SCAN_MS);
@@ -2956,12 +3011,12 @@ fn look(core: &Arc<Core>, p: &Pub, w: &mut Worker) {
         w.discovered = Some(Instant::now());
         w.compared = Some(Instant::now());
         let quick = quick_sources(core, now);
-        discover(core, p, &mut w.disc, quick, true);
+        discover(core, p, &mut w.disc, quick, true, gen);
     } else if due(w.compared, COMPARE_EVERY) {
         w.compared = Some(Instant::now());
         let quick = quick_sources(core, now);
         if paths_of(&quick) != w.disc.quick {
-            discover(core, p, &mut w.disc, quick, false);
+            discover(core, p, &mut w.disc, quick, false, gen);
         }
     }
 }
@@ -3205,6 +3260,89 @@ mod tests {
         let v = set(&core, &json!({"on": false}), &remote()).unwrap();
         assert_eq!(v["on"], false);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_setup_run_again_keeps_handoff_on() {
+        let (core, base) = test_core("pub-set-again");
+        crate::syncstore::test_set_key(&core);
+        let me = Caller::test(1, "c1");
+        let decision = json!({"on": false, "terminals": true, "claude": true, "consent": true});
+        set(&core, &decision, &me).unwrap();
+        set(&core, &json!({"on": true}), &me).unwrap();
+        let p = pub_of(&core);
+        let gen = lock(&p.st).gen;
+        // The setup or a pairing run again while on: its decision keeps handoff, terminals and
+        // Claude on, and nothing was turned off in between (the links and the shelf stay).
+        let v = set(&core, &decision, &me).unwrap();
+        assert_eq!(v["on"], true);
+        let f = flags(&core);
+        assert!(f.on && f.terminals && f.claude);
+        assert!(still_on(&core, &p, gen), "not turned off in between");
+        assert!(!lock(&p.st).reset);
+        // Files only, chosen again: the choice is stored, handoff stays on.
+        let files = json!({"on": false, "terminals": false, "claude": false, "consent": true});
+        set(&core, &files, &me).unwrap();
+        let f = flags(&core);
+        assert!(f.on && !f.terminals && !f.claude);
+        assert!(still_on(&core, &p, gen));
+        // Turning it off (Welcome, or the other computer) still turns everything off.
+        set(&core, &json!({"terminals": true, "claude": true}), &me).unwrap();
+        set(&core, &json!({"on": false}), &me).unwrap();
+        let f = flags(&core);
+        assert!(!f.on && !f.terminals && !f.claude);
+        assert!(!still_on(&core, &p, gen));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_discovery_stops_when_handoff_goes_off() {
+        let Some(dir) = crate::syncgit::test_repo("pub-gen-repo", &["a.txt"]) else {
+            return;
+        };
+        let (core, base) = test_core("pub-gen");
+        crate::syncstore::test_set_key(&core);
+        let me = Caller::test(1, "c1");
+        set(&core, &json!({"on": true}), &me).unwrap();
+        let p = pub_of(&core);
+        let old = lock(&p.st).gen;
+        // Turned off and on again while a discovery ran: that discovery publishes nothing more.
+        set(&core, &json!({"on": false}), &me).unwrap();
+        set(&core, &json!({"on": true}), &me).unwrap();
+        let cur = lock(&p.st).gen;
+        assert!(!still_on(&core, &p, old));
+        assert!(still_on(&core, &p, cur));
+        let quick = || {
+            let mut list = Vec::new();
+            add_source(&mut list, &dir, Prio::Terminal, now_ms(), true);
+            list
+        };
+        let published = || {
+            let views = crate::syncauto::link_views(&core);
+            let publish = views.into_iter().filter(|v| v.kind == "publish");
+            publish.collect::<Vec<_>>()
+        };
+        let mut d = Disc::default();
+        discover(&core, &p, &mut d, quick(), false, old);
+        assert!(published().is_empty());
+        assert!(lock(&p.st).picks.is_empty());
+        discover(&core, &p, &mut d, quick(), false, cur);
+        let links = published();
+        assert_eq!(links.len(), 1, "the discovery of now publishes it");
+        let ws = lock(&p.st).picks[0].ws.clone();
+        // A discovery that was publishing when handoff went off put its link and a watcher back
+        // after turned_off: the next look while off removes both.
+        set(&core, &json!({"on": false}), &me).unwrap();
+        assert!(published().is_empty());
+        let ck = crate::syncwt::checkout(&core, &links[0].wt).unwrap();
+        crate::syncauto::ensure_publish(&core, &ck).unwrap();
+        assert!(lock(&p.st).watched.insert(ws.clone()));
+        assert_eq!(published().len(), 1);
+        look(&core, &p, &mut Worker::default());
+        assert!(published().is_empty(), "no upload while handoff is off");
+        assert!(!keep_watching(&core, &ws));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
