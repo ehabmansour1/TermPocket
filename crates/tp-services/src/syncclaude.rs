@@ -753,7 +753,8 @@ pub(crate) fn conv_of(core: &Arc<Core>, sid: &str, fresh: bool) -> Result<Option
 #[allow(dead_code)] // h0 stub, removed at integration
 pub(crate) fn fetch(core: &Arc<Core>, sid: &str, target: &Path) -> Result<Fetched, SvcError> {
     check_sid(sid)?;
-    with_live(core, false, |cx| fetch_in(cx, sid, target, Look::at_now(None)))
+    let look = Look::at_now(None);
+    with_live(core, false, |cx| fetch_in(cx, sid, target, look))
 }
 
 /// Takes the lease of `sid` from `from` for terminal `term` (compare-and-set; `E_LEASE`).
@@ -2097,7 +2098,8 @@ fn read_conv(cx: &Ctx, sid: &str, look: Look) -> Result<Option<Conv>, SvcError> 
     };
     let listing = listing_of(cx, look.now, false)?;
     let trusted = trust_of(&listing, &got);
-    Ok(Some(note_got(cx, sid, &tag, Some(&got), Some(trusted), look.ms)))
+    let conv = note_got(cx, sid, &tag, Some(&got), Some(trusted), look.ms);
+    Ok(Some(conv))
 }
 
 /// `GET /vault`, kept a minute (`fresh`: read now).
@@ -3004,9 +3006,8 @@ impl Inc {
     fn finish(&self, rem: &[u8], mtime: u64) -> Tx {
         let mut hasher = self.hasher.clone();
         hasher.update(rem);
-        let pieces = rem.chunks_exact(TX_SUB as usize);
-        let tail = pieces.remainder();
-        let subs = pieces.map(|p| (piece_name(p), TX_SUB)).collect();
+        let (pieces, tail) = rem.as_chunks::<{ TX_SUB as usize }>();
+        let subs = pieces.iter().map(|p| (piece_name(p), TX_SUB)).collect();
         let mut tx = Tx {
             size: self.done + rem.len() as u64,
             sha256: hex(&hasher.finalize()),
