@@ -742,13 +742,8 @@ fn look_at(
 /// tombstone. Bare and prunable worktrees are skipped, and locked ones are never touched (one that
 /// `git worktree add` is still making is locked until its files are there: a look then would note
 /// a mirror's new copy as made here). Returns the published checkouts, the main one first. One
-/// look at a time.
-pub(crate) fn discover(core: &Core, path: &Path) -> Result<Vec<CheckoutEntry>, SvcError> {
-    discover_ex(core, path).map(|(found, _)| found)
-}
-
-/// [`discover`], and whether it skipped a locked worktree that `git worktree add` may still be
-/// making ([`young_lock`]): the folder is to be looked at again soon (R4S2).
+/// look at a time. Also whether it skipped a locked worktree that `git worktree add` may still
+/// be making ([`young_lock`]): the folder is to be looked at again soon (R4S2).
 fn discover_ex(core: &Core, path: &Path) -> Result<(Vec<CheckoutEntry>, bool), SvcError> {
     let _one = lock(&ONE_LOOK);
     let RepoProbe::Repo(loc) = git::repo_loc(path) else {
@@ -809,6 +804,12 @@ fn discover_ex(core: &Core, path: &Path) -> Result<(Vec<CheckoutEntry>, bool), S
         }
     }
     Ok((out, young))
+}
+
+/// Tests: [`discover_ex`]'s published checkouts.
+#[cfg(test)]
+pub(crate) fn discover(core: &Core, path: &Path) -> Result<Vec<CheckoutEntry>, SvcError> {
+    discover_ex(core, path).map(|(found, _)| found)
 }
 
 /// The lock of the linked worktree `w` is younger than [`LOCK_YOUNG`] (`now`, ms): `git worktree

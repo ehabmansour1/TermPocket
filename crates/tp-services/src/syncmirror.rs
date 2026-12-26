@@ -3285,7 +3285,11 @@ mod tests {
         assert_eq!(made.rel.as_deref(), Some(".claude/worktrees/feat (2)"));
         // A terminal in the peer's folder goes on in the new copy.
         let mapped = crate::syncpub::map_path(&core, PEER, peer_top).unwrap();
-        assert!(same_path(&mapped.path, &beside), "{}", display(&mapped.path));
+        assert!(
+            same_path(&mapped.path, &beside),
+            "{}",
+            display(&mapped.path)
+        );
         // No folder beside it free: told, with the kept copy's folder.
         let all_taken = |_: &Path| Slot::Taken;
         let told = plan_copy(&core, &main, &w, &all_taken).err().flatten();
