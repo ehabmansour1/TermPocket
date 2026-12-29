@@ -419,8 +419,10 @@ installs (back up, then answer `update_backed_up`).
 ## Builds (CI)
 
 [`.github/workflows/desktop.yml`](../../.github/workflows/desktop.yml) runs on every push to `main`
-or `desktop` and on pull requests that touch the app, the agent, the web app or the Rust
-workspace. Each job builds natively on its own runner:
+and on pull requests that touch the app, the agent, the web app or the Rust workspace; for another
+branch start it by hand (`gh workflow run desktop.yml --ref <branch>`). A push to `main` with a new
+version is released by itself when that run succeeds. The macOS Rust unit tests run in the arm64 job
+(built for its Intel host). Each job builds natively on its own runner:
 
 | Job | Runner | Artifact |
 |---|---|---|

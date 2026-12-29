@@ -3,8 +3,7 @@ name: Package check
 # The 2.4 package branches (h24-*: Step 0, each package, the integration branch; kept after the
 # integration): the Rust gates of the crates the packages change, the D28 gate and the JS gates, on
 # Windows x64 and macOS x64. Neither job is continue-on-error: desktop.yml runs on push only for
-# desktop, main, m6* and m7*, and its only macOS job that runs the tests (x64) is experimental, so this
-# workflow is the required macOS test run for these branches.
+# main, so this workflow is the required macOS test run for these branches.
 #
 # No Tauri here: the desktop package (apps/desktop/src-tauri) needs the staged icons, web workbench and
 # resources (tauri-build checks them at compile time), so N2 and h24-int also run desktop.yml

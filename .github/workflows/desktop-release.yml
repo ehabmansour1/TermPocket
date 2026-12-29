@@ -22,6 +22,8 @@ name: Desktop release
 # 2. A tag push, as before:
 #      git tag desktop-v0.8.0-preview <commit> && git push origin desktop-v0.8.0-preview   (pre-release)
 #      git tag desktop-v0.8.0 <commit> && git push origin desktop-v0.8.0                   (full release)
+#    The Desktop workflow runs by itself only on main: for a commit of another branch, start it first
+#    (gh workflow run desktop.yml --ref <branch>), as `publish` waits for that commit's run.
 #    A preview of a version that is on main: either give main a version with a "-" (2.5.0-rc1, released
 #    by way 1 as a pre-release), or push desktop-v2.5.0-preview on main's commit; way 1 then leaves 2.5.0
 #    alone until you push desktop-v2.5.0 yourself.
