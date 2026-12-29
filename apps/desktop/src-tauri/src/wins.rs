@@ -229,6 +229,9 @@ fn open_with(
         .inner_size(1280.0, 840.0)
         .min_inner_size(720.0, 480.0)
         .browser_accelerator_keys(false)
+        // Windows: right-click paste in a terminal reads the clipboard without WebView2's question
+        // (macOS: commands::clipboard_read).
+        .enable_clipboard_access()
         .focused(take_focus)
         .initialization_script(boot_script(machine, ws, host.pc_name()));
     // Windows: no native frame (the page draws the window controls); the shadow keeps the border,

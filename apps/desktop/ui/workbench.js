@@ -52,7 +52,7 @@
 
 import { Conn, originId } from './js/conn.js';
 import { windowsPtyOf } from './js/rtlview.js';
-import { store, OS as UA_OS } from './js/ui.js';
+import { store, OS as UA_OS, setClipboardReader } from './js/ui.js';
 import { createVsState } from './js/vsstate.js';
 import { anyEditorDirty } from './js/editor.js';
 import { createWorkbench } from './js/wb/shell.js';
@@ -261,6 +261,9 @@ async function boot() {
   /** 'mac' | 'windows' | 'linux': the host's OS, else the user agent's. */
   const os = ['mac', 'windows', 'linux'].includes(BOOT.os) ? BOOT.os : (UA_OS === 'mac' || UA_OS === 'linux' ? UA_OS : 'windows');
   try { document.documentElement.classList.add(`os-${os}`); } catch { /* ignore */ }
+  // Right-click paste: WKWebView asks with a "Paste" bubble each time, so the Mac app reads the clipboard
+  // itself (Windows: the webview's own clipboard is allowed, wins.rs).
+  if (os === 'mac') setClipboardReader(() => invoke('clipboard_read'));
   const machineId = typeof BOOT.machineId === 'string' && BOOT.machineId ? BOOT.machineId : 'local';
   const bootWs = typeof BOOT.ws === 'string' && WS_RE.test(BOOT.ws) ? BOOT.ws : null;
   const bootDevice = typeof BOOT.device === 'string' ? BOOT.device.trim().slice(0, 64) : '';
@@ -2093,11 +2096,12 @@ function installBrowserKeyGuard() {
   const noNav = (e) => { if (e.button === 3 || e.button === 4) e.preventDefault(); };
   window.addEventListener('mouseup', noNav);
   window.addEventListener('auxclick', noNav);
-  // The browser's own context menu (Reload, Print, …) only where text can be edited or is selected.
+  // The browser's own context menu (Reload, Print, …) only where text can be edited or is selected, and
+  // in a terminal for the right-clicks it leaves (Shift held: termkeys.js installRightClick).
   window.addEventListener('contextmenu', (e) => {
     if (e.defaultPrevented) return;
     const t = e.target instanceof Element ? e.target : null;
-    const editable = t && (t.closest('input, textarea, [contenteditable="true"]'));
+    const editable = t && ((t.closest('input, textarea, [contenteditable="true"]') || (t.closest('.xterm') && !t.closest('.term-readonly'))));
     const sel = window.getSelection && String(window.getSelection() || '');
     if (!editable && !sel) e.preventDefault();
   });

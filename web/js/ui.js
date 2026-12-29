@@ -696,8 +696,24 @@ export async function copyText(text) {
   return ok;
 }
 
+/** The desktop app's own clipboard read (Mac: the page's would show a "Paste" bubble each time). */
+let nativeClipboard = null;
+/** fn() → Promise<string>, tried before the browser's clipboard; null: the browser's only. */
+export function setClipboardReader(fn) { nativeClipboard = typeof fn === 'function' ? fn : null; }
+
+/** Whether readClipboard() has anything to ask (the browser may still refuse). */
+export function canReadClipboard() {
+  return !!nativeClipboard || !!(window.isSecureContext && navigator.clipboard && navigator.clipboard.readText);
+}
+
 /** Read text from the phone clipboard; resolves null when unavailable/denied. */
 export async function readClipboard() {
+  if (nativeClipboard) {
+    try {
+      const text = await nativeClipboard();
+      if (typeof text === 'string') return text;
+    } catch (err) { console.warn('[termpocket] clipboard read failed', err); }
+  }
   try {
     if (navigator.clipboard && navigator.clipboard.readText && window.isSecureContext) {
       return await navigator.clipboard.readText();

@@ -886,6 +886,7 @@ fn run_host(mode: Mode) {
             commands::pick_folder,
             commands::folder_open,
             commands::reveal,
+            commands::clipboard_read,
             commands::autostart_get,
             commands::autostart_set,
             commands::migration_run,

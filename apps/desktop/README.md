@@ -396,6 +396,7 @@ bar, `overlay` on macOS, where the traffic lights sit in that title bar, else `n
 | `pair_open` | none | `null` (opens the front door's loopback `/pair` page in its own window) |
 | `pick_folder` | none | a path or `null` |
 | `folder_open` | `{path}` | `{ws, name}` (opens that folder in the file services; the page then switches the window to it; this PC only) |
+| `clipboard_read` | none | the clipboard's text, empty when it has none (macOS only, for right-click paste in a terminal; elsewhere an error: the page reads it itself) |
 | `reveal` | `{ws, path}` | `null` (shows the file of that workspace in File Explorer / Finder) |
 | `autostart_get` / `autostart_set` | none / `{enabled}` | `boolean` / `null` |
 | `migration_run` / `migration_decline` / `migration_revert` | none | `{ok, detail}` / `null` / `{ok, detail}` |

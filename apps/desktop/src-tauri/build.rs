@@ -15,6 +15,7 @@ const COMMANDS: &[&str] = &[
     "pick_folder",
     "folder_open",
     "reveal",
+    "clipboard_read",
     "autostart_get",
     "autostart_set",
     "migration_run",

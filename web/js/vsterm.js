@@ -29,12 +29,12 @@
 
 import {
   h, iconBtn, btn, store, toast, toastError, openView, actionSheet, sheet, segmented, promptDialog,
-  copyText, readClipboard, clamp, haptic, banner, setChildren, TERM_THEME, MONO_FONT, debounce,
+  copyText, readClipboard, clamp, haptic, banner, setChildren, TERM_THEME, MONO_FONT, debounce, OS,
   confirmDialog, VSCODE_TERM_THEME, VSCODE_TERM_FONT, VSCODE_TERM_LOOK,
 } from './ui.js';
 import { icon } from './icons.js';
 import { attachRtl, rtlModeFor, getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL } from './rtlview.js';
-import { createKeyBar, createCmdLine } from './termkeys.js';
+import { createKeyBar, createCmdLine, installRightClick, editKeys } from './termkeys.js';
 import { openExecLog } from './execlog.js';
 import { isDesktop } from './layout.js';
 import { createDectcemFix } from './termfix.js';
@@ -294,6 +294,7 @@ export function openVsTermView(ctx, t) {
       term.onBinary((d) => sendInput(d));
       term.onCursorMove(() => scheduleFollow());
       if (embedded) term.attachCustomKeyEventHandler(desktopKeys);
+      installRightClick(host, { getTerm: () => (view.closed ? null : term) });
     } catch (err) {
       console.error('[termpocket] xterm init failed', err);
       try { rtl && rtl.dispose(); } catch { /* ignore */ }
@@ -849,7 +850,12 @@ export function openVsTermView(ctx, t) {
 
   /** Desktop clipboard keys like Windows Terminal (see termview.js). */
   function desktopKeys(e) {
-    if (e.type !== 'keydown' || !e.ctrlKey || e.altKey || e.metaKey) return true;
+    if (e.type !== 'keydown') return true;
+    const hints = rtl && rtl.hints;
+    const claude = /\bclaude\b/i.test(name) || !!(hints && (hints.claudeTitle || hints.claudeScreen));
+    const seq = editKeys(e, { mac: OS === 'mac', claude, windows: !!ctx.windowsPty, shell: name });
+    if (seq) { e.preventDefault(); e.stopPropagation(); term.input(seq); return false; }
+    if (!e.ctrlKey || e.altKey || e.metaKey) return true;
     const k = (e.key || '').toLowerCase();
     if (k === 'c' && (e.shiftKey || term.hasSelection())) {
       if (term.hasSelection()) {

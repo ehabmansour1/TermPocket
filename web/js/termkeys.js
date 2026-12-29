@@ -2,7 +2,7 @@
 // "command line" box. Used by the agent-PTY view (termview.js) and the live view of ordinary
 // VS Code terminals (vsterm.js) — both only differ in where the bytes go.
 
-import { h, iconBtn, store, toast, actionSheet, noFocusSteal, edgeFade, haptic } from './ui.js';
+import { h, iconBtn, store, toast, actionSheet, noFocusSteal, edgeFade, haptic, copyText, readClipboard, canReadClipboard } from './ui.js';
 import { icon } from './icons.js';
 
 const HISTORY_KEY = 'cmdHistory';
@@ -165,6 +165,103 @@ export function createKeyBar({ send, getTerm, paste, focus }) {
   }
 
   return { el, applyMods };
+}
+
+const UNIX_SHELL_RE = /(?:^|[\\/])(?:bash|zsh|fish|sh|wsl)(?:\.exe)?"?$/i; // a configured path may be quoted
+
+/**
+ * The editing keys a terminal does not get from xterm by itself, as VS Code sends them (a desktop view
+ * with a physical keyboard). Returns the bytes for a keydown, or null: xterm's own.
+ *   Shift+Enter                      a new line in Claude Code (what its /terminal-setup installs);
+ *                                    a shell gets Enter, it has no other key for it
+ *   Ctrl+Backspace / Ctrl+Delete     delete the word before / after the cursor (Mac: ⌥⌫ is xterm's, ⌥⌦)
+ *   ⌥← ⌥→   ⌘← ⌘→   ⌘⌫              Mac: a word back / on, start / end of the line, delete to its start
+ * PowerShell and cmd.exe do not know the Unix control keys (they would type a literal ^W or ^U): they
+ * get the real Windows keys, which ConPTY makes of xterm's ^H, CSI 3;5~ and CSI 1;5H.
+ * @param {KeyboardEvent} e
+ * @param {{ mac?: boolean, windows?: boolean, claude?: boolean, shell?: string }} o  mac: this device;
+ *   windows: the terminal's host; claude: Claude Code runs in it; shell: its shell's path or name
+ */
+export function editKeys(e, { mac = false, windows = false, claude = false, shell = '' } = {}) {
+  if (e.isComposing) return null;
+  const unix = claude || !windows || UNIX_SHELL_RE.test(shell);
+  const mods = (e.ctrlKey ? 'c' : '') + (e.altKey ? 'a' : '') + (e.shiftKey ? 's' : '') + (e.metaKey ? 'm' : '');
+  const k = e.key;
+  if (k === 'Enter') return mods === 's' && claude ? '\x1b\r' : null;
+  if (mac) {
+    if (mods === 'm') {
+      // Ctrl+A / Ctrl+E mean other things in PowerShell: a Windows host gets Home / End.
+      if (k === 'ArrowLeft') return windows ? '\x1b[H' : '\x01';
+      if (k === 'ArrowRight') return windows ? '\x1b[F' : '\x05';
+      if (k === 'Backspace') return unix ? '\x15' : '\x1b[1;5H';
+    } else if (mods === 'a') {
+      if (k === 'ArrowLeft') return windows ? '\x1b[1;5D' : '\x1bb';
+      if (k === 'ArrowRight') return windows ? '\x1b[1;5C' : '\x1bf';
+      if (k === 'Delete') return unix ? '\x1bd' : '\x1b[3;5~';
+    }
+    return null;
+  }
+  if (mods === 'c') {
+    if (k === 'Backspace') return unix ? '\x17' : null;
+    if (k === 'Delete') return unix ? '\x1bd' : null;
+  }
+  return null;
+}
+
+/**
+ * The right mouse button in a terminal, as in Windows Terminal and VS Code on Windows: with text
+ * selected it copies it (and clears the selection), else it pastes the clipboard. The running program
+ * does not get that click. With Shift, Ctrl, Alt or ⌘ held, on a touch long-press, and where the page
+ * cannot read the clipboard (plain HTTP, permission refused) the browser's own menu opens, which has
+ * Paste too. It acts on mousedown: browsers count that as the user's gesture, contextmenu not always.
+ * @param {HTMLElement} el   an element around the xterm (listens in the capture phase, before xterm)
+ * @param {{ getTerm: () => object|null }} opts
+ */
+export function installRightClick(el, { getTerm }) {
+  let refused = false; // the browser denied reading: its own menu from then on
+  let handled = false; // this right-click was ours: no context menu for it
+  const swallow = (e) => { e.preventDefault(); e.stopPropagation(); };
+
+  async function pasteInto(term) {
+    const cold = !document.hasFocus(); // the click also brought the window to the front
+    let text = await readClipboard();
+    if (text == null && cold) {
+      await new Promise((resolve) => { setTimeout(resolve, 150); });
+      text = await readClipboard();
+    }
+    if (text == null) {
+      refused = document.hasFocus(); // not when the window only lost the focus meanwhile
+      toast('The browser did not allow reading the clipboard. Right-click again and choose Paste, or use the paste keys.', { type: 'warn' });
+      return;
+    }
+    // Pasted only into the terminal that was clicked (it may have been closed meanwhile).
+    if (text && getTerm() === term) term.paste(text); // honours bracketed-paste mode; goes through onData
+  }
+
+  el.addEventListener('mousedown', (e) => {
+    handled = false;
+    const term = getTerm();
+    if (e.button !== 2 || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || !term) return;
+    const selected = term.hasSelection() ? term.getSelection() : '';
+    if (!selected && (refused || !canReadClipboard())) return;
+    handled = true;
+    swallow(e);
+    term.focus();
+    if (selected) {
+      copyText(selected).then((ok) => {
+        if (!ok) toast('Copy failed', { type: 'err' });
+        if (getTerm() === term) term.focus(); // copyText may have used a text box of its own
+      });
+      term.clearSelection();
+    } else {
+      pasteInto(term);
+    }
+  }, true);
+  el.addEventListener('contextmenu', (e) => {
+    if (!handled) return;
+    handled = false;
+    swallow(e);
+  }, true);
 }
 
 /**

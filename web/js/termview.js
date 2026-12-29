@@ -36,9 +36,9 @@ import {
   TERM_THEME, MONO_FONT, renderAnsi, edgeFade, VSCODE_TERM_THEME, VSCODE_TERM_FONT, VSCODE_TERM_FONT_SIZE, VSCODE_TERM_LOOK,
   OS, termFontKey,
 } from './ui.js';
-import { createKeyBar, createCmdLine } from './termkeys.js';
+import { createKeyBar, createCmdLine, installRightClick, editKeys } from './termkeys.js';
 import { createSeqGate, endedText, restoredText, ownerLabel, creatorLabel, sessionLabel, sessionTooltip, renamePrefill, canResetName } from './termseq.js';
-import { attachRtl, rtlModeFor, rtlInputs, getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL } from './rtlview.js';
+import { attachRtl, rtlModeFor, rtlInputs, claudeRunningIn, isWindowsSession, getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL } from './rtlview.js';
 import { createDectcemFix, prepareReplay } from './termfix.js';
 
 const FONT_KEY = 'termFontSize';
@@ -484,6 +484,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState, readOnly
       term.onData((d) => sendInput(applyMods(d)));
       term.onBinary((d) => sendInput(d));
       if (embedded) term.attachCustomKeyEventHandler(desktopKeys);
+      installRightClick(host, { getTerm: () => (view.closed ? null : term) });
     } catch (err) {
       console.error('[termpocket] xterm init failed', err);
       try { rtl && rtl.dispose(); } catch { /* ignore */ }
@@ -1034,7 +1035,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState, readOnly
    * is the usual interrupt), Ctrl+Shift+C copies, Ctrl+V / Ctrl+Shift+V paste through the browser's
    * own paste event (xterm turns it into input, honouring bracketed-paste mode). On a Mac, Control+C
    * always goes to the shell and ⌘C / ⌘V are the browser's copy and paste. A viewer's zoom keys:
-   * Ctrl+= / Ctrl+− / Ctrl+0 (⌘ on a Mac).
+   * Ctrl+= / Ctrl+− / Ctrl+0 (⌘ on a Mac). Shift+Enter in Claude and the word / line keys: editKeys.
    */
   function desktopKeys(e) {
     if (e.type !== 'keydown') return true;
@@ -1049,6 +1050,12 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState, readOnly
         return false;
       }
     }
+    const hints = rtl && rtl.hints;
+    const claude = claudeRunningIn(session) || !!(hints && (hints.claudeTitle || hints.claudeScreen));
+    const seq = editKeys(e, {
+      mac, claude, windows: !!ctx.windowsPty || isWindowsSession(session), shell: String(session.shell || ''),
+    });
+    if (seq) { e.preventDefault(); e.stopPropagation(); term.input(seq); return false; }
     if (mac) return true;
     if (!e.ctrlKey || e.altKey || e.metaKey) return true;
     const k = (e.key || '').toLowerCase();

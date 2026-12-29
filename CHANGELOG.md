@@ -4,6 +4,26 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 [vscode-extension/CHANGELOG.md](vscode-extension/CHANGELOG.md); the wire protocol is in
 [PROTOCOL.md](PROTOCOL.md).
 
+## 2.4.1 — 2026-12-29
+
+Right-click paste and Shift+Enter in the terminals.
+
+### Highlights
+
+- **Right-click pastes** in a terminal, as in Windows Terminal. With text selected it copies the text instead.
+  Hold Shift for the browser's own menu.
+- **Shift+Enter starts a new line in Claude Code** instead of sending the message.
+- **Editing keys:** Ctrl+Backspace and Ctrl+Delete delete a word. On a Mac, ⌥← and ⌥→ move by word, ⌘← and ⌘→ go to
+  the start and end of the line, and ⌘⌫ deletes back to its start.
+- **Shorter folder switcher:** the "WINDOWS-PC (no folder)" rows are gone. File › Close Folder does the same.
+
+### Notes
+
+- A program that uses the mouse (vim, htop) does not get a plain right-click any more. Hold Ctrl or Alt to send it one.
+- On the website, the browser asks once whether the page may read the clipboard. If you refuse, or the page is
+  opened over plain HTTP, right-click opens the browser's menu, which has Paste.
+- In a plain shell, Shift+Enter still works as Enter.
+
 ## 2.4.0 — 2026-12-26
 
 "Handoff": turn one computer off and go on with your work on the other.

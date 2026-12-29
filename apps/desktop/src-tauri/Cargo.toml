@@ -1,7 +1,7 @@
 [package]
 name = "termpocket-desktop"
 description = "TermPocket: terminals, phone access and a VS Code-like editor for your PCs, in one program"
-version = "2.4.0"
+version = "2.4.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -77,11 +77,12 @@ keyring = { version = "3", features = ["apple-native"] }
 # M5 (ptyd.rs): removexattr of the quarantine flag on the staged termpocket-ptyd. M7: the signal
 # mask of the `engine` subcommand (headless.rs).
 libc = "0.2"
-# 2.4 (power.rs): the NSWorkspace will-sleep and will-power-off observers. All four are in
+# 2.4 (power.rs): the NSWorkspace will-sleep and will-power-off observers. 2.4.1 (commands.rs
+# clipboard_read): NSPasteboard. All four are in
 # Cargo.lock already (Tauri's); no default features, so nothing new is built.
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
   "std",
   "block2",

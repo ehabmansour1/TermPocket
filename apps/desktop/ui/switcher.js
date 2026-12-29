@@ -7,7 +7,7 @@
 //                     Mac…"
 //   <PC> · <status>   one section per saved PC: its folders (cached at once, then probed: pcs.js
 //                     probePc, at most 2 at a time, not a PC whose pairing was rejected, not again
-//                     within 10 s), "<PC> (no folder)"; an offline PC's rows are greyed ("offline
+//                     within 10 s), "Open <PC>" when it lists no folder; an offline PC's rows are greyed ("offline
 //                     since 12:40") and choosing one says how to wake it — unless this computer
 //                     keeps a copy of that folder (always-on: its sync.links, peer = that PC and
 //                     folder; 2.4 with the feature `handoff`: else sync.handoff.map of the row's
@@ -201,7 +201,7 @@ export function installSwitcher({ wb, app, bridge }) {
       const isCurrent = p.machineId === current.machineId && (p.ws || null) === (current.ws || null);
       const copy = off ? copyFor(p.machineId, p.ws, p.path) : null;
       const notes = Array.isArray(p.notes) ? p.notes : [];
-      const label = p.ws ? (p.name || folderName(p.path) || 'Folder') : `${pcName} (no folder)`;
+      const label = p.ws ? (p.name || folderName(p.path) || 'Folder') : `Open ${pcName}`;
       const desc = [p.ws ? pcName : '', isCurrent ? 'current' : '', off ? blockedText(p.machineId) : '', copy ? openCopyText(app.thisComputerLabel()) : '', p.missing ? '(missing)' : ''].filter(Boolean).join(' · ');
       const data = { kind: 'place', machineId: p.machineId, ws: p.ws || null, name: p.name || '', path: p.path || '', pcName, current: isCurrent, off, missing: !!p.missing, copy };
       const item = {
@@ -218,17 +218,16 @@ export function installSwitcher({ wb, app, bridge }) {
       return item;
     }
 
-    /** This computer's folders, its "(no folder)" row and Open Folder on This Mac / This PC…. */
+    /** This computer's folders and Open Folder on This Mac / This PC… (without a folder: File › Close Folder). */
     function localSection(items) {
       items.push({ type: 'separator', label: `${app.thisComputerLabel()} — ${thisName}` });
       if (localError) items.push({ label: localError, icon: 'warning', disabled: true, value: valueOf('none', { kind: 'none' }) });
       for (const e of (localRecent || []).slice(0, PC_ROWS_MAX)) {
         items.push(placeItem({ machineId: LOCAL_ID, ws: e.ws, name: e.name, path: pathOf(e), pcName: thisName, missing: !!e.missing }, { sec: 'l' }));
       }
-      if (!(current.machineId === LOCAL_ID && !current.ws)) items.push(placeItem({ machineId: LOCAL_ID, ws: null, pcName: thisName }, { sec: 'l' }));
       items.push({ label: `Open Folder on ${app.thisComputerLabel()}…`, icon: 'folder-opened', value: valueOf('localFolder', { kind: 'localFolder' }) });
     }
-    /** A saved PC: its state, its folders, "(no folder)", Open Folder on it… (the window's own PC). */
+    /** A saved PC: its state, its folders (none: "Open <PC>", the only way to it), Open Folder on it… (the window's own PC). */
     function pcSection(items, m) {
       const name = savedName(m.id) || 'PC';
       const s = statusOf(m.id);
@@ -239,10 +238,11 @@ export function installSwitcher({ wb, app, bridge }) {
       else if (s.state === 'checking' || s.state === 'connecting') state = 'checking…';
       else state = '';
       items.push({ type: 'separator', label: state ? `${name} · ${state}` : name });
-      for (const e of (recentOf(m.id) || []).slice(0, PC_ROWS_MAX)) {
+      const folders = (recentOf(m.id) || []).slice(0, PC_ROWS_MAX);
+      for (const e of folders) {
         items.push(placeItem({ machineId: m.id, ws: e.ws, name: e.name, path: pathOf(e), pcName: name, missing: !!e.missing }));
       }
-      if (!(current.machineId === m.id && !current.ws)) items.push(placeItem({ machineId: m.id, ws: null, pcName: name }));
+      if (!folders.some((e) => !e.missing) && !(current.machineId === m.id && !current.ws)) items.push(placeItem({ machineId: m.id, ws: null, pcName: name }));
       if (m.id === ownId && !bridge.machine.local) items.push({ label: `Open Folder on ${name}…`, icon: 'folder-opened', value: valueOf('pcFolder', { kind: 'pcFolder' }) });
     }
 

@@ -144,7 +144,8 @@ Checks: `node web/tools/check-refs.mjs` (add `--strict` to require `vendor/*`).
   output. A hidden pane is never fitted (no 0×0 `pty.resize`). Ctrl+Shift+T = new terminal with the last
   shell/folder, Ctrl+Tab cycles tabs, middle-click / × closes a tab (detach — the shell keeps running,
   kill it from the list). Physical keyboard goes straight into xterm; Ctrl+C copies when text is
-  selected, Ctrl+V pastes. Extra-keys row and command line are hidden by default (header toggle / menu).
+  selected, Ctrl+V pastes. Right-click copies the selection or pastes (termkeys.js `installRightClick`);
+  Shift+Enter in Claude Code and the word / line keys are `editKeys` there. Extra-keys row and command line are hidden by default (header toggle / menu).
   Ctrl+Shift+T / Ctrl+Tab are reserved by Chrome in a normal tab; they work in the installed app window.
 * **Code:** explorer left; editor tabs right (unsaved dot, closing a dirty tab asks); Open editors /
   Problems / Commands in a resizable, collapsible bottom panel. Opening a problem jumps to its line in

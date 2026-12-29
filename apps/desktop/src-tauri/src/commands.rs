@@ -302,6 +302,25 @@ pub async fn folder_open(app: AppHandle, path: String) -> Result<FolderOpened, S
     })
 }
 
+/// The clipboard's text for right-click paste in a terminal; empty when it holds no text. macOS only
+/// (the page's own read shows a "Paste" bubble each time there); elsewhere the page reads it itself.
+/// Not async: AppKit is called on the main thread.
+#[tauri::command]
+pub fn clipboard_read() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+        // SAFETY: a constant string AppKit exports, valid for the life of the process.
+        let kind = unsafe { NSPasteboardTypeString };
+        let text = NSPasteboard::generalPasteboard().stringForType(kind);
+        Ok(text.map(|t| t.to_string()).unwrap_or_default())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("The page reads the clipboard itself on this system".into())
+    }
+}
+
 /// Shows a file of an open workspace in Explorer / Finder.
 #[tauri::command]
 pub async fn reveal(app: AppHandle, ws: String, path: String) -> Result<(), String> {

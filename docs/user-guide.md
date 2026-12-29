@@ -110,7 +110,10 @@ The same app adapts to the device. The **desktop layout** turns on by itself whe
 - **Laptop:** session list on the left, terminal tabs on the right; each tab stays live while hidden.
   **Ctrl+Shift+T** opens a new terminal, **Ctrl+Tab** switches, **×** or a middle-click closes a tab.
   The physical keyboard types straight into the terminal; Ctrl+C copies when text is selected (otherwise
-  it interrupts) and Ctrl+V pastes. The keyboard button in the terminal header shows the extra-keys row.
+  it interrupts) and Ctrl+V pastes. **Right-click** copies when text is selected and pastes otherwise
+  (Shift+right-click opens the browser's own menu). **Shift+Enter** starts a new line in Claude Code
+  instead of sending the message; Ctrl+Backspace and Ctrl+Delete delete a word. On a Mac: ⌥← ⌥→ move by
+  word, ⌘← ⌘→ go to the start and end of the line, ⌘⌫ deletes back to its start. The keyboard button in the terminal header shows the extra-keys row.
 - **Closing a tab only detaches it**; the shell keeps running. Kill it from the list.
 
 ### Durable terminals (the terminals host of the standalone 1.x agent)
@@ -292,7 +295,7 @@ that window in place, like VS Code's *Open Recent*.
   (**⌘R** on a Mac; File › **Open Recent...**).
 - **The list**, in this order: this computer's folders (the current one marked, with notes such as
   *2 terminals running* or *open on PHONE*) and **Open Folder on This Mac…** (This PC on Windows); one
-  section per saved PC with its folders and *WINDOWS-PC (no folder)*; then **Add a PC…**, **Clone
+  section per saved PC with its folders (or *Open WINDOWS-PC* when it has none); then **Add a PC…**, **Clone
   Repository…** and **New Repository…**. Type to filter. A PC that is offline is greyed (*offline since
   12:40*): wake it, or start TermPocket on it. If this computer keeps a copy of that folder, the row says
   **Open the copy on This Mac**.

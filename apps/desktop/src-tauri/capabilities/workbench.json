@@ -31,6 +31,7 @@
     "allow-pick-folder",
     "allow-folder-open",
     "allow-reveal",
+    "allow-clipboard-read",
     "allow-autostart-get",
     "allow-autostart-set",
     "allow-migration-run",
