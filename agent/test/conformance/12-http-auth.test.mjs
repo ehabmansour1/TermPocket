@@ -133,7 +133,8 @@ describe('12 http and auth', { skip: SKIP }, () => {
       assert.equal(r.headers['content-type'], type, `${url}: Content-Type`);
       assert.equal(r.headers['cache-control'], cache, `${url}: Cache-Control`);
       assert.equal(r.headers.etag, `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`, `${url}: ETag`);
-      assert.equal(r.headers['last-modified'], st.mtime.toUTCString(), `${url}: Last-Modified`);
+      // Whole seconds, cut off as the server does: st.mtime rounds 08.9997 s up to 09.
+      assert.equal(r.headers['last-modified'], new Date(Math.floor(st.mtimeMs)).toUTCString(), `${url}: Last-Modified`);
       assert.equal(Number(r.headers['content-length']), st.size, `${url}: Content-Length`);
       assert.ok(r.buf.equals(fs.readFileSync(fx.file(rel))), `${url}: the file's bytes`);
       assertBase(r.headers, url);
