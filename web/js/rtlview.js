@@ -59,7 +59,8 @@
 // - Mode 'off': every overlay is removed and the view is a no-op.
 // Limits: rows are laid out one by one and left-aligned (a wrapped line is separate paragraphs);
 // explicit BiDi embeddings are ignored; clicks in full-screen programs and selections use logical
-// columns; TUIs that pad or truncate Arabic text may misplace the cursor on that row.
+// columns (Ctrl+click on a link maps them back: logicalCol, termlinks.js); TUIs that pad or truncate
+// Arabic text may misplace the cursor on that row.
 
 import { hasRtl, layoutRow, cursorVisual } from './bidi.js';
 
@@ -684,7 +685,7 @@ export function attachRtl(term, opts = {}) {
     // Hide xterm's own row under the overlay (DOM renderer); the overlay is opaque anyway.
     if (old && old.hid && old.hid !== rowEl) old.hid.style.visibility = '';
     if (rowEl) rowEl.style.visibility = 'hidden';
-    rows.set(y, { el, key, hid: rowEl });
+    rows.set(y, { el, key, hid: rowEl, layout });
   }
 
   function cursorElement(doc, style, vx, layout, g, text, s) {
@@ -734,6 +735,12 @@ export function attachRtl(term, opts = {}) {
     get bdsmExplicit() { return bdsmExplicit; },
     /** What the overlay saw of Claude Code: { claudeTitle, claudeScreen } (live getters). */
     get hints() { return hints; },
+    /** The buffer column of what is drawn in column `v` of viewport row `y` (the same without an overlay). */
+    logicalCol(y, v) {
+      const r = rows.get(y);
+      const cell = r && r.layout.visual[v];
+      return cell ? cell.logical : v;
+    },
     /** Rows that currently have an overlay (viewport row indices), for tests and debugging. */
     get rows() { return [...rows.keys()].sort((a, b) => a - b); },
   };

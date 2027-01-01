@@ -28,6 +28,7 @@ js/vsstate.js         shared live list of VS Code windows
 js/terminals.js       Terminals tab (agent PTYs + per-window VS Code terminals)
 js/termview.js        full-screen xterm view of an agent PTY (extra keys, sticky Ctrl/Alt, fit, command line)
 js/termkeys.js        shared extra-keys row (sticky Ctrl/Alt) + command-line box for both terminal views
+js/termlinks.js       links in a terminal: found in the buffer, opened with Ctrl+click (⌘+click), in both terminal views
 js/termseq.js         stream positions of a terminal view (feature pty2)
 js/termfix.js         repairs for terminal output on its way into xterm.js (ConPTY quirks, ring replays)
 js/bidi.js            Arabic / right-to-left reorder and shaping of terminal rows (no DOM)
@@ -145,7 +146,7 @@ Checks: `node web/tools/check-refs.mjs` (add `--strict` to require `vendor/*`).
   shell/folder, Ctrl+Tab cycles tabs, middle-click / × closes a tab (detach — the shell keeps running,
   kill it from the list). Physical keyboard goes straight into xterm; Ctrl+C copies when text is
   selected, Ctrl+V pastes. Right-click copies the selection or pastes (termkeys.js `installRightClick`);
-  Shift+Enter in Claude Code and the word / line keys are `editKeys` there. Extra-keys row and command line are hidden by default (header toggle / menu).
+  Shift+Enter in Claude Code and the word / line keys are `editKeys` there. Ctrl+click opens a link (termlinks.js). Extra-keys row and command line are hidden by default (header toggle / menu).
   Ctrl+Shift+T / Ctrl+Tab are reserved by Chrome in a normal tab; they work in the installed app window.
 * **Code:** explorer left; editor tabs right (unsaved dot, closing a dirty tab asks); Open editors /
   Problems / Commands in a resizable, collapsible bottom panel. Opening a problem jumps to its line in

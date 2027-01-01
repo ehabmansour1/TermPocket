@@ -311,6 +311,6 @@ test('alwayson web (2.4): the website keeps the 2.3 read-only shelf; Continue, l
   assert.match(scm, /wb\.app\.desktop === true && typeof wb\.app\.switchTo === 'function'/);
   // No new web module: the helpers live in alwayson.js, and sw.js keeps its version.
   const sw = read('web/sw.js');
-  assert.match(sw, /VERSION = 'v23'/);
+  assert.match(sw, /VERSION = 'v24'/);
   assert.ok(!/'js\/wb\/handoff-term\.js'|'js\/wb\/worktrees\.js'/.test(sw));
 });

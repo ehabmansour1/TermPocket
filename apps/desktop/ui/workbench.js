@@ -52,7 +52,7 @@
 
 import { Conn, originId } from './js/conn.js';
 import { windowsPtyOf } from './js/rtlview.js';
-import { store, OS as UA_OS, setClipboardReader } from './js/ui.js';
+import { store, OS as UA_OS, setClipboardReader, setUrlOpener } from './js/ui.js';
 import { createVsState } from './js/vsstate.js';
 import { anyEditorDirty } from './js/editor.js';
 import { createWorkbench } from './js/wb/shell.js';
@@ -264,6 +264,8 @@ async function boot() {
   // Right-click paste: WKWebView asks with a "Paste" bubble each time, so the Mac app reads the clipboard
   // itself (Windows: the webview's own clipboard is allowed, wins.rs).
   if (os === 'mac') setClipboardReader(() => invoke('clipboard_read'));
+  // Ctrl+click on a link in a terminal (termlinks.js): the computer's default browser.
+  setUrlOpener((url) => invoke('plugin:opener|open_url', { url }));
   const machineId = typeof BOOT.machineId === 'string' && BOOT.machineId ? BOOT.machineId : 'local';
   const bootWs = typeof BOOT.ws === 'string' && WS_RE.test(BOOT.ws) ? BOOT.ws : null;
   const bootDevice = typeof BOOT.device === 'string' ? BOOT.device.trim().slice(0, 64) : '';

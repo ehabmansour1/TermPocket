@@ -35,6 +35,7 @@ import {
 import { icon } from './icons.js';
 import { attachRtl, rtlModeFor, getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL } from './rtlview.js';
 import { createKeyBar, createCmdLine, installRightClick, editKeys } from './termkeys.js';
+import { installLinks } from './termlinks.js';
 import { openExecLog } from './execlog.js';
 import { isDesktop } from './layout.js';
 import { createDectcemFix } from './termfix.js';
@@ -295,6 +296,7 @@ export function openVsTermView(ctx, t) {
       term.onCursorMove(() => scheduleFollow());
       if (embedded) term.attachCustomKeyEventHandler(desktopKeys);
       installRightClick(host, { getTerm: () => (view.closed ? null : term) });
+      installLinks(host, { term, getRtl: () => rtl });
     } catch (err) {
       console.error('[termpocket] xterm init failed', err);
       try { rtl && rtl.dispose(); } catch { /* ignore */ }

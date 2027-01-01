@@ -113,7 +113,8 @@ The same app adapts to the device. The **desktop layout** turns on by itself whe
   it interrupts) and Ctrl+V pastes. **Right-click** copies when text is selected and pastes otherwise
   (Shift+right-click opens the browser's own menu). **Shift+Enter** starts a new line in Claude Code
   instead of sending the message; Ctrl+Backspace and Ctrl+Delete delete a word. On a Mac: ⌥← ⌥→ move by
-  word, ⌘← ⌘→ go to the start and end of the line, ⌘⌫ deletes back to its start. The keyboard button in the terminal header shows the extra-keys row.
+  word, ⌘← ⌘→ go to the start and end of the line, ⌘⌫ deletes back to its start. **Ctrl+click** (⌘+click on a Mac) opens a
+  link in the browser; on a phone, tap it, then **Open**. The keyboard button in the terminal header shows the extra-keys row.
 - **Closing a tab only detaches it**; the shell keeps running. Kill it from the list.
 
 ### Durable terminals (the terminals host of the standalone 1.x agent)

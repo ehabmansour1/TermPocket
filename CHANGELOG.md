@@ -4,6 +4,21 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 [vscode-extension/CHANGELOG.md](vscode-extension/CHANGELOG.md); the wire protocol is in
 [PROTOCOL.md](PROTOCOL.md).
 
+## 2.4.2 — 2027-01-01
+
+Links in the terminals open.
+
+### Highlights
+
+- **Ctrl+click opens a link** in a terminal in your browser (⌘+click on a Mac), in the app and on the website. Point
+  at a link to see its address.
+- **Long links work too:** one that Claude Code breaks over several rows opens whole, from any of its rows.
+- **On a phone,** tap a link, then **Open**.
+
+### Notes
+
+- A link to `localhost` opens on the device you click it on, not on the computer the terminal runs on.
+
 ## 2.4.1 — 2026-12-29
 
 Right-click paste and Shift+Enter in the terminals.

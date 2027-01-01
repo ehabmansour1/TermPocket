@@ -37,6 +37,7 @@ import {
   OS, termFontKey,
 } from './ui.js';
 import { createKeyBar, createCmdLine, installRightClick, editKeys } from './termkeys.js';
+import { installLinks } from './termlinks.js';
 import { createSeqGate, endedText, restoredText, ownerLabel, creatorLabel, sessionLabel, sessionTooltip, renamePrefill, canResetName } from './termseq.js';
 import { attachRtl, rtlModeFor, rtlInputs, claudeRunningIn, isWindowsSession, getRtlSetting, toggleRtlSetting, RTL_MENU_LABEL } from './rtlview.js';
 import { createDectcemFix, prepareReplay } from './termfix.js';
@@ -188,6 +189,7 @@ function openReadOnlyView(ctx, { id, title, embed, onState, snap }) {
         ...(ctx.windowsPty ? { windowsPty: ctx.windowsPty } : {}),
       });
       term.open(host);
+      installLinks(host, { term });
       term.reset();
       if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
       term.write(vt);
@@ -485,6 +487,7 @@ export function openTermView(ctx, { id, title, embed, onTitle, onState, readOnly
       term.onBinary((d) => sendInput(d));
       if (embedded) term.attachCustomKeyEventHandler(desktopKeys);
       installRightClick(host, { getTerm: () => (view.closed ? null : term) });
+      installLinks(host, { term, getRtl: () => rtl });
     } catch (err) {
       console.error('[termpocket] xterm init failed', err);
       try { rtl && rtl.dispose(); } catch { /* ignore */ }

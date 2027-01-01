@@ -254,5 +254,5 @@ test('alwayson: the desktop UI uses the step-1 contracts by their names (C3 copi
     assert.ok(desk.includes(s), `workbench.js: ${s}`);
   }
   assert.ok(sw.includes("'js/wb/wbterminal.js'") && sw.includes("'js/termview.js'") && sw.includes("'js/wb/scm.js'"), 'U2 modules stay in CORE');
-  assert.match(sw, /VERSION = 'v23'/, 'no new module: the cache version stays');
+  assert.match(sw, /VERSION = 'v24'/, 'no new module: the cache version stays');
 });

@@ -24,7 +24,8 @@
 // v23: always-on step 3, the server copy: no new CORE files (js/wb/srvcopy.js, source-server.js,
 // srvterm.js and the vault*.js modules are cached on first use, WB_PATH); /sync/ is never served
 // from a cache (the relay's encrypted copy, its answers change all the time).
-const VERSION = 'v23';
+// v24: + js/termlinks.js (Ctrl+click on a link in a terminal).
+const VERSION = 'v24';
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
@@ -55,6 +56,7 @@ const CORE = [
   'js/bidi.js',
   'js/rtlview.js',
   'js/termkeys.js',
+  'js/termlinks.js',
   'js/vsterm.js',
   'js/execlog.js',
   'js/code.js',

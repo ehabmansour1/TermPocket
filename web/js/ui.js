@@ -723,6 +723,22 @@ export async function readClipboard() {
 }
 
 /* ------------------------------------------------------------------------ */
+/* Links                                                                     */
+/* ------------------------------------------------------------------------ */
+
+/** The desktop app's own way to the default browser (its webview opens no new windows). */
+let urlOpener = null;
+/** fn(url) → Promise; null: a new browser tab. */
+export function setUrlOpener(fn) { urlOpener = typeof fn === 'function' ? fn : null; }
+
+/** Open an http(s) address in the browser. The page is not told where the link was (no referrer). */
+export async function openExternal(url) {
+  if (!/^https?:\/\//i.test(String(url))) return;
+  if (!urlOpener) { window.open(url, '_blank', 'noopener,noreferrer'); return; }
+  try { await urlOpener(url); } catch (err) { toastError(err, 'Could not open the link'); }
+}
+
+/* ------------------------------------------------------------------------ */
 /* Formatting & small utilities                                              */
 /* ------------------------------------------------------------------------ */
 
