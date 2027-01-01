@@ -115,6 +115,9 @@ The same app adapts to the device. The **desktop layout** turns on by itself whe
   instead of sending the message; Ctrl+Backspace and Ctrl+Delete delete a word. On a Mac: ⌥← ⌥→ move by
   word, ⌘← ⌘→ go to the start and end of the line, ⌘⌫ deletes back to its start. **Ctrl+click** (⌘+click on a Mac) opens a
   link in the browser; on a phone, tap it, then **Open**. The keyboard button in the terminal header shows the extra-keys row.
+- **Worktrees:** with a folder of a Git repository open, the terminal list of the Code tab and the app also
+  shows the terminals of the repository's other worktrees, one group for each. Click one to use it without
+  moving it. **+** on a group, or **New Terminal in Worktree...** in the **∨** menu, starts a new one there.
 - **Closing a tab only detaches it**; the shell keeps running. Kill it from the list.
 
 ### Durable terminals (the terminals host of the standalone 1.x agent)
@@ -273,6 +276,7 @@ shows (Mirror, the default) or for a VS Code window you pick in the title bar's 
 | **Search** | Find files by name in the window's folders. |
 | **Source Control** | Branch, Staged Changes / Changes with VS Code's M / A / D / U / R letters; click = diff editor against the index / HEAD; stage, unstage, discard (confirmed) per file or group; commit message box + **Ctrl+Enter**. |
 | **Editor** | **Monaco**, VS Code's own editor component: syntax colours, minimap, find / replace (Ctrl+F / Ctrl+H), go to line (Ctrl+G), multi-cursor. Preview tabs (italic) are replaced by the next single click; double-click or typing pins them. A dot marks unsaved changes; **Ctrl+S** saves after checking the file did not change on the PC meanwhile (otherwise it asks before overwriting). The red / yellow squiggles are VS Code's real diagnostics. Breadcrumbs, Ctrl+W, Ctrl+Tab, Ctrl+PageUp / PageDown, middle-click close, drag to reorder, *Follow PC* (open whatever VS Code shows), *Open on PC*. |
+| **Pictures** | PNG, JPEG, GIF, WebP, AVIF, BMP, ICO, SVG, TIFF and HEIC open as pictures: click = zoom in, Alt+click = zoom out, Ctrl+wheel or pinch = zoom, drag = move. Changed pictures show before and after. An SVG has **Open as Text**, and its changes are compared as text. |
 | **Panel** | **TERMINAL**: the window's terminals as tabs. Mirrored terminals open with their full history, ordinary ones in the Live view. **+** creates a new (mirrored) terminal, the trash icon closes one in VS Code. **Ctrl+`** toggles it; drag the edge to resize. |
 | **Quick input** | **Ctrl+P** Quick Open (fuzzy, recently opened first, `file:line`), **Ctrl+Shift+P** / **F1** Command Palette (VS Code's commands with their titles, categories and keybindings; Enter runs it in that VS Code window), **Ctrl+G** / `:` go to line, `?` help. |
 | **Status bar** | TermPocket · branch and sync · Ln / Col · indentation · encoding · CRLF / LF · language · notifications. |

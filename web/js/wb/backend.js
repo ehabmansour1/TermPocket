@@ -18,7 +18,8 @@
 // With a folder (info = its WorkspaceInfo, PROTOCOL §10.7), every call carries its `ws`:
 //   fs.* · git.* · buffer.* · sync.* · workspace.info → the same method with {...p, ws}
 //   terminals.list            → pty.list {ws}                (this folder's terminals)
-//   terminals.create          → pty.create {ws, cwd?, title?, cols?, rows?, profile?, shell?}
+//   terminals.create          → pty.create {ws, cwd?, title?, cols?, rows?, profile?, shell?} (p.ws: another
+//                               folder of the PC, a worktree of this repository)
 //   terminals.restore / procs / policy, dispose, rename → as without a folder
 //   terminals.others          → pty.list {} minus this folder's, + {ws, wsName}
 //   terminals.assign {tid}    → pty.assign {id, ws}          ("Move to this Folder")
@@ -87,6 +88,7 @@ export function callTimeout(m) {
   if (m === 'sync.status' || m === 'sync.preview') return 70000;
   if (typeof m === 'string' && m.startsWith('sync.')) return 40000;
   if (m === 'fs.search') return 25000;
+  if (m === 'fs.blob' || m === 'git.blob') return 60000; // a part of a picture on a slow connection
   if (m === 'git.commit') return 45000;
   if (m === 'git.stage' || m === 'git.unstage' || m === 'git.discard') return 65000;
   // The network calls of the Graph toolbar take up to 60 s on the PC (engine: 70 s).
@@ -150,7 +152,10 @@ export function createWorkspaceSource({ name, views, info = null, device = '', o
       return recentLoading;
     }
     const wsNameOf = (id) => (id ? (id === ws ? workspace.name : wsNames.get(id) || null) : null);
-    const otherOf = (s) => ({ ...terminalOfSession(s), ws: s.ws || null, wsName: wsNameOf(s.ws || null) });
+    const otherOf = (s) => ({
+      ...terminalOfSession(s), ws: s.ws || null, wsName: wsNameOf(s.ws || null),
+      cwdNow: typeof s.cwdNow === 'string' && s.cwdNow ? s.cwdNow : null, // which worktree it is in (wbterminal.js)
+    });
 
     /* ------------------------------------------------------------ methods */
     const methods = {
@@ -160,7 +165,7 @@ export function createWorkspaceSource({ name, views, info = null, device = '', o
         return (hasFolder ? all.filter((s) => s && s.ws === ws) : all).map(terminalOfSession);
       },
       'terminals.create': async (p) => {
-        const params = hasFolder ? { ws } : {};
+        const params = hasFolder ? { ws: p && typeof p.ws === 'string' && p.ws ? p.ws : ws } : {};
         if (p && p.cwd) params.cwd = String(p.cwd);
         if (p && p.name) params.title = String(p.name);
         if (p && p.cols && p.rows) { params.cols = p.cols | 0; params.rows = p.rows | 0; }

@@ -1183,6 +1183,24 @@ export function worktreeTabSuffix(paths, list) {
   return '';
 }
 
+/**
+ * The checkout (any entry of git.worktrees: a linked worktree, the main one or this folder's own) a terminal
+ * of this computer belongs to, or null: the one whose folder id it has, else the innermost one that holds
+ * its folder (where it is now, where it was when the PC restarted, where it started).
+ */
+export function worktreeOfTerm(t, list) {
+  const x = objOf(t);
+  const wts = (Array.isArray(list) ? list : []).filter((w) => w && typeof w === 'object' && !w.bare && splitPath(w.path));
+  const own = str(x.ws) ? wts.find((w) => w.ws === x.ws) : null;
+  if (own) return own;
+  for (const p of [x.cwdNow, objOf(x.dormant).lastCwd, x.cwd]) {
+    if (typeof p !== 'string' || !splitPath(p)) continue;
+    const hit = wts.filter((w) => within(p, w.path)).sort((a, b) => depthOf(b.path) - depthOf(a.path))[0];
+    if (hit) return hit;
+  }
+  return null;
+}
+
 /** "Made worktree app-fix on branch fix-login, like on WINDOWS-PC." (a worktree copy made here) */
 export const worktreeMadeText = (name, branch, pcName) => `Made worktree ${nameOr(name, 'worktree')} on branch ${nameOr(branch, 'main')}, like on ${nameOr(pcName, 'the PC')}.`;
 /** "Waiting: branch fix-login is in use in another folder here." */

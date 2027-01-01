@@ -88,6 +88,54 @@ describe('40 git', { skip }, () => {
     await rejectsWith(a.call('git.show', { ws, path: '../outside.txt' }), 'E_OUTSIDE');
   });
 
+  // Its own repository: the tests below count the changes of the shared one.
+  test('blob: HEAD and the index in parts, a new file, a bad ref; worktrees with and without counts', async () => {
+    const dir = fs.realpathSync.native(makeRepo(path.join(stack.work, 'pics'), stack.gitEnv));
+    const pic = path.join(dir, 'p.png');
+    const head = Buffer.alloc(2500);
+    for (let i = 0; i < head.length; i++) head[i] = i % 256;
+    const staged = Buffer.from('staged\0');
+    fs.writeFileSync(pic, head);
+    git(dir, stack.gitEnv, 'add', '-A');
+    git(dir, stack.gitEnv, 'commit', '-q', '-m', 'picture');
+    fs.writeFileSync(pic, staged);
+    git(dir, stack.gitEnv, 'add', '-A');
+    fs.writeFileSync(pic, Buffer.from('on disk\0'));
+    fs.writeFileSync(path.join(dir, 'new.png'), Buffer.from('new\0'));
+    const w = (await a.call('workspace.open', { path: dir })).ws;
+
+    const parts = [];
+    for (const offset of [0, 1000, 2000]) {
+      const r = await a.call('git.blob', { ws: w, path: 'p.png', offset, length: 1000 });
+      assert.ok(samePath(r.path, pic));
+      assert.deepEqual({ ref: r.ref, exists: r.exists, size: r.size, offset: r.offset, eof: r.eof }, { ref: 'HEAD', exists: true, size: 2500, offset, eof: offset === 2000 });
+      parts.push(Buffer.from(r.data, 'base64'));
+    }
+    assert.ok(Buffer.concat(parts).equals(head), 'the parts join to the version at HEAD');
+    const past = await a.call('git.blob', { ws: w, path: 'p.png', offset: 2500 });
+    assert.deepEqual({ size: past.size, data: past.data, eof: past.eof }, { size: 2500, data: '', eof: true });
+    for (const ref of ['~', ':0']) {
+      const r = await a.call('git.blob', { ws: w, path: 'p.png', ref });
+      assert.equal(r.ref, ref);
+      assert.ok(Buffer.from(r.data, 'base64').equals(staged), 'the index, not the file on disk');
+    }
+    const fresh = await a.call('git.blob', { ws: w, path: 'new.png' });
+    assert.deepEqual({ exists: fresh.exists, size: fresh.size, data: fresh.data, eof: fresh.eof }, { exists: false, size: 0, data: '', eof: true });
+    await rejectsWith(a.call('git.blob', { ws: w, path: 'p.png', ref: '--output=x' }), 'E_BADPARAM', /invalid ref/);
+    await rejectsWith(a.call('git.blob', { ws: w, path: 'p.png', length: 0 }), 'E_BADPARAM', /length/);
+    await rejectsWith(a.call('git.blob', { ws: w, path: '../outside.png' }), 'E_OUTSIDE');
+
+    const linked = path.join(stack.work, 'pics-feat');
+    git(dir, stack.gitEnv, 'worktree', 'add', '-q', '-b', 'feat', linked);
+    const counted = (await a.call('git.worktrees', { ws: w })).list;
+    assert.equal(counted.length, 2);
+    for (const t of counted) assert.ok(typeof t.changes === 'number' && typeof t.ahead === 'number', JSON.stringify(t));
+    const quick = (await a.call('git.worktrees', { ws: w, counts: false })).list;
+    assert.deepEqual(quick.map((t) => t.path), counted.map((t) => t.path));
+    assert.equal(quick[1].branch, 'feat');
+    for (const t of quick) assert.ok(!('changes' in t) && !('ahead' in t), JSON.stringify(t));
+  });
+
   test('stage / unstage', async () => {
     assert.equal(await a.call('git.stage', { ws, paths: ['untracked.txt'] }), true);
     let r = await status();

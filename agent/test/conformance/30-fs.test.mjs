@@ -194,6 +194,50 @@ describe('30 files', { skip: SKIP }, () => {
     await rejectsWith(a.call('fs.read', { ws, path: 'nope.txt' }), 'E_NOTFOUND', /does not exist/);
   });
 
+  test('fs.blob: parts as base64, past the end, limits, the errors of fs.read', async () => {
+    const pic = Buffer.alloc(300 * 1024 + 7);
+    for (let i = 0; i < pic.length; i++) pic[i] = (i * 31) % 256;
+    fs.writeFileSync(abs('pic.png'), pic);
+    const st = await a.call('fs.stat', { ws, path: 'pic.png' });
+    const parts = [];
+    let offset = 0;
+    for (;;) {
+      const r = await a.call('fs.blob', { ws, path: 'pic.png', offset, length: 100_000 });
+      assert.ok(samePath(r.path, abs('pic.png')));
+      assert.equal(r.size, pic.length);
+      assert.equal(r.mtime, st.mtime);
+      assert.equal(r.offset, offset);
+      const part = Buffer.from(r.data, 'base64');
+      assert.equal(part.toString('base64'), r.data, 'standard base64, padded');
+      parts.push(part);
+      offset += part.length;
+      if (r.eof) break;
+      assert.equal(part.length, 100_000);
+    }
+    assert.equal(parts.length, 4);
+    assert.ok(Buffer.concat(parts).equals(pic), 'the parts join to the file');
+
+    const first = await a.call('fs.blob', { ws, path: 'pic.png' });
+    assert.equal(first.offset, 0);
+    assert.equal(first.eof, false);
+    assert.ok(Buffer.from(first.data, 'base64').equals(pic.subarray(0, 256 * 1024)), '256 KiB by default');
+    const whole = await a.call('fs.blob', { ws, path: abs('pic.png'), length: MiB });
+    assert.equal(whole.eof, true);
+    assert.ok(Buffer.from(whole.data, 'base64').equals(pic));
+    const past = await a.call('fs.blob', { ws, path: 'pic.png', offset: pic.length + 5 });
+    assert.deepEqual({ size: past.size, data: past.data, eof: past.eof }, { size: pic.length, data: '', eof: true });
+
+    for (const length of [0, -1, MiB + 1, 1.5, '10']) {
+      await rejectsWith(a.call('fs.blob', { ws, path: 'pic.png', length }), 'E_BADPARAM', /length/);
+    }
+    await rejectsWith(a.call('fs.blob', { ws, path: 'pic.png', offset: -1 }), 'E_BADPARAM', /offset/);
+    await rejectsWith(a.call('fs.blob', { ws }), 'E_BADPARAM', /path/);
+    await rejectsWith(a.call('fs.blob', { ws, path: 'src' }), 'E_ISDIR', /is a directory/);
+    await rejectsWith(a.call('fs.blob', { ws, path: 'nope.png' }), 'E_NOTFOUND', /does not exist/);
+    await rejectsWith(a.call('fs.blob', { ws, path: '../outside.txt' }), 'E_OUTSIDE');
+    await rejectsWith(a.call('fs.blob', { ws, path: path.join(stack.work, 'outside.txt') }), 'E_OUTSIDE');
+  });
+
   test('fs.write: create with parents, BOM kept, legacy and binary refused', async () => {
     const w = await a.call('fs.write', { ws, path: 'new/deep/file.js', content: 'x = 1\n' });
     assert.ok(samePath(w.path, abs('new', 'deep', 'file.js')));

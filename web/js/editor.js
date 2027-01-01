@@ -6,6 +6,7 @@
 // saving then sends fs.write {baseHash}, and the PC refuses with E_CONFLICT when the file changed
 // since it was read (PROTOCOL §10.8) — no read-compare round trip. VS Code windows send no hash and
 // keep the read-compare path. A folder has no VS Code behind it: no "Open on PC" there.
+// A picture of such a folder is shown as a picture (images.js, imageview.js); VS Code windows cannot send one.
 
 import {
   h, iconBtn, btn, toast, toastError, openView, actionSheet, sheet, confirmDialog, promptDialog, setChildren,
@@ -13,6 +14,8 @@ import {
 } from './ui.js';
 import { icon } from './icons.js';
 import { isWsWindow } from './conn.js';
+import { imageTypeOf, createPicture } from './images.js';
+import { createImageView, pictureInfo } from './imageview.js';
 
 const FONT_KEY = 'editorFontSize';
 const WRAP_KEY = 'editorWrap';
@@ -39,6 +42,7 @@ export function anyEditorDirty() {
   return false;
 }
 
+const samePath = (a, b) => String(a || '').replace(/\\/g, '/').toLowerCase() === String(b || '').replace(/\\/g, '/').toLowerCase();
 const norm = (t) => String(t ?? '').replace(/\r\n?/g, '\n');
 
 const SYMBOLS = ['Tab', '{', '}', '(', ')', '[', ']', ';', ':', '=', '"', "'", '`', '<', '>', '/', '\\', '|', '&', '$', '#', '_', '-', '+', '*', '!', '?'];
@@ -64,6 +68,10 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
   let wrap = !!store.get(WRAP_KEY, false);
   let fontSize = clamp(Number(store.get(FONT_KEY, 13)) || 13, 9, 24);
   let lineCount = 0;
+  let picture = null;       // the file as a picture (images.js) instead of text
+  let imageView = null;
+  let asText = false;       // an SVG opened as text
+  let oldPc = false;        // the PC cannot send pictures
 
   /* ---------------------------------------------------------------- DOM */
 
@@ -109,7 +117,13 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
       });
       return discard ? true : false;
     },
+    onClose: () => { offChanged(); dropPicture(); },
     embed,
+  });
+  // Sent when this device watches the folder (the workbench is open too); else Reload, or coming back to the tab.
+  const offChanged = conn.on('fs.changed', (p) => {
+    if (!picture || !p || windowId !== `ws:${p.ws}`) return;
+    if (!Array.isArray(p.changes) || p.changes.some((c) => c && samePath(c.path, path))) picture.changed();
   });
 
   applyPrefs();
@@ -128,16 +142,62 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
     if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey && !readOnly) { e.preventDefault(); insertText(indentUnit); }
   });
 
-  load();
-
   /* -------------------------------------------------------------- data */
 
+  const isSvg = () => { const t = imageTypeOf(path); return !!t && t.kind === 'svg'; };
+  const canBePicture = () => folder && !oldPc && !!imageTypeOf(path);
+
+  let loadSeq = 0; // an answer that comes after another load (or the picture) started is dropped
+
+  /** Show the file as a picture. */
+  function showPicture() {
+    dropPicture();
+    doc = { binary: true, size: 0 }; // no text: nothing to save, no line, no copy
+    readOnly = true;
+    saveBtn.disabled = true;
+    setChildren(bannerSlot);
+    onEdit();
+    imageView = createImageView();
+    picture = createPicture({
+      call: (m, p) => conn.vsc(windowId, m, p, { timeout: 60000 }), path,
+      onChange: (pic) => {
+        if (view.closed) return;
+        if (pic.state === 'old') { oldPc = true; load(); return; }
+        doc.size = pic.size;
+        imageView.update();
+        renderStatus();
+      },
+    });
+    setChildren(body, imageView.el);
+    imageView.show([{ picture }], { actions: isSvg() ? [{ label: 'Open as Text', run: openAsText }] : [] });
+    picture.load();
+  }
+  function dropPicture() {
+    if (picture) picture.release();
+    if (imageView) imageView.dispose();
+    picture = null;
+    imageView = null;
+  }
+  function openAsText() {
+    asText = true;
+    return load();
+  }
+  function openAsPicture() {
+    if (isDirty()) { toast('Save first: the picture is drawn from the saved file.', { type: 'warn' }); return; }
+    asText = false;
+    line = undefined;
+    load();
+  }
+
   async function load() {
+    const my = ++loadSeq;
+    if (canBePicture() && !(isSvg() && (asText || line))) { showPicture(); return; }
+    dropPicture();
     setChildren(body, spinner('Opening file…'));
     setChildren(bannerSlot);
     try {
       const r = await conn.vsc(windowId, 'fs.read', { path });
-      if (view.closed) return;
+      if (view.closed || my !== loadSeq) return;
       doc = r || {};
       if (doc.path && doc.path !== path) {
         path = doc.path; nameEl.textContent = basename(path); subEl.textContent = shortPath(dirname(path), 36); subEl.title = dirname(path);
@@ -146,7 +206,7 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
       if (doc.binary) {
         setChildren(body, emptyState({
           iconName: 'file', title: 'Binary file',
-          text: folder ? `${fmtBytes(doc.size)} — it can’t be shown as text.` : `${fmtBytes(doc.size)} — it can’t be shown as text. Open it on the PC instead.`,
+          text: folder ? `${fmtBytes(doc.size)} — it can’t be shown as text.${oldPc && imageTypeOf(path) ? ' Update TermPocket on the PC to see pictures here.' : ''}` : `${fmtBytes(doc.size)} — it can’t be shown as text. Open it on the PC instead.`,
           action: folder ? null : btn('Open on PC', { small: true, iconName: 'external', onClick: () => openOnPc() }),
         }));
         readOnly = true;
@@ -171,7 +231,7 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
       renderStatus(); // at once (not on the next frame): EOL / language are known now
       if (line) requestAnimationFrame(() => goToLine(line, column));
     } catch (err) {
-      if (view.closed) return;
+      if (view.closed || my !== loadSeq) return;
       setChildren(body, emptyState({
         iconName: 'alert', title: 'Couldn’t open file', text: err.message, tone: 'err',
         action: btn('Retry', { small: true, onClick: load }),
@@ -433,6 +493,7 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
 
   function renderStatus() {
     if (!doc) { status.textContent = ''; return; }
+    if (picture) { status.textContent = picture.pic ? pictureInfo(picture.pic) : ''; return; }
     const parts = [];
     if (!doc.binary) {
       const p = cursorPos();
@@ -459,19 +520,21 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
       title: basename(path),
       subtitle: path,
       actions: [
-        { label: 'Save', iconName: 'save', disabled: readOnly, onSelect: save },
+        picture ? null : { label: 'Save', iconName: 'save', disabled: readOnly, onSelect: save },
+        picture && isSvg() ? { label: 'Open as Text', iconName: 'file', onSelect: openAsText } : null,
+        !picture && canBePicture() ? { label: 'Open as Picture', iconName: 'eye', onSelect: openAsPicture } : null,
         folder ? null : { label: 'Open on PC at cursor', iconName: 'external', onSelect: openOnPc },
-        { label: 'Go to line…', iconName: 'hash', disabled: !doc || doc.binary, onSelect: async () => {
+        picture ? null : { label: 'Go to line…', iconName: 'hash', disabled: !doc || doc.binary, onSelect: async () => {
           const v = await promptDialog({ title: 'Go to line', inputMode: 'numeric', placeholder: `1 – ${lineCount || 1}`, confirmText: 'Go',
             validate: (s) => (/^\d+$/.test(s.trim()) ? null : 'Enter a line number') });
           if (v != null) goToLine(parseInt(v, 10));
         } },
-        { label: wrap ? 'Disable word wrap' : 'Enable word wrap', iconName: 'wrap', onSelect: () => { wrap = !wrap; store.set(WRAP_KEY, wrap); applyPrefs(); } },
-        { label: 'Larger text', iconName: 'plus', onSelect: () => { fontSize = clamp(fontSize + 1, 9, 24); store.set(FONT_KEY, fontSize); applyPrefs(); } },
-        { label: 'Smaller text', iconName: 'minus', onSelect: () => { fontSize = clamp(fontSize - 1, 9, 24); store.set(FONT_KEY, fontSize); applyPrefs(); } },
+        picture ? null : { label: wrap ? 'Disable word wrap' : 'Enable word wrap', iconName: 'wrap', onSelect: () => { wrap = !wrap; store.set(WRAP_KEY, wrap); applyPrefs(); } },
+        picture ? null : { label: 'Larger text', iconName: 'plus', onSelect: () => { fontSize = clamp(fontSize + 1, 9, 24); store.set(FONT_KEY, fontSize); applyPrefs(); } },
+        picture ? null : { label: 'Smaller text', iconName: 'minus', onSelect: () => { fontSize = clamp(fontSize - 1, 9, 24); store.set(FONT_KEY, fontSize); applyPrefs(); } },
         { label: 'Reload from PC', iconName: 'refresh', onSelect: reload },
         { label: 'Copy path', iconName: 'copy', onSelect: async () => { toast((await copyText(path)) ? 'Path copied' : 'Copy failed'); } },
-        { label: 'Copy contents', iconName: 'clipboard', disabled: !doc || doc.binary, onSelect: async () => { toast((await copyText(ta.value)) ? 'Contents copied' : 'Copy failed'); } },
+        picture ? null : { label: 'Copy contents', iconName: 'clipboard', disabled: !doc || doc.binary, onSelect: async () => { toast((await copyText(ta.value)) ? 'Contents copied' : 'Copy failed'); } },
         folder ? null : { label: 'Close in VS Code', iconName: 'x', onSelect: async () => {
           try { await conn.vsc(windowId, 'editor.close', { path }); toast('Closed in VS Code'); } catch (err) { toastError(err); }
         } },
@@ -481,15 +544,19 @@ export function openEditor(ctx, { windowId, path, line, column, embed, onDirty, 
 
   const api = {
     /** Deck tab brought to the front: pick up changes made on the PC meanwhile (if no local edits). */
-    onActivate: () => { refreshIfClean(); },
+    onActivate: () => { if (picture) picture.changed(); else refreshIfClean(); },
     close: () => view.close(),
     back: () => (view.embedded ? view.back() : (view.back(), true)),
-    focus: () => { if (!view.closed && doc && !doc.binary && document.activeElement !== ta) ta.focus({ preventScroll: true }); },
+    focus: () => { if (imageView) imageView.focus(); else if (!view.closed && doc && !doc.binary && document.activeElement !== ta) ta.focus({ preventScroll: true }); },
     /** Jump to a position (opening a problem / tab of a file that is already open). */
-    goTo: (ln, col) => { if (doc && !doc.binary && ln) goToLine(ln, col); },
+    goTo: (ln, col) => {
+      if (picture && ln && isSvg()) { line = ln; column = col; openAsText(); return; }
+      if (doc && !doc.binary && ln) goToLine(ln, col);
+    },
     get dirty() { return isDirty(); },
     get closed() { return view.closed; },
   };
   liveEditors.add(api);
+  load(); // last: a picture is shown at once, with everything declared above
   return api;
 }

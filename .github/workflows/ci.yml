@@ -67,6 +67,11 @@ jobs:
         timeout-minutes: 5
         run: node termlinks.e2e.mjs
 
+      - name: Pictures in Chrome (the real decoders, 127.0.0.1 only)
+        working-directory: e2e
+        timeout-minutes: 5
+        run: node images.e2e.mjs
+
       - name: PWA static check (references, service worker list, manifest, imports)
         run: node web/tools/check-refs.mjs --strict
 

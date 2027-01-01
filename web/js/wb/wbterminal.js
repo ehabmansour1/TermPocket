@@ -13,11 +13,13 @@
 // through the backend's terminals.* shim): create / attach / kill / rename, all in the agent PTY
 // view. Closing the panel or the window only detaches; the terminals keep running.
 // With a folder open (wb.windowId = the workspace id) the list is that folder's terminals only, as in
-// VS Code. "Show Other Terminals on This PC" (a check item in the "…" menu, the "∨" menu and a tab's
+// VS Code, and under them those of the repository's other worktrees (2.5: git.worktrees), one group per
+// worktree that has terminals: "app-fix · fix-login", with a "+". They open here as they are, without
+// moving. "New Terminal in Worktree..." starts one in any worktree. "Show Other Terminals on This PC" (a check item in the "…" menu, the "∨" menu and a tab's
 // context menu; off by default, store wbTermShowOthers) adds the machine's other terminals as a
 // collapsible "Other terminals on this PC" group under them (click: attach here without moving it;
-// context menu: Move to this Folder = terminals.assign). While it is off, terminals.others is never
-// asked and the `others` of terminals.changed are ignored. The order and the active terminal live in
+// context menu: Move to this Folder = terminals.assign). While it is off, terminals.others is
+// asked only for the worktrees, and the `others` of terminals.changed are ignored. The order and the active terminal live in
 // the folder's state document (wb.state key `terminals`), adopted live when another device changes them.
 // Terminals v2 (feature `pty2`): a terminal ended by a reboot is dormant ("(ended by restart 09:12)",
 // Restart Terminal / Restart All Terminals / Remove Terminal), killing asks only when something runs
@@ -66,7 +68,7 @@ import {
 } from './c-common.js';
 import {
   shelfRowText, shelfBannerText,
-  hasHandoff, splitShelf, shelfPaths, claudeSid, mergeBySid, mapOk, otherWorktrees, worktreeTabSuffix,
+  hasHandoff, splitShelf, shelfPaths, claudeSid, mergeBySid, mapOk, otherWorktrees, worktreeTabSuffix, worktreeOfTerm,
   readContinued, addContinued, CONTINUED_KEY, SELECT_KEY,
   shelfTabTitle, shelfTabBanner, shelfSectionText, shelfOthersText, shelfRowDesc, carryPreview,
   continueText, noteTexts, notesOf, leaseText, takeBackText, askText, newVersionText,
@@ -100,6 +102,12 @@ const createdHere = (uid) => typeof uid === 'string' && !!uid && store.get(`ptyC
 /** The Zoom to Fit key a viewer handles in the terminal (termview.js desktopKeys). */
 const zoomFitKey = () => (OS === 'mac' ? '⌘0' : 'Ctrl+0');
 const OTHERS_KEY = 'wbTermOthersCollapsed';
+const WT_COLLAPSED_KEY = 'wbTermWtCollapsed'; // the worktrees (paths) whose terminals are folded away
+const WT_COLLAPSED_MAX = 200;
+const WT_SHOWN_KEY = 'wbTermWtShown'; // [[folder id, tid]]: the worktree's terminal this device shows in a folder
+const WT_RETRY_MS = [30000, 120000, 300000]; // after git.worktrees failed once, twice, more often
+// git.worktrees answers that mean "no worktrees here"; any other failure says nothing about them.
+const WT_NONE = new Set(['E_NOREPO', 'E_NOGIT', 'E_NOMETHOD', 'E_UNSUPPORTED', 'E_BADPARAM']);
 const SHOW_OTHERS_KEY = 'wbTermShowOthers'; // the "Other terminals on this PC" group is listed (off by default)
 const SHOW_OTHERS_LABEL = 'Show Other Terminals on This PC';
 const NARROW_W = 80;
@@ -157,6 +165,14 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   let listError = null;
   let sessions = [];       // pty.list (for mirrored terminals)
   let others = [];         // terminals.others: the machine's terminals outside this folder (only while shown)
+  let elsewhere = [];      // terminals.others as it came, before it is split into the next one and `others`
+  let wtTerms = [];        // the terminals of the repository's other worktrees: {…, wt: the git.worktrees entry}
+  const wtCollapsed = new Set([].concat(store.get(WT_COLLAPSED_KEY, []) || []).filter((p) => typeof p === 'string'));
+  // The worktree's terminal this device showed last in the folder, until it is listed. Kept on the device, never in
+  // the shared state document: another device may not list it, and the two would write against each other.
+  let wantTid = null;
+  let wtFocusId = null;    // the worktrees' row last marked as the active terminal
+  const wtChecked = new Set(); // places git.worktrees was asked again for
   let othersCollapsed = !!store.get(OTHERS_KEY, false);
   let othersShown = store.get(SHOW_OTHERS_KEY, false) === true;
   // Always-on: the offline PC's shelf terminals of this folder (see the header).
@@ -175,8 +191,11 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   let shelfStatus = null;  // sync.shelf.status state of this computer ('on', 'off', 'consent', …)
   let scopeCache = null;   // the folder's scope (folderScope), asked again after MAP_TTL_MS
   const mapCache = new Map(); // `${machineId}\n${path}` → {at, ans}: sync.handoff.map
-  let worktrees = [];      // git.worktrees list of this folder (tab suffixes)
+  let worktrees = [];      // git.worktrees list of this folder (the worktrees' terminals, tab suffixes)
   let worktreesAt = 0;
+  let worktreesFailedAt = 0; // the last git.worktrees had no answer (connection, timeout): the list before it stays
+  let worktreesFails = 0;    // in a row
+  let worktreesSlow = false; // an older PC counts changes in every worktree all the same: ask it rarely
   let worktreesP = null;   // the git.worktrees on its way
   const busy = new Map();  // shelf tid → its Continue on the way
   const confirmed = new Set();  // shelf tids whose unchecked copy the person chose to continue
@@ -312,6 +331,56 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   tree.el.classList.add('wbc-term-list');
   tabsScroll.append(tree.el);
 
+  // The repository's other worktrees: one collapsible group for each that has terminals.
+  const wtTree = createTree({
+    label: 'Terminals of the other worktrees',
+    roots: () => {
+      const groups = new Map();
+      for (const t of wtTerms) {
+        if (!groups.has(t.wt.path)) groups.set(t.wt.path, { id: `wt:${t.wt.path}`, w: t.wt, expanded: !wtCollapsed.has(t.wt.path), children: [] });
+        groups.get(t.wt.path).children.push({ id: `w:${t.tid}`, t });
+      }
+      return [...groups.values()];
+    },
+    rowClass: (n) => [n.t ? 'wbc-term-tab' : 'wbc-term-wt-head', n.t && 'wbc-term-other', n.t && n.t.tid === activeTid && 'active-term', narrow() && 'narrow'],
+    renderRow: (n, row) => {
+      if (n.w) {
+        const branch = n.w.detached ? 'detached' : n.w.branch || '';
+        row.title = [`${n.w.main ? 'Main folder of this repository' : 'Worktree of this repository'}: ${n.w.path}`, branch ? `Branch: ${branch}` : ''].filter(Boolean).join('\n');
+        row.append(
+          h('span', { class: 'wbc-label', dir: 'auto' }, wtName(n.w)),
+          branch ? h('span', { class: 'wbc-term-desc', dir: 'auto' }, ` · ${branch}`) : null,
+          h('span', { class: 'wbc-row-end wbc-hover-actions' }, actionBtn('add', `New Terminal in ${wtName(n.w)}`, () => createInWorktree(n.w))),
+          h('span', { class: 'wbc-term-others-count' }, String(n.children.length)));
+        return;
+      }
+      const t = n.t;
+      const v = views.get(t.tid);
+      row.title = tabTooltip(t);
+      row.append(
+        h('span', { class: 'wbc-term-ico' }, cicon('terminal', { size: 16 })),
+        h('span', { class: 'wbc-label', dir: 'auto' }, labelOf(t)),
+        termDesc(t) ? h('span', { class: ['wbc-term-desc', t.dormant && 'dormant'] }, termDesc(t)) : null,
+        v && v.state ? h('span', { class: ['wbc-term-dot', v.state === 'err' ? 'err' : 'warn'], title: v.state === 'err' ? 'Disconnected' : 'Needs attention' }) : null,
+        h('span', { class: 'wbc-row-end wbc-hover-actions' }, actionBtn('trash', 'Kill Terminal', () => killTerminal(t.tid))));
+    },
+    onOpen: (n) => { if (n.t) select(n.t.tid, { focus: true }); },
+    onToggle: (n, open) => {
+      if (open) wtCollapsed.delete(n.w.path); else wtCollapsed.add(n.w.path);
+      store.set(WT_COLLAPSED_KEY, [...wtCollapsed].slice(-WT_COLLAPSED_MAX));
+    },
+    onContext: (n, e) => { if (n.t) otherMenu(n.t, e.clientX, e.clientY); else worktreeMenu(n.w, e.clientX, e.clientY); },
+    onKey: (n, e) => {
+      if (!n.t) return false;
+      if (e.key === 'Delete') { killTerminal(n.t.tid); return true; }
+      if (e.key === 'F2') { renameTerminal(n.t); return true; }
+      return false;
+    },
+  });
+  wtTree.el.classList.add('wbc-term-list', 'wbc-term-others-list');
+  const wtBox = h('div', { class: 'wbc-term-wts', hidden: true }, wtTree.el);
+  tabsScroll.append(wtBox);
+
   // "Other terminals on this PC" (a folder is open, Show Other Terminals on This PC is on): a header that
   // collapses, and its own list.
   const othersChevron = h('span', { class: 'wbc-term-others-chevron', 'aria-hidden': 'true' }, cicon('chevronRight', { size: 16 }));
@@ -384,16 +453,19 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   const folderMode = () => !vsc && !!wb.windowId;
   /** The machine's other terminals are listed: a folder is open and Show Other Terminals on This PC is on. */
   const othersOn = () => folderMode() && othersShown;
+  const wtName = (w) => (w && typeof w.name === 'string' && w.name) || 'worktree';
+  /** The repository's other worktrees that are there (not this folder's own). */
+  const otherWts = () => (folderMode() ? otherWorktrees({ list: worktrees }) : []);
   const folderLabel = (t) => t.wsName || (t.ws ? 'another folder' : 'no folder');
   const isShelf = (tid) => typeof tid === 'string' && tid.startsWith('shelf:');
   /**
-   * Every terminal this panel can show: the folder's own, then the others (empty unless shown), then the
-   * offline PC's shelf.
+   * Every terminal this panel can show: the folder's own, then the other worktrees', then the others (empty
+   * unless shown), then the offline PC's shelf.
    */
-  const findTerm = (tid) => terms.find((t) => t.tid === tid) || others.find((t) => t.tid === tid) || shelf.find((t) => t.tid === tid) || null;
+  const findTerm = (tid) => terms.find((t) => t.tid === tid) || wtTerms.find((t) => t.tid === tid) || others.find((t) => t.tid === tid) || shelf.find((t) => t.tid === tid) || null;
   /** termview.js metadata of another folder's terminal (until pty.changed brings its session). */
   function sessionOfOther(id) {
-    const t = others.find((x) => x.ptyId === id || x.tid === id);
+    const t = [...wtTerms, ...others].find((x) => x.ptyId === id || x.tid === id);
     if (!t) return null;
     return {
       id: t.ptyId || t.tid, title: t.userTitle || t.name, titleSet: t.titleSet === true, programTitle: t.programTitle || null, cwd: t.cwd, shell: t.shell, pid: t.pid, exited: t.exited,
@@ -423,7 +495,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     const inGroup = !!ae && (othersBox.contains(ae) || [...groupViews.values()].some((g) => g.restBox.contains(ae)));
     const v = activeTid && (others.some((t) => t.tid === activeTid) || isRestShelf(activeTid)) ? views.get(activeTid) : null;
     const inView = !!ae && !!v && v.pane.contains(ae);
-    setOthers([]);
+    setOthers(elsewhere); // the worktrees' terminals stay
+    if (otherWts().length) loadOthers(); // the one dropped above may have been for them
     if (handoff) applyShelf({ quiet: true }); // the other computers' other terminals go too
     render();
     if (inGroup) tree.focus();
@@ -449,6 +522,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       if (t.shell) lines.push(`Shell: ${t.shell}`);
       if (t.pid) lines.push(`Process ID (PID): ${t.pid}`);
       if (t.cwd) lines.push(`Started in: ${t.cwd}`);
+      if (t.wt) lines.push(`${t.wt.main ? 'Main folder' : 'Worktree'}: ${t.wt.path}`);
       if (folderMode() && others.includes(t)) lines.push(`Folder: ${folderLabel(t)} (Move to this Folder from its menu)`);
       return lines.join('\n');
     }
@@ -497,6 +571,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       const tid = pendingSelect;
       pendingSelect = null;
       activeTid = tid;
+      wantTid = null; // asked for: a worktree's terminal shown before does not replace it
+      keepWtShown(null);
     }
     if (restoreTid) {
       if (!activeTid && ids.has(restoreTid)) activeTid = restoreTid;
@@ -515,32 +591,94 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     for (const [tid, v] of [...views]) if (!findTerm(tid)) closeView(tid, v);
   }
 
-  /** The other terminals (none unless shown); an active one that went: the folder's first, or none. */
+  /**
+   * The terminals outside this folder: those of the repository's other worktrees (always listed), and the
+   * rest (none unless shown). An active one that went: the folder's first, or none.
+   */
   function setOthers(list) {
-    const next = othersOn() && Array.isArray(list) ? list.filter((t) => t && t.tid && !terms.some((x) => x.tid === t.tid)) : [];
-    others = next;
+    elsewhere = folderMode() && Array.isArray(list) ? list.filter((t) => t && t.tid) : [];
+    const order = otherWts();
+    const shown = wtTerms.find((t) => t.tid === activeTid);
+    const inWt = [];
+    const rest = [];
+    for (const t of elsewhere) {
+      if (terms.some((x) => x.tid === t.tid)) continue;
+      let w = order.length ? worktreeOfTerm(t, worktrees) : null;
+      // The one in use stays in its group when its shell leaves the worktree (cd ..).
+      if (shown && shown.tid === t.tid && !order.includes(w)) w = order.find((x) => x.path === shown.wt.path) || null;
+      if (w && order.includes(w)) inWt.push({ ...t, wt: w });
+      else rest.push(t);
+    }
+    // The main folder first, then as git lists them; inside one, as the PC lists them.
+    wtTerms = order.flatMap((w) => inWt.filter((t) => t.wt === w));
+    others = othersOn() ? rest : [];
     closeStaleViews();
+    for (const tid of [pendingSelect, wantTid]) {
+      if (!tid || !wtTerms.some((t) => t.tid === tid)) continue;
+      if (tid === wantTid && main.contains(document.activeElement)) focusSoon(tid);
+      activeTid = tid;
+      if (tid === pendingSelect) pendingSelect = null;
+      wantTid = null;
+      break;
+    }
     if (activeTid && !findTerm(activeTid)) activeTid = (terms[0] || {}).tid || null;
   }
 
   /**
-   * terminals.others (a folder is open and the group is shown; otherwise never asked). Never fails
-   * loudly: the group just stays as it was.
+   * terminals.others (a folder is open, and the group is shown or the repository has other worktrees;
+   * otherwise never asked). Never fails loudly: the groups just stay as they were.
    */
   let othersSeq = 0;
   async function loadOthers() {
-    if (!othersOn()) { if (others.length) { setOthers([]); render(); } return; }
+    if (!othersOn() && !otherWts().length) { if (elsewhere.length) { setOthers([]); render(); } return; }
     const my = ++othersSeq;
     try {
       const list = await callT(wb, 'terminals.others', {});
       if (my !== othersSeq || disposed) return;
       setOthers(list);
+      if (worktreesAt && !worktreesFailedAt) wantTid = null; // it is not there any more
       render();
     } catch (err) {
       console.warn('[wb] terminals.others failed', err && err.message);
     }
   }
   const loadOthersSoon = debounce(() => { loadOthers(); }, 250);
+  const recheckWorktrees = debounce(() => { loadWorktrees({ force: true }); }, 1500);
+  /**
+   * The place of a terminal that may be in a worktree made since git.worktrees was asked (Claude makes them, also
+   * inside the main folder, and works there), or null: a folder id no listed worktree has, a folder outside all of
+   * them, or one inside (its first three levels: .claude/worktrees/name).
+   */
+  function placeOf(t) {
+    if (t.ws) return worktrees.some((w) => w.ws === t.ws) ? null : `ws:${t.ws}`;
+    const at = String(t.cwdNow || t.cwd || '').replace(/[\\/]+/g, '/');
+    if (!at) return null;
+    const w = worktreeOfTerm(t, worktrees);
+    if (!w) return at;
+    const top = String(w.path).replace(/[\\/]+/g, '/').replace(/\/$/, '');
+    if (!`${at}/`.toLowerCase().startsWith(`${top}/`.toLowerCase())) return at; // it started in there and is elsewhere now
+    const below = at.slice(top.length).split('/').filter(Boolean).slice(0, 3);
+    return below.length ? `${top}/${below.join('/')}` : null;
+  }
+  /** Ask git.worktrees again, once for each new place; after a failure in 30 s, then 2 and 5 minutes. */
+  function noteNewPlaces(list) {
+    if (worktreesFailedAt) {
+      // At once: a debounce would wait for as long as the terminals are busy.
+      if (Date.now() - worktreesFailedAt > WT_RETRY_MS[Math.min(worktreesFails, WT_RETRY_MS.length) - 1]) loadWorktrees({ force: true });
+      return;
+    }
+    if (!worktrees.length || !Array.isArray(list)) return;
+    if (worktreesSlow && Date.now() - worktreesAt < 5 * 60000) return;
+    let fresh = false;
+    for (const t of list) {
+      const k = t && t.tid ? placeOf(t) : null;
+      if (!k || wtChecked.has(k)) continue;
+      wtChecked.add(k);
+      fresh = true;
+    }
+    if (wtChecked.size > 2000) wtChecked.clear();
+    if (fresh) recheckWorktrees();
+  }
 
   /** Always-on: the offline PC's shelf terminals of this folder (none while no PC is offline). */
   async function loadShelf() {
@@ -699,23 +837,40 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     return out;
   }
 
-  /** git.worktrees of this folder (desktop app; cached MAP_TTL_MS): the tab suffixes and the folder's scope. */
+  /**
+   * git.worktrees of this folder (cached MAP_TTL_MS): the worktrees' terminals, the tab suffixes and the
+   * folder's scope. counts:false: only the list, without a git status in every worktree.
+   */
   async function loadWorktrees({ force = false } = {}) {
-    if (vsc || !folderMode() || app.desktop !== true) { worktrees = []; return []; }
+    if (vsc || !folderMode()) { worktrees = []; return []; }
     if (worktreesP) return worktreesP; // one git.worktrees at a time: a caller meanwhile gets its answer
     if (!force && worktreesAt && Date.now() - worktreesAt < MAP_TTL_MS) return otherWorktrees({ list: worktrees });
     const wid = wb.windowId;
     const p = (async () => {
       let list = [];
       try {
-        const res = await callT(wb, 'git.worktrees', {});
+        const res = await callT(wb, 'git.worktrees', { counts: false });
         list = res && Array.isArray(res.list) ? res.list.filter((w) => w && typeof w === 'object') : [];
-      } catch { list = []; } // not a repository, or an older PC
+        worktreesSlow = list.some((w) => 'changes' in w);
+      } catch (err) {
+        if (disposed || wid !== wb.windowId) return [];
+        // Not a repository, or a PC without the call: none. No answer at all says nothing: the list stays.
+        if (!WT_NONE.has(err && err.code)) {
+          worktreesFailedAt = Date.now();
+          worktreesFails++;
+          worktreesAt = 0;
+          return otherWorktrees({ list: worktrees });
+        }
+      }
       if (disposed || wid !== wb.windowId) return [];
       worktreesAt = Date.now();
-      const changed = JSON.stringify(list.map((w) => [w.path, w.name])) !== JSON.stringify(worktrees.map((w) => [w.path, w.name]));
+      worktreesFailedAt = 0;
+      worktreesFails = 0;
+      const key = (l) => JSON.stringify(l.map((w) => [w.path, w.name, w.branch, w.ws, w.prunable]));
+      const changed = key(list) !== key(worktrees);
       worktrees = list;
-      if (changed) renderTabs();
+      if (!otherWts().length) wantTid = null;
+      if (changed) { setOthers(elsewhere); render(); loadOthers(); }
       return otherWorktrees({ list });
     })();
     worktreesP = p;
@@ -1628,8 +1783,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   function saveTermState() {
     const st = stateStore();
     if (!st || !stateReady || !loaded || listError) return;
-    // A shelf terminal shown (always-on) leaves the folder's active terminal as it was.
-    const keep = isShelf(activeTid) && termState ? termState.active : null;
+    // A shelf terminal shown (always-on), or a worktree's, leaves the folder's active terminal as it was.
+    const keep = (isShelf(activeTid) || wtTerms.some((t) => t.tid === activeTid)) && termState ? termState.active : null;
     const doc = {
       order: terms.map((t) => String(t.tid)),
       active: activeTid && terms.some((t) => t.tid === activeTid) ? String(activeTid) : keep,
@@ -1647,7 +1802,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     termState = normState(st.get('terminals'));
     lastSavedState = JSON.stringify(termState);
     terms = orderTerms(terms);
-    if (termState.active && terms.some((t) => t.tid === termState.active)) activeTid = termState.active;
+    // A worktree's terminal shown here stays: the document is about the folder's own.
+    if (termState.active && terms.some((t) => t.tid === termState.active) && !wtTerms.some((t) => t.tid === activeTid)) activeTid = termState.active;
     render();
   }
   async function initTermState() {
@@ -1779,12 +1935,26 @@ function mountTerminal(wb, container, hooks, panelCtx) {
 
   function select(tid, { focus = false } = {}) {
     if (!findTerm(tid)) return;
+    wantTid = null;
     activeTid = tid;
+    if (!isShelf(tid)) keepWtShown(wtTerms.some((t) => t.tid === tid) ? tid : null);
     render();
-    if (focus) {
-      const v = views.get(tid);
-      requestAnimationFrame(() => { try { if (v && v.api) v.api.focus(); } catch { /* ignore */ } });
-    }
+    if (focus) focusSoon(tid);
+  }
+  function focusSoon(tid) {
+    requestAnimationFrame(() => { try { const v = views.get(tid); if (v && v.api) v.api.focus(); } catch { /* ignore */ } });
+  }
+  /** This device's worktree terminal of each folder: [[folder id, tid]], the latest last. */
+  function wtShownList() {
+    const l = store.get(WT_SHOWN_KEY, []);
+    return Array.isArray(l) ? l.filter((x) => Array.isArray(x) && typeof x[0] === 'string' && typeof x[1] === 'string') : [];
+  }
+  function wtShownHere() { const x = folderMode() && wtShownList().find((e) => e[0] === wb.windowId); return x ? x[1] : null; }
+  function keepWtShown(tid) {
+    if (!folderMode() || wtShownHere() === tid) return;
+    const l = wtShownList().filter((e) => e[0] !== wb.windowId);
+    if (tid) l.push([wb.windowId, String(tid)]);
+    store.set(WT_SHOWN_KEY, l.slice(-50));
   }
 
   /* ---------------------------------------------------------------- render */
@@ -1819,8 +1989,20 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   function renderTabs() {
     tree.render();
     if (activeTid && terms.some((t) => t.tid === activeTid) && tree.selectedId !== activeTid) tree.setFocus(activeTid, { reveal: true });
+    renderWorktrees();
     renderOthers();
     renderShelf();
+  }
+
+  function renderWorktrees() {
+    wtBox.hidden = !wtTerms.length;
+    wtTree.render();
+    const id = wtTerms.some((t) => t.tid === activeTid) ? `w:${activeTid}` : null;
+    if (id) keepWtShown(activeTid);
+    // Only when another terminal became active: the row the arrow keys are on stays.
+    if (id === wtFocusId) return;
+    wtFocusId = id;
+    wtTree.setFocus(id, { reveal: !!id });
   }
 
   function renderShelf() {
@@ -1943,7 +2125,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
    * profile 'claude' (pty2): the shell starts `claude` in it ("New Claude Terminal"). shell: a path from
    * pty.shells ("New Terminal: Git Bash"); none = the PC's default shell.
    */
-  async function createPtyTerminal(cwd = null, profile = null, shell = null) {
+  async function createPtyTerminal(cwd = null, profile = null, shell = null, ws = null) {
     if (!conn.online) { notify('Not connected to the PC.', 'warning'); return; }
     const v2 = pty2();
     if (profile === 'claude' && !v2) { notify('Claude terminals need the TermPocket app on the PC (its terminal host).', 'warning'); return; }
@@ -1953,6 +2135,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     else if (folders[0]) p.cwd = folders[0];
     if (profile === 'claude') p.profile = 'claude';
     else if (typeof shell === 'string' && shell) p.shell = shell;
+    if (ws) p.ws = ws;
     if (!visible) wb.panel.show('terminal'); // shown first, so that the size below is the panel's
     const size = paneSize();
     if (size) { p.cols = size.cols; p.rows = size.rows; }
@@ -1964,6 +2147,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
         if (!v2) fitOnOpen.add(r.tid);
         if (!visible) wb.panel.show('terminal');
         await refresh({ quiet: true });
+        if (ws) await loadOthers(); // a worktree's terminal is listed from there
         select(r.tid, { focus: true });
         const v = views.get(r.tid);
         if (v && v.api && v.api.fit && fitOnOpen.delete(r.tid)) {
@@ -1973,6 +2157,50 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     } catch (err) {
       reportError(err, 'Could not create a terminal');
     }
+  }
+
+  /**
+   * A new terminal in another worktree of the repository. It belongs to that folder (opened on the PC
+   * first when it has no folder id yet, as Source Control's Open does), so a window of it lists it too.
+   */
+  async function createInWorktree(w, { profile = null } = {}) {
+    if (!conn.online) { notify('Not connected to the PC.', 'warning'); return; }
+    let ws = typeof w.ws === 'string' && WS_ID_RE.test(w.ws) ? w.ws : null;
+    try {
+      if (!ws) {
+        const info = await conn.request('workspace.open', { path: String(w.path) }, { timeout: CREATE_TIMEOUT_MS });
+        ws = info && typeof info.ws === 'string' && WS_ID_RE.test(info.ws) ? info.ws : null;
+        if (!ws) throw new Error('The PC did not open that folder.');
+        w.ws = ws;
+        // Opened only for its id: this window does not need that folder's events.
+        conn.request('workspace.close', { ws }).catch(() => {});
+      }
+    } catch (err) {
+      reportError(err, `Could not create a terminal in ${wtName(w)}`);
+      return;
+    }
+    await createPtyTerminal(String(w.path), profile, null, ws);
+  }
+
+  /** "New Terminal in Worktree...": a quick pick of every other worktree. */
+  async function pickWorktree() {
+    const list = otherWorktrees({ list: await loadWorktrees({ force: true }) });
+    if (disposed) return;
+    if (!list.length) { notify('This repository has no other worktree.', 'info'); return; }
+    const it = await wb.quickPick(list.map((w) => ({
+      label: wtName(w), description: w.detached ? 'detached' : w.branch || '', detail: String(w.path), value: w,
+    })), { placeholder: 'Select the worktree for the new terminal', title: 'New Terminal in Worktree' });
+    if (it && !disposed) await createInWorktree(it.value);
+  }
+  function worktreeItems() {
+    return otherWts().length ? [{ label: 'New Terminal in Worktree...', onSelect: () => { pickWorktree(); } }] : [];
+  }
+  function worktreeMenu(w, x, y) {
+    contextMenu(x, y, [
+      { label: 'New Terminal', onSelect: () => createInWorktree(w) },
+      pty2() ? { label: 'New Claude Terminal', onSelect: () => createInWorktree(w, { profile: 'claude' }) } : null,
+      ...othersItems(),
+    ]);
   }
 
   /**
@@ -2011,6 +2239,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       const idx = terms.findIndex((x) => x.tid === tid);
       terms = terms.filter((x) => x.tid !== tid);
       others = others.filter((x) => x.tid !== tid);
+      wtTerms = wtTerms.filter((x) => x.tid !== tid);
+      elsewhere = elsewhere.filter((x) => x.tid !== tid);
       closeView(tid);
       if (activeTid === tid) activeTid = (terms[Math.min(Math.max(idx, 0), terms.length - 1)] || {}).tid || null;
       render();
@@ -2019,8 +2249,8 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     }
   }
 
-  /** Every dormant terminal Restart can bring back: this folder's, then the other ones (only while shown). */
-  const restorableTerms = () => [...terms, ...others].filter((t) => t.pty && isRestorable(t));
+  /** Every dormant terminal Restart can bring back: this folder's, the worktrees', then the other ones (only while shown). */
+  const restorableTerms = () => [...terms, ...wtTerms, ...others].filter((t) => t.pty && isRestorable(t));
 
   /** terminals.restore: a terminal ended by a reboot starts again (its shell, folder and Claude). */
   async function restartTerminal(tid, { quiet = false } = {}) {
@@ -2203,6 +2433,12 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     const items = [
       { label: 'Open Here', onSelect: () => select(t.tid, { focus: true }) },
       { label: 'Move to this Folder', onSelect: () => moveHere(t) },
+      ...(t.wt ? [
+        { label: `New Terminal in ${wtName(t.wt)}`, onSelect: () => createInWorktree(t.wt) },
+        'sep',
+        { label: 'Rename...', kbd: 'F2', onSelect: () => renameTerminal(t) },
+        canResetName({ titleSet: userNamed(t) }, ptyTitle()) ? { label: 'Reset Name', onSelect: () => resetName(t) } : null,
+      ] : []),
       ...restartItems(t),
     ];
     if (v && v.api && v.api.fit) items.push('sep', { label: 'Fit Terminal to This Window', onSelect: () => { select(t.tid); v.api.fit(); } });
@@ -2255,6 +2491,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
         { label: 'New Terminal', kbd: 'Ctrl+Shift+`', onSelect: () => createTerminal() },
         ...shellItems,
         pty2() ? { label: 'New Claude Terminal', onSelect: () => createTerminal({ profile: 'claude' }) } : null,
+        ...worktreeItems(),
         choices ? 'sep' : null,
         choices ? { label: 'Set Default Shell...', onSelect: () => selectDefaultShell() } : null,
         n ? 'sep' : null,
@@ -2293,7 +2530,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     if (disposed) return;
     const t = findTerm(activeTid);
     const r = anchor.getBoundingClientRect();
-    if (t && others.includes(t)) otherMenu(t, r.left, r.bottom + 2, { policy });
+    if (t && (t.wt || others.includes(t))) otherMenu(t, r.left, r.bottom + 2, { policy });
     else if (t && !t.shelf) tabMenu(t, r.left, r.bottom + 2, { keys: true, policy });
     else profileMenu(anchor, { policy });
   }
@@ -2332,8 +2569,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     setTerms(p.terminals);
     loaded = true;
     listError = null;
-    // Other folders' terminals only while they are shown (p.others is ignored otherwise).
-    if (othersOn()) { if (Array.isArray(p.others)) setOthers(p.others); else loadOthersSoon(); }
+    // Other folders' terminals only for the worktrees and while they are shown (ignored otherwise).
+    noteNewPlaces(p.others);
+    if (othersOn() || otherWts().length) { if (Array.isArray(p.others)) setOthers(p.others); else loadOthersSoon(); }
     render();
   }));
   offs.push(conn.on('ready', () => refresh({ quiet: true })));
@@ -2343,13 +2581,18 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     offs.push(() => { if (shelfWatch) { try { shelfWatch.off(); } catch { /* ignore */ } shelfWatch = null; } });
   }
   // The PC (or its app) may have changed: its shells are asked again, ahead of the "+" dropdown.
-  if (!vsc) offs.push(conn.on('ready', () => { shellsAt = 0; loadShells(); }));
+  if (!vsc) offs.push(conn.on('ready', () => { shellsAt = 0; worktreesFails = 0; loadShells(); }));
   try {
     const off = wb.onWindowChange(() => {
       if (windowId && activeTid) lastActive.set(windowId, activeTid);
       closeAll();
       terms = [];
       others = [];
+      wtTerms = [];
+      elsewhere = [];
+      wantTid = wtShownHere();
+      wtChecked.clear();
+      recheckWorktrees.cancel();
       othersSeq++; // a terminals.others of the previous window still on its way is dropped
       loadOthersSoon.cancel();
       activeTid = null;
@@ -2360,6 +2603,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       scopeCache = null; // handoff: the new folder's sections
       worktrees = [];
       worktreesAt = 0;
+      worktreesFailedAt = 0;
+      worktreesFails = 0;
+      worktreesSlow = false;
       worktreesP = null;
       refresh();
       if (handoff) loadShelf();
@@ -2370,6 +2616,9 @@ function mountTerminal(wb, container, hooks, panelCtx) {
   window.addEventListener('resize', onResize);
 
   if (ao) takeSelect(); // a Continue in a window of another computer switched here for a terminal
+  wantTid = wtShownHere();
+  // Typing in (or clicking) the terminal on screen: it stays.
+  for (const ev of ['keydown', 'pointerdown']) main.addEventListener(ev, () => { wantTid = null; }, true);
   refresh();
   if (!vsc) loadShells();
   loadShelf();
@@ -2407,9 +2656,10 @@ function mountTerminal(wb, container, hooks, panelCtx) {
     renameActive() { const t = findTerm(activeTid); if (t) renameTerminal(t); },
     showActiveOnPc() { const t = terms.find((x) => x.tid === activeTid); if (t && vsc) showOnPc(t); },
     next(delta = 1) {
-      if (!terms.length) return;
-      const i = terms.findIndex((t) => t.tid === activeTid);
-      select(terms[(i + delta + terms.length) % terms.length].tid, { focus: true });
+      const all = [...terms, ...wtTerms];
+      if (!all.length) return;
+      const i = all.findIndex((t) => t.tid === activeTid);
+      select(all[(i + delta + all.length) % all.length].tid, { focus: true });
     },
     get visible() { return visible; },
     dispose() {
@@ -2417,6 +2667,7 @@ function mountTerminal(wb, container, hooks, panelCtx) {
       for (const off of offs) { try { off(); } catch { /* ignore */ } }
       window.removeEventListener('resize', onResize);
       loadOthersSoon.cancel && loadOthersSoon.cancel();
+      recheckWorktrees.cancel && recheckWorktrees.cancel();
       loadShelfSoon.cancel && loadShelfSoon.cancel();
       loadLeasesSoon.cancel && loadLeasesSoon.cancel();
       checkAsksSoon.cancel && checkAsksSoon.cancel();

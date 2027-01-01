@@ -4,6 +4,26 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 [vscode-extension/CHANGELOG.md](vscode-extension/CHANGELOG.md); the wire protocol is in
 [PROTOCOL.md](PROTOCOL.md).
 
+## 2.5.0 — 2027-01-01
+
+Pictures open, and the terminal list shows every worktree.
+
+### Highlights
+
+- **Pictures open** in the app, on the website and on the phone: PNG, JPEG, GIF, WebP, AVIF, BMP, ICO, SVG, TIFF and
+  HEIC. Click to zoom in, Ctrl+wheel or pinch to zoom, drag to move.
+- **Changed pictures** in Source Control show before and after side by side.
+- **Terminals of every worktree:** with a repository open, the terminal list also shows the terminals of its other
+  worktrees, one group for each worktree. Click one to use it here. **+** on a group, or **New Terminal in
+  Worktree...** in the **∨** menu, starts a new one there.
+
+### Notes
+
+- An SVG opens as a picture. **Open as Text** shows its source to edit, and its changes are compared as text.
+- HEIC pictures are decoded with libheif (LGPL-3.0), which ships unchanged in its own file with its licence.
+- Over the internet, a picture larger than 8 MB asks before it is downloaded.
+- Pictures need this version on the computer the files are on. In a VS Code window they still open on the PC.
+
 ## 2.4.2 — 2027-01-01
 
 Links in the terminals open.

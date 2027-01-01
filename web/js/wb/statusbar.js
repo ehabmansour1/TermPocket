@@ -2,6 +2,7 @@
 // ascending left → right):
 //   left:  [remote "TermPocket"] [branch*] [sync ↓↑] [Upload/Get ↑↓] [errors / warnings]
 //   right: [Ln, Col (n selected)] [Spaces: n] [UTF-8] [CRLF] [language mode] [bell]
+//          a picture: [1200 × 800] [1.2 MB] [PNG] [bell]
 // Texts use VS Code's "$(icon) text" syntax (rendered by the shell). Data: the shared problems and
 // git models, wb.editors.active() (+ onActiveChange / onCursorChange) and the connection state.
 // Remote strings (branch and folder names) are escaped so they never go through the icon syntax.
@@ -12,6 +13,7 @@
 
 import { ensureCss, useShell, languageName, registerCommand, once, appOn, loadSyncLib } from './c-common.js';
 import { gitModel } from './scm.js';
+import { fmtBytes } from '../ui.js';
 
 /** Text from the PC with "$(" broken up, so the shell's "$(icon)" label parser shows it as is. */
 const plain = (s) => String(s ?? '').replace(/\$\(/g, '$\u200b(');
@@ -69,7 +71,7 @@ function registerImpl(wb) {
   });
   items.position = add({
     id: 'status.editor.selection', side: 'right', order: 10, text: '', tooltip: 'Go to Line/Column',
-    onClick: () => { try { wb.quickInput(':'); } catch { /* ignore */ } },
+    onClick: () => { const a = safeActive(); if (a && a.picture) return; try { wb.quickInput(':'); } catch { /* ignore */ } },
   });
   items.indent = add({ id: 'status.editor.indentation', side: 'right', order: 20, text: '', tooltip: 'Select Indentation' });
   items.encoding = add({ id: 'status.editor.encoding', side: 'right', order: 30, text: '', tooltip: 'Select Encoding' });
@@ -201,17 +203,26 @@ function registerImpl(wb) {
       for (const k of ['disk', 'position', 'indent', 'encoding', 'eol', 'language']) items[k].set({ text: '' });
       return;
     }
+    if (a.picture) {
+      const pic = a.picture; // {} while it loads, and for two pictures (the viewer shows their sizes)
+      for (const k of ['disk', 'indent', 'eol']) items[k].set({ text: '' });
+      items.position.set({ text: pic.width ? `${pic.width} × ${pic.height}` : '', tooltip: 'Size in pixels' });
+      items.encoding.set({ text: pic.width ? fmtBytes(pic.size) : '', tooltip: 'File size' });
+      items.language.set({ text: pic.type || '', tooltip: 'Picture type' });
+      return;
+    }
     items.disk.set(a.diskChanged
       ? { text: '$(warning) Changed on disk', tooltip: `This file was changed on ${machine()} since you opened it. Click to compare; saving asks before overwriting.`, kind: 'warning' }
       : { text: '', tooltip: '', kind: null });
     const sel = Number(a.selectionLength || 0);
     const cursors = Number(a.cursorCount || a.selections || 0);
     items.position.set({
+      tooltip: 'Go to Line/Column',
       text: cursors > 1 ? `${cursors} selections${sel ? ` (${sel} characters selected)` : ''}` : `Ln ${a.line || 1}, Col ${a.column || 1}${sel ? ` (${sel} selected)` : ''}`,
     });
     items.indent.set({ text: a.tabSize ? (a.insertSpaces === false ? `Tab Size: ${a.tabSize}` : `Spaces: ${a.tabSize}`) : '' });
     const enc = a.encoding ? ENC_NAMES[a.encoding] || String(a.encoding).toUpperCase() : 'UTF-8';
-    items.encoding.set({ text: enc });
+    items.encoding.set({ text: enc, tooltip: 'Select Encoding' });
     const eol = a.eol === 'CRLF' || a.eol === '\r\n' ? 'CRLF' : a.eol === 'LF' || a.eol === '\n' ? 'LF' : '';
     items.eol.set({ text: eol });
     const lang = a.languageName || languageName(a.languageId);

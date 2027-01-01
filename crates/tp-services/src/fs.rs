@@ -1,18 +1,20 @@
-// fs.* handlers (search and watch live in search.rs and watch.rs): list, read, write with
+// fs.* handlers (search and watch live in search.rs and watch.rs): list, read, blob, write with
 // conflict detection, stat, mkdir, rename, delete (to the trash by default), the browse roots and
 // the browse-mode folder listing. Paths are confined by pathsafe; messages echo the path as the
 // client sent it. Behaviour follows the VS Code extension (vscode-extension/src/workspace.js).
 
 use std::cmp::Ordering;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::error::{SvcError, SvcResult};
-use crate::params::{content_str, hash_param, opt_bool, opt_str, req_str, HashParam};
+use crate::params::{blob_range, content_str, hash_param, opt_bool, opt_str, req_str, HashParam};
 use crate::pathsafe::{contains_root, is_root, resolve, resolve_param, Access};
 use crate::svccore::{Caller, Core, Workspace};
 use crate::text;
@@ -65,6 +67,13 @@ pub fn list_dirs_browse(path: &str) -> SvcResult {
 pub fn read(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     let w = core.workspace(p)?;
     read_in(&w, p)
+}
+
+/// `fs.blob {ws, path, offset?, length?}` → `{path, size, mtime, offset, data, eof}`: a part of a
+/// file as base64 (pictures).
+pub fn blob(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
+    let w = core.workspace(p)?;
+    blob_in(&w, p)
 }
 
 /// `fs.write {ws, path, content, baseHash?}` → `{path, hash, mtime, size}`.
@@ -299,13 +308,7 @@ fn compare_items(a: &Item, b: &Item) -> Ordering {
 fn read_in(w: &Workspace, p: &Value) -> SvcResult {
     let input = req_str(p, "path")?;
     let r = resolve(w, input, Access::Read)?;
-    let meta = std::fs::metadata(&r.path).map_err(|e| SvcError::io("read", input, &e))?;
-    if meta.is_dir() {
-        return Err(is_dir_error(input));
-    }
-    if !meta.is_file() {
-        return Err(not_regular("read", input));
-    }
+    let meta = regular_file(&r.path, input)?;
     let size = meta.len();
     let head = read_head(&r.path, READ_CAP).map_err(|e| SvcError::io("read", input, &e))?;
     let (bytes, truncated) = head;
@@ -333,6 +336,18 @@ fn read_in(w: &Workspace, p: &Value) -> SvcResult {
     }))
 }
 
+/// The metadata of a file that can be read: not a folder, nor anything that could block.
+fn regular_file(path: &Path, input: &str) -> Result<std::fs::Metadata, SvcError> {
+    let meta = std::fs::metadata(path).map_err(|e| SvcError::io("read", input, &e))?;
+    if meta.is_dir() {
+        return Err(is_dir_error(input));
+    }
+    if !meta.is_file() {
+        return Err(not_regular("read", input));
+    }
+    Ok(meta)
+}
+
 /// At most `cap` bytes from the start of the file, and whether the file is longer.
 fn read_head(path: &Path, cap: usize) -> std::io::Result<(Vec<u8>, bool)> {
     let file = std::fs::File::open(path)?;
@@ -342,6 +357,41 @@ fn read_head(path: &Path, cap: usize) -> std::io::Result<(Vec<u8>, bool)> {
     let truncated = bytes.len() > cap;
     bytes.truncate(cap);
     Ok((bytes, truncated))
+}
+
+fn blob_in(w: &Workspace, p: &Value) -> SvcResult {
+    let input = req_str(p, "path")?;
+    let (offset, length) = blob_range(p)?;
+    let r = resolve(w, input, Access::Read)?;
+    regular_file(&r.path, input)?;
+    let part = read_part(&r.path, offset, length);
+    let (bytes, meta) = part.map_err(|e| SvcError::io("read", input, &e))?;
+    let size = meta.len();
+    let count = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let eof = offset.saturating_add(count) >= size;
+    let data = STANDARD.encode(bytes);
+    Ok(json!({
+        "path": r.display, "size": size, "mtime": mtime_ms(&meta), "offset": offset,
+        "data": data, "eof": eof,
+    }))
+}
+
+/// At most `length` bytes from `offset` (none past the end), and the metadata of the same open
+/// file: a caller that reads in parts sees from it that the file changed in between.
+fn read_part(
+    path: &Path,
+    offset: u64,
+    length: u64,
+) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    let wanted = length.min(meta.len().saturating_sub(offset));
+    let mut bytes = Vec::new();
+    if wanted > 0 {
+        file.seek(SeekFrom::Start(offset))?;
+        file.take(wanted).read_to_end(&mut bytes)?;
+    }
+    Ok((bytes, meta))
 }
 
 fn is_dir_error(input: &str) -> SvcError {
@@ -1030,6 +1080,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn blob_bytes(r: &Value) -> Vec<u8> {
+        STANDARD.decode(r["data"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn blob_parts_join_to_the_file() {
+        let (root, w) = setup("fs-blob");
+        let data: Vec<u8> = (0..=255u8).cycle().take(2500).collect();
+        std::fs::write(root.join("p.png"), &data).unwrap();
+        let st = stat_in(&w, &json!({"path": "p.png"})).unwrap();
+        let mut joined: Vec<u8> = Vec::new();
+        let mut ends: Vec<Option<bool>> = Vec::new();
+        for offset in [0, 1000, 2000] {
+            let p = json!({"path": "p.png", "offset": offset, "length": 1000});
+            let r = blob_in(&w, &p).unwrap();
+            assert_eq!(r["path"], display(&root.join("p.png")));
+            assert_eq!(r["size"], 2500);
+            assert_eq!(r["mtime"], st["mtime"]);
+            assert_eq!(r["offset"], offset);
+            joined.extend(blob_bytes(&r));
+            ends.push(r["eof"].as_bool());
+        }
+        assert_eq!(joined, data);
+        assert_eq!(ends, [Some(false), Some(false), Some(true)]);
+
+        // Without offset and length: a small file at once.
+        let r = blob_in(&w, &json!({"path": "p.png"})).unwrap();
+        assert_eq!(r["offset"], 0);
+        assert_eq!(r["eof"], true);
+        assert_eq!(blob_bytes(&r), data);
+        // A part that stops exactly at the end is the last one.
+        let p = json!({"path": "p.png", "offset": 2400, "length": 100});
+        let r = blob_in(&w, &p).unwrap();
+        assert_eq!(r["eof"], true);
+        assert_eq!(blob_bytes(&r).len(), 100);
+
+        for offset in [2500, 9999, u64::MAX] {
+            let p = json!({"path": "p.png", "offset": offset});
+            let r = blob_in(&w, &p).unwrap();
+            assert_eq!(r["data"], "");
+            assert_eq!(r["size"], 2500);
+            assert_eq!(r["eof"], true);
+        }
+        std::fs::write(root.join("empty.png"), "").unwrap();
+        let r = blob_in(&w, &json!({"path": "empty.png"})).unwrap();
+        assert_eq!(r["data"], "");
+        assert_eq!(r["eof"], true);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blob_errors_are_those_of_read() {
+        let (root, w) = setup("fs-blob-err");
+        std::fs::write(root.join("p.png"), b"a\0b").unwrap();
+        std::fs::create_dir(root.join("d")).unwrap();
+        for length in [0, 1_048_577] {
+            let p = json!({"path": "p.png", "length": length});
+            assert_eq!(code(blob_in(&w, &p)), "E_BADPARAM");
+        }
+        let p = json!({"path": "p.png", "offset": -1});
+        assert_eq!(code(blob_in(&w, &p)), "E_BADPARAM");
+        assert_eq!(code(blob_in(&w, &json!({}))), "E_BADPARAM");
+        let outside = display(&root.parent().unwrap().join("outside.png"));
+        for path in ["../p.png", outside.as_str()] {
+            assert_eq!(code(blob_in(&w, &json!({"path": path}))), "E_OUTSIDE");
+        }
+        assert_eq!(code(blob_in(&w, &json!({"path": "d"}))), "E_ISDIR");
+        let e = code(blob_in(&w, &json!({"path": "nope.png"})));
+        assert_eq!(e, "E_NOTFOUND");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn write_with_base_hash() {
         let (root, w) = setup("fs-write");
@@ -1118,6 +1240,7 @@ mod tests {
         let made = std::process::Command::new("mkfifo").arg(&fifo).status();
         if made.is_ok_and(|s| s.success()) {
             assert_eq!(code(read_in(&w, &json!({"path": "pipe"}))), "E_IO");
+            assert_eq!(code(blob_in(&w, &json!({"path": "pipe"}))), "E_IO");
             let p = json!({"path": "pipe", "content": "x"});
             assert_eq!(write_in(&w, &p).unwrap_err().code, "E_IO");
         }

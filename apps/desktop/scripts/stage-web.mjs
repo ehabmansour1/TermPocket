@@ -4,7 +4,7 @@
 //   node apps/desktop/scripts/stage-web.mjs      (or: npm run stage, in apps/desktop)
 //
 //   1. empties dist/,
-//   2. copies web/** (with web/vendor: xterm.js and Monaco, vendored by `npm ci` in agent/),
+//   2. copies web/** (with web/vendor: xterm.js, Monaco and the picture decoders, vendored by `npm ci` in agent/),
 //      minus what only the phone app (PWA) needs: index.html, app.js, sw.js, manifest.webmanifest,
 //      tools/ and README.md. The desktop windows load workbench.html, never the phone app,
 //   3. copies apps/desktop/ui/* (workbench.html, workbench.js, update.html, ...) over the top (an
@@ -32,7 +32,8 @@ const SKIP = new Set(['index.html', 'app.js', 'sw.js', 'manifest.webmanifest', '
 const UI_SKIP = /^launcher\./;
 /** Files that must be present after staging (vendored ones first: the usual thing to be missing). */
 const REQUIRED = [
-  'vendor/xterm.js', 'vendor/addon-fit.js', 'vendor/monaco/vs/loader.js', 'workbench.html', 'workbench.js',
+  'vendor/xterm.js', 'vendor/addon-fit.js', 'vendor/monaco/vs/loader.js', 'vendor/images/utif.js', 'vendor/images/libheif.js',
+  'workbench.html', 'workbench.js',
   'update.html', 'update.js', 'update.css',
 ];
 

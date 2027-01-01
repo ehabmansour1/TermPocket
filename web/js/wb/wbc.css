@@ -408,6 +408,14 @@ html.os-mac {
 .wbc-term-tab .wbc-term-desc { flex: none; margin-left: 4px; font-size: 12px; color: var(--wbc-fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wbc-term-other .wbc-label { flex: 0 1 auto; }
 .wbc-term-other .wbc-term-desc { flex: 1 1 auto; min-width: 0; }
+/* terminal panel: the terminals of the repository's other worktrees, one group for each worktree */
+.wbc-term-wts { margin-top: 6px; border-top: 1px solid var(--wbc-border); }
+.wbc-term-wts[hidden] { display: none; }
+.wbc-term-wt-head { font-weight: 700; font-size: 11px; }
+.wbc-term-wt-head .wbc-label { flex: 0 1 auto; }
+.wbc-term-wt-head .wbc-term-desc { flex: 1 1 auto; min-width: 0; font-weight: 400; color: var(--wbc-fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wbc-term-wt-head .wbc-term-others-count { margin-left: auto; }
+.wbc-term-wt-head.narrow .wbc-term-desc, .wbc-term-wt-head.narrow .wbc-label { display: none; }
 .wbc-term-others { margin-top: 6px; border-top: 1px solid var(--wbc-border); }
 .wbc-term-others[hidden] { display: none; }
 .wbc-term-others-head {

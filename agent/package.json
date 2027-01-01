@@ -1,7 +1,7 @@
 {
   "name": "termpocket-agent",
   "version": "1.0.0",
-  "description": "TermPocket test tooling: the conformance suite, unit tests and the web app's vendored libraries (xterm.js, Monaco).",
+  "description": "TermPocket test tooling: the conformance suite, unit tests and the web app's vendored libraries (xterm.js, Monaco, picture decoders).",
   "license": "MIT",
   "author": "Ehab Mansour",
   "repository": {
@@ -27,7 +27,10 @@
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
+    "libheif-js": "1.23.7",
     "monaco-editor": "0.57.0",
+    "pako": "1.0.11",
+    "utif2": "4.1.0",
     "ws": "^8.23.0"
   },
   "devDependencies": {

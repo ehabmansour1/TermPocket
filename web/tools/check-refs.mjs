@@ -74,6 +74,8 @@ for (const r of htmlRefs) {
 for (const v of ['vendor/xterm.js', 'vendor/xterm.css', 'vendor/addon-fit.js']) {
   if (!swSet.has(v)) errors.push(`sw.js does not list ${v}`);
 }
+// Loaded by js/images.js when a picture needs them, by a name that is put together there.
+for (const v of ['vendor/images/utif.js', 'vendor/images/libheif.js']) checkExists(v, 'js/images.js');
 if (!/\/\(\?:ws\|vscode\|healthz\|pair\)/.test(sw) && !/healthz/.test(sw)) errors.push('sw.js: no bypass for /ws and /healthz found');
 ok.push(`sw.js: ${swCore.length} core + ${swOptional.length} optional + ${swLazy.length} lazy entries checked`);
 

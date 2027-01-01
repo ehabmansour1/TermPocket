@@ -915,6 +915,7 @@ export function createWorkbench(rootEl, app, opts = {}) {
     window.removeEventListener('keydown', onKeyDown, true);
     for (const v of views.values()) { try { v.handle && v.handle.dispose && v.handle.dispose(); } catch { /* ignore */ } }
     for (const v of pviews.values()) { try { v.handle && v.handle.dispose && v.handle.dispose(); } catch { /* ignore */ } }
+    try { wb.editors.dispose(); } catch { /* ignore */ }
     try { wb.state.dispose(); } catch { /* ignore */ }
     try { source.dispose(); } catch { /* ignore */ }
     root.remove();

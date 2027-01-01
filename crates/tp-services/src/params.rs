@@ -5,6 +5,10 @@ use serde_json::Value;
 use crate::error::SvcError;
 use crate::util::is_lower_hex;
 
+/// fs.blob and git.blob: the bytes of one call when `length` is not given, and at most.
+const BLOB_LENGTH: u64 = 256 * 1024;
+const BLOB_LENGTH_MAX: u64 = 1024 * 1024;
+
 /// A non-empty string.
 pub fn req_str<'a>(p: &'a Value, key: &str) -> Result<&'a str, SvcError> {
     match p.get(key).and_then(Value::as_str) {
@@ -52,6 +56,25 @@ pub fn clamp_int(p: &Value, key: &str, min: i64, max: i64, default: i64) -> i64 
         return max;
     }
     f as i64
+}
+
+/// The part of a file that fs.blob and git.blob read: `offset` (default 0) and `length`
+/// (1 byte to 1 MiB, default 256 KiB).
+pub fn blob_range(p: &Value) -> Result<(u64, u64), SvcError> {
+    let offset = opt_u64(p, "offset", 0)?;
+    let length = opt_u64(p, "length", BLOB_LENGTH)?;
+    if length == 0 || length > BLOB_LENGTH_MAX {
+        return Err(SvcError::bad_param("length"));
+    }
+    Ok((offset, length))
+}
+
+/// A whole number, not negative. Absent or null is `default`; anything else is E_BADPARAM.
+fn opt_u64(p: &Value, key: &str, default: u64) -> Result<u64, SvcError> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v.as_u64().ok_or_else(|| SvcError::bad_param(key)),
+    }
 }
 
 /// 1..=max non-empty strings.
@@ -116,6 +139,25 @@ mod tests {
         assert_eq!(clamp_int(&p, "neg", 1, 50, 20), 1);
         assert_eq!(clamp_int(&p, "ok", 1, 50, 20), 30);
         assert_eq!(clamp_int(&p, "missing", 1, 50, 20), 20);
+    }
+
+    #[test]
+    fn blob_range_cases() {
+        let default = blob_range(&json!({})).unwrap();
+        assert_eq!(default, (0, 262_144));
+        let p = json!({"offset": null, "length": null});
+        assert_eq!(blob_range(&p).unwrap(), default);
+        let p = json!({"offset": 7, "length": 1_048_576});
+        assert_eq!(blob_range(&p).unwrap(), (7, 1_048_576));
+        for length in [json!(0), json!(-1), json!(1_048_577), json!("5")] {
+            let e = blob_range(&json!({"length": length})).unwrap_err();
+            assert_eq!(e.code, "E_BADPARAM");
+            assert_eq!(e.message, "missing or invalid parameter: length");
+        }
+        for offset in [json!(-1), json!(1.5), json!("0")] {
+            let e = blob_range(&json!({"offset": offset})).unwrap_err();
+            assert_eq!(e.message, "missing or invalid parameter: offset");
+        }
     }
 
     #[test]

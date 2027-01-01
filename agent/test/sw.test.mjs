@@ -119,9 +119,9 @@ test('sw: caches from before the rename (vscontrol-*) are removed; their Monaco 
   assert.equal(env.fetched.length, 0);
 });
 
-test('sw: v24 never answers the relay\'s /sync/ API; CORE has no step 3 module', async () => {
+test('sw: v25 never answers the relay\'s /sync/ API; CORE has no step 3 module', async () => {
   const src = fs.readFileSync(SW, 'utf8');
-  assert.match(src, /const VERSION = 'v24';/);
+  assert.match(src, /const VERSION = 'v25';/);
   // BYPASS: never even a navigation (index.html) for the relay's API.
   const bypass = new Function(`return ${src.match(/const BYPASS = (\/.+\/);/)[1]}`)();
   for (const p of ['/sync/v1/vault', '/sync/v1/obj/abc', '/sync', '/ws', '/healthz']) assert.ok(bypass.test(p), p);

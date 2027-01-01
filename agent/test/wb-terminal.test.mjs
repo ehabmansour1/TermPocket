@@ -194,7 +194,7 @@ const other = (s) => ({ ...terminalOfSession(s), ws: s.ws || null, wsName: s.ws 
  * Mounts the panel for a folder (windowId) or without one (null). answers: wb.call results by method
  * (a value or a function of the params). Returns the handles the tests drive and read.
  */
-async function mountPanel({ windowId = WS, mine = [A, B], others = [X], all = null, stored = {}, show = false, answers = {} } = {}) {
+async function mountPanel({ windowId = WS, mine = [A, B], others = [X], all = null, stored = {}, show = false, answers = {}, replies = {}, state = null } = {}) {
   storage.clear();
   for (const [k, v] of Object.entries(stored)) storage.set(`termpocket.${k}`, JSON.stringify(v)); // ui.js store
   globalThis.__termViews = [];
@@ -202,6 +202,7 @@ async function mountPanel({ windowId = WS, mine = [A, B], others = [X], all = nu
   const requests = [];
   const menus = [];
   const notes = [];
+  const picks = [];
   const vscHandlers = new Map();
   const windowChanged = new Set();
   const conn = {
@@ -211,6 +212,7 @@ async function mountPanel({ windowId = WS, mine = [A, B], others = [X], all = nu
     request(m, p) {
       requests.push({ m, p });
       if (m === 'pty.list') return Promise.resolve(all || mine);
+      if (m in replies) return Promise.resolve(replies[m]);
       return Promise.reject(Object.assign(new Error(`no ${m} here`), { code: 'E_NOMETHOD' }));
     },
   };
@@ -241,6 +243,8 @@ async function mountPanel({ windowId = WS, mine = [A, B], others = [X], all = nu
     notify(message, o) { notes.push({ message, severity: o && o.severity }); },
     dialog: async () => 1,
     quickInput: async () => null,
+    quickPick: async (items) => { picks.push(items); return items[0]; },
+    ...(state ? { state } : {}),
   };
   register(wb);
   const container = document.createElement('div');
@@ -256,15 +260,20 @@ async function mountPanel({ windowId = WS, mine = [A, B], others = [X], all = nu
   const rows = (tree) => tree.querySelectorAll('.wbc-row');
   const label = (row) => row.querySelector('.wbc-label').textContent;
   const P = {
-    wb, view, container, calls, requests, menus, notes, othersBox, folderTree, othersTree,
+    wb, view, container, calls, requests, menus, notes, picks, othersBox, folderTree, othersTree,
     views: () => globalThis.__termViews,
     called: (m) => calls.filter((c) => c.m === m).length,
     folderRows: () => rows(folderTree),
     otherRows: () => rows(othersTree),
     folderLabels: () => rows(folderTree).map(label),
+    /** The worktree groups: 'name · branch (count)' for a heading, '  terminal' for a terminal under it. */
+    wtBox: container.querySelector('.wbc-term-wts'),
+    wtRows: () => rows(container.querySelector('.wbc-term-wts')),
+    wtList: () => rows(container.querySelector('.wbc-term-wts')).map((r) => (r.classList.contains('wbc-term-wt-head')
+      ? `${label(r)}${(r.querySelector('.wbc-term-desc') || { textContent: '' }).textContent} (${r.querySelector('.wbc-term-others-count').textContent})` : `  ${label(r)}`)),
     otherLabels: () => rows(othersTree).map(label),
     /** The label of the active terminal's row (folder list or other list), or null. */
-    active: () => { const r = [...rows(folderTree), ...rows(othersTree)].find((x) => x.classList.contains('active-term')); return r ? label(r) : null; },
+    active: () => { const r = [...rows(folderTree), ...rows(P.wtBox), ...rows(othersTree)].find((x) => x.classList.contains('active-term')); return r ? label(r) : null; },
     empty: () => container.querySelector('.wbc-term-empty'),
     emitChanged(p) { for (const fn of [...(vscHandlers.get('terminals.changed') || [])]) fn(p, windowId); },
     /** The workbench switches to another folder (wb.onWindowChange). */
@@ -518,4 +527,254 @@ test('no folder: every terminal of the PC, no Show Other Terminals item, never t
   await sleep(320);
   assert.deepEqual(P.folderLabels(), ['build', 'Claude Code']);
   assert.equal(P.called('terminals.others'), 0);
+});
+
+/* ------------------------------------------------------------------ the repository's other worktrees */
+
+const WT = 'aaaaaaaaaaaaaaaa';
+const MAIN_WS = 'bbbbbbbbbbbbbbbb';
+const wtEntry = (path, branch, extra = {}) => ({ path, name: path.split('\\').pop(), branch, head: '1', detached: false, locked: false, prunable: false, main: false, current: false, ...extra });
+const WORKTREES = {
+  repo: { top: 'C:\\proj', main: 'C:\\app' },
+  list: [
+    wtEntry('C:\\app', 'main', { main: true, ws: MAIN_WS }),
+    wtEntry('C:\\proj', 'dev', { current: true, ws: WS }),
+    wtEntry('C:\\app-fix', 'fix-login', { ws: WT }),
+    wtEntry('C:\\app\\.claude\\worktrees\\x', 'claude-x'),
+    wtEntry('C:\\app-gone', 'gone', { prunable: true }),
+  ],
+};
+const M = session('m', 'main shell', MAIN_WS, { cwd: 'C:\\app' });
+const F = session('f', 'fix tests', WT, { cwd: 'C:\\app-fix' });
+const C = session('c', 'Claude', null, { cwd: 'C:\\app', cwdNow: 'C:\\app\\.claude\\worktrees\\x\\src' });
+const otherAt = (s) => ({ ...other(s), cwdNow: s.cwdNow || null });
+const wtPanel = (o = {}) => mountPanel({
+  others: [F, C, M, X, Y], show: true, ...o,
+  answers: { 'git.worktrees': WORKTREES, 'terminals.others': () => (o.others || [F, C, M, X, Y]).map(otherAt), ...(o.answers || {}) },
+});
+
+test('worktrees: the terminals of every other worktree are listed by worktree, the rest stays away', async (t) => {
+  const clean = noConsoleErrors(t);
+  const P = await wtPanel();
+  t.after(() => P.view.dispose());
+  assert.deepEqual(P.folderLabels(), ['build', 'server']);
+  assert.equal(P.wtBox.hidden, false);
+  assert.deepEqual(P.wtList(), ['app · main (1)', '  main shell', 'app-fix · fix-login (1)', '  fix tests', 'x · claude-x (1)', '  Claude'],
+    'by folder id, by the folder Claude is in now (the innermost worktree); the main folder first');
+  assert.equal(P.othersBox.hidden, true, 'other folders only with Show Other Terminals');
+  assert.deepEqual(P.calls.find((c) => c.m === 'git.worktrees').p, { counts: false });
+  assert.equal(P.active(), 'build');
+
+  // One opens here without moving, next goes through them, and another folder's group has the rest.
+  await P.click(P.wtRows()[3]);
+  assert.equal(P.active(), 'fix tests');
+  assert.equal(P.views().at(-1).id, 'f');
+  assert.equal(P.called('terminals.assign'), 0);
+  P.view.next(1);
+  assert.equal(P.active(), 'Claude');
+  showItem(await P.more()).onSelect();
+  await settle();
+  assert.deepEqual(P.otherLabels(), ['Claude Code', 'notes']);
+  assert.equal(P.wtList().length, 6);
+  showItem(await P.more()).onSelect();
+  await settle();
+  assert.deepEqual([P.othersBox.hidden, P.wtList().length, P.active()], [true, 6, 'Claude'], 'Off leaves the worktrees');
+  clean();
+});
+
+test('worktrees: a group folds and stays folded; terminals.changed is followed; a kill takes the row away', async (t) => {
+  const clean = noConsoleErrors(t);
+  const P = await wtPanel({ answers: { 'terminals.dispose': true } });
+  t.after(() => P.view.dispose());
+  await P.click(P.wtRows()[0]);
+  assert.deepEqual(P.wtList().slice(0, 2), ['app · main (1)', 'app-fix · fix-login (1)']);
+  assert.deepEqual(JSON.parse(storage.get('termpocket.wbTermWtCollapsed')), ['C:\\app']);
+  const F2 = session('f2', 'server 2', WT);
+  P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [F, F2, X].map(otherAt) });
+  assert.deepEqual(P.wtList(), ['app-fix · fix-login (2)', '  fix tests', '  server 2']);
+  P.wb.dialog = async () => 0; // Kill Terminal
+  fire(P.wtRows()[1].querySelector('.wbc-action'), 'click');
+  await settle();
+  assert.deepEqual(P.calls.find((c) => c.m === 'terminals.dispose').p, { tid: 'f' });
+  assert.deepEqual(P.wtList(), ['app-fix · fix-login (1)', '  server 2']);
+  P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [otherAt(X)] });
+  assert.equal(P.wtBox.hidden, true);
+  clean();
+});
+
+test('worktrees: a new terminal in a worktree belongs to its folder (opened on the PC when it has no id)', async (t) => {
+  const clean = noConsoleErrors(t);
+  const NEW = session('n', 'new one', 'cccccccccccccccc', { cwd: 'C:\\app\\.claude\\worktrees\\x' });
+  let made = false;
+  const P = await wtPanel({
+    replies: { 'workspace.open': { ws: 'cccccccccccccccc' }, 'workspace.close': true },
+    answers: {
+      'terminals.create': () => { made = true; return { tid: 'n', ptyId: 'n', session: NEW }; },
+      'terminals.others': () => (made ? [F, C, M, NEW] : [F, C, M]).map(otherAt),
+    },
+  });
+  t.after(() => P.view.dispose());
+  const head = P.wtRows().find((r) => /^x/.test(r.querySelector('.wbc-label').textContent));
+  fire(head.querySelector('.wbc-action'), 'click');
+  await settle(); await settle();
+  assert.deepEqual(P.requests.filter((r) => r.m.startsWith('workspace.')), [
+    { m: 'workspace.open', p: { path: 'C:\\app\\.claude\\worktrees\\x' } }, { m: 'workspace.close', p: { ws: 'cccccccccccccccc' } }]);
+  const p = P.calls.find((c) => c.m === 'terminals.create').p;
+  assert.deepEqual([p.cwd, p.ws], ['C:\\app\\.claude\\worktrees\\x', 'cccccccccccccccc']);
+  assert.equal(P.active(), 'new one');
+  // A known folder is not opened again, and the menu's pick lists every worktree that is there.
+  const item = itemsOf(await P.chevron(), 'New Terminal in Worktree...')[0];
+  item.onSelect();
+  await settle(); await settle();
+  assert.deepEqual(P.picks[0].map((i) => i.label), ['app', 'app-fix', 'x']);
+  assert.equal(P.requests.filter((r) => r.m === 'workspace.open').length, 1);
+  assert.equal(P.calls.filter((c) => c.m === 'terminals.create')[1].p.ws, MAIN_WS);
+  clean();
+});
+
+test('worktrees: a worktree made later is found when a terminal shows up in it', async (t) => {
+  const clean = noConsoleErrors(t);
+  let list = WORKTREES.list.slice(0, 2);
+  const P = await wtPanel({ others: [], answers: { 'git.worktrees': () => ({ ...WORKTREES, list }) } });
+  t.after(() => P.view.dispose());
+  assert.equal(P.wtBox.hidden, true);
+  list = WORKTREES.list;
+  P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [otherAt(F)] });
+  await sleep(1700);
+  await settle();
+  assert.equal(P.called('git.worktrees'), 2);
+  P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [otherAt(F)] });
+  assert.deepEqual(P.wtList(), ['app-fix · fix-login (1)', '  fix tests']);
+  clean();
+});
+
+/** A folder state document like wb.state's: sets is what this panel wrote, remote(doc) another device's change. */
+function sharedDoc(doc) {
+  const changed = new Set();
+  const d = {
+    sets: [],
+    remote: (v) => { doc = v; for (const fn of changed) fn(['terminals'], { self: false }); },
+    state: {
+      shared: true, ready: Promise.resolve(), get: () => doc,
+      set: (k, v) => { d.sets.push(v); doc = v; },
+      onChange: (fn) => { changed.add(fn); return () => changed.delete(fn); },
+    },
+  };
+  return d;
+}
+
+test('worktrees: this device keeps which worktree terminal is shown; the shared document never has it', async (t) => {
+  const clean = noConsoleErrors(t);
+  const D = sharedDoc({ order: ['a', 'b'], active: 'b' });
+  const P = await wtPanel({ state: D.state, stored: { wbTermWtShown: [[WS, 'f']] } });
+  t.after(() => P.view.dispose());
+  assert.equal(P.active(), 'fix tests', 'shown again after a reload');
+  assert.deepEqual(D.sets, [], 'nothing written for it');
+  await P.click(P.folderRows()[0]);
+  assert.deepEqual(D.sets, [{ order: ['a', 'b'], active: 'a' }]);
+  assert.deepEqual(JSON.parse(storage.get('termpocket.wbTermWtShown')), []);
+  await P.click(P.wtRows()[1]);
+  assert.equal(D.sets.length, 1, 'a worktree terminal changes nothing in the document');
+  assert.deepEqual(JSON.parse(storage.get('termpocket.wbTermWtShown')), [[WS, 'm']]);
+  // Another device (of any version) writes the folder's order and terminal: this one stays where it is.
+  D.remote({ order: ['b', 'a'], active: 'b' });
+  assert.equal(P.active(), 'main shell');
+  assert.deepEqual(P.folderLabels(), ['server', 'build']);
+  assert.equal(D.sets.length, 1);
+  clean();
+});
+
+test('worktrees: a saved worktree terminal does not take the panel from somebody who types', async (t) => {
+  const D = sharedDoc({ order: ['a', 'b'], active: 'a' });
+  let answer;
+  const P = await wtPanel({ state: D.state, stored: { wbTermWtShown: [[WS, 'f']] }, answers: { 'git.worktrees': () => new Promise((r) => { answer = r; }) } });
+  t.after(() => P.view.dispose());
+  assert.equal(P.active(), 'build');
+  fire(P.container.querySelector('.wbc-term-main'), 'keydown');
+  answer(WORKTREES);
+  await settle(); await settle();
+  assert.equal(P.wtList().length, 6);
+  assert.equal(P.active(), 'build');
+});
+
+test('worktrees: no answer from the PC keeps the groups; asked again on Refresh', async (t) => {
+  let fail = false;
+  const P = await wtPanel({ answers: { 'git.worktrees': () => { if (fail) throw new Error('Connection to the PC was lost'); return WORKTREES; } } });
+  t.after(() => P.view.dispose());
+  await P.click(P.wtRows()[3]);
+  fail = true;
+  const NEW = session('n', 'n', 'dddddddddddddddd', { cwd: 'C:\\app\\.claude\\worktrees\\n' });
+  const change = () => P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [F, C, M, NEW].map(otherAt) });
+  change();
+  await sleep(1700);
+  await settle();
+  assert.equal(P.called('git.worktrees'), 2, 'a new worktree inside the main folder is asked for');
+  assert.deepEqual([P.active(), P.wtList().filter((x) => x[0] !== ' ').length], ['fix tests', 3]);
+  change();
+  await sleep(1700);
+  assert.equal(P.called('git.worktrees'), 2, 'not again at once');
+  fail = false;
+  itemsOf(await P.chevron(), 'Refresh')[0].onSelect();
+  await settle(); await settle();
+  assert.equal(P.called('git.worktrees'), 3);
+  assert.equal(P.active(), 'fix tests');
+});
+
+test('worktrees: busy terminals do not hold back the next try after a failure; the tries get rarer', async (t) => {
+  let fail = true;
+  const P = await wtPanel({ answers: { 'git.worktrees': () => { if (fail) throw new Error('timeout'); return WORKTREES; } } });
+  t.after(() => P.view.dispose());
+  assert.deepEqual([P.called('git.worktrees'), P.wtList().length], [1, 0]);
+  const real = Date.now;
+  let ahead = 0;
+  Date.now = () => real() + ahead;
+  t.after(() => { Date.now = real; });
+  const change = async () => { P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [F, C, M].map(otherAt) }); await settle(); };
+  ahead = 31000; await change(); await change();
+  assert.equal(P.called('git.worktrees'), 2);
+  ahead = 65000; await change();
+  assert.equal(P.called('git.worktrees'), 2, 'the second wait is 2 minutes');
+  fail = false;
+  ahead = 155000; await change(); await settle();
+  assert.equal(P.called('git.worktrees'), 3);
+  assert.equal(P.wtList().length, 6);
+});
+
+test('worktrees: a shell that went from the main folder to a new worktree beside it, with a shorter path', async (t) => {
+  const P = await wtPanel({ others: [M] });
+  t.after(() => P.view.dispose());
+  const moved = { ...otherAt(C), ws: null, cwd: 'C:\\app', cwdNow: 'C:\\fx' };
+  P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [otherAt(M), moved] });
+  await sleep(1700);
+  assert.equal(P.called('git.worktrees'), 2);
+});
+
+test('worktrees: the terminal in use stays when its shell leaves the worktree', async (t) => {
+  const P = await wtPanel();
+  t.after(() => P.view.dispose());
+  await P.click(P.wtRows()[5]);
+  assert.equal(P.active(), 'Claude');
+  const away = { ...otherAt(C), cwdNow: 'C:\\Users\\me', cwd: 'C:\\Users\\me' };
+  P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [otherAt(F), away] });
+  assert.equal(P.active(), 'Claude');
+  assert.deepEqual(P.wtList().slice(-2), ['x · claude-x (1)', '  Claude']);
+  await P.click(P.folderRows()[0]);
+  P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [otherAt(F), away] });
+  assert.deepEqual(P.wtList(), ['app-fix · fix-login (1)', '  fix tests']);
+});
+
+test('worktrees: an older PC that counts changes all the same is not asked for every new folder', async (t) => {
+  const P = await wtPanel({ answers: { 'git.worktrees': { ...WORKTREES, list: WORKTREES.list.map((w) => ({ ...w, changes: 0, ahead: 0 })) } } });
+  t.after(() => P.view.dispose());
+  P.emitChanged({ terminals: [A, B].map(terminalOfSession), others: [F, { ...X, cwdNow: 'D:\\d1' }].map(otherAt) });
+  await sleep(1700);
+  assert.equal(P.called('git.worktrees'), 1);
+});
+
+test('worktrees: not a repository, or an older PC: nothing changes', async (t) => {
+  const P = await mountPanel({ show: true, stored: {} });
+  t.after(() => P.view.dispose());
+  assert.equal(P.wtBox.hidden, true);
+  assert.equal(P.called('terminals.others'), 0);
+  assert.equal(itemsOf(await P.chevron(), 'New Terminal in Worktree...').length, 0);
 });

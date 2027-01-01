@@ -15,6 +15,10 @@
 //   banner "LAPTOP-A uploaded a newer version · 5 min ago [Compare] [Get]" (the unsaved-changes
 //   banner of another device wins). A Graph file (scm.js): 'range:<left>..<right>[|<old path>]'
 //   (rangeRef of gitgraph.js), both sides via git.show and read-only: "a.js (1a2b3c4^ ↔ 1a2b3c4)".
+// * Pictures (images.js, imageview.js; files of the file services only): an ordinary 'file' tab whose
+//   document has state 'image' and `picture` instead of a text model; Monaco is not loaded for it. An
+//   SVG is a picture too until "Open as Text", a line is asked for, or it has unsaved text. A changed
+//   picture (HEAD, index, a Graph file) is shown before / after instead of in the diff editor.
 // * Per VS Code window an editor group (tabs, MRU, closed stack) — switching windows swaps groups.
 // * With a shared wb.state (a folder opened through the file services) the tabs and the view state
 //   (cursor, scroll) live in the folder's state document, and the tabs are live (Mirror): another
@@ -34,6 +38,8 @@ import { createTabStrip, tabContextMenu, createBreadcrumbs } from './tabs.js';
 import { loadSyncLib } from './c-common.js';
 import { parseRangeRef, shortRev } from './gitgraph.js';
 import { STATE_TABS_MAX, tabKey, isLocalRef, parseTabsDoc, tabsSig, sharedDoc, reconcileTabs } from './tabsync.js';
+import { imageTypeOf, typeName, createPicture } from '../images.js';
+import { createImageView } from '../imageview.js';
 
 export const THEME = 'termpocket-dark-modern';
 
@@ -424,7 +430,7 @@ function originId() {
 export function createEditorService(wb, part) {
   const groups = new Map(); // windowKey → {tabs, activeKey, mru, closed}
   const docs = new Map(); // `${winKey}|${pathKey}` → Doc
-  const diffOrig = new Map(); // tab key → {model, state, error}
+  const diffOrig = new Map(); // tab key → {model, state, error}, or {pictures: [before, after], pictureView} of a picture
   const activeListeners = new Set();
   const tabsListeners = new Set();
   // wb.editors.onDirtyChange (H5): the set of unsaved documents changed; one call per animation frame.
@@ -441,7 +447,9 @@ export function createEditorService(wb, part) {
   let monaco = null;
   let codeEditor = null;
   let diffEditor = null;
-  let shown = null; // {kind: 'code'|'diff'|'placeholder'|'none', key}
+  let imageView = null; // the picture viewer (made with the first picture)
+  let noPictures = false; // an older PC: it cannot send pictures (asked again after a reconnect)
+  let shown = null; // {kind: 'code'|'diff'|'image'|'placeholder'|'none', key}
   let followPc = store.get('wb.followPc', false) === true;
   // A shared folder: follow the active editor other devices choose (per device, on by default).
   let followDevices = store.get('wb.followDevices', true) !== false;
@@ -508,6 +516,9 @@ export function createEditorService(wb, part) {
     VSC ? actionBtn('link-external', 'Open in VS Code on the PC', () => openOnPc()) : null,
     VSC || SHARED ? followBtn : null,
     actionBtn('ellipsis', 'More Actions...', (e) => moreMenu(e.currentTarget)));
+  const pictureBtn = actionBtn('open-preview', 'Open as Picture', () => openAsPicture());
+  pictureBtn.hidden = true;
+  actions.prepend(pictureBtn);
   const title = h('div', { class: 'wb-editor-title' }, strip.el, actions);
   const crumbs = createBreadcrumbs(wb, { onPick: (p) => open(p, { preview: true }) });
   const progress = progressBar();
@@ -516,8 +527,11 @@ export function createEditorService(wb, part) {
   const host = h('div', { class: 'wb-editor-host' });
   const codeHost = h('div', { class: 'wb-monaco', hidden: true });
   const diffHost = h('div', { class: 'wb-monaco diff', hidden: true });
+  const imageHost = h('div', { class: 'wb-image', hidden: true });
   const placeholder = h('div', { class: 'wb-editor-placeholder', hidden: true });
-  host.append(codeHost, diffHost, placeholder);
+  host.append(codeHost, diffHost, imageHost, placeholder);
+  imageHost.addEventListener('focusin', () => part.classList.add('focused'));
+  imageHost.addEventListener('focusout', () => part.classList.remove('focused'));
   const group = h('div', { class: 'wb-editor-group' }, title, crumbs.el, h('div', { class: 'wb-editor-progress' }, progress.el), banner, host);
   const watermark = h('div', { class: 'wb-watermark' });
   part.append(group, watermark);
@@ -637,7 +651,7 @@ export function createEditorService(wb, part) {
       awaitingShow = false; // shown just below
       if (follow) cancelFollow();
       if (!fromNav && !navigating) pushHistory(tab);
-      if (line && tab.kind === 'file') noteSharedLine(tab.path, line, column);
+      if (line && tab.kind === 'file' && !isPlainPicture(tab.path)) noteSharedLine(tab.path, line, column);
     }
     renderTabs();
     emitActive();
@@ -849,6 +863,9 @@ export function createEditorService(wb, part) {
       return;
     }
     const d = getDoc(tab.path);
+    if (line || d.dirty) d.asText = true; // a search result in an SVG, or its restored unsaved text
+    if (wantsPicture(d)) { showPicture(tab, d, { focus }); return; }
+    releasePicture(d);
     if (d.state !== 'ready') {
       showPlaceholder('loading');
       await loadDoc(d);
@@ -857,9 +874,7 @@ export function createEditorService(wb, part) {
     if (d.state !== 'ready') { showPlaceholder(d.state, d); renderTabs(); return; }
     await ensureCodeEditor();
     if (my !== showSeq) return;
-    codeHost.hidden = false;
-    diffHost.hidden = true;
-    placeholder.hidden = true;
+    showHost(codeHost);
     if (codeEditor.getModel() !== d.model) {
       settingView = true;
       try {
@@ -885,6 +900,15 @@ export function createEditorService(wb, part) {
   }
 
   async function showDiff(tab, my, { focus, line, column }) {
+    if (comparesPictures(tab)) {
+      const before = tab.ref === '~' || tab.ref === ':0' ? 'Index' : tab.ref;
+      showPictureDiff(tab, [
+        { path: tab.path, ref: tab.ref, label: before, missing: `There is no such picture in ${before}: it was added.` },
+        { path: tab.path, ref: null, label: 'Working Tree', missing: 'The picture was deleted.' },
+      ], { focus });
+      return;
+    }
+    if (diffOrig.has(tab.key) && diffOrig.get(tab.key).pictures) releaseDiff(tab.key); // renamed: no picture any more
     showPlaceholder('loading');
     const d = getDoc(tab.path);
     const done = progress.start();
@@ -941,9 +965,7 @@ export function createEditorService(wb, part) {
     if (my !== showSeq) return;
     if (d.state !== 'ready') { showPlaceholder(d.state, d); return; }
     ensureDiffEditor();
-    codeHost.hidden = true;
-    placeholder.hidden = true;
-    diffHost.hidden = false;
+    showHost(diffHost);
     const o = diffOrig.get(tab.key);
     diffEditor.setModel({ original: o.model, modified: d.model });
     diffEditor.getModifiedEditor().updateOptions({ readOnly: d.readOnly });
@@ -971,6 +993,14 @@ export function createEditorService(wb, part) {
    * (an added / deleted file, a root commit's parent) is empty. No document of the file is used.
    */
   async function showRangeDiff(tab, range, my, { focus, line, column }) {
+    if (comparesPictures(tab)) {
+      showPictureDiff(tab, [
+        { path: range.oldPath || tab.path, ref: range.left, label: shortRev(range.left), missing: 'The picture was added.' },
+        { path: tab.path, ref: range.right, label: shortRev(range.right), missing: 'The picture was deleted.' },
+      ], { focus });
+      return;
+    }
+    if (diffOrig.has(tab.key) && diffOrig.get(tab.key).pictures) releaseDiff(tab.key);
     showPlaceholder('loading');
     const done = progress.start();
     try {
@@ -1012,11 +1042,10 @@ export function createEditorService(wb, part) {
     }
     done();
     if (my !== showSeq) return;
-    ensureDiffEditor();
-    codeHost.hidden = true;
-    placeholder.hidden = true;
-    diffHost.hidden = false;
     const o = diffOrig.get(tab.key);
+    if (o.binary && noPictures && imageTypeOf(tab.path)) { showPlaceholder('binary', { path: tab.path }); return; }
+    ensureDiffEditor();
+    showHost(diffHost);
     diffEditor.setModel({ original: o.model, modified: o.modModel });
     diffEditor.getModifiedEditor().updateOptions({ readOnly: true });
     shown = { kind: 'diff', key: tab.key };
@@ -1073,10 +1102,14 @@ export function createEditorService(wb, part) {
     ed.revealPositionInCenterIfOutsideViewport(pos);
   }
 
+  /** One of the four things in the editor area; a picture that is not shown leaves the page. */
+  function showHost(el) {
+    for (const x of [codeHost, diffHost, imageHost, placeholder]) x.hidden = x !== el;
+    if (el !== imageHost && imageView) imageView.clear();
+  }
+
   function showPlaceholder(state, d) {
-    codeHost.hidden = true;
-    diffHost.hidden = true;
-    placeholder.hidden = false;
+    showHost(placeholder);
     shown = { kind: 'placeholder', key: grp().activeKey };
     renderBanner();
     if (state === 'loading') { setChildren(placeholder); return; }
@@ -1085,6 +1118,7 @@ export function createEditorService(wb, part) {
     let btns = [];
     if (state === 'binary') {
       msg = 'The file is not displayed in the text editor because it is either binary or uses an unsupported text encoding.';
+      if (noPictures && !VSC && imageTypeOf(d.path)) msg += ` Update TermPocket on ${machineName()} to see pictures here.`;
       if (VSC) btns = [['Open in VS Code on the PC', () => openOnPc(d.path)]];
     } else if (state === 'large') {
       msg = `The file is not displayed in the text editor because it is very large (${fmtBytes((d.meta && d.meta.size) || 0)}).`;
@@ -1106,6 +1140,138 @@ export function createEditorService(wb, part) {
     d.error = '';
     const t = grp().tabs.find((x) => x.key === grp().activeKey);
     if (t) showTab(t, { focus: true });
+  }
+
+  /* -------------------------------------------------------------------- pictures */
+  // d.picture (createPicture, images.js) loads itself and says what it is; the viewer draws it. Only the
+  // picture on screen follows its file: the others are looked at again when they are shown.
+
+  const isSvg = (path) => { const t = imageTypeOf(path); return !!t && t.kind === 'svg'; };
+  /** A picture with no text of its own (all but SVG), of a source that can send pictures. */
+  const isPlainPicture = (path) => !VSC && !noPictures && !!imageTypeOf(path) && !isSvg(path);
+  /** The file's own tab shows a picture, not text. */
+  function wantsPicture(d) {
+    if (VSC || noPictures || d.dirty || !imageTypeOf(d.path)) return false;
+    return !(isSvg(d.path) && d.asText);
+  }
+  /**
+   * A compare that shows two pictures. An SVG stays a text compare (its text is the change), and so do
+   * the compares with the unsaved text and with another PC's upload.
+   */
+  const comparesPictures = (tab) => !isLocalRef(tab.ref) && isPlainPicture(tab.path);
+
+  function newPicture(path, ref) {
+    return createPicture({
+      call: (m, p) => wb.call(m, p), path, ref, local: !!(wb.app && wb.app.local), onChange: pictureChanged,
+    });
+  }
+  function ensureImageView() {
+    if (!imageView) { imageView = createImageView(); imageHost.append(imageView.el); }
+    return imageView;
+  }
+  /** What the viewer shows now: {pictures, owner} (owner keeps the zoom: a document or a compare), or null. */
+  function shownPictures() {
+    if (!shown || shown.kind !== 'image') return null;
+    const o = diffOrig.get(shown.key);
+    if (o) return o.pictures ? { pictures: o.pictures, owner: o } : null;
+    const t = grp().tabs.find((x) => x.key === shown.key);
+    const d = t ? docs.get(docKey(t.path)) : null;
+    return d && d.picture ? { pictures: [d.picture], owner: d } : null;
+  }
+
+  function showPicture(tab, d, { focus }) {
+    if (!d.picture) d.picture = newPicture(d.path, null);
+    if (d.state !== 'ready') d.state = 'image'; // 'ready': an SVG whose text a compare has open
+    putPictures(tab, [{ picture: d.picture }], {
+      state: d.pictureView, focus,
+      actions: isSvg(d.path) ? [{ label: 'Open as Text', run: () => openAsText(tab) }] : [],
+    });
+  }
+  function showPictureDiff(tab, sides, { focus }) {
+    let o = diffOrig.get(tab.key);
+    if (!o || !o.pictures) {
+      releaseDiff(tab.key);
+      o = { pictures: sides.map((s) => newPicture(s.path, s.ref)), pictureView: null };
+      diffOrig.set(tab.key, o);
+    }
+    putPictures(tab, sides.map((s, i) => ({ picture: o.pictures[i], label: s.label, missing: s.missing })), { state: o.pictureView, focus });
+  }
+  function putPictures(tab, panes, { state, focus, actions }) {
+    const view = ensureImageView();
+    showHost(imageHost);
+    shown = { kind: 'image', key: tab.key };
+    view.show(panes, { state, actions });
+    if (focus) view.focus();
+    renderTabs();
+    emitActive();
+    renderBanner();
+    for (const { picture } of panes) {
+      if (picture.state === 'new' || picture.state === 'error') loadPicture(picture);
+      else if (picture.state === 'ready' || picture.state === 'missing') picture.changed(); // changed while it was not shown?
+    }
+  }
+  function loadPicture(picture) {
+    const done = progress.start();
+    picture.load().finally(done);
+  }
+  /** onChange of every picture. */
+  function pictureChanged(picture) {
+    if (picture.state === 'old') { picturesUnknown(); return; }
+    const now = shownPictures();
+    if (!now || !now.pictures.includes(picture)) return;
+    imageView.update();
+    if (picture.state !== 'loading') emitActiveSoon();
+  }
+  /** An older PC answered: show what this editor shows without pictures. */
+  function picturesUnknown() {
+    if (noPictures) return;
+    noPictures = true;
+    const g = grp();
+    const at = shown && shown.kind === 'image' ? g.tabs.find((t) => t.key === shown.key) : null;
+    for (const d of docs.values()) releasePicture(d);
+    for (const [key, o] of [...diffOrig]) if (o.pictures) releaseDiff(key);
+    if (at && at.key === g.activeKey) showTab(at, {});
+  }
+  function releasePicture(d) {
+    if (!d || !d.picture) return;
+    d.picture.release();
+    d.picture = null;
+    d.pictureView = null;
+    if (d.state === 'image') d.state = 'new';
+  }
+  /** Drop what a compare tab holds: its text models, or its pictures. */
+  function releaseDiff(key) {
+    const o = diffOrig.get(key);
+    if (!o) return;
+    diffOrig.delete(key);
+    if (o.model && diffEditor) { const m = diffEditor.getModel(); if (m && m.original === o.model) diffEditor.setModel(null); }
+    if (o.pictures) for (const p of o.pictures) p.release();
+    if (o.model) o.model.dispose();
+    if (o.modModel) o.modModel.dispose();
+  }
+
+  /** An SVG's text instead of its picture (the viewer's button, another device's unsaved text). */
+  function openAsText(tab) {
+    const d = getDoc(tab.path);
+    d.asText = true;
+    return showTab(tab, { focus: true });
+  }
+  /** The active SVG's picture instead of its text. */
+  function openAsPicture() {
+    const g = grp();
+    const t = g.tabs.find((x) => x.key === g.activeKey);
+    const d = t && t.kind === 'file' ? docs.get(docKey(t.path)) : null;
+    if (!d || !canOpenAsPicture(t)) return;
+    if (d.dirty) { notify(`Save '${basename(d.path)}' first: the picture is drawn from the saved file.`, { severity: 'info' }); return; }
+    saveViewState();
+    d.asText = false;
+    showTab(t, { focus: true });
+  }
+  /** The tab shows the text of an SVG that could be shown as a picture. */
+  function canOpenAsPicture(t) {
+    if (!t || t.kind !== 'file' || VSC || noPictures || !isSvg(t.path)) return false;
+    const d = docs.get(docKey(t.path));
+    return !!d && !wantsPicture(d);
   }
 
   function baseOptions() {
@@ -1184,7 +1350,8 @@ export function createEditorService(wb, part) {
   }
   const editorHasFocus = () => {
     try {
-      return !!((codeEditor && codeEditor.hasWidgetFocus()) || (diffEditor && diffEditor.getModifiedEditor().hasWidgetFocus()));
+      return !!((codeEditor && codeEditor.hasWidgetFocus()) || (diffEditor && diffEditor.getModifiedEditor().hasWidgetFocus())
+        || (shown && shown.kind === 'image' && imageHost.contains(document.activeElement)));
     } catch { return false; }
   };
 
@@ -1197,6 +1364,8 @@ export function createEditorService(wb, part) {
 
   /** Keep the view state of the shown file (here; shared: also in the folder when the user moved). */
   function saveViewState({ shared = true } = {}) {
+    const pics = shownPictures();
+    if (pics) { pics.owner.pictureView = imageView.state(); return; } // zoom and place, on this device only
     const d = shownCodeDoc();
     if (!d) return;
     d.viewState = codeEditor.saveViewState();
@@ -1341,13 +1510,12 @@ export function createEditorService(wb, part) {
     if (empty) {
       renderWatermark();
       shown = null;
-      codeHost.hidden = true;
-      diffHost.hidden = true;
-      placeholder.hidden = true;
+      showHost(null);
       if (codeEditor) codeEditor.setModel(null);
       if (diffEditor) diffEditor.setModel(null);
     }
     followBtn.classList.toggle('checked', following());
+    pictureBtn.hidden = !canOpenAsPicture(g.tabs.find((t) => t.key === g.activeKey));
     persistTabs();
     for (const fn of [...tabsListeners]) { try { fn(); } catch (err) { console.error(err); } }
   }
@@ -1422,16 +1590,10 @@ export function createEditorService(wb, part) {
   /** Drop model / diff original of a tab that is gone (when no other tab needs them). */
   function releaseTab(t) {
     const g = grp();
-    if (t.kind === 'diff') {
-      const o = diffOrig.get(t.key);
-      if (o) {
-        if (shown && shown.key === t.key && diffEditor) diffEditor.setModel(null);
-        if (o.model) o.model.dispose();
-        if (o.modModel) o.modModel.dispose();
-        diffOrig.delete(t.key);
-      }
-    }
+    if (shown && shown.kind === 'image' && shown.key === t.key) { imageView.clear(); shown = null; }
+    if (t.kind === 'diff') releaseDiff(t.key);
     if (!t.path) return;
+    if (t.kind === 'file') releasePicture(docs.get(docKey(t.path))); // a compare of the same file may stay
     if (g.tabs.some((x) => x.path && pathKey(x.path) === pathKey(t.path))) return;
     const d = docs.get(docKey(t.path));
     if (!d) return;
@@ -1475,16 +1637,19 @@ export function createEditorService(wb, part) {
   function moreMenu(anchor) {
     const g = grp();
     const t = g.tabs.find((x) => x.key === g.activeKey);
+    const picture = !!shown && shown.kind === 'image';
     contextMenu({ anchor }, [
       { label: 'Close All', kb: 'ctrl+k w', disabled: !g.tabs.length, onSelect: () => closeMany(g.tabs.map((z) => z.key)) },
       { label: 'Close Saved', kb: 'ctrl+k u', disabled: !g.tabs.length, onSelect: () => closeMany(g.tabs.filter((z) => !isTabDirty(z)).map((z) => z.key)) },
       'sep',
-      { label: 'Word Wrap', kb: 'alt+z', checked: wordWrap === 'on', onSelect: () => toggleWordWrap() },
-      { label: 'Minimap', checked: minimap, onSelect: () => toggleMinimap() },
+      picture ? null : { label: 'Word Wrap', kb: 'alt+z', checked: wordWrap === 'on', onSelect: () => toggleWordWrap() },
+      picture ? null : { label: 'Minimap', checked: minimap, onSelect: () => toggleMinimap() },
+      picture && t && t.kind === 'file' && isSvg(t.path) ? { label: 'Open as Text', onSelect: () => openAsText(t) } : null,
+      canOpenAsPicture(t) ? { label: 'Open as Picture', onSelect: () => openAsPicture() } : null,
       VSC ? { label: 'Follow Active Editor on PC', checked: followPc, onSelect: () => setFollow(!followPc) }
         : SHARED ? { label: 'Follow Active Editor of Other Devices', checked: followDevices, onSelect: () => setFollow(!followDevices) } : null,
       'sep',
-      { label: 'Revert File', disabled: !t, onSelect: () => revertActive() },
+      { label: 'Revert File', disabled: !t || picture, onSelect: () => revertActive() },
       { label: 'Reveal in Explorer View', disabled: !t, onSelect: () => { wb.activity.show('explorer'); wb.explorer.reveal(t.path, { focus: true }); } },
       t && t.kind === 'diff' ? { label: 'Open File', onSelect: () => open(t.path, { preview: false }) } : null,
     ], { minWidth: 230 });
@@ -1732,6 +1897,16 @@ export function createEditorService(wb, part) {
     const sel = ed && model && ed.getModel() === model ? ed.getSelections() || [] : [];
     const opts = model && !model.isDisposed() ? model.getOptions() : null;
     const languageId = (d && d.meta && d.meta.languageId) || (model ? model.getLanguageId() : 'plaintext');
+    const pics = shown && shown.key === t.key ? shownPictures() : null;
+    if (pics) {
+      // No text: no line, no encoding … (the status bar shows the picture's size instead).
+      const pic = pics.pictures.length === 1 ? pics.pictures[0].pic : null;
+      return {
+        path: t.path, kind: t.kind, ref: t.ref || null, languageId: '', languageName: '', line: 1, column: 1, selectionLength: 0, selections: 0,
+        lineCount: 0, eol: '', tabSize: 0, insertSpaces: true, encoding: '', dirty: false, diskChanged: false, readOnly: true, state: 'image',
+        picture: pic ? { width: pic.width, height: pic.height, size: pic.size, type: typeName(pic.type) } : {},
+      };
+    }
     return {
       path: t.path,
       kind: t.kind,
@@ -2115,6 +2290,11 @@ export function createEditorService(wb, part) {
   async function restoreForeign(e) {
     const k = pathKey(e.path);
     const d = docs.get(docKey(e.path));
+    if (d && d.picture) {
+      const g = grp();
+      const t = g.tabs.find((x) => x.key === g.activeKey);
+      if (t && t.kind === 'file' && pathKey(t.path) === k) await openAsText(t);
+    }
     if (!d || d.state !== 'ready' || !d.model) return;
     const who = e.device || 'another device';
     if (d.dirty) {
@@ -2152,7 +2332,8 @@ export function createEditorService(wb, part) {
     const g = grp();
     const t = g.tabs.find((x) => x.key === g.activeKey);
     const d = t && t.kind === 'file' ? docs.get(docKey(t.path)) : null;
-    const e = d && buffersOn() && shown && shown.key === t.key && d.state === 'ready' && !d.readOnly ? foreign.get(pathKey(t.path)) : null;
+    const text = !!d && (d.state === 'ready' || (d.state === 'image' && isSvg(d.path)));
+    const e = text && buffersOn() && shown && shown.key === t.key && !d.readOnly ? foreign.get(pathKey(t.path)) : null;
     if (!e || dismissed.has(pathKey(t.path))) {
       if (renderSyncBanner(t, d)) return;
       banner.hidden = true;
@@ -2176,7 +2357,7 @@ export function createEditorService(wb, part) {
    * merge / conflict: Compare, Get, ×) or the conflict-markers hint. → whether it is shown.
    */
   function renderSyncBanner(t, d) {
-    if (!t || t.kind !== 'file' || !d || d.state !== 'ready' || !shown || shown.key !== t.key) return false;
+    if (!t || t.kind !== 'file' || !d || (d.state !== 'ready' && d.state !== 'image') || !shown || shown.key !== t.key) return false;
     if (!syncM || !syncLib || !syncLib.syncOn(wb)) return false;
     const st = syncM.status;
     if (!st || !st.key || st.key.state !== 'set') return false;
@@ -2200,7 +2381,7 @@ export function createEditorService(wb, part) {
         h('span', { class: 'wb-editor-banner-icon' }, ci('cloud-download')),
         h('span', { class: 'wb-editor-banner-text' }, `${who} uploaded a newer version${ago ? ` · ${ago}` : ''}`),
         h('span', { class: 'wb-editor-banner-actions' },
-          btn('Compare', 'secondary', () => { open(path, { diffWith: `sync:${streamId}`, preview: false }); }),
+          isPlainPicture(path) ? null : btn('Compare', 'secondary', () => { open(path, { diffWith: `sync:${streamId}`, preview: false }); }),
           btn('Get', 'primary', () => {
             try { Promise.resolve(wb.commands.run('termpocket.scm.getFile', path)).catch((err) => notify(String(err && err.message ? err.message : err), { severity: 'error' })); } catch (err) { console.warn('[wb] Get', err); }
           })),
@@ -2235,6 +2416,8 @@ export function createEditorService(wb, part) {
     diskOverflow = false;
     diskPaths.clear();
     const k = curWinKey();
+    const pics = shownPictures();
+    if (pics) for (const p of pics.pictures) if (p.ref == null && (all || keys.has(pathKey(p.path)))) p.changed();
     for (const d of [...docs.values()]) {
       if ((d.winKey || '') !== k || d.state !== 'ready' || !d.model || d.deleted) continue;
       if (!all && !keys.has(pathKey(d.path))) continue;
@@ -2483,9 +2666,27 @@ export function createEditorService(wb, part) {
     }
     const d = activeDoc();
     if (d) refreshIfClean(d);
+    recheckPictures();
     if (codeEditor) codeEditor.layout();
   });
-  wb.app.conn.on('ready', () => {
+  let gone = false;
+  /** The workbench is thrown away: its pictures go (their reads stop, their memory is freed). */
+  function dispose() {
+    if (gone) return;
+    gone = true;
+    if (typeof offReady === 'function') offReady();
+    for (const d of docs.values()) releasePicture(d);
+    for (const [key, o] of [...diffOrig]) if (o.pictures) releaseDiff(key);
+  }
+  /** The pictures on screen after the workbench was hidden or the connection was gone. */
+  function recheckPictures() {
+    const pics = shownPictures();
+    if (pics) for (const p of pics.pictures) if (p.state === 'ready' || p.state === 'missing' || p.lost) p.changed();
+  }
+  const offReady = wb.app.conn.on('ready', () => {
+    if (gone) return;
+    noPictures = false; // the PC may have been updated
+    if (alive()) recheckPictures();
     refreshAllMarkers();
     if (!buffersOn() || !alive()) return;
     if (!ownRestored) restoreBuffers();
@@ -2501,6 +2702,7 @@ export function createEditorService(wb, part) {
   return {
     open,
     active,
+    dispose,
     onActiveChange(fn) { activeListeners.add(fn); return () => activeListeners.delete(fn); },
     /** Tab list changes (open/close/dirty/activate) — the explorer's OPEN EDITORS section. */
     onTabsChange(fn) { tabsListeners.add(fn); return () => tabsListeners.delete(fn); },
@@ -2552,6 +2754,7 @@ export function createEditorService(wb, part) {
           const oldPath = d.path;
           docs.delete(d.key);
           d.path = np;
+          if (d.picture) d.picture.path = np;
           d.key = docKey(np);
           docs.set(d.key, d);
           if (d.dirty) dirtyChanged();
@@ -2571,6 +2774,7 @@ export function createEditorService(wb, part) {
         // The diff's original side is keyed by tab: move it (else it leaks and is fetched again).
         const o = diffOrig.get(oldKey);
         if (o && oldKey !== t.key) { diffOrig.delete(oldKey); diffOrig.set(t.key, o); }
+        if (o && o.pictures) for (const p of o.pictures) if (p.ref == null) p.path = np;
         if (g.activeKey === oldKey) g.activeKey = t.key;
         g.mru = g.mru.map((k) => (k === oldKey ? t.key : k));
         if (shown && shown.key === oldKey) shown.key = t.key;
@@ -2602,9 +2806,14 @@ export function createEditorService(wb, part) {
       for (const c of [...g.closed].reverse()) if (!seen.has(pathKey(c.path))) { seen.add(pathKey(c.path)); out.push(c.path); }
       return out;
     },
-    focus() { const ed = currentEditor(); if (ed) ed.focus(); },
+    focus() { const ed = currentEditor(); if (ed) ed.focus(); else if (shownPictures()) imageView.focus(); },
     /** Reveal a position in the active editor (palette ':' go to line). */
-    revealLine(line, column) { const ed = currentEditor(); if (ed) { revealPos(ed, line, column); ed.focus(); } },
+    revealLine(line, column) {
+      const ed = currentEditor();
+      if (ed) { revealPos(ed, line, column); ed.focus(); return; }
+      const a = active();
+      if (a && a.kind === 'file' && a.state === 'image' && isSvg(a.path)) open(a.path, { line, column });
+    },
     /** Promise<monaco> (loads it). */
     get monaco() { return ensureMonaco(); },
     /** The Monaco editor of the active tab (code editor or the modified side of a diff), or null. */

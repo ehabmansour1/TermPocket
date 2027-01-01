@@ -1191,6 +1191,12 @@ overwrite) → `{path, hash, mtime, size}` · `fs.stat` · `fs.mkdir` · `fs.ren
 `fs.delete {path, recursive?, useTrash?=true}` → `{path, trash}` · `fs.search {query, max?}` (file-name glob
 `*query*`, `node_modules`/`.git` skipped) · `fs.watch {ws}` → `{watching, mode}`.
 
+`fs.blob {ws, path, offset?=0, length?=262144}` (2.5) → `{path, size, mtime, offset, data, eof}`: a part of a file
+as it is on disk, for pictures. `data` is base64 (standard alphabet, padded); `length` is 1 to 1048576 bytes and
+`offset` a whole number, not negative (else `E_BADPARAM`); past the end `data` is empty. `eof`: nothing follows this
+part. `size` and `mtime` are those of the file the part was read from: when they change between two calls, the file
+changed, and the caller starts again. Paths and errors as for `fs.read`. An older PC answers "unknown method".
+
 Event `fs.changed {ws, changes:[{path, kind}], overflow?}`.
 
 Result shapes are those of §5.2 (the VS Code extension), plus `hash`.
@@ -1199,6 +1205,11 @@ Result shapes are those of §5.2 (the VS Code extension), plus `hash`.
 
 `git.status` / `show` / `stage` / `unstage` / `discard` / `commit` as in §5.2, plus `ws`, implemented with the
 git CLI; and `git.init {ws}` → `{root}`.
+
+`git.blob {ws, path, ref?="HEAD", offset?=0, length?=262144}` (2.5; an older PC answers "unknown method") → `{path, ref,
+exists, size, offset, data, eof}`: a part of the version that `git.show` names (`ref:"~"` or `":0"` = the index), as
+base64 like `fs.blob`. No such version: `exists:false`, `size` 0, `data` "" and `eof:true`. A version over 64 MiB is
+`E_TOOBIG`.
 
 New repositories and GitHub (app services; an older PC answers "unknown method"):
 - `git.createRepo {parent, name, readme?=true, gitignore?="none", description?="", nested?=false}` →
@@ -1282,12 +1293,13 @@ git run at most 45 s); the network calls end with `git.changed`.
   without an upstream), then `git.push`.
 - `git.commit` also takes `amend?=false`: `git commit --amend` (a new message needs no staged changes;
   `E_NOCHANGES` before the first commit).
-- `git.worktrees {ws, root?}` (2.4) → `{repo:{top, main}, list:[{path, name, branch?, head, detached, locked,
+- `git.worktrees {ws, root?, counts?=true}` (2.4) → `{repo:{top, main}, list:[{path, name, branch?, head, detached, locked,
   prunable, main, current, changes, ahead, ws?}]}`: the worktrees of the repository (`git worktree list`; bare
   entries are not listed). `repo.top` is the asked checkout's top folder, `repo.main` the main checkout's;
   `path` is absolute and `name` its last part; `current`: the asked checkout; `changes`: its changed files
   (stops at 999); `ahead`: its commits on no remote; `ws`: when the folder is a known workspace. A prunable
-  worktree (its folder is gone) has `changes` and `ahead` 0.
+  worktree (its folder is gone) has `changes` and `ahead` 0. `counts:false` (2.5) leaves both out of every entry and
+  runs no git in the worktrees, for callers that need only the paths; an older PC ignores it and counts.
 
 Event `git.changed {ws, available, repos:[{root, branch, ahead, behind, changes}]}`.
 

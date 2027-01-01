@@ -382,6 +382,7 @@ html.os-mac .wb {
 .wb-editor-progress { position: relative; height: 0; z-index: 10; }
 .wb-editor-host { flex: 1; min-height: 0; position: relative; }
 .wb-monaco { position: absolute; inset: 0; }
+.wb-image { position: absolute; inset: 0; display: flex; } /* the picture viewer: .img-view in styles.css */
 .wb-editor-placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 20px; background: var(--vsc-editor-bg); }
 .wb-placeholder-inner { max-width: 560px; text-align: center; font-size: 13px; line-height: 1.5; user-select: text; }
 .wb-placeholder-file { color: var(--vsc-desc); margin-top: 4px; font-size: 12px; }

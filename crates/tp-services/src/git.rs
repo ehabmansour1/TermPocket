@@ -1,5 +1,5 @@
-// git.* handlers on the git CLI (no library): status (porcelain v2), show (cat-file), stage,
-// unstage, discard, commit, init, and the `git.changed` event. One repository per workspace
+// git.* handlers on the git CLI (no library): status (porcelain v2), show and blob (cat-file),
+// stage, unstage, discard, commit, init, and the `git.changed` event. One repository per workspace
 // root: the one that contains it (`rev-parse --show-toplevel`); a root that is a subfolder of its
 // repository sees, and commits, only that subfolder. Every client path is resolved by pathsafe
 // and passed after `--` with --literal-pathspecs (or as `<ref>:<rel>` to cat-file).
@@ -13,12 +13,14 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::error::{SvcError, SvcResult};
 use crate::fs::set_field;
 use crate::gitparse::{self, BranchInfo, Change};
-use crate::params::{opt_bool, opt_str, req_str, req_str_array};
+use crate::params::{blob_range, opt_bool, opt_str, req_str, req_str_array};
 use crate::pathsafe::{resolve, Access};
 use crate::search::{join_rel, rel_after};
 use crate::svccore::{Caller, Core, Workspace};
@@ -38,6 +40,8 @@ const ACTIVITY_GAP: Duration = Duration::from_secs(1);
 /// Output kept per stream; git.show cuts at SHOW_CAP anyway, status at CHANGES_CAP entries.
 const STDOUT_CAP: usize = 64 * 1024 * 1024;
 const SHOW_CAP: usize = 2 * 1024 * 1024;
+/// git.blob reads no larger version (STDOUT_CAP would cut it).
+const BLOB_CAP: u64 = STDOUT_CAP as u64;
 const CHANGES_CAP: usize = 5000;
 const MERGE_MSG_CAP: u64 = 64 * 1024;
 /// Paths per add / reset / checkout run (command-line length).
@@ -972,30 +976,35 @@ pub fn status(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     Ok(status_value(&w))
 }
 
-/// `git.worktrees {ws, root?}` (C6.7) → `{repo:{top, main}, list:[{path, name, branch?, head,
-/// detached, locked, prunable, main, current, changes, ahead, ws?}]}`: the worktrees of the
+/// `git.worktrees {ws, root?, counts?}` (C6.7) → `{repo:{top, main}, list:[{path, name, branch?,
+/// head, detached, locked, prunable, main, current, changes, ahead, ws?}]}`: the worktrees of the
 /// folder's repository (`main`: the main checkout's folder). `changes` stops at 999, `ahead`
-/// counts the commits on no remote, `ws` is there when the folder is a known workspace.
+/// counts the commits on no remote, `ws` is there when the folder is a known workspace. With
+/// `counts:false` both counts are left out: they run git twice in every worktree.
 pub fn worktrees(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     let w = core.workspace(p)?;
     let loc = pick_repo(&w, p, false)?;
-    worktrees_value(core, &loc)
+    worktrees_value(core, &loc, opt_bool(p, "counts", true))
 }
 
-fn worktrees_value(core: &Core, loc: &RepoLoc) -> SvcResult {
+fn worktrees_value(core: &Core, loc: &RepoLoc, with_counts: bool) -> SvcResult {
     let listed = crate::syncgit::worktrees(&loc.top)?;
     let main = listed.iter().find(|t| t.main);
     let main_top = main.map_or_else(|| loc.top.clone(), |t| t.path.clone());
     let mut list: Vec<Value> = Vec::new();
     for t in listed.iter().filter(|t| !t.bare) {
-        let there = t.path.is_dir() && !t.prunable;
-        let (changes, ahead) = if there { counts(&t.path) } else { (0, 0) };
         let name = display(Path::new(t.path.file_name().unwrap_or_default()));
         let mut v = json!({
             "path": display(&t.path), "name": name, "head": t.head, "detached": t.detached,
             "locked": t.locked, "prunable": t.prunable, "main": t.main,
-            "current": same_path(&t.path, &loc.top), "changes": changes, "ahead": ahead,
+            "current": same_path(&t.path, &loc.top),
         });
+        if with_counts {
+            let there = t.path.is_dir() && !t.prunable;
+            let (changes, ahead) = if there { counts(&t.path) } else { (0, 0) };
+            set_field(&mut v, "changes", Value::from(changes));
+            set_field(&mut v, "ahead", Value::from(ahead));
+        }
         if let Some(b) = &t.branch {
             set_field(&mut v, "branch", Value::from(b.as_str()));
         }
@@ -1020,6 +1029,13 @@ fn counts(top: &Path) -> (usize, u64) {
 pub fn show(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     let w = core.workspace(p)?;
     show_in(&w, p)
+}
+
+/// `git.blob {ws, path, ref?, offset?, length?}` → `{path, ref, exists, size, offset, data, eof}`:
+/// a part of the version git.show names, as base64 (pictures).
+pub fn blob(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
+    let w = core.workspace(p)?;
+    blob_in(&w, p)
 }
 
 /// `git.stage {ws, paths}` = `git add -A -- <paths>`.
@@ -1067,7 +1083,7 @@ pub fn init(core: &Arc<Core>, p: &Value, _caller: &Caller) -> SvcResult {
     result
 }
 
-// ---- show ----------------------------------------------------------------------------------
+// ---- show, blob ----------------------------------------------------------------------------
 
 fn valid_ref(r: &str) -> bool {
     let allowed = |c: char| c.is_ascii_alphanumeric() || "_./~^@{}:+-".contains(c);
@@ -1079,7 +1095,8 @@ fn is_missing(stderr: &str) -> bool {
     MISSING.iter().any(|m| lower.contains(m))
 }
 
-fn show_in(w: &Workspace, p: &Value) -> SvcResult {
+/// The version of a file a call asks for: where it is, its `ref`, and its name for `cat-file`.
+fn version_of<'a>(w: &Workspace, p: &'a Value) -> Result<(Target, &'a str, String), SvcError> {
     let input = req_str(p, "path")?;
     let reference = opt_str(p, "ref")?.unwrap_or("HEAD");
     let index = matches!(reference, "~" | ":0");
@@ -1095,6 +1112,11 @@ fn show_in(w: &Workspace, p: &Value) -> SvcResult {
     } else {
         format!("{reference}:{}", t.rel)
     };
+    Ok((t, reference, object))
+}
+
+fn show_in(w: &Workspace, p: &Value) -> SvcResult {
+    let (t, reference, object) = version_of(w, p)?;
     let out = git_op(&t.loc.top, &["cat-file", "blob", object.as_str()])?;
     if out.code != 0 {
         if is_missing(&out.stderr) {
@@ -1117,6 +1139,47 @@ fn show_in(w: &Workspace, p: &Value) -> SvcResult {
     Ok(json!({
         "path": t.shown, "ref": reference, "exists": true, "content": content,
         "binary": false, "truncated": truncated,
+    }))
+}
+
+/// The size is asked first: a version too large to be read whole is refused, never cut.
+fn blob_in(w: &Workspace, p: &Value) -> SvcResult {
+    let (offset, length) = blob_range(p)?;
+    let (t, reference, object) = version_of(w, p)?;
+    let sized = git_op(&t.loc.top, &["cat-file", "-s", object.as_str()])?;
+    if sized.code != 0 {
+        if is_missing(&sized.stderr) {
+            return Ok(json!({
+                "path": t.shown, "ref": reference, "exists": false, "size": 0,
+                "offset": offset, "data": "", "eof": true,
+            }));
+        }
+        return Err(git_fail("cat-file", &sized));
+    }
+    let text = String::from_utf8_lossy(&sized.stdout).trim().to_string();
+    let Ok(size) = text.parse::<u64>() else {
+        return Err(git_err(format!("git cat-file gave no size: {text}")));
+    };
+    if size > BLOB_CAP {
+        return Err(SvcError::too_big(&t.shown, size, BLOB_CAP));
+    }
+    let out = git_op(&t.loc.top, &["cat-file", "blob", object.as_str()])?;
+    if out.code != 0 {
+        return Err(git_fail("cat-file", &out));
+    }
+    let bytes = out.stdout;
+    if u64::try_from(bytes.len()).ok() != Some(size) {
+        let msg = format!("{} changed while it was read", t.shown);
+        return Err(git_err(msg));
+    }
+    let from = usize::try_from(offset).unwrap_or(usize::MAX);
+    let rest = bytes.get(from..).unwrap_or_default();
+    let count = usize::try_from(length).unwrap_or(usize::MAX);
+    let part = rest.get(..count).unwrap_or(rest);
+    let eof = part.len() == rest.len();
+    Ok(json!({
+        "path": t.shown, "ref": reference, "exists": true, "size": size,
+        "offset": offset, "data": STANDARD.encode(part), "eof": eof,
     }))
 }
 
@@ -1547,6 +1610,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn blob_bytes(r: &Value) -> Vec<u8> {
+        STANDARD.decode(r["data"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn blob_reads_head_the_index_and_missing_versions() {
+        let Some((dir, w)) = repo("git-blob", &["a.txt"]) else {
+            return;
+        };
+        let picture = dir.join("p.png");
+        let head: Vec<u8> = (0..=255u8).cycle().take(2500).collect();
+        std::fs::write(&picture, &head).unwrap();
+        git(&dir, &["add", "p.png"]);
+        git(&dir, &["commit", "-q", "-m", "picture"]);
+        std::fs::write(&picture, b"staged\0").unwrap();
+        git(&dir, &["add", "p.png"]);
+        std::fs::write(&picture, b"on disk\0").unwrap();
+        std::fs::write(dir.join("new.png"), b"new\0").unwrap();
+
+        let mut joined: Vec<u8> = Vec::new();
+        let mut ends: Vec<Option<bool>> = Vec::new();
+        for offset in [0, 1000, 2000] {
+            let p = json!({"path": "p.png", "offset": offset, "length": 1000});
+            let r = blob_in(&w, &p).unwrap();
+            assert_eq!(r["path"], display(&picture));
+            assert_eq!(r["ref"], "HEAD");
+            assert_eq!(r["exists"], true);
+            assert_eq!(r["size"], 2500);
+            assert_eq!(r["offset"], offset);
+            joined.extend(blob_bytes(&r));
+            ends.push(r["eof"].as_bool());
+        }
+        assert_eq!(joined, head);
+        assert_eq!(ends, [Some(false), Some(false), Some(true)]);
+        for offset in [2500, u64::MAX] {
+            let p = json!({"path": "p.png", "offset": offset});
+            let r = blob_in(&w, &p).unwrap();
+            assert_eq!(r["data"], "");
+            assert_eq!(r["size"], 2500);
+            assert_eq!(r["eof"], true);
+        }
+
+        for index in ["~", ":0"] {
+            let r = blob_in(&w, &json!({"path": "p.png", "ref": index})).unwrap();
+            assert_eq!(r["ref"], index);
+            assert_eq!(r["eof"], true);
+            assert_eq!(blob_bytes(&r), b"staged\0");
+        }
+        for reference in ["HEAD", "~"] {
+            let p = json!({"path": "new.png", "ref": reference});
+            let missing = json!({
+                "path": display(&dir.join("new.png")), "ref": reference, "exists": false,
+                "size": 0, "offset": 0, "data": "", "eof": true,
+            });
+            assert_eq!(blob_in(&w, &p).unwrap(), missing);
+        }
+
+        let p = json!({"path": "p.png", "ref": "--output=x"});
+        let e = blob_in(&w, &p).unwrap_err();
+        assert_eq!(e.code, "E_BADPARAM");
+        assert!(e.message.contains("invalid ref"));
+        let p = json!({"path": "p.png", "length": 0});
+        assert_eq!(code(blob_in(&w, &p)), "E_BADPARAM");
+        let p = json!({"path": "../p.png"});
+        assert_eq!(code(blob_in(&w, &p)), "E_OUTSIDE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn stage_and_unstage_before_the_first_commit() {
         let Some((dir, w)) = repo("git-stage", &[]) else {
@@ -1802,7 +1933,7 @@ mod tests {
         let RepoProbe::Repo(loc) = repo_loc(&linked) else {
             panic!("not a repository");
         };
-        let v = worktrees_value(&core, &loc).unwrap();
+        let v = worktrees_value(&core, &loc, true).unwrap();
         let path_of = |x: &Value| PathBuf::from(x.as_str().unwrap_or_default());
         assert!(same_path(&path_of(&v["repo"]["top"]), &linked));
         assert!(same_path(&path_of(&v["repo"]["main"]), &dir));
@@ -1830,6 +1961,16 @@ mod tests {
         let feat_counts = (feat["changes"].as_u64(), feat["ahead"].as_u64());
         assert_eq!(feat_counts, (Some(1), Some(2)));
         assert!(feat.get("ws").is_none());
+        // Without the counts: the same entries, and git runs in no worktree.
+        let quick = worktrees_value(&core, &loc, false).unwrap();
+        let bare = quick["list"].as_array().unwrap();
+        assert_eq!(bare.len(), 2, "{quick}");
+        for (t, full) in bare.iter().zip(list) {
+            assert_eq!(t["path"], full["path"]);
+            assert_eq!(t["branch"], full["branch"]);
+            assert!(t.get("changes").is_none());
+            assert!(t.get("ahead").is_none());
+        }
         let _ = std::fs::remove_dir_all(&linked);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&base);

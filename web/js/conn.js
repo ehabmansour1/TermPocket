@@ -151,7 +151,7 @@ export function originId() {
 const WS_WINDOW_PREFIX = 'ws:';
 const FOLDER_UNSUPPORTED = 'Not available for folders opened in TermPocket';
 /** Extension methods that map 1:1 onto the native fs.* methods (same params plus ws, same results). */
-const WS_FORWARD = new Set(['fs.list', 'fs.read', 'fs.write', 'fs.stat', 'fs.search', 'fs.mkdir', 'fs.rename', 'fs.delete']);
+const WS_FORWARD = new Set(['fs.list', 'fs.read', 'fs.blob', 'fs.write', 'fs.stat', 'fs.search', 'fs.mkdir', 'fs.rename', 'fs.delete']);
 /**
  * Answered locally for a folder: there is no VS Code window behind it. editor.tabs / editor.active
  * come from the folder's shared state when the PC has it (feature `state`), else these.

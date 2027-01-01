@@ -18,6 +18,8 @@ import { searchPaths, validPath } from './srvcopy.js';
 import { srvStatusText, srvKeptBothText, srvFlagText, SRV_TOOBIG_TEXT, SRV_HOST_TEXT } from './alwayson.js';
 
 const MAX_TEXT = 1048576;
+const BLOB_LENGTH = 262144; // fs.blob / git.blob: one part, when no length is asked for
+const BLOB_MAX = 1048576;
 const BOM = new Uint8Array([0xef, 0xbb, 0xbf]);
 const utf8 = new TextEncoder();
 const str = (v) => (typeof v === 'string' ? v : '');
@@ -36,6 +38,13 @@ export function decodeText(bytes) {
     try { content = new TextDecoder('windows-1252').decode(bytes); } catch { content = String.fromCharCode(...bytes.subarray(0, 65536)); }
     return { binary: false, content, encoding: 'windows-1252' };
   }
+}
+
+/** Bytes → base64 (padded), as fs.blob sends them. */
+function toBase64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(s);
 }
 
 function rpc(m, code, message, data) {
@@ -100,6 +109,23 @@ export function createServerSource({ copy, group, onPick = null, onLeave = null,
     }
     const mtime = () => Number(tinfo.changed) || 0;
 
+    // The picture that is being read part by part: its parts are decrypted once, not for every call.
+    let whole = null; // {oid, bytes}
+    /** One part of a file's bytes, with the shape of fs.blob. known: {oid} of the version; read() → its bytes. */
+    async function partOf(m, p, known, read) {
+      const offset = p.offset ?? 0;
+      const length = p.length ?? BLOB_LENGTH;
+      if (!Number.isInteger(offset) || offset < 0) throw rpc(m, 'E_BADPARAM', 'missing or invalid parameter: offset');
+      if (!Number.isInteger(length) || length < 1 || length > BLOB_MAX) throw rpc(m, 'E_BADPARAM', 'missing or invalid parameter: length');
+      let w = whole;
+      if (!w || !known || w.oid !== known.oid) w = await read();
+      if (!w) return null;
+      const part = w.bytes.subarray(offset, offset + length);
+      const eof = offset + part.length >= w.bytes.length;
+      whole = eof ? null : { oid: w.oid, bytes: w.bytes };
+      return { size: w.bytes.length, offset, data: toBase64(part), eof };
+    }
+
     /** The current file, or null when there is none (a folder → E_ISDIR). */
     async function current(m, rel) {
       try {
@@ -155,6 +181,15 @@ export function createServerSource({ copy, group, onPick = null, onLeave = null,
         const out = { path: absOf(rel), hash, mtime: mtime(), size: r.bytes.length, isDirty: false, truncated: false, binary: !!d.binary, content: d.content };
         if (!d.binary) out.encoding = d.encoding;
         return out;
+      },
+
+      // A picture (images.js). A file whose content is not in the copy says why, as fs.read does.
+      'fs.blob': async (p, m) => {
+        const rel = relOf(m, p.path);
+        if (rel === '') throw rpc(m, 'E_ISDIR', `${p.path} is a directory`);
+        const r = await partOf(m, p, (await copy.view(tag)).files.get(rel), () => current(m, rel));
+        if (!r) throw rpc(m, 'E_NOTFOUND', `${p.path} was not found`);
+        return { path: absOf(rel), mtime: mtime(), ...r };
       },
 
       'fs.write': async (p, m) => {
@@ -266,6 +301,14 @@ export function createServerSource({ copy, group, onPick = null, onLeave = null,
         if (!r) return { path: absOf(rel), ref, exists: false, binary: false, content: '' };
         const d = decodeText(r.bytes);
         return { path: absOf(rel), ref, exists: true, binary: !!d.binary, content: d.content };
+      },
+
+      'git.blob': async (p, m) => {
+        const ref = p.ref === undefined ? 'HEAD' : p.ref;
+        if (ref !== 'HEAD' && ref !== '~') throw rpc(m, 'E_NOMETHOD', NO_GIT); // as git.show
+        const rel = relOf(m, p.path);
+        const r = await partOf(m, p, (await copy.head(tag)).get(rel), () => copy.readHead(tag, rel));
+        return { path: absOf(rel), ref, exists: !!r, ...(r || { size: 0, offset: p.offset ?? 0, data: '', eof: true }) };
       },
 
       'buffer.put': async (p, m) => {

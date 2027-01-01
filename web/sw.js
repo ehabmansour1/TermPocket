@@ -11,7 +11,8 @@
  *   agent, never cached here).
  * - Monaco (vendor/monaco/, ~25 MB, desktop Code tab only) is NOT pre-cached: its files are cached
  *   at runtime the first time the workbench loads them (cache-first; content-hashed chunk names
- *   never change, the few fixed names are refreshed in the background).
+ *   never change, the few fixed names are refreshed in the background). The decoders for TIFF and HEIC
+ *   pictures (vendor/images/, ~2 MB) the same way.
  * - Other workbench modules under js/wb/ that are not in CORE are cached the same way as the shell.
  * Bump VERSION when the file list changes.
  *
@@ -25,12 +26,13 @@
 // srvterm.js and the vault*.js modules are cached on first use, WB_PATH); /sync/ is never served
 // from a cache (the relay's encrypted copy, its answers change all the time).
 // v24: + js/termlinks.js (Ctrl+click on a link in a terminal).
-const VERSION = 'v24';
+// v25: + js/images.js, js/imageview.js (pictures; the decoders in vendor/images/ are cached on first use).
+const VERSION = 'v25';
 const CACHE_PREFIX = 'termpocket-shell-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const MONACO_CACHE = 'termpocket-monaco-v1'; // kept across shell versions
 const LEGACY_PREFIX = 'vscontrol-'; // caches of the app before the rename
-const MONACO_PATH = /\/vendor\/monaco\//;
+const MONACO_PATH = /\/vendor\/(?:monaco|images)\//; // the picture decoders too: large, and rarely needed
 const HASHED = /-[A-Za-z0-9_-]{8}\.(?:js|css)$/;
 const WB_PATH = /\/js\/wb\/[^/]+\.(?:js|css)$/;
 
@@ -61,6 +63,8 @@ const CORE = [
   'js/execlog.js',
   'js/code.js',
   'js/editor.js',
+  'js/images.js',
+  'js/imageview.js',
   'js/screen.js',
   'js/rdp.js',
   'js/layout.js',
@@ -212,7 +216,7 @@ async function cacheFirst(event, key, req) {
   });
 }
 
-/** Monaco files: cache-first in their own cache; non-hashed names are refreshed in the background. */
+/** Monaco files and the picture decoders: cache-first in their own cache; non-hashed names are refreshed in the background. */
 async function monacoCached(event, key, req, immutable) {
   const cache = await caches.open(MONACO_CACHE);
   const cached = await cache.match(key, { ignoreSearch: true });
@@ -232,5 +236,5 @@ async function monacoCached(event, key, req, immutable) {
     return cached;
   }
   const res = await refresh();
-  return res || new Response('Monaco is not cached yet and the PC is unreachable.', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+  return res || new Response('This file is not cached yet and the PC is unreachable.', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
 }
