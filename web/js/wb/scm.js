@@ -721,6 +721,8 @@ function mountScm(wb, container, model, ctx, sx) {
   const collapsedGroups = new Set(local.get('scmCollapsed', []) || []);
   // Streams from other PCs on another branch / remote start collapsed: the ones opened are kept here.
   const openStreams = new Set(local.get('scmStreamsOpen', []) || []);
+  // The other worktrees start collapsed (the folder's own changes are what counts), unless opened here before.
+  let worktreesOpen = local.get('scmWorktreesOpen', false) === true;
   const ops = sx.ops;
   const offs = [];
 
@@ -927,7 +929,8 @@ function mountScm(wb, container, model, ctx, sx) {
         local.set('scmStreamsOpen', [...openStreams].slice(-20));
         return;
       }
-      if (n.kind !== 'group' && n.kind !== 'wt-group') return;
+      if (n.kind === 'wt-group') { worktreesOpen = open; local.set('scmWorktreesOpen', open); return; }
+      if (n.kind !== 'group') return;
       if (open) collapsedGroups.delete(n.key); else collapsedGroups.add(n.key);
       local.set('scmCollapsed', [...collapsedGroups].slice(-40));
     },
@@ -1030,9 +1033,8 @@ function mountScm(wb, container, model, ctx, sx) {
   };
   function worktreeNodes() {
     if (!wtOn() || !wtList.length) return [];
-    const key = 'worktrees';
     return [{
-      id: 'wt:group', key, kind: 'wt-group', title: WORKTREES_TITLE, expanded: !collapsedGroups.has(key),
+      id: 'wt:group', kind: 'wt-group', title: WORKTREES_TITLE, expanded: worktreesOpen,
       children: wtList.map((w) => ({ id: `wt:${w.path}`, kind: 'worktree', w })),
     }];
   }

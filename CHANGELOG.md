@@ -4,6 +4,11 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 [vscode-extension/CHANGELOG.md](vscode-extension/CHANGELOG.md); the wire protocol is in
 [PROTOCOL.md](PROTOCOL.md).
 
+## 2.6.1 — 2027-01-02
+
+- Source Control shows the changes of the folder you have open, and **Other worktrees of this repository** starts
+  closed. Open it once and it stays open.
+
 ## 2.6.0 — 2027-01-02
 
 Several windows at once, each with its own folder.

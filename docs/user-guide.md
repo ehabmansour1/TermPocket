@@ -772,7 +772,7 @@ Back on the first computer:
 
 Worktrees:
 
-- Source Control lists **Other worktrees of this repository**, each with its branch, its changes and its
+- Source Control lists **Other worktrees of this repository** (closed until you open it), each with its branch, its changes and its
   commits not pushed. **Open** opens that worktree in a window of its own.
 - A terminal inside a linked worktree has a tab name like *"server · worktree app-fix"*.
 

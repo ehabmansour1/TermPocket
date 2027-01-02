@@ -309,6 +309,9 @@ test('alwayson web (2.4): the website keeps the 2.3 read-only shelf; Continue, l
   // Source Control lists the other worktrees only in the desktop app (its Open switches the window).
   const scm = read('web/js/wb/scm.js');
   assert.match(scm, /wb\.app\.desktop === true && typeof wb\.app\.switchTo === 'function'/);
+  // They start collapsed: open only when the group was opened on this device before.
+  assert.match(scm, /worktreesOpen = local\.get\('scmWorktreesOpen', false\) === true/);
+  assert.match(scm, /kind: 'wt-group', title: WORKTREES_TITLE, expanded: worktreesOpen,/);
   // No new web module: the helpers live in alwayson.js, and sw.js keeps its version.
   const sw = read('web/sw.js');
   assert.match(sw, /VERSION = 'v25'/);
