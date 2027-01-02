@@ -114,7 +114,7 @@ TermPocket updates itself; an update never ends a terminal.
 - **Installing.** **Update now** (or "Update by itself", below) quits TermPocket like **Quit
   (terminals keep running)**: open editors back up their unsaved changes, the front door stops, and the
   terminal host (`termpocket-ptyd`) keeps running. The new version starts, adopts the same terminals and
-  reopens the editor window if it was open.
+  reopens the editor windows that were open.
   - Windows: the installer runs quietly over the installed version (`installMode` `quiet`:
     `/S /UPDATE /R /ARGS <the old arguments>`): no window, no questions, nothing is uninstalled first
     (`/UPDATE`), and the installer starts the new TermPocket with the same arguments (`/R`). The install
@@ -133,7 +133,7 @@ TermPocket updates itself; an update never ends a terminal.
   does not answer within 8 s, nothing installs on this tick (`host.log`: "update: x.y.z waits: an
   editor window has unsaved changes that could not be backed up", once per version). The start that
   follows (an automatic `update-attempt.json` less than 5 minutes old) is quiet: no window opens by
-  itself whatever the old arguments were, and the editor window that was open opens again without the
+  itself whatever the old arguments were, and the editor windows that were open open again without the
   focus.
 - **Files** in the data folder: `updates.json` `{"auto": true, "install": false, "shown": "x.y.z",
   "failed": "x.y.z"}` (all optional; unknown keys are kept): `auto` = **Check for updates
@@ -272,9 +272,9 @@ The same `TermPocket` program has a few modes, chosen before any window opens:
 
 | Command | What it does |
 |---|---|
-| `TermPocket` | Opens a window. If TermPocket is already running, the running copy opens (or focuses) it; otherwise this copy becomes the host and opens a window. |
+| `TermPocket` | Shows the last used window. If TermPocket is not running, this copy becomes the host and opens the windows that were open last. |
 | `TermPocket --background` | Becomes the host with no window (used by Start at login). |
-| `TermPocket open <folder>` | Shows that folder of this PC in the editor window (switching it in place). A relative folder is taken from the directory the command runs in. |
+| `TermPocket open <folder>` | Shows that folder of this PC: the window that has it comes to the front, else a window without a folder shows it, else it gets a new window. A relative folder is taken from the directory the command runs in. |
 | `TermPocket migrate --dry-run` | Writes the move report and exits. Changes nothing. |
 | `TermPocket migrate --revert` | Moves back to the old install and exits. |
 
@@ -390,12 +390,13 @@ bar, `overlay` on macOS, where the traffic lights sit in that title bar, else `n
 | `machine_delete` | `{id}` | `null` (also removes the token) |
 | `machine_connect` | `{id}` | `{wsUrl, token, name}` (the token stays in memory) |
 | `host_status` | none | `{engine, port, machineId, relay, tailscale, pairUrl, migration}` |
-| `window_open` | `{machineId, ws?}` | `null` (shows that place in the one editor window, `wb-main`: focuses it, switches it in place with a `tp-switch` event `{machineId, ws}`, or opens it) |
-| `window_switch` | `{machineId, ws?}` | `null` (the calling window shows that place from its next page load; the page reloads itself next) |
-| `window_boot` | none | `{machineId, ws, device, titleBar, os}` (asked once per page load; `__TP_BOOT__` is the fallback) |
+| `window_open` | `{machineId, ws?, fresh?}` | `null` (the editor window that shows that place comes to the front, else it gets a new one: `wb-main`, `wb-2`, …; `fresh`: always a new one) |
+| `window_list` | none | `[{machineId, ws, current}]`, the open editor windows, the last used one last |
+| `window_switch` | `{machineId, ws?}` | `true` (the calling window shows that place from its next page load; the page reloads itself next), or `false`: another window shows that folder already |
+| `window_boot` | none | `{machineId, ws, device, titleBar, os, reason}` (`reason` `"user"`: a new window for a place the user opened; asked once per page load; `__TP_BOOT__` is the fallback) |
 | `pair_open` | none | `null` (opens the front door's loopback `/pair` page in its own window) |
 | `pick_folder` | none | a path or `null` |
-| `folder_open` | `{path}` | `{ws, name}` (opens that folder in the file services; the page then switches the window to it; this PC only) |
+| `folder_open` | `{path}` | `{ws, name}` (opens that folder in the file services; the page then opens it with `window_open`, or shows it itself; this PC only) |
 | `clipboard_read` | none | the clipboard's text, empty when it has none (macOS only, for right-click paste in a terminal; elsewhere an error: the page reads it itself) |
 | `reveal` | `{ws, path}` | `null` (shows the file of that workspace in File Explorer / Finder) |
 | `autostart_get` / `autostart_set` | none / `{enabled}` | `boolean` / `null` |

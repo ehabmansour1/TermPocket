@@ -999,7 +999,7 @@ function mountScm(wb, container, model, ctx, sx) {
   /* --------------------------------------------------------- other worktrees (2.4, D7) */
   // The desktop app lists the repository's other worktrees (git.worktrees {ws}; not this folder, nor a
   // bare or prunable one) as "Other worktrees of this repository": "app-fix · fix-login · 3 changes",
-  // each with [Open] (its folder in this window). Not in VS Code windows, the server copy or the website;
+  // each with [Open] (its folder in a window of its own). Not in VS Code windows, the server copy or the website;
   // a PC without git.worktrees shows nothing.
   let wtList = [];
   let wtSeq = 0;
@@ -1050,7 +1050,7 @@ function mountScm(wb, container, model, ctx, sx) {
       h('span', { class: 'wbc-row-end' },
         h('span', { class: 'wbc-actions' }, actionBtn('folder-opened', 'Open', () => openWorktree(w)))));
   }
-  /** [Open]: the worktree's folder in this window (workspace.open on its PC when it has no folder id yet). */
+  /** [Open]: the worktree's folder in a window of its own (workspace.open on its PC when it has no folder id yet). */
   async function openWorktree(w) {
     const app = wb.app;
     const name = (typeof w.name === 'string' && w.name) || splitDirBase(w.path).base || 'worktree';
@@ -1061,7 +1061,7 @@ function mountScm(wb, container, model, ctx, sx) {
         ws = opened && typeof opened.ws === 'string' ? opened.ws : null;
       }
       if (!ws) throw new Error('The PC did not open that folder.');
-      await app.switchTo(app.machineId, ws, { name });
+      await (typeof app.openPlace === 'function' ? app.openPlace : app.switchTo)(app.machineId, ws, { name });
     } catch (err) {
       reportError(err, `Could not open ${name}`);
     }

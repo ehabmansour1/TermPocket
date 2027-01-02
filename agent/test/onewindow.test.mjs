@@ -3,6 +3,7 @@
 // the OS detection and font choices (ui.js) and the Mac key mapping (base.js comboOf / kbLabel).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 globalThis.window = { addEventListener() {}, removeEventListener() {} };
 
@@ -172,4 +173,48 @@ test('pcs.js with 2.4 handoff: loads in Node, the Move box needs the copies, Con
   const ui = await import('../../web/js/wb/handoff-ui.js');
   assert.equal(typeof ui.showMacSetup, 'function');
   assert.equal(typeof ui.bannerNode, 'function');
+});
+
+/* ---------------------------------------------------------------- several windows (2.6) */
+
+const src = (p) => fs.readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+
+test('every host command is registered, permitted and known to the build script', () => {
+  const tauri = 'apps/desktop/src-tauri';
+  const built = [...src(`${tauri}/build.rs`).split('const COMMANDS')[1].split('];')[0].matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
+  const handled = [...src(`${tauri}/src/main.rs`).matchAll(/^\s+commands::([a-z_]+),$/gm)].map((m) => m[1]);
+  assert.deepEqual([...handled].sort(), [...built].sort());
+  const allowed = new Set(JSON.parse(src(`${tauri}/capabilities/workbench.json`)).permissions);
+  const page = src('apps/desktop/ui/workbench.js');
+  const called = new Set([...page.matchAll(/\binvoke\('([a-z_]+)'/g)].map((m) => m[1]));
+  for (const cmd of ['window_open', 'window_list', 'window_switch', 'window_boot']) assert.ok(called.has(cmd), cmd);
+  for (const cmd of called) assert.ok(allowed.has(`allow-${cmd.replace(/_/g, '-')}`), `${cmd} is not permitted`);
+});
+
+test('a folder opens in its own window; only moves and "this window" switch in place', () => {
+  const page = src('apps/desktop/ui/workbench.js');
+  const open = page.slice(page.indexOf('async function openPlace('), page.indexOf('let switching = false;'));
+  assert.match(open, /if \(!info \|\| \(hint && hint\.copyOf\)\) return switchTo\(/);
+  assert.match(open, /invoke\('window_open', target\)/);
+  for (const fn of ['async function openFolder()', 'async function openLocalFolder()', 'async function openNewRepo(']) {
+    const at = page.indexOf(fn);
+    assert.ok(at > 0, fn);
+    const body = page.slice(at, page.indexOf('\n  }\n', at));
+    assert.match(body, /openPlace\(/, fn);
+    assert.doesNotMatch(body, /switchTo\(/, fn);
+  }
+  const follow = page.slice(page.indexOf('async function tryFollow()'), page.indexOf('function offerFollow('));
+  assert.ok(follow.indexOf('openWindows()') > 0 && follow.indexOf('openWindows()') < follow.indexOf('switchTo('));
+});
+
+test('a window never touches what another window shows', () => {
+  const page = src('apps/desktop/ui/workbench.js');
+  // Every page hears tp-switch: only the one it names switches.
+  const heard = page.slice(page.indexOf("listen('tp-switch'"), page.indexOf('if (onSwitchRequest)'));
+  assert.match(heard, /p\.label !== ownLabel\) return;/);
+  assert.match(src('apps/desktop/src-tauri/src/wins.rs'), /struct SwitchTo \{\n[^}]*\blabel: String,/);
+  // The offline move looks for a window on the copy before it puts any unsaved file there.
+  const move = page.slice(page.indexOf('async function aoTryMove('), page.indexOf('function aoDirtyText('));
+  assert.ok(move.indexOf("openElsewhere('local', ws)") > 0);
+  assert.ok(move.indexOf("openElsewhere('local', ws)") < move.indexOf('aoPutBuffer('));
 });

@@ -30,7 +30,7 @@
 //!   installed one again when the install fails).
 //! - macOS: the plugin replaces TermPocket.app in place (the .app.tar.gz), then the app restarts.
 //!
-//! When the editor window was open, the new version opens it again (`<data>/update-reopen`), also
+//! When editor windows were open, the new version opens them again (`<data>/update-reopen`), also
 //! when it was started with `--background`.
 
 use std::fs;
@@ -73,7 +73,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 /// `<data>/updates/`: the downloaded package (cleared at start; only the newest one is kept).
 const PACKAGE_DIR: &str = "updates";
-/// `<data>/update-reopen`: the editor window was open when the update was installed.
+/// `<data>/update-reopen`: an editor window was open when the update was installed.
 const REOPEN_FILE: &str = "update-reopen";
 
 const CHECK_BUSY: &str = "Checking for Updates…";
@@ -354,7 +354,7 @@ fn on_off(enabled: bool) -> &'static str {
     }
 }
 
-/// Whether the previous version asked this one to open the editor window (removes the mark).
+/// Whether the previous version asked this one to open the editor windows (removes the mark).
 pub fn take_reopen(data_dir: &Path) -> bool {
     fs::remove_file(data_dir.join(REOPEN_FILE)).is_ok()
 }
@@ -510,11 +510,10 @@ fn editors_safe(app: &AppHandle, state: &Updates) -> bool {
         return true;
     }
     let id = state.backup_seq.fetch_add(1, Ordering::SeqCst) + 1;
-    *lock(&state.backup) = Some(BackupRound::new(id, windows.clone()));
-    for label in &windows {
-        if let Err(e) = app.emit_to(label.as_str(), BACKUP_EVENT, id) {
-            log(app, &format!("update: cannot ask {label}: {e}"));
-        }
+    *lock(&state.backup) = Some(BackupRound::new(id, windows));
+    // Every editor window's page hears it once and answers for its own window.
+    if let Err(e) = app.emit(BACKUP_EVENT, id) {
+        log(app, &format!("update: cannot ask the windows: {e}"));
     }
     let deadline = Instant::now() + BACKUP_WAIT;
     let mut round = lock(&state.backup);
@@ -1042,7 +1041,7 @@ fn install(app: &AppHandle, ready: Ready, auto: bool) {
     };
     let version = ready.update.version.clone();
     log(app, &format!("update: installing {version}"));
-    state.mark_reopen(app.get_webview_window(wins::MAIN_LABEL).is_some());
+    state.mark_reopen(wins::any_open(app));
     let attempt = Attempt {
         version: version.clone(),
         from: app.package_info().version.to_string(),

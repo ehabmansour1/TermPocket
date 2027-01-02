@@ -1,8 +1,7 @@
 //! The commands the editor windows call through `window.__TAURI__.core.invoke`.
 //!
 //! Saved PCs and their pairing tokens (OS keychain), connecting a window to a machine, the host
-//! status, the editor window (one window, switched in place: `window_open`, `window_switch`,
-//! `window_boot`), the folder dialog, opening a folder of this PC (the file services) and
+//! status, the editor windows (`window_open`, `window_list`, `window_switch`, `window_boot`), the folder dialog, opening a folder of this PC (the file services) and
 //! revealing its files, start at login, the legacy migration, the Upload/Get sync key (OS
 //! keychain; windows of this computer only), quitting and in-app updates.
 
@@ -233,26 +232,38 @@ fn check_target(machine_id: &str, ws: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// Shows this machine (and workspace) in the editor window: focuses it, switches it in place, or
-/// opens it.
+/// Shows this machine (and workspace) in an editor window: brings the one that shows it to the
+/// front, or opens a new one. `fresh`: always a new one (New Window).
 #[tauri::command]
 pub async fn window_open(
     app: AppHandle,
     machine_id: String,
     ws: Option<String>,
+    fresh: Option<bool>,
 ) -> Result<(), String> {
     check_target(&machine_id, ws.as_deref())?;
-    crate::wins::open(&app, &machine_id, ws.as_deref())
+    let fresh = fresh.unwrap_or(false);
+    crate::wins::open_window(&app, &machine_id, ws.as_deref(), fresh)
 }
 
-/// Retargets the calling window (`wb-main`) before it reloads itself (one-window switch).
+/// The open editor windows: `[{machineId, ws, current}]`, the last used one last.
+#[tauri::command]
+pub async fn window_list(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Vec<crate::wins::Listed>, String> {
+    Ok(crate::wins::list(&app, window.label()))
+}
+
+/// Retargets the calling window before it reloads itself. False: another window shows that folder
+/// already, and this one stays as it is.
 #[tauri::command]
 pub async fn window_switch(
     app: AppHandle,
     window: WebviewWindow,
     machine_id: String,
     ws: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     check_target(&machine_id, ws.as_deref())?;
     crate::wins::retarget(&app, window.label(), &machine_id, ws.as_deref())
 }
@@ -284,7 +295,7 @@ pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 /// Opens this PC's folder `path` (from pick_folder) in the file services: its workspace id and
-/// name. The page switches the window to it.
+/// name. The page opens its window.
 #[tauri::command]
 pub async fn folder_open(app: AppHandle, path: String) -> Result<FolderOpened, String> {
     if path.trim().is_empty() {

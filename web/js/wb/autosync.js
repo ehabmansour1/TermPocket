@@ -473,6 +473,13 @@ function registerImpl(wb) {
 
     // 6. Switch (the notices are shown by the next workbench).
     bar.step('3/3 Opening…');
+    if (typeof app.openElsewhere === 'function' && await app.openElsewhere('local', local.ws)) {
+      // The copy is open in another window: that one comes to the front, the notices stay here.
+      for (const n of notes) notify(n.text, n.severity);
+      notify(`Your work is ready on ${lowerLabel()}, in the window that shows it.`, 'info');
+      await app.openPlace('local', local.ws);
+      return;
+    }
     saveNotes(notes);
     let switched = false;
     try {

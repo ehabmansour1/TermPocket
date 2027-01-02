@@ -1,6 +1,6 @@
 // The PCs card and "Continue where you left off" of the desktop app's Welcome page (M3 spec §8.1).
-// The app has one window: "Open" switches this window to that PC or folder (bridge.openWindow /
-// openWorkspace → app.switchTo).
+// "Open" shows that PC or folder in this window while it has no folder, else in a window of its own
+// (bridge.openWindow / openWorkspace → app.openPlace).
 //
 //   PCs       every saved PC except the window's own (This PC is listed in windows of another PC):
 //             status dot (online · checking · offline · rejected · not checked), route badge
@@ -422,6 +422,11 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
 
   async function removePc(m) {
     const name = nameOf(m);
+    const windows = typeof bridge.windows === 'function' ? await bridge.windows() : [];
+    if (windows.some((w) => !w.current && w.machineId === m.id)) {
+      wb.notify(`${name} is open in another window. Close that window first.`, { severity: 'warning' });
+      return;
+    }
     const i = await wb.dialog({
       message: `Remove “${name}”?`,
       detail: `This computer is also removed from the devices of ${name} when it can be reached now, and the saved pairing is deleted from the keychain. Pair again to add it back.`,
@@ -1118,7 +1123,7 @@ export function createPcs({ wb, bridge, onChange = () => {}, showSync = null } =
     if (repairId && typeof bridge.repaired === 'function') {
       try { bridge.repaired(repairId); } catch (err) { console.warn('[termpocket] repaired hook', err); }
     }
-    // One window: switch to the new PC only when this window shows no folder; else offer Open.
+    // This window shows the new PC only when it has no folder; else offer Open.
     const hasFolder = typeof bridge.hasFolder === 'function' ? !!bridge.hasFolder() : !!wb.workspaceInfo;
     const switchNow = !!id && !hasFolder;
     if (repairId) wb.notify(`${pcName} is paired again.`, { severity: 'info', timeout: 5000 });

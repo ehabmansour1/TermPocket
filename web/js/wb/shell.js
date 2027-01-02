@@ -707,6 +707,7 @@ export function createWorkbench(rootEl, app, opts = {}) {
     // Entries whose command is not registered are left out (e.g. Switch Window for a source without
     // windows; Open Folder / Open Recent / Welcome are registered by the desktop app).
     ['File', [
+      ['workbench.action.newWindow', 'New Window'], 'sep',
       ['explorer.newFile', 'New File...'], ['explorer.newFolder', 'New Folder...'], 'sep',
       ['workbench.action.files.openFolder', 'Open Folder...'], ['workbench.action.openRecent', 'Open Recent...'],
       ['termpocket.cloneRepository', 'Clone Repository...'],

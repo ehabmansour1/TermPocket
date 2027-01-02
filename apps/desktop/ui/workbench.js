@@ -1,18 +1,21 @@
-// TermPocket desktop app — the editor window (workbench.html, label wb-main). Staged next to the web
+// TermPocket desktop app — an editor window (workbench.html, labels wb-main, wb-2, wb-3, …). Staged next to the web
 // app (web/ is copied into the same folder), so the web modules are imported as ./js/...
 //
-// One window: it shows one place (This PC or a saved PC, and maybe one of its folders) and switches
-// in place, as VS Code's Open Recent does in the same window: app.switchTo(machineId, ws) backs up
-// unsaved editors (or asks Save All / Don't Save / Cancel), flushes wb.state, retargets the window
-// (window_switch) and reloads. The host asks for a switch with the `tp-switch` event (tray, Dock,
-// a second launch, `TermPocket open <folder>`); the newest request wins. The title bar's place chip
+// Windows: each one shows one place (This PC or a saved PC, and maybe one of its folders). Opening a
+// place (app.openPlace) shows it in this window while it has no folder, else in a window of its own
+// (window_open, which brings the window that shows it already to the front). A window can also show
+// another place itself ("Open in This Window", Close Folder, a follow or a move below):
+// app.switchTo(machineId, ws) backs up unsaved editors (or asks Save All / Don't Save / Cancel), flushes wb.state, retargets the window
+// (window_switch) and reloads. The host asks a window without a folder for a switch with
+// the `tp-switch` event (`TermPocket open <folder>`); the newest request wins. The title bar's place chip
 // and Ctrl+R / ⌘R (switcher.js) list this computer's folders and every saved PC's.
 //
 // Mirror (PROTOCOL §10.7 workspace.focus, feature wsFocus): one folder focus per PC. A deliberate
 // switch to a folder publishes it once the new page opened it; this window follows the focus that
 // another device (the phone's Code tab, the Mac app, the PC app) publishes on the PC it shows —
 // debounced, while this device is idle, without asking or taking the focus, unsaved editors backed
-// up first ("Mirror folder changes from other devices", Welcome › This PC, per device).
+// up first ("Mirror folder changes from other devices", Welcome › This PC, per device). Only the one
+// window of a PC follows: with several windows on it, each keeps its folder.
 //
 // Always-on (work continues when the PC is off): a window on another PC's folder moves to the copy of
 // that folder on this computer once the PC has been offline for 30 s, its unsaved editors carried over
@@ -44,7 +47,7 @@
 //      the place chip and Open Recent (switcher.js).
 // Hot exit: closing the window, a switch, Close Folder and Quit back up unsaved editors on the PC
 // (wb.editors.backupAll, buffer.*) and flush wb.state before the page goes away.
-// For other modules (H1–H4): app.switchTo, app.local / machineId / pcEngineId() / thisEngineId() /
+// For other modules (H1–H4): app.openPlace, app.switchTo, app.local / machineId / pcEngineId() / thisEngineId() /
 // thisComputerName() / thisComputerLabel() / os, app.thisComputer (this computer's engine from any
 // window: call / features / on / pickFolder) and app.savedPcFor(engineMachineId).
 // Everything OS-level goes through Tauri invoke (window.__TAURI__, withGlobalTauri). Remote strings are
@@ -209,7 +212,10 @@ async function boot() {
   // nothing to save: retarget and reload at once. Afterwards requestSwitch (below) queues them.
   let onSwitchRequest = null;
   let earlySwitching = false;
+  const ownLabel = (() => { try { return String(currentWindow().label || ''); } catch { return ''; } })();
   const switchListening = listen('tp-switch', (p) => {
+    // Every window hears it: only the one it names switches.
+    if (p && typeof p.label === 'string' && ownLabel && p.label !== ownLabel) return;
     if (onSwitchRequest) { onSwitchRequest(p); return; }
     if (earlySwitching || !p || typeof p.machineId !== 'string' || !p.machineId) return;
     earlySwitching = true;
@@ -219,7 +225,13 @@ async function boot() {
       // The host asks for what the user opened (`TermPocket open <folder>`): a deliberate switch.
       sessionStorage.setItem(SWITCHING_KEY, JSON.stringify({ label: '', reason: 'user' }));
     } catch { /* storage unavailable */ }
-    invoke('window_switch', { machineId: p.machineId, ws }).then(() => location.reload(), (err) => {
+    invoke('window_switch', { machineId: p.machineId, ws }).then((ok) => {
+      if (ok !== false) { location.reload(); return; }
+      // Another window shows that folder already: bring it to the front.
+      earlySwitching = false;
+      try { sessionStorage.removeItem(SWITCHING_KEY); } catch { /* storage unavailable */ }
+      invoke('window_open', { machineId: p.machineId, ws }).catch((err) => console.warn('[termpocket] window_open failed', errText(err)));
+    }, (err) => {
       earlySwitching = false;
       try { sessionStorage.removeItem(SWITCHING_KEY); } catch { /* storage unavailable */ }
       console.warn('[termpocket] window_switch failed', errText(err));
@@ -240,7 +252,7 @@ async function boot() {
     }
   } catch { /* storage unavailable */ }
   /** 'user' (a deliberate switch: publish its folder), 'follow' (another device's focus) or null. */
-  const bootReason = bootSwitch && (bootSwitch.reason === 'user' || bootSwitch.reason === 'follow') ? bootSwitch.reason : null;
+  let bootReason = bootSwitch && (bootSwitch.reason === 'user' || bootSwitch.reason === 'follow') ? bootSwitch.reason : null;
 
   let BOOT = window.__TP_BOOT__ && typeof window.__TP_BOOT__ === 'object' ? window.__TP_BOOT__ : {};
   // The boot screen gets the OS's fonts at once (window_boot below carries the same os).
@@ -254,6 +266,8 @@ async function boot() {
       await switchListening;
       const b = await invoke('window_boot');
       if (b && typeof b === 'object') BOOT = { ...BOOT, ...b };
+      // A new window for a place the user opened: as deliberate as a switch (told once).
+      if (!bootReason && b && b.reason === 'user') bootReason = 'user';
     } catch (err) {
       console.warn('[termpocket] window_boot failed, using the boot script:', errText(err));
     }
@@ -866,6 +880,10 @@ async function boot() {
     if (m.id === 'local' || m.local === true) return { id: 'local', name: app.thisComputerName() };
     return { id: m.id, name: String(m.name || '').slice(0, 64) || 'PC' };
   };
+  /** Open a place: here while this window has no folder, else in a window of its own (see openPlace). */
+  app.openPlace = (id, ws, hint) => openPlace(id, ws, hint);
+  /** Another window shows that folder. */
+  app.openElsewhere = (id, ws) => openElsewhere(id, ws);
   /** H1: switch this window to another place (see switchTo). */
   app.switchTo = (id, ws, hint) => switchTo(id, ws, hint);
   /**
@@ -1038,7 +1056,7 @@ async function boot() {
     return pickRemoteFolder({ conn, quickPick: (items, o) => wb.quickPick(items, o), notify: (m, o) => wb.notify(m, o) });
   }
 
-  /** Open Folder… of the PC this window shows; the window then switches to it. */
+  /** Open Folder… of the PC this window shows (openPlace: here, or in a window of its own). */
   async function openFolder() {
     if (!canOpenFolder()) { if (wb) wb.notify(NO_SERVICES, { severity: 'info' }); return; }
     if (machine.local) {
@@ -1049,15 +1067,15 @@ async function boot() {
     if (!path) return;
     const opened = await openWorkspace(conn, path);
     if (!opened || typeof opened.ws !== 'string') throw new Error('The PC did not open that folder.');
-    await switchTo(machineId, opened.ws, { name: opened.name || folderName(path) });
+    await openPlace(machineId, opened.ws, { name: opened.name || folderName(path) });
   }
-  /** Open Folder on This Mac / This PC… (from any window): the native dialog, then switch to it. */
+  /** Open Folder on This Mac / This PC… (from any window): the native dialog, then open it. */
   async function openLocalFolder() {
     const p = await pickFolderNative();
     if (typeof p !== 'string' || !p) return;
     const opened = await invoke('folder_open', { path: p });
     if (!opened || typeof opened.ws !== 'string') throw new Error('This computer did not open that folder.');
-    await switchTo('local', opened.ws, { name: opened.name || folderName(p), pcName: app.thisComputerName() });
+    await openPlace('local', opened.ws, { name: opened.name || folderName(p), pcName: app.thisComputerName() });
   }
 
   function cloneRepo() {
@@ -1081,15 +1099,15 @@ async function boot() {
     if (!isGitHubUrl(url)) return Promise.resolve();
     return invoke('plugin:opener|open_url', { url });
   }
-  /** The new repository's folder: this window switches to it. */
+  /** The new repository's folder (openPlace: here, or in a window of its own). */
   async function openNewRepo({ ws, path }) {
     if (machine.local) {
       const opened = await invoke('folder_open', { path: String(path) });
       if (!opened || typeof opened.ws !== 'string') throw new Error('This computer did not open that folder.');
-      await switchTo('local', opened.ws, { name: opened.name || folderName(String(path)) });
+      await openPlace('local', opened.ws, { name: opened.name || folderName(String(path)) });
       return;
     }
-    await switchTo(machineId, String(ws), { name: folderName(String(path || '')) });
+    await openPlace(machineId, String(ws), { name: folderName(String(path || '')) });
   }
   /** New Repository…: a folder of the PC with git init, start files, a first commit, maybe GitHub. */
   function newRepo() {
@@ -1157,11 +1175,13 @@ async function boot() {
     machineDelete: (id) => invoke('machine_delete', { id }),
     /** {wsUrl, routes, token, name, machineId}; `probe` leaves "recently used" alone (D20). */
     machineConnect: (id, o) => invoke('machine_connect', o && o.probe ? { id, probe: true } : { id }),
-    /** Switch this window to a PC (and folder): one window (app.switchTo; hint as switchTo takes it). */
-    openWindow: (id, ws, hint) => switchTo(id, typeof ws === 'string' && ws ? ws : null, hint),
+    /** Open a PC (and folder): here or in a window of its own (openPlace; hint as switchTo takes it). */
+    openWindow: (id, ws, hint) => openPlace(id, typeof ws === 'string' && ws ? ws : null, hint),
+    /** The open windows: [{machineId, ws, current}] ([] when the host cannot tell). */
+    windows: () => openWindows(),
     openFolder,
     openLocalFolder,
-    openWorkspace: (ws) => switchTo(machineId, String(ws)),
+    openWorkspace: (ws) => openPlace(machineId, String(ws)),
     /** This window shows a folder. */
     hasFolder: () => !!info,
     /** The place this window shows: {machineId, ws, name, path, pcName}. */
@@ -1169,7 +1189,10 @@ async function boot() {
     /** Add a PC… (Welcome › PCs). */
     addPc: () => { if (welcomeApi && welcomeApi.addPc) welcomeApi.addPc(); },
     recent: () => loadRecent(conn),
-    forget: (ws) => forgetWorkspace(conn, ws),
+    forget: async (ws) => {
+      if (await openElsewhere(machineId, ws)) throw new Error('it is open in another window. Close that window first.');
+      return forgetWorkspace(conn, ws);
+    },
     /** fn(call) against a PC ('local', this window's PC or another saved PC): the switcher's folder X. */
     pcCall,
     /** "Mirror folder changes from other devices" (Welcome › This PC; per device, default on). */
@@ -1220,9 +1243,12 @@ async function boot() {
   }
 
   // handoff: U1 begin
-  // 2.4: Welcome opens a This Mac window for the setup (the handoff.setup flag + window_open, which
-  // focuses, switches in place or opens one).
-  bridge.windowOpen = (id, ws) => invoke('window_open', { machineId: String(id || 'local'), ws: typeof ws === 'string' && ws ? ws : null });
+  // 2.4: Welcome opens a This Mac window for the setup (the handoff.setup flag + window_open). Without
+  // a folder always a new one: a window that is open already does not read the flag.
+  bridge.windowOpen = (id, ws) => {
+    const folder = typeof ws === 'string' && ws ? ws : null;
+    return invoke('window_open', { machineId: String(id || 'local'), ws: folder, fresh: !folder });
+  };
   if (folderError && !machine.local && bootWs && sourceKind === 'workspace' && !conn.online) {
     // The PC is off (D11): "WINDOWS-PC is off, so this folder cannot open. [Open the copy on this Mac]",
     // or "… Its work was not copied to this Mac. [Set up for next time]". The folder's path on the PC
@@ -1361,13 +1387,47 @@ async function boot() {
     return name || pc || 'TermPocket';
   }
 
+  /** The open windows (window_list): [{machineId, ws, current}]; [] when the host cannot tell. */
+  async function openWindows() {
+    try {
+      const list = await invoke('window_list');
+      return (Array.isArray(list) ? list : []).filter((w) => w && typeof w.machineId === 'string');
+    } catch (err) {
+      console.warn('[termpocket] window_list failed', errText(err));
+      return [];
+    }
+  }
+  /** Another window shows the folder `ws` of `id`. */
+  async function openElsewhere(id, ws) {
+    return !!ws && (await openWindows()).some((w) => !w.current && w.machineId === id && w.ws === ws);
+  }
+  /**
+   * Open `id` ('local' or a saved PC) and `ws` (null: that PC's Welcome): in this window while it has
+   * no folder, else in a window of its own (the one that shows it already comes to the front). The copy
+   * of an offline PC's folder (hint.copyOf) takes this window's place. Resolves false when it failed.
+   */
+  async function openPlace(id, ws, hint) {
+    const target = { machineId: String(id || ''), ws: typeof ws === 'string' && WS_RE.test(ws) ? ws : null };
+    if (!target.machineId) return false;
+    if (!info || (hint && hint.copyOf)) return switchTo(target.machineId, target.ws, hint);
+    if (target.machineId === machine.id && target.ws === bootWs) { focusWindow(); return true; }
+    try {
+      await invoke('window_open', target);
+      return true;
+    } catch (err) {
+      report(err);
+      return false;
+    }
+  }
+
   let switching = false;
   let queuedSwitch = null;
   let queueTimer = 0;
   /**
    * Switch this window in place to `id` ('local' or a saved PC) and `ws` (null: that PC's Welcome).
    * Unsaved editors are backed up on the PC first, else Save All / Don't Save / Cancel. Resolves false
-   * when cancelled (or it failed); otherwise the page reloads. hint {name, pcName}: the boot text.
+   * when cancelled (or it failed), or when another window shows that folder already (it comes to the
+   * front, unless hint.follow or hint.moved: nobody asked for it then); otherwise the page reloads. hint {name, pcName}: the boot text.
    * A switch is deliberate (the page it loads publishes its folder as the PC's focus) unless
    * hint.follow: it follows another device (hint.by) and never asks or takes the focus: unsaved
    * editors that cannot be backed up leave the window as it is and offer [Follow] [Stay]
@@ -1402,7 +1462,12 @@ async function boot() {
         if (h0.copyOf && typeof h0.copyOf === 'object' && target.ws) sessionStorage.setItem(COPY_KEY, JSON.stringify({ ...h0.copyOf, localWs: target.ws }));
         else sessionStorage.removeItem(COPY_KEY);
       } catch { /* storage unavailable */ }
-      await invoke('window_switch', { machineId: target.machineId, ws: target.ws });
+      if (await invoke('window_switch', { machineId: target.machineId, ws: target.ws }) === false) {
+        // A folder is never in two windows.
+        try { sessionStorage.removeItem(SWITCHING_KEY); sessionStorage.removeItem(COPY_KEY); } catch { /* storage unavailable */ }
+        if (!follow && !moved) await invoke('window_open', target);
+        return false;
+      }
       leaving = true;
       location.reload(); // terminals only detach: they keep running on their PCs
       return true;
@@ -1439,7 +1504,8 @@ async function boot() {
   // worked); another device's focus is followed here: debounced, only while this device is idle and
   // nothing modal is open, never asking (unsaved editors are backed up first) and never taking the
   // window's focus. A follow never publishes. Events come over this window's own socket, so they
-  // only ever move it to a folder of the PC it shows. A PC without wsFocus: nothing changes.
+  // only ever move it to a folder of the PC it shows. A PC without wsFocus: nothing changes. While
+  // several windows show the PC, each keeps its folder: a follow would move all of them to one.
   function mirrorOn() { return store.get(MIRROR_KEY, true) !== false; }
   const canMirror = () => conn.has('wsFocus');
   /** The newest focus rev this window applied, published or let pass (kept across reloads). */
@@ -1492,6 +1558,11 @@ async function boot() {
     if (!conn.online || !canMirror()) { drop(); return; }
     const later = () => { if (pendingFollow === f && !followTimer) followTimer = setTimeout(tryFollow, FOLLOW_RETRY_MS); };
     if (switching || usedNow()) { later(); return; }
+    if (f.ws !== null) {
+      const windows = await openWindows();
+      if (pendingFollow !== f) return;
+      if (windows.some((w) => !w.current && w.machineId === machineId)) { noteRev(f.rev); drop(); return; }
+    }
     let name = '';
     try {
       const list = await loadRecent(conn, 50);
@@ -1771,6 +1842,22 @@ async function boot() {
         return;
       }
       // handoff: U2 end
+      // Another window shows the copy: it keeps its own unsaved editors, so nothing is put over them, and
+      // this window stays with its own.
+      let shownWs = null;
+      for (const ws of new Set([plan.target.ws, ...plan.puts.map((put) => put.ws)])) {
+        if (await openElsewhere('local', ws)) { shownWs = ws; break; }
+      }
+      if (mstate.state !== 'offline' || leaving) return;
+      if (shownWs) {
+        aoMoveDone = true;
+        const show = () => { invoke('window_open', { machineId: 'local', ws: shownWs }).catch(report); };
+        wb.notify(`${pcName} is offline. The copy on ${inSentence(here)} is open in another window.${unknown || paths.length ? ' Your unsaved changes stay in this window.' : ''}`, {
+          severity: 'info', timeout: 120000, actions: [{ label: 'Show That Window', run: show }],
+        });
+        if (now) show();
+        return;
+      }
       const failed = unknown ? [...plan.left, ''] : [...plan.left];
       const sent = new Map(); // path → the text put into the copy
       const putOne = async (put) => {
@@ -1973,6 +2060,7 @@ async function boot() {
 
   /* ------------------------------------------------------------ commands */
   const reg = (id, title, fn, o) => { try { wb.commands.register(id, title, fn, o); } catch (err) { console.warn('[termpocket] command', id, err); } };
+  reg('workbench.action.newWindow', 'New Window', () => run(invoke('window_open', { machineId: 'local', ws: null, fresh: true })), { category: 'File', keybinding: 'ctrl+shift+n', terminal: true });
   reg('workbench.action.files.openFolder', 'Open Folder...', () => run(openFolder()), { category: 'File' });
   installOpenFolderChord();
   reg('termpocket.cloneRepository', 'Clone Repository...', () => run(cloneRepo()), { category: 'Git' });

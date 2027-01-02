@@ -68,6 +68,7 @@ export function tauriShim(cfg) {
     window_boot: () => ({ ...readTarget(), device: cfg.name, titleBar: cfg.titleBar, os: cfg.os }),
     window_switch: ({ machineId, ws } = {}) => { writeTarget(machineId, ws); return null; },
     window_open: ({ machineId, ws } = {}) => { writeTarget(machineId, ws); setTimeout(() => location.reload(), 0); return null; },
+    window_list: () => { const t = readTarget(); return [{ machineId: t.machineId, ws: t.ws || null, current: true }]; },
     host_status: status,
     machines_list: () => [localMachine(), ...saved],
     machine_connect: ({ id } = {}) => {

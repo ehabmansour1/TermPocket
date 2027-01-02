@@ -1,9 +1,9 @@
 // TermPocket: one program. `--background` (autostart) is the host: tray, the front door (tp-door
 // in its Serve mode, in-process: the phone app, /ws, /vscode, pairing, the relay client; m67 M7),
 // the file services (tp-services, in-process, which also keep the terminal host termpocket-ptyd
-// running), migration of a legacy install. A normal launch shows the editor window (there is one,
-// switched in place) in the running host, or becomes the host and opens it; `open <folder>`
-// switches it to that folder. `migrate --dry-run` / `--revert` run and exit; `engine --managed …`
+// running), migration of a legacy install. A normal launch shows the last used editor window of
+// the running host, or becomes the host and opens the windows that were open last; `open
+// <folder>` shows that folder in a window. `migrate --dry-run` / `--revert` run and exit; `engine --managed …`
 // (hidden, headless.rs) runs the services and the front door without a tray or windows.
 // See apps/desktop/README.md.
 
@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use tauri_plugin_window_state::StateFlags;
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use termpocket_desktop_core::frontdoor::{self, DoorControl, DoorSetup};
 use termpocket_desktop_core::ghtoken;
 use termpocket_desktop_core::hoststatus::{self, HostMode, HostStatus};
@@ -76,8 +76,10 @@ pub struct Host {
     pub services: Option<tp_services::Services>,
     mode: Mutex<HostMode>,
     machines_gate: Mutex<()>,
-    /// The editor window (`wb-main`) and what it shows (wins.rs).
+    /// The editor windows and what they show (wins.rs).
     pub windows: Mutex<Vec<wins::Entry>>,
+    /// The windows that were open last opened again in this run, or there were none (wins.rs).
+    restored: AtomicBool,
     pub tray_model: Mutex<Option<tray::Model>>,
     autostart_on: Mutex<Option<bool>>,
     pc_name: String,
@@ -103,6 +105,7 @@ impl Host {
             mode: Mutex::new(HostMode::Deciding),
             machines_gate: Mutex::new(()),
             windows: Mutex::new(Vec::new()),
+            restored: AtomicBool::new(false),
             tray_model: Mutex::new(None),
             autostart_on: Mutex::new(None),
             pc_name: machines::this_pc_name(),
@@ -254,6 +257,7 @@ pub fn run_migration(app: &AppHandle) -> Result<String, String> {
                 let _ = host.door.start();
             }
             first_run_autostart(&host);
+            wins::managed_now(app);
         }
         Err(e) => {
             // migrate.rs already stopped the front door it started and rolled back to the legacy
@@ -356,6 +360,7 @@ pub fn prepare_exit(app: &AppHandle, end_terminals: bool) {
     // `app.exit` never fires the windows' close handlers: ask them to back up first, while the
     // front door still carries the backups to the file services.
     let _ = app.emit(BEFORE_QUIT_EVENT, ());
+    keep_bounds(app);
     let editors = app.webview_windows();
     if editors.keys().any(|label| label.starts_with("wb-")) {
         thread::sleep(BACKUP_GRACE);
@@ -379,6 +384,28 @@ pub fn prepare_exit(app: &AppHandle, end_terminals: bool) {
     if end_terminals {
         end_all_terminals(&host);
     }
+}
+
+/// Writes where the windows are. The plugin does it at `RunEvent::Exit`, which never comes when an
+/// update's installer ends the process. On the main thread: the plugin's own window events run
+/// there, and both take its lock.
+fn keep_bounds(app: &AppHandle) {
+    let handle = app.clone();
+    let save = move || {
+        if let Err(e) = handle.save_window_state(window_state_flags()) {
+            handle.state::<Host>().log(&format!("window state: {e}"));
+        }
+    };
+    let _ = app.run_on_main_thread(save);
+}
+
+/// What the window-state plugin keeps. Editor windows draw their own title bar on Windows
+/// (wins.rs): a state saved by an older version (decorated) must not bring the native title bar
+/// back. Not VISIBLE either: restoring it also focuses the window, and the editor windows that
+/// open again after "Update by itself" must not take the focus (wins.rs shows and focuses the
+/// other windows itself).
+fn window_state_flags() -> StateFlags {
+    StateFlags::all().difference(StateFlags::DECORATIONS | StateFlags::VISIBLE)
 }
 
 /// "Quit and end all terminals": every terminal host on this PC ends its terminals (tp-services
@@ -450,9 +477,9 @@ fn try_open_folder(host: &Host, dir: &Path) -> Result<OpenedFolder, OpenError> {
     }
 }
 
-/// `open <folder>` (the first launch or a second one): shows that folder in the editor window
-/// (switched in place, or opened). Runs on its own thread, because at the first launch it races
-/// the host's start.
+/// `open <folder>` (the first launch or a second one): shows that folder in an editor window
+/// (wins.rs: its own, one without a folder, or a new one). Runs on its own thread, because at the
+/// first launch it races the host's start.
 fn open_folder_window(app: &AppHandle, dir: PathBuf) {
     let handle = app.clone();
     let spawned = thread::Builder::new()
@@ -463,7 +490,7 @@ fn open_folder_window(app: &AppHandle, dir: PathBuf) {
     }
 }
 
-/// Waits for the host, opens the folder in the services, then shows it in the editor window on the
+/// Waits for the host, opens the folder in the services, then shows it in an editor window on the
 /// main thread. Legacy mode shows Welcome (never a folder that cannot work); an error says why and
 /// leaves the window as it is (Welcome when there was none).
 fn open_folder_now(app: &AppHandle, dir: &Path) {
@@ -562,7 +589,7 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
     let host = app.state::<Host>();
     host.log(&format!("host started ({mode:?})"));
     import_m0_machines(&host);
-    // An update restarted the app with the editor window open: open it again (also after
+    // An update restarted the app with editor windows open: open them again (also after
     // `--background`, the arguments the old version ran with).
     let reopen = updater::take_reopen(&host.paths.data_dir);
     let (data_dir, config_dir) = (host.paths.data_dir.clone(), host.paths.config_dir.clone());
@@ -582,12 +609,13 @@ fn setup(app: &mut App, mode: &Mode) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Mode::Window => wins::open_any(app.handle()),
+        // Before `open <folder>`: the restart passes on the arguments the old version ran with.
+        _ if reopen => wins::open_any(app.handle()),
         Mode::Open(dir) => {
             // Relative to the directory the command was typed in.
             let cwd = std::env::current_dir().unwrap_or_default();
             open_folder_window(app.handle(), cwd.join(dir));
         }
-        _ if reopen => wins::open_any(app.handle()),
         _ => {}
     }
     let handle = app.handle().clone();
@@ -652,6 +680,7 @@ fn start_host(app: &AppHandle) {
         }
         first_run_autostart(&host);
         notify(app);
+        wins::managed_now(app);
     }
     log_git(&host);
 }
@@ -834,8 +863,8 @@ fn show_safe_line(app: &AppHandle, host: &Host, line: Option<String>) {
     let _ = tray.set_tooltip(Some(tray_tooltip(host, &status)));
 }
 
-/// A second launch: show the editor window here, unless it is the autostart one. `open <folder>`
-/// switches it to that folder. Runs on the main thread: the work goes to other threads.
+/// A second launch: show the last used editor window, unless it is the autostart one. `open
+/// <folder>` shows that folder. Runs on the main thread: the work goes to other threads.
 fn second_launch(app: &AppHandle, args: Vec<String>, cwd: String) {
     // args[0] is the program.
     let rest = args.get(1..).unwrap_or_default();
@@ -855,17 +884,12 @@ fn second_launch(app: &AppHandle, args: Vec<String>, cwd: String) {
 }
 
 fn run_host(mode: Mode) {
-    // Editor windows draw their own title bar on Windows (wins.rs): a state saved by an older
-    // version (decorated) must not bring the native title bar back. Not VISIBLE either: restoring
-    // it also focuses the window, and the editor window that opens again after "Update by itself"
-    // must not take the focus (wins.rs shows and focuses the other windows itself).
-    let not_restored = StateFlags::DECORATIONS | StateFlags::VISIBLE;
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(second_launch))
         // The update window is always small and centred (updatewin.rs).
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_state_flags(StateFlags::all().difference(not_restored))
+                .with_state_flags(window_state_flags())
                 .with_denylist(&[updatewin::LABEL])
                 .build(),
         )
@@ -881,6 +905,7 @@ fn run_host(mode: Mode) {
             commands::host_status,
             commands::window_open,
             commands::window_switch,
+            commands::window_list,
             commands::window_boot,
             commands::pair_open,
             commands::pick_folder,
@@ -935,6 +960,9 @@ fn on_event(app: &AppHandle, event: RunEvent) {
         // macOS: clicking the Dock icon with no window open.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => wins::open_any(app),
+        RunEvent::WindowEvent { label, event, .. } => {
+            wins::on_window_event(app, &label, &event);
+        }
         _ => {}
     }
 }

@@ -78,7 +78,7 @@ fn prefs_of(map: &Map<String, Value>) -> Prefs {
 }
 
 /// Writes `body` to `file` through `<file>.tmp` and a rename.
-fn write_atomic(file: &Path, body: &str) -> Result<(), String> {
+pub(crate) fn write_atomic(file: &Path, body: &str) -> Result<(), String> {
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir).map_err(text)?;
     }

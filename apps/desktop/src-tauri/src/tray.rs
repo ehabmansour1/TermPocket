@@ -27,6 +27,7 @@ const NO_KEY: Option<&str> = None;
 const PAIR_REQ: &str = "pair-req:";
 
 const OPEN: &str = "Open TermPocket";
+const NEW_WINDOW: &str = "New Window";
 const PAIR: &str = "Pair a device…";
 const GONE: &str = "That pairing request is no longer waiting.";
 const LOGIN: &str = "Start at login";
@@ -112,6 +113,7 @@ fn last_line(d: &DeviceSeen) -> String {
 
 fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
     let open = MenuItem::with_id(app, "open", OPEN, true, NO_KEY)?;
+    let new_window = MenuItem::with_id(app, "new-window", NEW_WINDOW, true, NO_KEY)?;
     let pair = MenuItem::with_id(app, "pair", PAIR, model.pair, NO_KEY)?;
     let status = MenuItem::with_id(app, "status", &model.status, false, NO_KEY)?;
     let mut requests: Vec<MenuItem<Wry>> = Vec::new();
@@ -149,7 +151,7 @@ fn build_menu(app: &AppHandle, model: &Model) -> tauri::Result<Menu<Wry>> {
     let line1 = PredefinedMenuItem::separator(app)?;
     let line2 = PredefinedMenuItem::separator(app)?;
     let line3 = PredefinedMenuItem::separator(app)?;
-    let head: [&dyn IsMenuItem<Wry>; 4] = [&open, &pair, &line1, &status];
+    let head: [&dyn IsMenuItem<Wry>; 5] = [&open, &new_window, &pair, &line1, &status];
     let tail: [&dyn IsMenuItem<Wry>; 2] = [&quit, &quit_all];
     let mut items = head.to_vec();
     if let Some(item) = &restart {
@@ -247,6 +249,7 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
     }
     match id {
         "open" => wins::open_any(app),
+        "new-window" => wins::open_new(app),
         "pair" => pair(app),
         "autostart" => toggle_autostart(app),
         "update-check" => updater::check_in_background(app, updater::Origin::Tray),

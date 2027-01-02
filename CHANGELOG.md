@@ -4,6 +4,27 @@ All notable changes to TermPocket. The VS Code extension has its own, more detai
 [vscode-extension/CHANGELOG.md](vscode-extension/CHANGELOG.md); the wire protocol is in
 [PROTOCOL.md](PROTOCOL.md).
 
+## 2.6.0 — 2027-01-02
+
+Several windows at once, each with its own folder.
+
+### Highlights
+
+- **Open as many windows as you like.** Open a folder while a window already has one, and it gets a window of its
+  own. A folder that is already open comes to the front instead.
+- **New Window** is back: **Ctrl+Shift+N** (⇧⌘N on a Mac), in the File menu, at the top of the Ctrl+R list and in the
+  tray menu.
+- **Your windows come back** after an update, and the next time you open TermPocket after quitting it or restarting
+  the computer.
+- **Open in This Window:** the Ctrl+R list has a button for it on each folder, to switch the window you are in.
+
+### Notes
+
+- With several windows open on the same PC, they no longer follow the folder your phone or another computer opens:
+  each keeps its own. With one window, mirroring works as before.
+- **Close Folder** still takes the window you are in to the Welcome page.
+- Remove a folder that is open in another window by closing that window first.
+
 ## 2.5.0 — 2027-01-01
 
 Pictures open, and the terminal list shows every worktree.

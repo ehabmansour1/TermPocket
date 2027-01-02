@@ -130,16 +130,16 @@ offers **Move** on its Welcome page. Your pairing, phones and running terminals 
   Changes** and **Outgoing Changes** rows. Expand a commit to see its files and open each diff.
 - **Publish to GitHub…** for a branch that is not on GitHub yet.
 
-### One window, every folder and every PC
+### A window for every folder, on every PC
 
 ![The TermPocket switcher (Ctrl+R): this PC's folders, another PC shown as offline, Clone and New Repository](docs/images/desktop/switcher.png)
 
-- TermPocket keeps **one window** and switches it in place. The place chip in the title bar
-  (`OFFICE-PC › my-app`) or **Ctrl+R** / **⌘R** lists this computer's folders, every saved PC's folders
+- Open **several windows**, each with its own folder: **Ctrl+Shift+N** (⇧⌘N on a Mac) opens another one, and
+  they all come back the next time. The place chip in the title bar (`OFFICE-PC › my-app`) or **Ctrl+R** / **⌘R** lists this computer's folders, every saved PC's folders
   (an offline PC is greyed), **Add a PC**, **Clone** and **New Repository**.
 - An **X** on a folder removes it from the list and ends its terminals. It asks first only if a program
   still runs in one of them.
-- Switching keeps your work: unsaved editors are backed up, terminals keep running, and each folder's tabs
+- Closing or switching a window keeps your work: unsaved editors are backed up, terminals keep running, and each folder's tabs
   and layout come back.
 - Open a folder of **another PC** (paired with a code) and edit, commit and use its terminals as if you sat
   at it.

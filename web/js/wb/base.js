@@ -44,7 +44,7 @@ const CODICONS = {
   'split-horizontal': 0xeb56, 'close-all': 0xeac1, 'save-all': 0xeb49, sync: 0xea77, check: 0xeab2,
   copy: 0xebcc, 'link-external': 0xeb14, folder: 0xea83, 'folder-opened': 0xeaf7, file: 0xea7b,
   'kebab-vertical': 0xeb10, 'git-compare': 0xeafd, discard: 0xeae2, edit: 0xea73, pin: 0xeb2b,
-  pinned: 0xeba0, 'screen-full': 0xeb4c, 'word-wrap': 0xeb80, 'open-preview': 0xeb28, window: 0xeaae,
+  pinned: 0xeba0, 'screen-full': 0xeb4c, 'word-wrap': 0xeb80, 'open-preview': 0xeb28, window: 0xeaae, 'empty-window': 0xeae4,
   home: 0xeb06, 'file-media': 0xeaea, 'file-zip': 0xeaef, 'file-binary': 0xeae8, 'file-code': 0xeae9,
   'file-symlink-file': 0xeaee, 'file-symlink-directory': 0xeaed, 'git-commit': 0xeafc, eye: 0xea70,
   'eye-closed': 0xeae7, link: 0xeb15, 'chrome-maximize': 0xeab9, 'chrome-restore': 0xeabb,

@@ -288,12 +288,19 @@ shows (Mirror, the default) or for a VS Code window you pick in the title bar's 
 - Files that are not valid UTF-8 open read-only; untitled documents can be edited but not saved from the
   phone (that would open a Save As dialog on the PC).
 
-### One window: switching folders and PCs
+### Windows: several folders and PCs at once
 
-The TermPocket app has one window. It shows one place at a time: this computer or another PC, with one of
-its folders or its Welcome page. Everything that opens something (Open Folder, Recent, Continue, PCs ›
-Open, New Repository, the tray's *Open TermPocket*, the Dock on a Mac, `TermPocket open <folder>`) switches
-that window in place, like VS Code's *Open Recent*.
+Each window of the TermPocket app shows one place: this computer or another PC, with one of its folders or
+its Welcome page. Open as many windows as you like.
+
+- **Opening a folder** (Open Folder, Recent, Continue, PCs › Open, New Repository, `TermPocket open
+  <folder>`) gives it a window of its own. A window that has no folder yet shows it itself, and a folder that
+  is already open comes to the front: a folder is never in two windows.
+- **New Window** is **Ctrl+Shift+N** (**⇧⌘N** on a Mac), in the File menu, at the top of the list below and in
+  the tray menu.
+- **Your windows come back** after an update, and the next time you open TermPocket after quitting it or
+  restarting the computer. After you closed the last window yourself, only the last folder opens.
+- The tray's *Open TermPocket* and the Dock on a Mac bring the window you used last to the front.
 
 - **The place chip** in the title bar, left of ← →, shows where you are: `WINDOWS-PC › my-repo`. Another PC
   gets a dot while it is connecting, offline or reached through the relay. Click it, or press **Ctrl+R**
@@ -304,14 +311,16 @@ that window in place, like VS Code's *Open Recent*.
   Repository…** and **New Repository…**. Type to filter. A PC that is offline is greyed (*offline since
   12:40*): wake it, or start TermPocket on it. If this computer keeps a copy of that folder, the row says
   **Open the copy on This Mac**.
+- **Open in This Window**, the first button on a row, switches the window you are in instead of opening
+  another one.
 - **The X** on a folder removes it from that PC's list and ends its terminals. It asks first only if a
-  program still runs in one of them.
+  program still runs in one of them. Close the folder's window first if it is open in another one.
 - **Switching keeps your work.** Terminals keep running on their PCs (they only detach). Unsaved editors
   are backed up on the PC first; when that is not possible you get *Save All / Don't Save / Cancel*. Your
   tabs come back from the folder's state on the PC, and the side bar and panel layout come back per place
   on this device.
 - In a terminal on Windows, Ctrl+R stays the shell's reverse search; use the chip or the File menu there.
-- **New Window is gone**, and so is Ctrl+Shift+N. Close Folder takes the window to that PC's Welcome page.
+- **Close Folder** takes the window to that PC's Welcome page.
 
 ### On a Mac
 
@@ -498,6 +507,7 @@ or on the website, the others switch to it. The open files follow too, as they c
 - A device that follows never asks anything and never jumps to the front. It waits while you type and
   backs up unsaved editors first.
 - Each device keeps its own layout, sizes and cursor.
+- While the app has several windows open on that PC, they keep their folders: only a single window follows.
 - A device also opens the file the others work in. To stop that on one device, run
   *TermPocket: Toggle Follow Active Editor of Other Devices* in the Command Palette.
 - The website's Code tab mirrors the app; its switcher also lists the PC's VS Code windows. On a phone
@@ -763,7 +773,7 @@ Back on the first computer:
 Worktrees:
 
 - Source Control lists **Other worktrees of this repository**, each with its branch, its changes and its
-  commits not pushed. **Open** shows that worktree in this window.
+  commits not pushed. **Open** opens that worktree in a window of its own.
 - A terminal inside a linked worktree has a tab name like *"server · worktree app-fix"*.
 
 Good to know:
@@ -1004,8 +1014,8 @@ need to uninstall it or run an installer yourself.
   minutes, or at the next start. It never restarts while you type, never during a move from the 1.x
   agent, and never while the editor window has unsaved changes that it cannot back up (for example in
   a folder of another computer that is off): then it waits for you. Your terminals keep running; a
-  phone that is connected at that moment reconnects after a few seconds. Afterwards the editor window
-  opens again only if it was open, and it does not take the focus from the app you work in. The box is
+  phone that is connected at that moment reconnects after a few seconds. Afterwards the windows
+  that were open open again, and they do not take the focus from the app you work in. The box is
   off at first; untick it to choose the time yourself again.
 - **If an update does not work**, the window shows what went wrong in plain words, with **Try again**.
   An update that did not install is not tried again by itself; you still have the version you had.

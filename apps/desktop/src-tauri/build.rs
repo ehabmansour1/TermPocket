@@ -1,6 +1,6 @@
 // The app's own commands are listed in an app manifest, so tauri-build generates an
 // `allow-<command>` permission for each one: only a window whose capability grants it can call it
-// (capabilities/workbench.json grants them to the editor window, `wb-main` (`wb-*`), only;
+// (capabilities/workbench.json grants them to the editor windows, `wb-*`, only;
 // capabilities/update.json grants the update window, `update`, its few).
 const COMMANDS: &[&str] = &[
     "machines_list",
@@ -10,6 +10,7 @@ const COMMANDS: &[&str] = &[
     "host_status",
     "window_open",
     "window_switch",
+    "window_list",
     "window_boot",
     "pair_open",
     "pick_folder",

@@ -1,7 +1,8 @@
-// TermPocket desktop app — the switcher of the one editor window: the place chip in the title bar
+// TermPocket desktop app — the list of places an editor window opens: the place chip in the title bar
 // ("WINDOWS-PC › my-repo", left of ← →) and File › Open Recent... (Ctrl+R, ⌘R on a Mac). Both open
 // one quick pick, the PC this window shows first:
 //
+//   New Window        another window (workbench.action.newWindow)
 //   This Mac — NAME   this computer's folders (workspace.recent through app.thisComputer, from any
 //                     window), the current one marked, a missing one greyed, "Open Folder on This
 //                     Mac…"
@@ -21,7 +22,9 @@
 // current folder removed → this window shows its PC without a folder. There is no separate
 // "recently opened" section (workbench.js still keeps termpocket.places.v1 for its boot texts).
 //
-// Choosing a place calls app.switchTo (workbench.js): the window switches in place. Remote strings
+// Choosing a place calls app.openPlace (workbench.js): it opens in this window while that has no folder,
+// else in a window of its own, or brings the window that shows it ("open") to the front. With a folder
+// here, each row also has a button "Open in This Window" (app.switchTo). Remote strings
 // are rendered as text only (base.js quickPick builds rows with h()).
 
 import { kbLabel } from './js/wb/base.js';
@@ -53,10 +56,10 @@ const probedAt = new Map();
  * workbench.action.openRecent. bridge (workbench.js): machine, place(), machineState(),
  * onMachineState(fn), routeKind, deviceName, deviceId, recent?(), machinesList(), machineConnect(),
  * openFolder(), openLocalFolder(), addPc(), clone(), newRepo(), canOpenFolder,
- * pcCall?(id, fn) → fn(call) against that PC (call(m, p, {timeout}) → Promise; the folder X).
+ * windows?() → [{machineId, ws, current}] (the open windows), pcCall?(id, fn) → fn(call) against that PC (call(m, p, {timeout}) → Promise; the folder X).
  */
 export function installSwitcher({ wb, app, bridge }) {
-  const tip = `Switch Folder or PC (${kbLabel('ctrl+r')})`;
+  const tip = `Open Folder or PC (${kbLabel('ctrl+r')})`;
   const conn = app.conn;
   let picking = false;
 
@@ -114,6 +117,7 @@ export function installSwitcher({ wb, app, bridge }) {
     let localRecent = null;      // this computer's workspace.recent
     let localError = '';
     let ownRecent = null;        // the window's PC (another PC): workspace.recent over this window's socket
+    let windows = [];            // the open windows (bridge.windows)
     let localLinks = null;       // this computer's sync.links: the copies here of other PCs' folders
     const states = new Map();    // id → probePc result
     const checking = new Set();
@@ -195,6 +199,9 @@ export function installSwitcher({ wb, app, bridge }) {
     const removable = (id) => typeof bridge.pcCall === 'function'
       && (id === LOCAL_ID ? !localError && Array.isArray(localRecent) : statusOf(id).state === 'online');
 
+    /** Another window shows this folder. */
+    const inOtherWindow = (id, ws) => !!ws && windows.some((w) => !w.current && w.machineId === id && w.ws === ws);
+
     function placeItem(p, { sec = 'p' } = {}) {
       const pcName = savedName(p.machineId) || p.pcName || 'PC';
       const off = blocked(p.machineId);
@@ -202,7 +209,7 @@ export function installSwitcher({ wb, app, bridge }) {
       const copy = off ? copyFor(p.machineId, p.ws, p.path) : null;
       const notes = Array.isArray(p.notes) ? p.notes : [];
       const label = p.ws ? (p.name || folderName(p.path) || 'Folder') : `Open ${pcName}`;
-      const desc = [p.ws ? pcName : '', isCurrent ? 'current' : '', off ? blockedText(p.machineId) : '', copy ? openCopyText(app.thisComputerLabel()) : '', p.missing ? '(missing)' : ''].filter(Boolean).join(' · ');
+      const desc = [p.ws ? pcName : '', isCurrent ? 'current' : '', inOtherWindow(p.machineId, p.ws) ? 'open in another window' : '', off ? blockedText(p.machineId) : '', copy ? openCopyText(app.thisComputerLabel()) : '', p.missing ? '(missing)' : ''].filter(Boolean).join(' · ');
       const data = { kind: 'place', machineId: p.machineId, ws: p.ws || null, name: p.name || '', path: p.path || '', pcName, current: isCurrent, off, missing: !!p.missing, copy };
       const item = {
         label,
@@ -212,9 +219,14 @@ export function installSwitcher({ wb, app, bridge }) {
         disabled: (off && !copy) || !!p.missing,
         value: valueOf(`${sec}:${p.machineId}/${p.ws || '-'}`, data),
       };
-      if (p.ws && removable(p.machineId)) {
-        item.buttons = [{ icon: 'close', tooltip: 'Remove and end its terminals', run: () => removeFolder(data) }];
+      const buttons = [];
+      if (current.ws && !isCurrent && !off && !p.missing && !inOtherWindow(p.machineId, p.ws)) {
+        buttons.push({ icon: 'window', tooltip: 'Open in This Window', run: () => openHere(data) });
       }
+      if (p.ws && removable(p.machineId)) {
+        buttons.push({ icon: 'close', tooltip: 'Remove and end its terminals', run: () => removeFolder(data) });
+      }
+      if (buttons.length) item.buttons = buttons;
       return item;
     }
 
@@ -249,6 +261,7 @@ export function installSwitcher({ wb, app, bridge }) {
     function build() {
       picks.clear();
       const items = [];
+      items.push({ label: 'New Window', icon: 'empty-window', kb: 'ctrl+shift+n', value: valueOf('newWindow', { kind: 'newWindow' }) });
       // 1. the PC this window shows (this computer, or a saved PC), 2. the others
       const pcs = (saved || []).slice().sort((a, b) => (b.id === ownId ? 1 : 0) - (a.id === ownId ? 1 : 0));
       const own = bridge.machine.local ? null : pcs.find((m) => m.id === ownId) || null;
@@ -264,6 +277,12 @@ export function installSwitcher({ wb, app, bridge }) {
     }
     const update = () => { if (ctl && !ctl.closed) ctl.setItems(build()); };
 
+    /** "Open in This Window": the folder (or PC) takes the place of this window's. */
+    async function openHere(d) {
+      if (ctl) ctl.close();
+      await app.switchTo(d.machineId, d.ws, { name: d.name, pcName: d.pcName });
+      return false;
+    }
     /**
      * The X of a folder row: remove it from its PC's list and end its terminals (endFolder asks
      * first only when one of them still runs something) → true: removed (the row goes), false:
@@ -272,6 +291,7 @@ export function installSwitcher({ wb, app, bridge }) {
      */
     async function removeFolder(d) {
       const name = d.name || folderName(d.path) || 'this folder';
+      if (await openElsewhere(d)) throw new Error(`${name} is open in another window. Close that window first.`);
       const removed = await bridge.pcCall(d.machineId, (call) => endFolder({ call, ws: d.ws, name, dialog: (o) => wb.dialog(o) }));
       if (!removed) return false;
       dropFolder(d.machineId, d.ws); // the next builds leave it out; quickPick removes the row now
@@ -280,6 +300,10 @@ export function installSwitcher({ wb, app, bridge }) {
         await app.switchTo(d.machineId, null, { pcName: d.pcName });
       }
       return true;
+    }
+    async function openElsewhere(d) {
+      if (typeof bridge.windows === 'function') windows = await bridge.windows();
+      return inOtherWindow(d.machineId, d.ws);
     }
     /** A removed folder leaves this pick's lists (and the PC's cached list, for the next picks). */
     function dropFolder(id, ws) {
@@ -293,12 +317,15 @@ export function installSwitcher({ wb, app, bridge }) {
     }
 
     const picked = wb.quickPick(build(), {
-      placeholder: 'Switch to a folder or PC (type to filter)',
+      placeholder: current.ws ? 'Open a folder or PC in its own window (type to filter)' : 'Open a folder or PC (type to filter)',
       matchOnDescription: true,
       onOpen: (c) => { ctl = c; },
     });
 
     // Fresh data, while the pick is open.
+    if (typeof bridge.windows === 'function') {
+      Promise.resolve().then(() => bridge.windows()).then((list) => { windows = Array.isArray(list) ? list : []; if (windows.length > 1) update(); }, () => {});
+    }
     Promise.resolve().then(() => bridge.machinesList()).then((list) => {
       saved = (Array.isArray(list) ? list : []).filter((m) => m && typeof m.id === 'string' && !isLocalEntry(m));
       update();
@@ -369,9 +396,10 @@ export function installSwitcher({ wb, app, bridge }) {
           wb.notify(`${v.path || v.name || 'That folder'} no longer exists on ${v.pcName}.`, { severity: 'warning' });
           return;
         }
-        await app.switchTo(v.machineId, v.ws, { name: v.name, pcName: v.pcName });
+        await app.openPlace(v.machineId, v.ws, { name: v.name, pcName: v.pcName });
         return;
       }
+      case 'newWindow': await wb.commands.run('workbench.action.newWindow'); return;
       case 'localFolder': await bridge.openLocalFolder(); return;
       case 'pcFolder': await bridge.openFolder(); return;
       case 'addPc': bridge.addPc(); return;

@@ -1,6 +1,7 @@
 // Welcome page of the TermPocket desktop app's window (blueprint §3), shown in the editor area while
-// no editor is open (Help › Welcome brings it back). The app has one window: opening a folder or a
-// PC from here switches this window in place (bridge.openWindow / openWorkspace → app.switchTo).
+// no editor is open (Help › Welcome brings it back). Opening a folder or a PC
+// from here shows it in this window while it has no folder, else in a window of its own
+// (bridge.openWindow / openWorkspace → app.openPlace).
 //
 //   Start      New Terminal · Open Folder… · Clone Repository… · New Repository… ·
 //              Open through a VS Code Window… /
